@@ -228,18 +228,20 @@ fn sixteen_native_workers_keep_control_saves_and_failures_isolated() {
     std::thread::scope(|scope| {
         let handles: Vec<_> = workers
             .iter_mut()
-            .map(|(_, client, epoch)| {
+            .enumerate()
+            .map(|(index, (_, client, epoch))| {
                 scope.spawn(move || {
+                    let frames = 30 + u32::try_from(index).unwrap();
                     let reply = client
                         .request(Command::Step {
-                            frames: 120,
+                            frames,
                             keys: 0,
                             epoch: *epoch,
                             owner: Owner::Manual,
                         })
                         .unwrap();
                     assert!(reply.header.error.is_none());
-                    assert_eq!(reply.header.frame, 120);
+                    assert_eq!(reply.header.frame, u64::from(frames));
                     assert_eq!(reply.pixels.len(), pokebrute::protocol::FRAME_BYTES);
                 })
             })
@@ -279,8 +281,9 @@ fn sixteen_native_workers_keep_control_saves_and_failures_isolated() {
                     assert!(stale.header.error.is_some());
                     assert_eq!(stale.header.frame, paused.header.frame);
                     let exported = client.request(Command::Export).unwrap();
-                    let exported =
-                        fs::read(exported.header.export.expect("worker export")).unwrap();
+                    let export_path = PathBuf::from(exported.header.export.expect("worker export"));
+                    assert!(export_path.starts_with(directory.join("exports")));
+                    let exported = fs::read(export_path).unwrap();
                     client.stop().unwrap();
                     drop(client);
                     let reopened = session::Session::open(&directory).unwrap();

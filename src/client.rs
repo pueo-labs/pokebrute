@@ -26,6 +26,22 @@ pub struct Client {
 impl Client {
     pub fn spawn(executable: &Path, session: &Path, backend: &Path) -> Result<Self> {
         let mut process = Process::new(executable);
+        // Native helpers do not need provider keys or the supervisor's service
+        // configuration. Inherit only OS/locale/temp settings, not all variables.
+        process.env_clear();
+        for name in [
+            "SystemRoot",
+            "WINDIR",
+            "TEMP",
+            "TMP",
+            "TMPDIR",
+            "LANG",
+            "LC_ALL",
+        ] {
+            if let Some(value) = std::env::var_os(name) {
+                process.env(name, value);
+            }
+        }
         process
             .arg("worker")
             .arg("--session")

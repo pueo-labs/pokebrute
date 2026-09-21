@@ -107,7 +107,7 @@ Reproduce counts with `cargo tree --target x86_64-pc-windows-msvc --features des
 - `native/bridge.c`: ABI version 1 with owned C handles, memory-backed ROM/SRAM, bounded frame execution, reads, and save cloning. No C pointers cross into game-rule code.
 - `src/runtime.rs`: reviewed unsafe calls with library/handle lifetime and thread ownership.
 - `src/protocol.rs`: protocol version 2, bounded typed commands/metadata and fixed-size raw frames.
-- `src/client.rs`: child-process ownership, five-second watchdog, graceful stop, and forced termination fallback.
+- `src/client.rs`: child-process ownership, a narrow OS/locale/temp environment allowlist, five-second watchdog, graceful stop, and forced termination fallback. Provider credentials are not inherited as environment variables; the process is still not a filesystem sandbox.
 - `src/worker.rs`: controller checks, frame execution, stable-save sampling, persistence, and failed-save pause.
 - `src/desktop.rs`: native rendering, manual input, latest-frame delivery, and a background supervisor. No UI mutex is held during a worker request.
 
