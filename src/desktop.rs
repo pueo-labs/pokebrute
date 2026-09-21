@@ -106,7 +106,7 @@ slint::slint! {
             Rectangle {
                 height: root.close-failed || root.recovering ? 108px : 60px; background: #1c2729; border-radius: 8px;
                 VerticalLayout { padding: 13px; spacing: 5px;
-                    Text { text: root.status-text; color: #e5c15b; wrap: word-wrap; overflow: elide; }
+                    Text { text: root.status-text; color: #e5c15b; wrap: root.close-failed || root.recovering ? word-wrap : no-wrap; overflow: elide; }
                     Text { text: "Integration build: audio, gamepads, and agent tasks are not enabled yet."; color: #9cadad; font-size: 12px; }
                 }
             }

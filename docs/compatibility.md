@@ -25,6 +25,8 @@ Parallel hunt support targets a configurable 1-16 sessions, with higher counts e
 
 ### Current development observation
 
+The [initial portable CI run](https://github.com/blisspixel/pokebrute/actions/runs/35550168207) passed Rust tests, formatting, Clippy with warnings denied, native bridge compilation, and desktop compilation/tests on Windows 2022, Ubuntu 24.04, and macOS 15 runners. This is build and synthetic-contract evidence. Interactive game, audio, accessibility, packaging, and private-fixture runs on macOS/Linux remain unverified; Windows fixture and native UI checks are recorded in [development](development.md).
+
 Read-only system inspection on 2026-09-20 reported Windows, a Ryzen 7 7840U with 8 cores/16 logical processors, Radeon 780M graphics, and approximately 62 GiB usable system RAM. The Ollama CLI reported version 0.34.2; attempts to query it timed out waiting for the local server, and the default endpoint was unavailable. Installed models and local inference performance were not established. These are environment observations, not performance claims or minimum requirements.
 
 ## Official games

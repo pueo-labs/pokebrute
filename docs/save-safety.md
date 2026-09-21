@@ -64,6 +64,9 @@ acknowledgment, and preservation of earlier exports. Private fixtures cover sixt
 independent stores and writer locks. The portable Rust native recovery test covers
 blocked publication, paused ownership, failed-close survival, successful retry,
 process termination/reopen, corrupt-latest recovery, and unchanged source backups.
+An additional native test exercises sixteen concurrent workers, terminates one,
+and verifies the remaining fifteen keep their controls and exports isolated.
+This is failure isolation evidence, not a sustained hunting benchmark.
 
 The Windows GUI was exercised for pause, resume, export, and graceful close. The
 native smoke verifies byte-identical export/session reopen. Those checks do not

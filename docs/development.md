@@ -66,11 +66,15 @@ These portable Rust tests require user-owned `.local/fixtures/yellow/{yellow.gb,
 
 The native recovery test forces a publication failure, checks pause and stale-control rejection, verifies that failed shutdown keeps the worker usable, retries successfully, terminates/reopens a worker, corrupts a revision outside the main checksum, and verifies explicit recovery plus source protection. All modifications occur in a newly created temporary session. No physical cartridge or original library file is written.
 
+A second native test starts sixteen owned emulator processes, advances them concurrently, terminates one, and verifies the remaining workers can continue, reject stale input, export, and reopen their own saves. This exercises process isolation on Windows. It does not establish sustained throughput, resource admission, distinct RNG attempts, or a parallel hunt scheduler.
+
 The [Verify workflow](../.github/workflows/verify.yml) runs synthetic tests, formatting, Clippy with warnings denied, native compilation, and desktop compilation/tests on Windows, Linux, and macOS. It contains no private ROMs or paid model calls. Check its actual run result before claiming a target passed; compilation does not establish native GUI or game compatibility.
+
+The [initial matrix run](https://github.com/blisspixel/pokebrute/actions/runs/35550168207) passed all three hosts at commit `9ab0141`. Subsequent changes have their own workflow results; do not treat this receipt as validation of future commits.
 
 Current Windows evidence includes nine passing unit/protocol tests, the separately passing private sixteen-session storage test, and a real native smoke run. An exported save was imported into a fresh session, booted again, and retained the checked party/DV values. Native UI automation verified that pause stopped frame advancement, resume restarted it, export produced a new save, and graceful close completed. The updated smoke verifies byte-identical saved revision/export reopen. The complete window was inspected at the laptop's 200% display scale. Original and fixture hashes remained unchanged.
 
-The full toolkit decision still needs keyboard/focus edge cases, screen-reader evaluation, complete save/progress round trips, declared performance budgets, packaging, and macOS/Linux runs. mGBA's build emits upstream MSVC warnings; they remain recorded integration work rather than application warnings being silently suppressed.
+The full toolkit decision still needs keyboard/focus edge cases, screen-reader evaluation, complete save/progress round trips, declared performance budgets, packaging, and macOS/Linux gameplay runs. mGBA's build emits upstream MSVC warnings; they remain recorded integration work rather than application warnings being silently suppressed.
 
 ## Dependency baseline
 

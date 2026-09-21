@@ -40,6 +40,23 @@ impl Drop for Scratch {
     }
 }
 
+fn native_backend(project: &std::path::Path) -> PathBuf {
+    std::env::var_os("POKEBRUTE_BACKEND")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let directory = if cfg!(windows) {
+                "build/native/Release"
+            } else {
+                "build/native"
+            };
+            project.join(directory).join(format!(
+                "{}pokebrute_runtime{}",
+                std::env::consts::DLL_PREFIX,
+                std::env::consts::DLL_SUFFIX
+            ))
+        })
+}
+
 fn play_title_sequence(client: &mut Client, epoch: u64) -> Reply {
     let mut last = None;
     for attempt in 0..16 {
@@ -74,20 +91,7 @@ fn failed_writes_crashes_and_corrupt_revisions_preserve_recoverable_progress() {
     let save_path = fixture.join("progress.sav");
     let original_rom = fs::read(&rom_path).unwrap();
     let original_save = fs::read(&save_path).unwrap();
-    let backend = std::env::var_os("POKEBRUTE_BACKEND")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            let directory = if cfg!(windows) {
-                "build/native/Release"
-            } else {
-                "build/native"
-            };
-            project.join(directory).join(format!(
-                "{}pokebrute_runtime{}",
-                std::env::consts::DLL_PREFIX,
-                std::env::consts::DLL_SUFFIX
-            ))
-        });
+    let backend = native_backend(&project);
     let scratch = Scratch::new();
     let directory = session::prepare(&rom_path, &save_path, &scratch.0).unwrap();
     let spawn = || {
@@ -195,4 +199,99 @@ fn failed_writes_crashes_and_corrupt_revisions_preserve_recoverable_progress() {
     );
     assert_eq!(fs::read(rom_path).unwrap(), original_rom);
     assert_eq!(fs::read(save_path).unwrap(), original_save);
+}
+
+#[test]
+#[ignore = "Requires private Yellow fixtures and the built native bridge; runs sixteen workers"]
+fn sixteen_native_workers_keep_control_saves_and_failures_isolated() {
+    let project = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let fixture = project.join(".local/fixtures/yellow");
+    let rom = fixture.join("yellow.gb");
+    let save = fixture.join("progress.sav");
+    let original = fs::read(&save).unwrap();
+    let backend = native_backend(&project);
+    let scratch = Scratch::new();
+    let executable = std::path::Path::new(env!("CARGO_BIN_EXE_pokebrute"));
+    let mut workers = Vec::new();
+    for _ in 0..16 {
+        let directory = session::prepare(&rom, &save, &scratch.0).unwrap();
+        let mut client = Client::spawn(executable, &directory, &backend).unwrap();
+        let control = client
+            .request(Command::Control {
+                owner: Owner::Manual,
+            })
+            .unwrap();
+        assert_eq!(control.header.title_byte, b'P');
+        assert!(session::Session::open(&directory).is_err());
+        workers.push((directory, client, control.header.epoch));
+    }
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = workers
+            .iter_mut()
+            .map(|(_, client, epoch)| {
+                scope.spawn(move || {
+                    let reply = client
+                        .request(Command::Step {
+                            frames: 120,
+                            keys: 0,
+                            epoch: *epoch,
+                            owner: Owner::Manual,
+                        })
+                        .unwrap();
+                    assert!(reply.header.error.is_none());
+                    assert_eq!(reply.header.frame, 120);
+                    assert_eq!(reply.pixels.len(), pokebrute::protocol::FRAME_BYTES);
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+    });
+    // All sixteen native cores have advanced before one is killed.
+    let (stopped_directory, stopped_client, _) = workers.remove(0);
+    drop(stopped_client);
+    assert_eq!(
+        session::Session::open(&stopped_directory).unwrap().save,
+        original
+    );
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = workers
+            .into_iter()
+            .map(|(directory, mut client, epoch)| {
+                scope.spawn(move || {
+                    let reply = play_title_sequence(&mut client, epoch);
+                    assert!(reply.header.save_error.is_none());
+                    assert_eq!(reply.pixels.len(), pokebrute::protocol::FRAME_BYTES);
+                    let paused = client
+                        .request(Command::Control {
+                            owner: Owner::Paused,
+                        })
+                        .unwrap();
+                    let stale = client
+                        .request(Command::Step {
+                            frames: 1,
+                            keys: 1,
+                            epoch,
+                            owner: Owner::Manual,
+                        })
+                        .unwrap();
+                    assert!(stale.header.error.is_some());
+                    assert_eq!(stale.header.frame, paused.header.frame);
+                    let exported = client.request(Command::Export).unwrap();
+                    let exported =
+                        fs::read(exported.header.export.expect("worker export")).unwrap();
+                    client.stop().unwrap();
+                    drop(client);
+                    let reopened = session::Session::open(&directory).unwrap();
+                    assert_eq!(reopened.save, exported);
+                    assert!(reopened.recovery().is_none());
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+    });
+    assert_eq!(fs::read(save).unwrap(), original);
 }

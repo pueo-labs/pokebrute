@@ -137,6 +137,8 @@ Requirements: [TASK-01](docs/specification.md#task-01-persistent-objectives-and-
 
 ## 8. Scale verified hunts
 
+**Foundation evidence:** a private Rust integration test starts sixteen native Yellow workers, advances them concurrently, terminates one, and verifies continued control/save isolation in the other fifteen. Sustained resource budgets, RNG diversity, the scheduler, and actual hunting remain unimplemented.
+
 Requirements: [SCALE-01](docs/specification.md#scale-01-independent-sessions-and-honest-throughput), [CTRL-01](docs/specification.md#ctrl-01-single-controller-owner), [SAVE-01](docs/specification.md#save-01-source-protection-and-recovery).
 
 - Give each worker its own save, checkpoints, event stream, RNG history, and input ownership.
