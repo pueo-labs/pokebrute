@@ -1,5 +1,9 @@
+#![forbid(unsafe_code)]
+
+pub mod client;
 pub mod control;
 pub mod game;
+pub mod protocol;
 pub mod session;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;

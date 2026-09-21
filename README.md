@@ -4,7 +4,7 @@ PokéBrute is a planned Pokémon co-player for your own game and save. Hand over
 
 **Status: an experimental Rust integration is running Yellow on Windows.** It includes a native game view, isolated emulator workers, manual controls, pause/resume, save inspection, and checked SRAM export. Automation and a supported application release are still ahead. The historical Crystal scripts have known problems documented in the [prototype review](docs/legacy-review.md).
 
-See the [development guide](docs/development.md) to build and run the current integration. In-game saving must be followed by an explicit export; automatic session resume, complete save round trips, audio, gamepads, and model integration are not delivered yet.
+See the [development guide](docs/development.md) to build and run the current integration. Valid in-game saves are preserved as immutable revisions and reopened automatically; recovery from damaged newer revisions requires acknowledgment. [Save protection](docs/save-safety.md) describes the limits: unsaved runtime checkpoints, shiny discovery protection, complete progress round trips, audio, gamepads, and model integration remain unfinished.
 
 ## Three ways to play
 

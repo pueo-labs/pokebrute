@@ -37,7 +37,8 @@ Yellow identity and save checks do not establish compatibility with other builds
 - src/control.rs owns controller authority and monotonic epochs.
 - native/bridge.c and src/runtime.rs own the versioned native ABI and unsafe
   lifetime contracts. Keep game rules and UI code safe Rust.
-- src/worker.rs owns bounded IPC, native worker lifetime, and watchdogs.
+- src/protocol.rs owns bounded, versioned IPC contracts; src/client.rs owns
+  process supervision and watchdogs; src/worker.rs executes owned game sessions.
 - src/desktop.rs owns native presentation and the background supervisor. Never
   hold a UI mutex during IPC, native execution, inference, or network waits.
 
@@ -65,8 +66,10 @@ cargo test --locked --all-targets --features desktop
 cargo clippy --locked --all-targets --features desktop -- -D warnings
 ```
 
-Also verify the headless feature set when changing shared code. Windows native
-builds use scripts/build.ps1. Native/save changes require the private fixture
+Also verify the headless feature set when changing shared code. Use portable
+Cargo/CMake commands from docs/development.md; PowerShell scripts are optional
+Windows conveniences, never the shared implementation or verification path.
+Native/save changes require the private fixture
 tests and real smoke workflow in docs/development.md; GUI changes require rendered
 inspection and relevant input/failure checks. Never describe synthetic tests or
 sixteen storage locks as real gameplay or sixteen concurrent hunts.

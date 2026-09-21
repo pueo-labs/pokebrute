@@ -8,11 +8,10 @@ if(NOT MGBA_SOURCE_DIR)
     include(FetchContent)
     FetchContent_Declare(mgba_source
         GIT_REPOSITORY https://github.com/mgba-emu/mgba.git
-        GIT_TAG 26b7884bc25a5933960f3cdcd98bac1ae14d42e2)
-    FetchContent_GetProperties(mgba_source)
-    if(NOT mgba_source_POPULATED)
-        FetchContent_Populate(mgba_source)
-    endif()
+        GIT_TAG 26b7884bc25a5933960f3cdcd98bac1ae14d42e2
+        # Populate first; configure the verified tree below with our GB-only options.
+        SOURCE_SUBDIR pokebrute-download-only)
+    FetchContent_MakeAvailable(mgba_source)
     set(MGBA_SOURCE_DIR "${mgba_source_SOURCE_DIR}")
 endif()
 find_package(Git REQUIRED)
@@ -20,6 +19,11 @@ execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${MGBA_SOURCE_DIR}" rev-parse HE
     OUTPUT_VARIABLE MGBA_REVISION OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
 if(NOT MGBA_REVISION STREQUAL "26b7884bc25a5933960f3cdcd98bac1ae14d42e2")
     message(FATAL_ERROR "mGBA checkout must match the pinned 0.10.5 commit")
+endif()
+execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${MGBA_SOURCE_DIR}" status --porcelain --untracked-files=all
+    OUTPUT_VARIABLE MGBA_CHANGES OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+if(MGBA_CHANGES)
+    message(FATAL_ERROR "mGBA source must be clean; record and review upstream patches explicitly")
 endif()
 set(LIBMGBA_ONLY ON)
 set(M_CORE_GB ON)

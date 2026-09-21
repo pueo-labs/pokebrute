@@ -44,6 +44,8 @@ Imported sources and baseline fixtures must stay unchanged. Each writable sessio
 
 Publishing a new export must not destroy the last good copy if interrupted. Verify writer exclusion, malformed-file rejection, stop/restart recovery, and interruption during export. Store private game data outside public repository content; preserve hashes and provenance in the private session manifest.
 
+Recovery from rejected newer data must be visible and require acknowledgment before play. Failed preservation must pause dependent actions. Never automatically prune protected discoveries; persist their guard and compatible runtime checkpoint before allowing actions that could discard them. Multiple revisions on one disk do not constitute an independent backup. State the tested interruption and power-loss limits.
+
 ### SAVE-02 Verified export and cartridge route
 
 An exported game save must reopen in its intended runtime with the expected party, individual stats, storage, and progress. Runtime checkpoints and native-engine saves must not be offered as cartridge saves. Native conversion must validate representable content and reject unsupported conversions.

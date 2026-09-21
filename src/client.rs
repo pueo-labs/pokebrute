@@ -1,0 +1,122 @@
+use crate::{
+    Result,
+    protocol::{Command, Reply, read_reply},
+};
+use std::{
+    io::{BufReader, Write},
+    path::Path,
+    process::{Child, ChildStdin, ChildStdout, Command as Process, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+pub struct Client {
+    child: Arc<Mutex<Child>>,
+    input: ChildStdin,
+    output: BufReader<ChildStdout>,
+    pending: Arc<Mutex<Option<Instant>>>,
+    running: Arc<AtomicBool>,
+    watchdog: Option<thread::JoinHandle<()>>,
+}
+
+impl Client {
+    pub fn spawn(executable: &Path, session: &Path, backend: &Path) -> Result<Self> {
+        let mut process = Process::new(executable);
+        process
+            .arg("worker")
+            .arg("--session")
+            .arg(session)
+            .arg("--backend")
+            .arg(backend)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            process.creation_flags(0x08000000); // CREATE_NO_WINDOW for the helper.
+        }
+        let mut child = process.spawn()?;
+        let input = child.stdin.take().ok_or("Missing worker input pipe")?;
+        let output = BufReader::new(child.stdout.take().ok_or("Missing worker output pipe")?);
+        let child = Arc::new(Mutex::new(child));
+        let pending = Arc::new(Mutex::new(None::<Instant>));
+        let running = Arc::new(AtomicBool::new(true));
+        let watchdog = {
+            let child = Arc::clone(&child);
+            let pending = Arc::clone(&pending);
+            let running = Arc::clone(&running);
+            thread::spawn(move || {
+                while running.load(Ordering::Acquire) {
+                    let expired = pending
+                        .lock()
+                        .unwrap()
+                        .is_some_and(|start| start.elapsed() > Duration::from_secs(5));
+                    if expired {
+                        let _ = child.lock().unwrap().kill();
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+            })
+        };
+        Ok(Self {
+            child,
+            input,
+            output,
+            pending,
+            running,
+            watchdog: Some(watchdog),
+        })
+    }
+
+    pub fn request(&mut self, command: Command) -> Result<Reply> {
+        *self.pending.lock().unwrap() = Some(Instant::now());
+        let result = (|| {
+            serde_json::to_writer(&mut self.input, &command)?;
+            self.input.write_all(b"\n")?;
+            self.input.flush()?;
+            read_reply(&mut self.output)
+        })();
+        *self.pending.lock().unwrap() = None;
+        result
+    }
+
+    pub fn stop(&mut self) -> Result<()> {
+        let reply = self.request(Command::Stop)?;
+        if let Some(error) = reply.header.error.or(reply.header.save_error) {
+            return Err(error.into());
+        }
+        // Keep the watchdog active until the process exits, including native
+        // deinitialization. Drop remains the bounded crash fallback.
+        *self.pending.lock().unwrap() = Some(Instant::now());
+        loop {
+            let status = self.child.lock().unwrap().try_wait()?;
+            if let Some(status) = status {
+                *self.pending.lock().unwrap() = None;
+                if !status.success() {
+                    return Err("Worker failed during shutdown".into());
+                }
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::Release);
+        let mut child = self.child.lock().unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        drop(child);
+        if let Some(watchdog) = self.watchdog.take() {
+            let _ = watchdog.join();
+        }
+    }
+}

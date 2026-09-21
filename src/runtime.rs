@@ -2,7 +2,7 @@ use libloading::Library;
 use pokebrute::Result;
 use std::{ffi::c_void, marker::PhantomData, path::Path, ptr::NonNull, rc::Rc};
 
-pub const PIXELS: usize = 160 * 144 * 4;
+pub use pokebrute::protocol::FRAME_BYTES as PIXELS;
 type Create = unsafe extern "C" fn(*const u8, usize, *const u8, usize) -> *mut c_void;
 type Destroy = unsafe extern "C" fn(*mut c_void);
 type Step = unsafe extern "C" fn(*mut c_void, u32, u32, *mut u8, usize) -> i32;

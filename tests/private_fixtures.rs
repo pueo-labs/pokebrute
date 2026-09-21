@@ -29,7 +29,7 @@ fn sixteen_sessions_have_independent_files_and_exclusive_writers() {
     let directories: Vec<_> = (0..16)
         .map(|_| session::prepare(&rom_path, &save_path, &scratch).unwrap())
         .collect();
-    let owners: Vec<_> = directories
+    let mut owners: Vec<_> = directories
         .iter()
         .map(|directory| Session::open(directory).unwrap())
         .collect();
@@ -41,9 +41,20 @@ fn sixteen_sessions_have_independent_files_and_exclusive_writers() {
     for owner in &owners {
         assert_eq!(game::sha256(&owner.save), game::sha256(&original_save));
     }
+    let alternative = fs::read(fixtures.join("early.sav")).unwrap();
+    owners[0].persist(&alternative).unwrap();
     drop(owners);
-    for directory in &directories {
-        drop(Session::open(directory).unwrap());
+    for (index, directory) in directories.iter().enumerate() {
+        let reopened = Session::open(directory).unwrap();
+        assert_eq!(
+            reopened.save,
+            if index == 0 {
+                &alternative
+            } else {
+                &original_save
+            }
+            .to_vec()
+        );
     }
     assert_eq!(fs::read(&rom_path).unwrap(), original_rom);
     assert_eq!(fs::read(&save_path).unwrap(), original_save);

@@ -1,0 +1,49 @@
+name: Verify
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  portable:
+    name: Rust and native bridge (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust tools
+        run: rustup show
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Test portable core and IPC
+        run: cargo test --locked --all-targets --no-default-features
+      - name: Check portable core warnings
+        run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
+      - name: Configure native bridge
+        run: cmake -S native -B build/native -DCMAKE_BUILD_TYPE=Release
+      - name: Build native bridge
+        run: cmake --build build/native --config Release --parallel 2
+      - name: Linux desktop prerequisites
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfontconfig1-dev libx11-xcb-dev libxcursor-dev libxkbcommon-x11-dev libx11-dev
+      - name: Test desktop compilation and contracts
+        run: cargo test --locked --all-targets --features desktop
+      - name: Check desktop warnings
+        run: cargo clippy --locked --all-targets --features desktop -- -D warnings

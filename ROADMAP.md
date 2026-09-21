@@ -46,6 +46,8 @@ Requirements: [PLAT-01](docs/specification.md#plat-01-native-desktop-application
 
 Requirements: [VIEW-01](docs/specification.md#view-01-live-game-and-understandable-controls), [CTRL-01](docs/specification.md#ctrl-01-single-controller-owner), [SAVE-01](docs/specification.md#save-01-source-protection-and-recovery), [SAVE-02](docs/specification.md#save-02-verified-export-and-cartridge-route).
 
+**Current evidence:** immutable SRAM revisions, checked directory publication, latest-valid reopen, explicit recovery acknowledgment, and graceful worker shutdown are implemented. Rust tests exercise write failure, abrupt worker termination, and corrupt-latest recovery with private Yellow inputs on Windows. Native UI checks cover pause/resume, export, and graceful close. See [save preservation](docs/save-safety.md). Complete unsaved checkpoints, protected discoveries, audio, gamepads, full progress equivalence, and physical restore remain open.
+
 - Provide a live game window, audio, keyboard/controller input, pause, and speed control.
 - Establish explicit manual, agent, paused, and stopped states; use a scripted controller to test ownership before live Jev integration. Manual control must work without any model service, API account, or network connection.
 - Copy the imported save into a session workspace. Keep the original unchanged and prevent two processes from writing the same working save.

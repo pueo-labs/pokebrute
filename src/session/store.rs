@@ -1,0 +1,312 @@
+use super::write_new;
+use crate::{Result, game};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Revision {
+    pub schema_version: u32,
+    pub sequence: u64,
+    pub parent: Option<u64>,
+    pub session_id: String,
+    pub rom_sha256: String,
+    pub save_sha256: String,
+}
+
+/// The owning Session must hold its writer lock for this store's entire lifetime.
+pub(super) struct Store {
+    root: PathBuf,
+    session_id: String,
+    head: Option<Revision>,
+    next: u64,
+    save: Vec<u8>,
+    recovery: Option<String>,
+}
+
+impl Store {
+    pub(super) fn open(root: PathBuf, session_id: &str, baseline: Vec<u8>) -> Result<Self> {
+        game::inspect_yellow_save(&baseline)?;
+        fs::create_dir_all(&root)?;
+        let mut entries = BTreeMap::new();
+        let mut interrupted = 0;
+        for entry in fs::read_dir(&root)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_str().ok_or("Non-UTF8 entry in revision store")?;
+            if name.starts_with(".pending-") {
+                interrupted += 1;
+                continue;
+            }
+            let sequence: u64 = name
+                .strip_prefix("revision-")
+                .ok_or("Unrecognized entry in revision store")?
+                .parse()?;
+            if sequence == 0 || name != format!("revision-{sequence:020}") {
+                return Err("Invalid revision directory name".into());
+            }
+            entries.insert(sequence, entry.path());
+        }
+        let next = entries.last_key_value().map_or(Ok(1), |(sequence, _)| {
+            sequence.checked_add(1).ok_or("Save revision limit reached")
+        })?;
+        let mut store = Self {
+            root,
+            session_id: session_id.to_owned(),
+            head: None,
+            next,
+            save: baseline,
+            recovery: None,
+        };
+        let mut rejected = 0;
+        for (sequence, path) in entries.iter().rev() {
+            match read_revision(path, session_id, *sequence) {
+                Ok((revision, bytes)) => {
+                    store.head = Some(revision);
+                    store.save = bytes;
+                    break;
+                }
+                Err(_) => rejected += 1,
+            }
+        }
+        if rejected > 0 || interrupted > 0 {
+            store.recovery = Some(format!(
+                "Recovered revision {}: {rejected} newer invalid and {interrupted} unfinished publications remain untouched. Review before resuming.",
+                store.sequence()
+            ));
+        }
+        Ok(store)
+    }
+
+    pub(super) fn save(&self) -> &[u8] {
+        &self.save
+    }
+
+    pub(super) fn sequence(&self) -> u64 {
+        self.head.as_ref().map_or(0, |revision| revision.sequence)
+    }
+
+    pub(super) fn recovery(&self) -> Option<&str> {
+        self.recovery.as_deref()
+    }
+
+    pub(super) fn acknowledge_recovery(&mut self) {
+        self.recovery = None;
+    }
+
+    pub(super) fn persist(&mut self, bytes: &[u8]) -> Result<u64> {
+        if self.recovery.is_some() {
+            return Err("Acknowledge recovered progress before writing a new revision".into());
+        }
+        let summary = game::inspect_yellow_save(bytes)?;
+        if bytes == self.save {
+            return Ok(self.sequence());
+        }
+        let next = self
+            .next
+            .checked_add(1)
+            .ok_or("Save revision limit reached")?;
+        let revision = Revision {
+            schema_version: 1,
+            sequence: self.next,
+            parent: self.head.as_ref().map(|head| head.sequence),
+            session_id: self.session_id.clone(),
+            rom_sha256: game::YELLOW_SHA256.into(),
+            save_sha256: summary.sha256,
+        };
+        publish(
+            &self.root,
+            &format!("revision-{:020}", revision.sequence),
+            bytes,
+            &serde_json::to_vec_pretty(&revision)?,
+        )?;
+        self.next = next;
+        self.save = bytes.to_vec();
+        self.head = Some(revision);
+        Ok(self.sequence())
+    }
+}
+
+fn read_revision(path: &Path, session_id: &str, sequence: u64) -> Result<(Revision, Vec<u8>)> {
+    if !fs::symlink_metadata(path)?.file_type().is_dir() {
+        return Err("Revision must be an owned directory".into());
+    }
+    for name in ["save.sav", "receipt.json"] {
+        if !fs::symlink_metadata(path.join(name))?.file_type().is_file() {
+            return Err("Revision files must be regular files".into());
+        }
+    }
+    let revision: Revision =
+        serde_json::from_slice(&game::read_bounded(&path.join("receipt.json"), 16384)?)?;
+    if revision.schema_version != 1
+        || revision.session_id != session_id
+        || revision.rom_sha256 != game::YELLOW_SHA256
+        || revision.sequence != sequence
+        || revision
+            .parent
+            .is_some_and(|parent| parent == 0 || parent >= sequence)
+    {
+        return Err("Revision identity or schema differs from its session".into());
+    }
+    let bytes = game::read_bounded(&path.join("save.sav"), game::SAVE_SIZE)?;
+    if game::inspect_yellow_save(&bytes)?.sha256 != revision.save_sha256 {
+        return Err("Revision fingerprint does not match its receipt".into());
+    }
+    Ok((revision, bytes))
+}
+
+pub(super) fn unique_name() -> Result<String> {
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    Ok(format!(
+        "{}-{}-{}",
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(),
+        std::process::id(),
+        SERIAL.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+/// Stage on the same filesystem, flush/read back both files, then publish the
+/// complete directory. Never mutate committed directories or clean up evidence.
+pub(super) fn publish(root: &Path, name: &str, bytes: &[u8], receipt: &[u8]) -> Result<PathBuf> {
+    fs::create_dir_all(root)?;
+    let target = root.join(name);
+    match fs::symlink_metadata(&target) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+        Ok(_) => return Err("Save publication target already exists".into()),
+    }
+    let pending = root.join(format!(".pending-{}", unique_name()?));
+    fs::create_dir(&pending)?;
+    write_new(&pending.join("save.sav"), bytes)?;
+    write_new(&pending.join("receipt.json"), receipt)?;
+    if game::read_bounded(&pending.join("save.sav"), game::SAVE_SIZE)? != bytes
+        || game::read_bounded(&pending.join("receipt.json"), 16384)? != receipt
+    {
+        return Err("Save publication readback differs from its input".into());
+    }
+    sync_directory(&pending)?;
+    // The session lock excludes cooperating writers; committed target directories
+    // are nonempty, so rename cannot replace a previously published result.
+    fs::rename(&pending, &target)?;
+    sync_directory(root)?;
+    Ok(target.join("save.sav"))
+}
+
+fn sync_directory(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    fs::File::open(path)?.sync_all()?;
+    // Rust has no portable Windows directory-flush primitive. File contents are
+    // flushed above; sudden power-loss durability still needs platform evidence.
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new() -> Self {
+            let path =
+                std::env::temp_dir().join(format!("pokebrute-save-{}", unique_name().unwrap()));
+            fs::create_dir(&path).unwrap();
+            Self(fs::canonicalize(path).unwrap())
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            assert_eq!(
+                self.0.parent(),
+                Some(fs::canonicalize(std::env::temp_dir()).unwrap().as_path())
+            );
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+    fn baseline() -> Vec<u8> {
+        // Synthetic SRAM only, not commercial game data.
+        let mut bytes = vec![0; game::SAVE_SIZE];
+        bytes[0x2f2c] = 1;
+        bytes[0x2f2d] = 84;
+        bytes[0x2f2e] = 255;
+        bytes[0x2f34] = 84;
+        bytes[0x2f34 + 33] = 5;
+        bytes[0x2f34 + 35] = 20;
+        bytes[0x3523] = !bytes[0x2598..0x3523]
+            .iter()
+            .fold(0u8, |sum, value| sum.wrapping_add(*value));
+        bytes
+    }
+
+    #[test]
+    fn reopen_preserves_latest_revision_and_rejects_invalid_updates() {
+        let scratch = Scratch::new();
+        let original = baseline();
+        let mut store = Store::open(scratch.0.clone(), "test", original.clone()).unwrap();
+        let mut changed = original.clone();
+        changed[0] = 42;
+        assert_eq!(store.persist(&changed).unwrap(), 1);
+        assert_eq!(store.persist(&changed).unwrap(), 1);
+        let mut broken = changed.clone();
+        broken[0x2600] ^= 1;
+        assert!(store.persist(&broken).is_err());
+        drop(store);
+        let reopened = Store::open(scratch.0.clone(), "test", original).unwrap();
+        assert_eq!(reopened.save(), changed);
+        assert_eq!(reopened.sequence(), 1);
+        assert!(reopened.recovery().is_none());
+    }
+
+    #[test]
+    fn corrupt_latest_and_interrupted_writes_preserve_previous_revision() {
+        let scratch = Scratch::new();
+        let original = baseline();
+        let mut store = Store::open(scratch.0.clone(), "test", original.clone()).unwrap();
+        let mut first = original.clone();
+        first[0] = 1;
+        store.persist(&first).unwrap();
+        let mut second = first.clone();
+        second[0] = 2;
+        store.persist(&second).unwrap();
+        drop(store);
+        let latest = scratch.0.join("revision-00000000000000000002/save.sav");
+        // Still checksum-valid: the stored SHA must catch corruption outside it.
+        second[0] = 99;
+        fs::write(&latest, &second).unwrap();
+        let unfinished = scratch.0.join(".pending-interrupted");
+        fs::create_dir(&unfinished).unwrap();
+        fs::write(unfinished.join("save.sav"), b"partial").unwrap();
+        let mut recovered = Store::open(scratch.0.clone(), "test", original).unwrap();
+        assert_eq!(recovered.save(), first);
+        assert!(recovered.recovery().is_some());
+        assert!(recovered.persist(&first).is_err());
+        recovered.acknowledge_recovery();
+        first[0] = 3;
+        assert_eq!(recovered.persist(&first).unwrap(), 3);
+        assert_eq!(fs::read(latest).unwrap(), second);
+        assert_eq!(fs::read(unfinished.join("save.sav")).unwrap(), b"partial");
+    }
+
+    #[test]
+    fn foreign_identity_and_existing_exports_cannot_replace_good_data() {
+        let scratch = Scratch::new();
+        let original = baseline();
+        let mut store = Store::open(scratch.0.clone(), "first", original.clone()).unwrap();
+        let mut changed = original.clone();
+        changed[0] = 1;
+        store.persist(&changed).unwrap();
+        let foreign = Store::open(scratch.0.clone(), "second", original.clone()).unwrap();
+        assert_eq!(foreign.save(), original);
+        assert!(foreign.recovery().is_some());
+        let path = publish(&scratch.0, "export", &original, b"{}").unwrap();
+        assert!(publish(&scratch.0, "export", &changed, b"{}").is_err());
+        assert_eq!(fs::read(path).unwrap(), original);
+    }
+}

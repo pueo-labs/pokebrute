@@ -8,38 +8,33 @@ The Rust integration identifies the exact English Yellow ROM by SHA-256, checks 
 
 Each session has an OS-level exclusive writer lock. The controller rejects stale epochs and input while paused. A five-second request watchdog terminates an unresponsive worker; a failed worker leaves a stopped interface rather than enabling imaginary control. This is crash containment, not a filesystem sandbox or verified checkpoint recovery.
 
-Save inspection covers the main checksum and party records, including exact DVs and derived HP. It does not validate all box records, flags, or game progress. Export clones SRAM, validates that limited structure, writes a new file, flushes it, and reads it back. Save inside the game first. Closing the viewer does not automatically export or advance the session's starting save; reopening the same session begins from `working.sav`. To continue from an export, import that exported save into a new session.
+Save inspection covers the main checksum and party records, including exact DVs and derived HP. It does not validate all box records, flags, or game progress. The store publishes immutable revisions and separate export directories after flushing and reading back their contents. Reopen selects the latest valid revision. Recovery from damaged or unfinished newer publications starts paused and requires acknowledgment. Graceful close flushes current SRAM; failed preservation keeps the window open. Save inside the game first. See [save preservation](save-safety.md) for the storage contract and limits.
 
-Audio, gamepads, speed controls, checkpoint recovery, automatic resume, full progress equivalence, Jev, local inference, starter search, shiny hunting, and the parallel scheduler are not implemented. The current UI owns one session. The planned hunt interface targets 1-16 simultaneous sessions, with higher counts subject to measured resource limits.
+Audio, gamepads, speed controls, runtime checkpoints, full progress equivalence, Jev, local inference, starter search, shiny hunting, and the parallel scheduler are not implemented. The current UI owns one session. The planned hunt interface targets 1-16 simultaneous sessions, with higher counts subject to measured resource limits.
 
-## Windows build
+## Build on Windows, macOS, and Linux
 
-Verified development tools: Rust 1.97.1, Visual Studio 2022 Build Tools with the C++/Windows SDK components, CMake 4.3.2, and Git. Cargo uses the pinned toolchain and lockfile. The first build downloads source dependencies; ordinary game execution requires no model service or API account.
+Use Rust/Cargo and CMake for shared implementation, builds, and tests. PowerShell helpers are optional Windows conveniences. Install a C/C++ toolchain, Git, CMake, Rust, and the [Slint desktop prerequisites](https://docs.slint.dev/latest/docs/slint/guide/backends-and-renderers/backend_winit/) for the host. Rust is pinned to 1.97.1 with rustfmt and Clippy. The locally verified Windows native toolchain is Visual Studio 2022 Build Tools with Windows SDK and CMake 4.3.2.
 
-The 2026-09-20 upstream check found [Rust 1.98.1](https://blog.rust-lang.org/2026/09/03/Rust-1.98.1/) as the current stable release, [Slint 1.18.0](https://docs.rs/slint/1.18.0/slint/) matching the UI pin, and [mGBA 0.10.5](https://github.com/mgba-emu/mgba/releases/tag/0.10.5) matching the native pin. The tested Rust 1.97.1 toolchain remains pinned; a future upgrade requires the same build and runtime checks. Standing commands were checked against the manifests, scripts, and local execution, including Clippy with warnings denied.
+From the project root, on all three platforms:
 
-From the project root:
-
-```powershell
-.\scripts\build.ps1
-.\scripts\run-yellow.ps1 -Rom .local\fixtures\yellow\yellow.gb -Save .local\fixtures\yellow\progress.sav
-```
-
-Those fixture paths refer to private, user-owned files. They are not included in Git. `run-yellow.ps1` accepts any explicitly supplied paths whose contents pass the current Yellow identity checks. Each ROM/save launch creates a fresh isolated session and prints its directory. Use `-Session DIRECTORY` to reopen that session's starting save.
-
-The script builds `target/release/pokebrute.exe` and `build/native/Release/pokebrute_runtime.dll`. It uses the cached pinned mGBA checkout if available; otherwise CMake fetches the pinned upstream commit. `build.ps1 -Headless` omits the GUI feature and builds the integration commands only.
-
-## Portable build path
-
-The following is the intended macOS/Linux build path; it has not been executed on those hosts. Install the platform's C/C++ toolchain, Git, CMake, Rust, and the [native Slint prerequisites](https://docs.slint.dev/latest/docs/slint/guide/platforms/desktop/general/) for the chosen host. Platform verification remains a roadmap gate.
-
-```sh
+```text
 cmake -S native -B build/native -DCMAKE_BUILD_TYPE=Release
-cmake --build build/native --parallel
+cmake --build build/native --config Release --parallel
 cargo build --locked --release --features desktop
 ```
 
-Use `build/native/libpokebrute_runtime.so` on Linux or `build/native/libpokebrute_runtime.dylib` on macOS as the backend path for the commands below. The C bridge is pinned to mGBA 0.10.5, commit `26b7884bc25a5933960f3cdcd98bac1ae14d42e2`. It currently enables the GB core and disables the GBA core, GUI frontends, external optional engine dependencies, and scripting. Its own C ABI exposes only the operations used by this integration.
+CMake fetches the pinned mGBA source unless supplied an existing clean checkout with `-DMGBA_SOURCE_DIR=PATH`. The first build downloads source dependencies. Normal gameplay needs no network or model service. The bridge uses mGBA 0.10.5, commit `26b7884bc25a5933960f3cdcd98bac1ae14d42e2`, with only the GB core enabled. GBA, GUI frontends, scripting, and external optional engine dependencies are disabled.
+
+| Host | Native bridge argument |
+| --- | --- |
+| Windows, Visual Studio generator | `build/native/Release/pokebrute_runtime.dll` |
+| Linux | `build/native/libpokebrute_runtime.so` |
+| macOS | `build/native/libpokebrute_runtime.dylib` |
+
+The Rust binary is under `target/release/`, with `.exe` on Windows. For a headless build, omit `--features desktop`. The optional Windows `scripts/build.ps1` and `scripts/run-yellow.ps1` wrap these native/Cargo workflows. No application behavior or shared test depends on PowerShell.
+
+The 2026-09-20 upstream check found [Rust 1.98.1](https://blog.rust-lang.org/2026/09/03/Rust-1.98.1/) as current stable, [Slint 1.18.0](https://docs.rs/slint/1.18.0/slint/) matching the UI pin, and [mGBA 0.10.5](https://github.com/mgba-emu/mgba/releases/tag/0.10.5) matching the engine pin. The tested Rust 1.97.1 remains pinned; upgrades require build/runtime evidence. CMake now uses the supported `FetchContent_MakeAvailable` path and verifies the cached source is at the pinned commit and clean.
 
 ## Commands and verification
 
@@ -50,18 +45,30 @@ pokebrute smoke --session DIRECTORY --backend LIBRARY
 pokebrute play --session DIRECTORY --backend LIBRARY
 ```
 
-`inspect` reads files and emits JSON. `prepare` writes new session copies. `smoke` boots a child worker, exercises bounded title/menu input, verifies ROM/frame output, rejects stale/paused actions, and writes a checked export plus a PPM frame into that private session. It does not prove full gameplay or hardware compatibility. `play` requires the `desktop` Cargo feature. `worker` is an internal child-process mode and is not an interactive entry point.
+`inspect` reads files and emits JSON. `prepare` writes new session copies. `smoke` boots a child worker, exercises bounded title/menu input, verifies ROM/frame output, rejects stale/paused actions, and writes a checked export plus a PPM frame into that private session. It does not prove full gameplay or hardware compatibility. `play` requires the `desktop` Cargo feature and reopens the latest valid saved revision. `prepare` always creates a separate session; give it the private ROM/save paths you want to copy. `worker` is an internal child-process mode and is not an interactive entry point.
 
 ```sh
 cargo fmt --all -- --check
 cargo test --locked --all-targets --features desktop
 cargo clippy --locked --all-targets --features desktop -- -D warnings
-cargo test --locked --no-default-features --test private_fixtures -- --ignored
+cargo test --locked --all-targets --no-default-features
+cargo clippy --locked --all-targets --no-default-features -- -D warnings
 ```
 
-The ordinary suite uses synthetic data. The last command requires the private Yellow fixtures and separately tests sixteen session directories, concurrent writer ownership, export preservation, lock release, and unchanged input files. It is intentionally ignored in the ordinary suite. It does not run sixteen emulators or establish hunt throughput.
+The ordinary suite uses synthetic data. Both feature sets are required when shared code changes. Real-game tests are deliberately separate:
 
-Current Windows evidence includes six passing unit/protocol tests, the separately passing private sixteen-session storage test, and a real native smoke run. An exported save was imported into a fresh session, booted again, and retained the checked party/DV values. Native UI automation verified that pause stopped frame advancement, resume restarted it, and the export button produced a new save. The complete window was inspected at the laptop's 200% display scale. Original and fixture hashes remained unchanged.
+```text
+cargo test --locked --no-default-features --test private_fixtures -- --ignored
+cargo test --locked --no-default-features --test native_recovery -- --ignored
+```
+
+These portable Rust tests require user-owned `.local/fixtures/yellow/{yellow.gb,progress.sav,early.sav}`. The native recovery test additionally requires the built bridge at the platform path above, or an explicit `POKEBRUTE_BACKEND` environment override. The storage test covers sixteen independent session directories, writer exclusion, latest-save reopen, exports, lock release, and unchanged fixtures. It does not run sixteen emulators or establish hunt throughput.
+
+The native recovery test forces a publication failure, checks pause and stale-control rejection, verifies that failed shutdown keeps the worker usable, retries successfully, terminates/reopens a worker, corrupts a revision outside the main checksum, and verifies explicit recovery plus source protection. All modifications occur in a newly created temporary session. No physical cartridge or original library file is written.
+
+The [Verify workflow](../.github/workflows/verify.yml) runs synthetic tests, formatting, Clippy with warnings denied, native compilation, and desktop compilation/tests on Windows, Linux, and macOS. It contains no private ROMs or paid model calls. Check its actual run result before claiming a target passed; compilation does not establish native GUI or game compatibility.
+
+Current Windows evidence includes nine passing unit/protocol tests, the separately passing private sixteen-session storage test, and a real native smoke run. An exported save was imported into a fresh session, booted again, and retained the checked party/DV values. Native UI automation verified that pause stopped frame advancement, resume restarted it, export produced a new save, and graceful close completed. The updated smoke verifies byte-identical saved revision/export reopen. The complete window was inspected at the laptop's 200% display scale. Original and fixture hashes remained unchanged.
 
 The full toolkit decision still needs keyboard/focus edge cases, screen-reader evaluation, complete save/progress round trips, declared performance budgets, packaging, and macOS/Linux runs. mGBA's build emits upstream MSVC warnings; they remain recorded integration work rather than application warnings being silently suppressed.
 
@@ -91,11 +98,13 @@ Reproduce counts with `cargo tree --target x86_64-pc-windows-msvc --features des
 ## Implemented boundaries
 
 - `src/game.rs`: exact ROM identity, bounded file reading, and limited Yellow save/DV decoding.
-- `src/session.rs`: manifest version 1, isolated copies, OS writer locks, and new-file exports.
+- `src/session.rs` and `src/session/store.rs`: session/revision schema 1, isolated copies, writer locks, append-only revisions, recovery acknowledgment, and staged directory publication.
 - `src/control.rs`: owner transitions and monotonic control epochs.
 - `native/bridge.c`: ABI version 1 with owned C handles, memory-backed ROM/SRAM, bounded frame execution, reads, and save cloning. No C pointers cross into game-rule code.
 - `src/runtime.rs`: reviewed unsafe calls with library/handle lifetime and thread ownership.
-- `src/worker.rs`: one owned process per client, bounded JSON commands, length-prefixed metadata and fixed-size raw frames, protocol version 1, and request watchdog.
+- `src/protocol.rs`: protocol version 2, bounded typed commands/metadata and fixed-size raw frames.
+- `src/client.rs`: child-process ownership, five-second watchdog, graceful stop, and forced termination fallback.
+- `src/worker.rs`: controller checks, frame execution, stable-save sampling, persistence, and failed-save pause.
 - `src/desktop.rs`: native rendering, manual input, latest-frame delivery, and a background supervisor. No UI mutex is held during a worker request.
 
 The current IPC implements session ownership through a dedicated process and its writer lock. Full branch/revision validation, resumable checkpoints, objective history, and normalized live game observations remain separate work; the architecture's example observation is not this transport's implemented schema.

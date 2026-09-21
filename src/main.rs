@@ -73,9 +73,9 @@ fn run() -> Result<()> {
 
 fn smoke(directory: &Path, backend: &Path) -> Result<()> {
     use pokebrute::control::Owner;
-    use worker::{Client, Command};
+    use pokebrute::{client::Client, protocol::Command};
     let started = std::time::Instant::now();
-    let mut client = Client::spawn(directory, backend)?;
+    let mut client = Client::spawn(&std::env::current_exe()?, directory, backend)?;
     let first = client.request(Command::Control {
         owner: Owner::Agent,
     })?;
@@ -143,10 +143,17 @@ fn smoke(directory: &Path, backend: &Path) -> Result<()> {
         exported
             .header
             .error
+            .or(exported.header.save_error)
             .unwrap_or_else(|| "No export returned".into())
     })?;
     let bytes = game::read_bounded(Path::new(&export), game::SAVE_SIZE)?;
     let summary = game::inspect_yellow_save(&bytes)?;
+    client.stop()?;
+    drop(client);
+    let reopened = session::Session::open(directory)?;
+    if reopened.save != bytes {
+        return Err("Reopened session differs from the exported saved progress".into());
+    }
     let mut ppm = b"P6\n160 144\n255\n".to_vec();
     for pixel in reply.pixels.chunks_exact(4) {
         ppm.extend_from_slice(&pixel[..3]);
@@ -158,6 +165,7 @@ fn smoke(directory: &Path, backend: &Path) -> Result<()> {
         serde_json::to_string_pretty(&serde_json::json!({
             "status": "passed", "frames": reply.header.frame, "title_byte": reply.header.title_byte,
             "stale_action_rejected": true, "pause_rejected_input": true, "manual_epoch": manual.header.epoch,
+            "save_reopened_identically": true, "revision": reopened.revision(),
             "elapsed_ms": started.elapsed().as_millis(), "frame": image_path, "export": export, "save": summary,
             "limits": ["No physical cartridge test", "No audio playback", "Export checksum/party checks are not a full progress round trip"]
         }))?

@@ -1,0 +1,84 @@
+# Save preservation and recovery
+
+Updated: 2026-09-20. This describes the implemented Yellow SRAM store and the
+remaining protection work. A cartridge save records the last in-game save;
+it does not preserve the current battle or every frame of unsaved play.
+
+## Current session layout
+
+| Artifact | Meaning |
+| --- | --- |
+| `game.gb`, `source.sav`, `working.sav` | Exact imported ROM, immutable source backup, and immutable starting save |
+| `session.json` | Schema 1 session identity, exact ROM fingerprint, source fingerprint and limited validation summary |
+| `writer.lock` | OS exclusive lock held for the session owner's lifetime |
+| `revisions/revision-N/` | Published revision: `save.sav` plus `receipt.json`; N is a zero-padded 20-digit sequence |
+| `revisions/.pending-*/` | Unfinished publication, never selected for play or automatically deleted |
+| `exports/yellow-ID/` | Separate cartridge SRAM and receipt; use its `save.sav` for the intended transfer workflow |
+
+Revision receipts bind schema, session, ROM, sequence, parent revision, and
+SHA-256 of the entire save. Revision 0 means the starting save. Existing schema 1
+sessions need no destructive migration: the revision store begins empty and
+leaves the original files unchanged. Old standalone exports remain intact.
+
+All writers use the session store. New revisions are staged in the same parent
+directory, written with exclusive creation, flushed, and read back. The complete
+directory is renamed into place only after both files match their inputs. Prior
+published directories are never rewritten. Unchanged saves create no new revision.
+There is no automatic pruning or retention cap; disk exhaustion pauses progress
+and requires intervention rather than deleting older copies.
+
+The worker samples SRAM at intervals of at least 60 emulated frames and persists
+two consecutive identical, checksum-valid samples. This avoids routine mid-write
+autosaves; it is not proof of complete game-level consistency. Explicit export
+and graceful close validate and persist current SRAM immediately. Save inside
+the game first. A failed persistence operation revokes controller authority and
+pauses the worker. A failed close keeps the window open; the user can retry or
+explicitly close using the last saved revision, losing unpreserved runtime progress.
+
+## Recovery behavior
+
+On reopen, check the ROM and original saves, then inspect revisions from newest
+to oldest. Reject mismatched identities, unsupported schemas, truncated files,
+invalid checksums/party records, and mismatching whole-save hashes. Load the newest
+valid revision, or the validated starting save if none remain valid.
+
+If newer revisions are invalid or unfinished publications exist, start paused
+with a recovery message. `Resume recovered save` acknowledges the rollback before
+enabling play. Damaged files stay available for inspection; future sequence
+numbers skip them. Unfinished evidence can require acknowledgment on subsequent
+opens. Never delete it merely to dismiss the warning. Copy the complete session
+before attempting manual repair, and keep independent backups outside this store.
+
+The native helper is process-isolated, not sandboxed. Writer locks coordinate
+PokéBrute processes; they do not defend against another program tampering with
+the same files. File flushes and rename recovery have been exercised on Windows.
+Unix directory flushes are implemented; host evidence is tracked separately.
+Sudden power loss, hardware failure, filesystem faults, and malicious modification
+are not covered by a guarantee of recovery.
+
+## Evidence and next gates
+
+Synthetic tests cover changed-save reopen, invalid-update refusal, SHA corruption
+outside the main checksum, interrupted publication, identity mismatches, recovery
+acknowledgment, and preservation of earlier exports. Private fixtures cover sixteen
+independent stores and writer locks. The portable Rust native recovery test covers
+blocked publication, paused ownership, failed-close survival, successful retry,
+process termination/reopen, corrupt-latest recovery, and unchanged source backups.
+
+The Windows GUI was exercised for pause, resume, export, and graceful close. The
+native smoke verifies byte-identical export/session reopen. Those checks do not
+prove all party, box, event, or progress fields in gameplay or physical hardware.
+
+Before autonomous hunting, implement and test:
+
+1. Complete runtime checkpoints with engine/build identity and SRAM captured
+   together, so an uncaught encounter can survive process failure.
+2. A durable discovery guard that blocks reset, flee, destructive actions, and
+   pruning until protection succeeds. Restore the guard after restart.
+3. Acquisition, in-game saving, export/reload verification, and an explicit
+   distinction between a protected opportunity and an owned shiny.
+4. Independently verifiable backup/restore and power-loss tests on every advertised
+   filesystem/platform. Multiple local revisions do not replace external backups.
+
+Yellow has no native shiny presentation. No shiny detector or automated hunt is
+enabled; this SRAM foundation is not completed discovery protection.

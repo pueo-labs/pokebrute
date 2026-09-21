@@ -168,6 +168,8 @@ Keep three distinct artifacts:
 
 Write new exports to a temporary file, validate them, then publish atomically where the filesystem supports it. Maintain a manifest with hashes, game/build identity, parent, and intended destination. Handle RTC metadata explicitly. Playback can append RTC data, which its documentation says can affect compatibility with other emulators. [RTC behavior](https://www.epilogue.co/support/playing-games/real-time-clock)
 
+The implemented Yellow store uses complete staged directories for both revisions and exports. See [save preservation](save-safety.md) for exact publication, recovery, and shutdown behavior. `src/session.rs` and its store module are the canonical persistence path. Protected encounter checkpoints and discovery guards remain required before hunting can be enabled.
+
 Workers must have independent paths and writer locks even if they start from the same backup. Diversify attempts through gameplay/input timing and audit repeated sequences. Global scheduling includes CPU load, available memory, rendering cost, API rate limits, and spending. Protect the foreground session's responsiveness.
 
 The scheduler targets a user-selected 1-16 hunt sessions and may admit more when measured budgets permit. Use dynamic worker/session collections rather than a fixed sixteen-slot engine. Start with one session; validate increasing counts and resource admission before enabling the multi-session interface. The current viewer owns one process-isolated session and is not a parallel hunt scheduler.

@@ -1,9 +1,8 @@
-use crate::{
-    runtime,
-    worker::{Client, Command},
+use crate::runtime;
+use pokebrute::{Result, client::Client, control::Owner, protocol::Command};
+use slint::{
+    CloseRequestResponse, ComponentHandle, Image, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode,
 };
-use pokebrute::{Result, control::Owner};
-use slint::{ComponentHandle, Image, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode};
 use std::{
     path::Path,
     sync::{Arc, Mutex},
@@ -15,8 +14,8 @@ slint::slint! {
     import { Button } from "std-widgets.slint";
     export component App inherits Window {
         title: "PokéBrute";
-        preferred-width: 980px; preferred-height: 650px;
-        min-width: 820px; min-height: 620px;
+        preferred-width: 980px; preferred-height: 620px;
+        min-width: 820px; min-height: 580px;
         background: #101719;
         default-font-size: 14px;
         in property <image> game-image;
@@ -24,12 +23,16 @@ slint::slint! {
         in property <string> frame-text: "Waiting for the game";
         in property <bool> paused: false;
         in property <bool> failed: false;
+        in property <bool> recovering: false;
+        in property <bool> closing: false;
+        in property <bool> close-failed: false;
         callback toggle-pause();
         callback export-save();
         callback key-input(int, bool);
         callback pulse-input(int);
         callback release-keys();
         callback focus-game();
+        callback force-close();
         focus-game => { game-input.focus(); }
         function key-code(text: string) -> int {
             if text == Key.UpArrow { return 64; }
@@ -87,8 +90,9 @@ slint::slint! {
                 VerticalLayout {
                     width: 256px; spacing: 8px;
                     Text { text: "Manual play"; color: #f4f0df; font-size: 22px; font-weight: 600; }
-                    Button { text: root.failed ? "Session stopped" : root.paused ? "Resume game" : "Pause game"; enabled: !root.failed; height: 40px; clicked => { root.toggle-pause(); root.focus-game(); } }
-                    Button { text: "Export saved progress"; enabled: !root.failed; height: 40px; clicked => { root.export-save(); } }
+                    Button { text: root.failed ? "Session stopped" : root.recovering ? "Resume recovered save" : root.paused ? "Resume game" : "Pause game"; enabled: !root.failed && !root.closing; height: 40px; clicked => { root.toggle-pause(); root.focus-game(); } }
+                    Button { text: "Export saved progress"; enabled: !root.failed && !root.closing && !root.recovering; height: 40px; clicked => { root.export-save(); } }
+                    if root.close-failed: Button { text: "Close using last saved revision"; clicked => { root.force-close(); } }
                     Rectangle { height: 1px; background: #354447; }
                     Text { text: "CONTROLLER"; color: #a7b4b5; font-size: 11px; letter-spacing: 1px; }
                     HorizontalLayout { height: 34px; spacing: 6px; Button { text: "Left"; clicked => { root.pulse-input(32); } } Button { text: "Up"; clicked => { root.pulse-input(64); } } Button { text: "Right"; clicked => { root.pulse-input(16); } } }
@@ -96,13 +100,13 @@ slint::slint! {
                     HorizontalLayout { height: 34px; spacing: 6px; Button { text: "Select"; clicked => { root.pulse-input(4); } } Button { text: "Start"; clicked => { root.pulse-input(8); } } }
                     Text { text: "Click the game to use the keyboard.\nArrows move. Z / X are A / B.\nEnter is Start. Space is Select."; color: #a7b4b5; wrap: word-wrap; font-size: 12px; }
                     Rectangle { vertical-stretch: 1; background: transparent; }
-                    Text { text: "Save inside the game before exporting. Each export is a separate file."; color: #b8c5c4; wrap: word-wrap; font-size: 12px; }
+                    Text { text: "Save inside the game to keep progress. Valid saved progress is preserved automatically. Exports are separate files."; color: #b8c5c4; wrap: word-wrap; font-size: 12px; }
                 }
             }
             Rectangle {
-                height: 60px; background: #1c2729; border-radius: 8px;
+                height: root.close-failed || root.recovering ? 108px : 60px; background: #1c2729; border-radius: 8px;
                 VerticalLayout { padding: 13px; spacing: 5px;
-                    Text { text: root.status-text; color: #e5c15b; overflow: elide; }
+                    Text { text: root.status-text; color: #e5c15b; wrap: word-wrap; overflow: elide; }
                     Text { text: "Integration build: audio, gamepads, and agent tasks are not enabled yet."; color: #9cadad; font-size: 12px; }
                 }
             }
@@ -116,9 +120,15 @@ struct State {
     pulse: (u8, u8),
     export: bool,
     closed: bool,
+    finished: bool,
+    force_close: bool,
+    close_failed: bool,
+    recovering: bool,
+    acknowledge_recovery: bool,
     failed: bool,
     pixels: Option<Vec<u8>>,
     frame: u64,
+    revision: u64,
     status: String,
     frame_received: Instant,
 }
@@ -136,9 +146,15 @@ pub fn run(session: &Path, backend: &Path) -> Result<()> {
         pulse: (0, 0),
         export: false,
         closed: false,
+        finished: false,
+        force_close: false,
+        close_failed: false,
+        recovering: false,
+        acknowledge_recovery: false,
         failed: false,
         pixels: None,
         frame: 0,
+        revision: 0,
         status: "Starting your session...".into(),
         frame_received: Instant::now(),
     }));
@@ -146,6 +162,9 @@ pub fn run(session: &Path, backend: &Path) -> Result<()> {
         let state = Arc::clone(&state);
         app.on_toggle_pause(move || {
             let mut state = state.lock().unwrap();
+            if state.recovering {
+                state.acknowledge_recovery = true;
+            }
             state.owner = if state.owner == Owner::Paused {
                 Owner::Manual
             } else {
@@ -159,7 +178,7 @@ pub fn run(session: &Path, backend: &Path) -> Result<()> {
         let state = Arc::clone(&state);
         app.on_key_input(move |keys, down| {
             let mut state = state.lock().unwrap();
-            if state.failed || state.owner != Owner::Manual {
+            if state.failed || state.closed || state.owner != Owner::Manual {
                 return;
             }
             if down {
@@ -173,9 +192,31 @@ pub fn run(session: &Path, backend: &Path) -> Result<()> {
         let state = Arc::clone(&state);
         app.on_pulse_input(move |keys| {
             let mut state = state.lock().unwrap();
-            if !state.failed && state.owner == Owner::Manual {
+            if !state.failed && !state.closed && state.owner == Owner::Manual {
                 state.pulse = (keys as u8, 4);
             }
+        });
+    }
+    {
+        let state = Arc::clone(&state);
+        app.window().on_close_requested(move || {
+            let mut state = state.lock().unwrap();
+            if state.failed {
+                return CloseRequestResponse::HideWindow;
+            }
+            state.closed = true;
+            state.keys = 0;
+            state.pulse = (0, 0);
+            state.status = "Preserving saved progress before closing...".into();
+            CloseRequestResponse::KeepWindowShown
+        });
+    }
+    {
+        let state = Arc::clone(&state);
+        app.on_force_close(move || {
+            let mut state = state.lock().unwrap();
+            state.force_close = true;
+            state.closed = true;
         });
     }
     {
@@ -212,17 +253,28 @@ pub fn run(session: &Path, backend: &Path) -> Result<()> {
                 return;
             };
             let mut state = state.lock().unwrap();
+            if state.finished {
+                drop(state);
+                if let Err(error) = slint::quit_event_loop() {
+                    eprintln!("Could not close window: {error}");
+                }
+                return;
+            }
             if let Some(pixels) = state.pixels.take() {
                 let buffer = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&pixels, 160, 144);
                 app.set_game_image(Image::from_rgba8(buffer));
             }
             app.set_paused(state.owner == Owner::Paused);
             app.set_failed(state.failed);
+            app.set_closing(state.closed);
+            app.set_close_failed(state.close_failed);
+            app.set_recovering(state.recovering);
             app.set_status_text(state.status.clone().into());
             app.set_frame_text(
                 format!(
-                    "Frame {}  |  Updated {} ms ago",
+                    "Frame {}  |  Save revision {}  |  Updated {} ms ago",
                     state.frame,
+                    state.revision,
                     state.frame_received.elapsed().as_millis()
                 )
                 .into(),
@@ -240,35 +292,96 @@ pub fn run(session: &Path, backend: &Path) -> Result<()> {
 }
 
 fn supervise(state: &Arc<Mutex<State>>, session: &Path, backend: &Path) -> Result<()> {
-    let mut client = Client::spawn(session, backend)?;
+    let mut client = Client::spawn(&std::env::current_exe()?, session, backend)?;
+    let initial = client.request(Command::Control {
+        owner: Owner::Paused,
+    })?;
+    state.lock().unwrap().revision = initial.header.revision;
+    if let Some(recovery) = initial.header.recovery {
+        let mut state = state.lock().unwrap();
+        state.owner = Owner::Paused;
+        state.recovering = true;
+        state.keys = 0;
+        state.pulse = (0, 0);
+        state.status = recovery;
+    }
     let mut owner = Owner::Paused;
     let mut epoch = 0;
     loop {
         let started = Instant::now();
-        let (desired, mut keys, export, closed) = {
+        let (desired, mut keys, export, closed, force_close, acknowledge) = {
             let mut state = state.lock().unwrap();
             let keys = state.keys | if state.pulse.1 > 0 { state.pulse.0 } else { 0 };
             state.pulse.1 = state.pulse.1.saturating_sub(1);
             let export = std::mem::take(&mut state.export);
-            (state.owner, keys, export, state.closed)
+            let acknowledge = std::mem::take(&mut state.acknowledge_recovery);
+            (
+                state.owner,
+                keys,
+                export,
+                state.closed,
+                state.force_close,
+                acknowledge,
+            )
         };
         if closed {
-            break;
+            if force_close {
+                state.lock().unwrap().finished = true;
+                break;
+            }
+            match client.stop() {
+                Ok(()) => {
+                    state.lock().unwrap().finished = true;
+                    break;
+                }
+                Err(error) => {
+                    let mut state = state.lock().unwrap();
+                    state.closed = false;
+                    state.close_failed = true;
+                    state.owner = Owner::Paused;
+                    state.status = format!(
+                        "Close blocked: {error}. Unsaved progress is still at risk; retry saving or explicitly close using the last revision."
+                    );
+                    continue;
+                }
+            }
+        }
+        if acknowledge {
+            let reply = client.request(Command::AcknowledgeRecovery)?;
+            if let Some(error) = reply.header.error {
+                return Err(error.into());
+            }
+            state.lock().unwrap().recovering = false;
         }
         if desired != owner {
             let reply = client.request(Command::Control { owner: desired })?;
+            if let Some(error) = reply.header.error {
+                return Err(error.into());
+            }
             epoch = reply.header.epoch;
             owner = desired;
-            state.lock().unwrap().status = if owner == Owner::Paused {
-                "Paused. Your working session is preserved."
-            } else {
-                "You have the controller."
+            let mut state = state.lock().unwrap();
+            if !state.close_failed || owner != Owner::Paused {
+                state.status = if owner == Owner::Paused {
+                    "Paused. Save inside the game to preserve new progress."
+                } else {
+                    "You have the controller."
+                }
+                .into();
             }
-            .into();
         }
         if export {
             let reply = client.request(Command::Export)?;
-            state.lock().unwrap().status = match (reply.header.export, reply.header.error) {
+            epoch = reply.header.epoch;
+            owner = reply.header.owner;
+            state.lock().unwrap().revision = reply.header.revision;
+            if reply.header.save_error.is_some() {
+                state.lock().unwrap().owner = Owner::Paused;
+            }
+            state.lock().unwrap().status = match (
+                reply.header.export,
+                reply.header.error.or(reply.header.save_error),
+            ) {
                 (Some(path), _) => format!("Exported: {path}"),
                 (_, error) => format!("Export failed: {}", error.unwrap_or_default()),
             };
@@ -292,7 +405,15 @@ fn supervise(state: &Arc<Mutex<State>>, session: &Path, backend: &Path) -> Resul
             if reply.pixels.len() != runtime::PIXELS {
                 return Err("Worker returned no frame".into());
             }
+            epoch = reply.header.epoch;
+            owner = reply.header.owner;
             let mut state = state.lock().unwrap();
+            state.revision = reply.header.revision;
+            if let Some(error) = reply.header.save_error {
+                state.owner = Owner::Paused;
+                state.status =
+                    format!("Save preservation failed: {error}. Previous revisions remain intact.");
+            }
             state.pixels = Some(reply.pixels);
             state.frame = reply.header.frame;
             state.frame_received = Instant::now();
