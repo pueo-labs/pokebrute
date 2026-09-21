@@ -1,0 +1,135 @@
+use crate::{
+    Result,
+    game::{self, SaveSummary},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Manifest {
+    pub schema_version: u32,
+    pub session_id: String,
+    pub game_id: String,
+    pub rom_sha256: String,
+    pub source_save: SaveSummary,
+}
+
+pub fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+pub fn prepare(rom_path: &Path, save_path: &Path, root: &Path) -> Result<PathBuf> {
+    let rom = game::read_bounded(rom_path, game::ROM_SIZE)?;
+    game::verify_yellow(&rom)?;
+    let save = game::read_bounded(save_path, game::SAVE_SIZE)?;
+    let summary = game::inspect_yellow_save(&save)?;
+    fs::create_dir_all(root)?;
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let id = format!("yellow-{timestamp}-{}", std::process::id());
+    let directory = root.join(&id);
+    fs::create_dir(&directory)?;
+    write_new(&directory.join("game.gb"), &rom)?;
+    write_new(&directory.join("source.sav"), &save)?;
+    write_new(&directory.join("working.sav"), &save)?;
+    let manifest = Manifest {
+        schema_version: 1,
+        session_id: id,
+        game_id: "yellow-en-canonical".into(),
+        rom_sha256: game::YELLOW_SHA256.into(),
+        source_save: summary,
+    };
+    // Publish the manifest last. An interrupted import is not a usable session.
+    write_new(
+        &directory.join("session.json"),
+        &serde_json::to_vec_pretty(&manifest)?,
+    )?;
+    Ok(fs::canonicalize(directory)?)
+}
+
+pub struct Session {
+    pub directory: PathBuf,
+    pub manifest: Manifest,
+    pub rom: Vec<u8>,
+    pub save: Vec<u8>,
+    _lock: File,
+}
+
+impl Session {
+    pub fn open(directory: &Path) -> Result<Self> {
+        let directory = fs::canonicalize(directory)?;
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(directory.join("writer.lock"))?;
+        lock.try_lock()
+            .map_err(|_| "Session is already owned by another worker")?;
+        let manifest: Manifest =
+            serde_json::from_slice(&game::read_bounded(&directory.join("session.json"), 16384)?)?;
+        if manifest.schema_version != 1
+            || manifest.game_id != "yellow-en-canonical"
+            || manifest.rom_sha256 != game::YELLOW_SHA256
+        {
+            return Err("Unsupported session identity or schema".into());
+        }
+        let rom = game::read_bounded(&directory.join("game.gb"), game::ROM_SIZE)?;
+        game::verify_yellow(&rom)?;
+        let source = game::read_bounded(&directory.join("source.sav"), game::SAVE_SIZE)?;
+        if game::inspect_yellow_save(&source)? != manifest.source_save {
+            return Err("Session source backup differs from its manifest".into());
+        }
+        let save = game::read_bounded(&directory.join("working.sav"), game::SAVE_SIZE)?;
+        game::inspect_yellow_save(&save)?;
+        Ok(Self {
+            directory,
+            manifest,
+            rom,
+            save,
+            _lock: lock,
+        })
+    }
+
+    /// Export an immutable result; never replace the input or last successful result.
+    pub fn export(&self, save: &[u8]) -> Result<PathBuf> {
+        game::inspect_yellow_save(save)?;
+        let directory = self.directory.join("exports");
+        fs::create_dir_all(&directory)?;
+        let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let path = directory.join(format!("yellow-{timestamp}.sav"));
+        write_new(&path, save)?;
+        let readback = game::read_bounded(&path, game::SAVE_SIZE)?;
+        if readback != save {
+            return Err("Export readback differs from native SRAM".into());
+        }
+        Ok(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn publishing_cannot_overwrite_an_existing_result() {
+        let path = std::env::temp_dir().join(format!(
+            "pokebrute-{}-{}.test",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        write_new(&path, b"preserved").unwrap();
+        assert!(write_new(&path, b"replacement").is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"preserved");
+        fs::remove_file(path).unwrap();
+    }
+}

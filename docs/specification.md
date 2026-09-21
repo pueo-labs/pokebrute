@@ -1,0 +1,99 @@
+# PokéBrute specification
+
+Updated: 2026-09-20. Status: acceptance requirements for the application. An experimental Windows integration implements parts of this contract; no full requirement is marked complete merely by that prototype. See the [development evidence](development.md) and [roadmap status](../ROADMAP.md).
+
+This is the canonical acceptance contract. The [product design](../DESIGN.md) explains the experience, the [architecture](architecture.md) proposes implementation, and the [roadmap](../ROADMAP.md) orders delivery. “Must” defines a requirement; a candidate or experiment remains undecided until its gate passes. Requirement IDs remain stable when wording is refined.
+
+## Platform and dependencies
+
+### PLAT-01 Native desktop application
+
+The application must use a Rust core with a natively rendered desktop interface on Windows, macOS, and Linux. It must not require an embedded browser, a web frontend, or a Python/Node runtime. The original-game workflow must have a CPU execution path without requiring an inference GPU. Game graphics requirements and optional inference acceleration must be reported separately.
+
+Verify native build, launch, game display/audio, input, and saves on each advertised OS/architecture. Include targeted Linux Wayland and X11 configurations. Untested configurations remain labeled untested. Slint and the final rendering/backend selection remain milestone 0 candidates.
+
+### DEP-01 Deliberate dependencies
+
+The base application must support manual play and implemented deterministic workflows without a model service, network account, database server, or container runtime. Use one selected UI toolkit and the game backend needed by the selected workflow. Optional models, engines, and services must declare their requirements without becoming universal startup dependencies.
+
+Before stack selection, record direct and transitive libraries, selected features, native build/runtime requirements, licenses, installed size, and startup measurements per target. Separate normal, build, and development dependencies. Every direct dependency needs a concrete purpose; standard-library facilities are preferred where adequate. Do not sacrifice tested save handling, TLS, accessibility, or platform coverage to reduce counts. See the [dependency policy](stack-decision.md#dependency-policy).
+
+### GAME-01 Exact game identity and capabilities
+
+Each automated session must bind to a verified adapter identity including the exact game/build, rules, save schema, and runtime version. Native engines additionally require ruleset, mod, and converter identities. Filename/header similarity must not silently select an adapter.
+
+Manual launch, observation, each task, starter search, each hunt method, save export, and physical transfer must have separate evidence/status. Test rejection of unknown revisions and incompatible saves. Yellow is the first target; the initial Windows boot/control experiment does not establish other game, task, platform, or cartridge capabilities.
+
+## Sessions, viewing, and saves
+
+### VIEW-01 Live game and understandable controls
+
+The native interface must show the actual game, audio, objective, control owner, progress, limits, and pause/takeover controls. Manual play must work without a decision provider. Observed events and suggested actions must remain distinguishable. Later narration/highlights must derive from recorded events.
+
+Verify keyboard/gamepad focus, text scaling, screen-reader access, frame age, audio underruns, and responsiveness while background work runs. Establish numerical budgets before measuring; report results under stated hardware conditions rather than promising zero latency.
+
+### CTRL-01 Single controller owner
+
+Exactly one owner may issue inputs per session. A takeover must revoke agent authority, release held buttons, invalidate queued actions/decisions, and admit manual control without waiting for network or inference completion. Handing back must re-observe and reconcile the task.
+
+Actions must have preconditions, bounded execution, and an outcome. Validate session, branch, control epoch, and relevant state before execution. Exercise takeover during movement, an API wait, a reset/checkpoint restore, and a delayed response. An unresponsive worker must enter a recoverable failure state without affecting other sessions.
+
+### SAVE-01 Source protection and recovery
+
+Imported sources and baseline fixtures must stay unchanged. Each writable session must have independent files, one writer, and recorded branch lineage. Checkpoints, working saves, and preserved candidates must carry compatible game/runtime identities.
+
+Publishing a new export must not destroy the last good copy if interrupted. Verify writer exclusion, malformed-file rejection, stop/restart recovery, and interruption during export. Store private game data outside public repository content; preserve hashes and provenance in the private session manifest.
+
+### SAVE-02 Verified export and cartridge route
+
+An exported game save must reopen in its intended runtime with the expected party, individual stats, storage, and progress. Runtime checkpoints and native-engine saves must not be offered as cartridge saves. Native conversion must validate representable content and reject unsupported conversions.
+
+For Gen1Recomp, test new-game and imported-save round trips in the matching original-ROM emulator. GB Operator transfer initially uses Epilogue Playback's documented workflow, with a destination backup. Mark physical compatibility verified only after restoration and boot on the exact game/build and hardware combination. Emulator progress may continue while that physical check remains pending.
+
+## Observation and tasks
+
+### OBS-01 Trustworthy local state
+
+Automation must consume typed observations with game/session/branch identity, capture freshness, state revision, observation policy, and field evidence. Decode exact game rules locally. Unsupported, stale, conflicting, or uncertain values must remain unknown and prevent dependent actions.
+
+Evaluate memory-assisted and screen-only policies separately. Hidden stats inferred from visible values must retain valid ranges; a visual model's confidence is not proof. Test normal play, transitions, menus, battles, and rare-event fixtures. Optional OCR/vision must improve measured task-relevant results before adoption, without introducing a required Python runtime.
+
+### AI-01 Bounded provider decisions
+
+Jev integration must use a versioned provider contract, finite deadlines/retries, a spending cap, and currently allowed actions. Send only relevant structured state. Keep credentials out of source, logs, event history, and game bridges. Deterministic rule calculations and control checks remain local.
+
+Test valid/invalid responses, stale replies, timeouts, cancellation, exhausted budgets, and provider failures against a scripted baseline. Pause affected tasks recoverably when required decisions are unavailable. Network retries must never replay an already completed game action.
+
+### TASK-01 Persistent objectives and measured coverage
+
+Each task must specify an objective, stopping conditions, resource limits, and recovery behavior. Persist progress outside model context and reconcile it after manual play or checkpoint loading. Initial co-play targets one bounded grinding task; story support is added per tested segment.
+
+Verify completion across multiple starting fixtures and record interventions/failures. A full-game claim requires a full-game run on the advertised build. Neither a reference project nor a successful introductory sequence establishes broader coverage.
+
+### START-01 Correct starter search
+
+Targets must follow the selected game's rules and distinguish a proven ceiling, a known impossible combination, an unproven reachable target, and the best observed candidate. Gen 1 uses four 0-15 DVs and derived HP; screen-only evaluation must preserve ambiguity. Gen 2 shiny constraints and Gen 3 IV/nature rules require separate validators.
+
+Generate candidates through gameplay without stat/RNG editing. Yellow starter rerolls require a fresh branch or a verified checkpoint before generation. Preserve the best candidate before another attempt, vary attempts through supported gameplay, and record repeated sequences where observable. Verify rule fixtures, candidate protection, stopping limits, and fresh-boot persistence of the selected starter.
+
+### SHINY-01 Detection through acquisition
+
+Each hunt must name an exact shiny-capable build and method. Original Gen 1 games, native-engine indicators, and mod-defined shininess must have distinct capability labels. Confirmed discoveries must be protected locally from automated flee/reset/release/knockout actions.
+
+Unknown detection must trigger observation or a pause and must never count as a non-shiny. Test positive/negative/unknown cases, failed captures, and full storage. Complete capture or acquisition and verify the saved result after a fresh boot; preserving an encounter checkpoint alone does not complete a hunt.
+
+### SCALE-01 Independent sessions and honest throughput
+
+Parallel workers must have isolated saves, checkpoints, input ownership, events, and attempt histories. Apply global CPU/memory/request/spending limits while protecting the foreground session. Separate branches must remain separate collections unless an explicit supported trading workflow combines them.
+
+Expose a configurable count targeting 1-16 simultaneous hunt sessions, defaulting to one. Permit larger counts where measured budgets allow; sixteen must not be a hard architectural maximum. Benchmark 1, 2, 4, 8, and 16 sessions and report a supported count per tested configuration, with additional measurements for higher counts. Resource saturation must limit admission rather than silently degrade foreground control.
+
+Measure attempted encounters, observed distinct RNG states/sequences, repeated sequences, and duplicate outcomes separately where available. Equal stats alone do not establish an identical RNG sequence; distinct process IDs do not establish independent trials. Verify recovery, simultaneous discoveries, and takeover under load before advertising throughput gains.
+
+## Release evidence
+
+### REL-01 Reproducible native releases
+
+Use a pinned stable toolchain, dependency lockfile, versioned data/protocols, and reviewed native boundaries. Package required libraries for each advertised target, preserve applicable legal notices, and document migrations and rollback behavior. Optional capabilities must report their actual backend and prerequisite versions.
+
+Release evidence must combine rules/parser fixtures, real runtime transitions, save reloads, interruption/handoff tests, platform packaging checks, and measured resource use. Hardware transfers and model acceleration need their own evidence. Documentation must state tested versions and limits; passing static or unit checks alone cannot establish runtime support.

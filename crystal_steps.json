@@ -1,0 +1,40 @@
+{
+    "steps": [
+        {"key": "f1", "delay": 1.5, "comment": "Load Quick Save Slot 1"},
+        {"key": "A", "delay": 3.0, "comment": "Select Pokémon"},
+        {"key": "A", "delay": 3.0, "comment": "Proceed past image"},
+        {"key": "A", "delay": 3.0, "comment": "Confirm 'Do you want Pokémon?'"},
+        {"key": "A", "delay": 3.0, "comment": "Confirm 'The Pokémon, the X Pokémon?'"},
+        {"key": "A", "delay": 4.0, "comment": "'I think that’s a great choice!'"},
+        {"key": "A", "delay": 5.0, "comment": "'...'"},
+        {"key": "A", "delay": 5.0, "comment": "'USER received Pokémon!'"},
+        {"key": "A", "delay": 4.0, "comment": "'Give a nickname to Pokémon?'"},
+        {"key": "Down", "delay": 2.0, "comment": "Move to 'No'"},
+        {"key": "A", "delay": 4.0, "comment": "Confirm 'No' and wait for dialogue"},
+
+        {"key": "A", "delay": 3.0, "comment": "'Mr. Pokémon lives a little bit beyond...'"},
+        {"key": "A", "delay": 3.0, "comment": "'CHERRYGROVE, the next city over...'"},
+        {"key": "A", "delay": 3.0, "comment": "'It’s almost a direct route...'"},
+        {"key": "A", "delay": 3.0, "comment": "'But just in case, here’s my phone...'"},
+        {"key": "A", "delay": 3.0, "comment": "'number...'"},
+        {"key": "A", "delay": 5.0, "comment": "'USER got ELM's phone number.'"},
+        {"key": "A", "delay": 3.0, "comment": "'...'"},
+        {"key": "A", "delay": 3.0, "comment": "'...'"},
+        {"key": "A", "delay": 3.0, "comment": "'If your Pokémon is hurt...'"},
+        {"key": "A", "delay": 3.0, "comment": "'Feel free to use it anytime!'"},
+        {"key": "A", "delay": 3.0, "comment": "'USER I'm counting on you!'"},
+        {"key": "A", "delay": 3.0, "comment": "'...'"},
+
+        {"key": "Start", "delay": 3.0, "comment": "Open Pokémon menu"},
+        {"key": "Up", "delay": 2.0, "comment": "Navigate to Pokémon"},
+        {"key": "Up", "delay": 2.0, "comment": "Navigate to Pokémon"},
+        {"key": "Up", "delay": 2.0, "comment": "Navigate to Pokémon"},
+        {"key": "A", "delay": 2.0, "comment": "Select Pokémon"},
+        {"key": "A", "delay": 2.0, "comment": "Open stats screen"},
+
+        {"key": "Right", "delay": 1.0, "comment": "Move to IV page"},
+        {"key": "Right", "delay": 1.0, "comment": "Confirm move to IV page"},
+
+        {"key": "SoftReset", "delay": 1.5, "comment": "Perform soft reset"}
+    ]
+}

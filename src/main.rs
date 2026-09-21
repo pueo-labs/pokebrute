@@ -1,0 +1,166 @@
+use pokebrute::{Result, game, session};
+use std::{collections::BTreeMap, path::Path};
+#[cfg(feature = "desktop")]
+mod desktop;
+mod runtime;
+mod worker;
+
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("Pokebrute: {error}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<()> {
+    let mut args = std::env::args().skip(1);
+    let command = args.next().unwrap_or_else(|| "help".into());
+    let mut options = BTreeMap::new();
+    while let Some(key) = args.next() {
+        if !key.starts_with("--") {
+            return Err(format!("Unexpected argument: {key}").into());
+        }
+        let value = args.next().ok_or("Every option requires a value")?;
+        if options.insert(key, value).is_some() {
+            return Err("Duplicate option".into());
+        }
+    }
+    let option = |key: &str| -> Result<&str> {
+        options
+            .get(key)
+            .map(String::as_str)
+            .ok_or_else(|| format!("Missing {key}").into())
+    };
+    match command.as_str() {
+        "inspect" => {
+            let rom = game::read_bounded(Path::new(option("--rom")?), game::ROM_SIZE)?;
+            game::verify_yellow(&rom)?;
+            let save = game::read_bounded(Path::new(option("--save")?), game::SAVE_SIZE)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&game::inspect_yellow_save(&save)?)?
+            );
+        }
+        "prepare" => println!(
+            "{}",
+            session::prepare(
+                Path::new(option("--rom")?),
+                Path::new(option("--save")?),
+                Path::new(option("--sessions")?)
+            )?
+            .display()
+        ),
+        "worker" => worker::run(
+            Path::new(option("--session")?),
+            Path::new(option("--backend")?),
+        )?,
+        "smoke" => smoke(
+            Path::new(option("--session")?),
+            Path::new(option("--backend")?),
+        )?,
+        #[cfg(feature = "desktop")]
+        "play" => desktop::run(
+            Path::new(option("--session")?),
+            Path::new(option("--backend")?),
+        )?,
+        "help" | "--help" => println!(
+            "Pokebrute integration build\n\ninspect --rom FILE --save FILE\nprepare --rom FILE --save FILE --sessions DIRECTORY\nsmoke --session DIRECTORY --backend LIBRARY\nplay --session DIRECTORY --backend LIBRARY (requires desktop feature)"
+        ),
+        _ => return Err(format!("Unknown command: {command}").into()),
+    }
+    Ok(())
+}
+
+fn smoke(directory: &Path, backend: &Path) -> Result<()> {
+    use pokebrute::control::Owner;
+    use worker::{Client, Command};
+    let started = std::time::Instant::now();
+    let mut client = Client::spawn(directory, backend)?;
+    let first = client.request(Command::Control {
+        owner: Owner::Agent,
+    })?;
+    let agent_epoch = first.header.epoch;
+    let mut reply = client.request(Command::Step {
+        frames: 120,
+        keys: 0,
+        epoch: agent_epoch,
+        owner: Owner::Agent,
+    })?;
+    if reply.header.title_byte != b'P' || reply.pixels.len() != runtime::PIXELS {
+        return Err("ROM memory/frame check failed".into());
+    }
+    // Bounded title/menu inputs on an isolated branch, never the source save.
+    for (keys, frames) in [
+        (0, 120),
+        (0, 120),
+        (0, 120),
+        (0, 120),
+        (0, 120),
+        (0, 120),
+        (8, 8),
+        (0, 120),
+        (0, 120),
+        (1, 8),
+        (0, 120),
+        (0, 120),
+    ] {
+        reply = client.request(Command::Step {
+            frames,
+            keys,
+            epoch: agent_epoch,
+            owner: Owner::Agent,
+        })?;
+        if reply.header.error.is_some() {
+            return Err("Bounded input was rejected".into());
+        }
+    }
+    let manual = client.request(Command::Control {
+        owner: Owner::Manual,
+    })?;
+    let stale = client.request(Command::Step {
+        frames: 1,
+        keys: 1,
+        epoch: agent_epoch,
+        owner: Owner::Agent,
+    })?;
+    if stale.header.error.is_none() || stale.header.frame != reply.header.frame {
+        return Err("Stale action advanced the game".into());
+    }
+    let paused = client.request(Command::Control {
+        owner: Owner::Paused,
+    })?;
+    let rejected = client.request(Command::Step {
+        frames: 1,
+        keys: 1,
+        epoch: paused.header.epoch,
+        owner: Owner::Manual,
+    })?;
+    if rejected.header.error.is_none() || rejected.header.frame != reply.header.frame {
+        return Err("Paused session accepted input".into());
+    }
+    let exported = client.request(Command::Export)?;
+    let export = exported.header.export.ok_or_else(|| {
+        exported
+            .header
+            .error
+            .unwrap_or_else(|| "No export returned".into())
+    })?;
+    let bytes = game::read_bounded(Path::new(&export), game::SAVE_SIZE)?;
+    let summary = game::inspect_yellow_save(&bytes)?;
+    let mut ppm = b"P6\n160 144\n255\n".to_vec();
+    for pixel in reply.pixels.chunks_exact(4) {
+        ppm.extend_from_slice(&pixel[..3]);
+    }
+    let image_path = directory.join("smoke-frame.ppm");
+    std::fs::write(&image_path, ppm)?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "status": "passed", "frames": reply.header.frame, "title_byte": reply.header.title_byte,
+            "stale_action_rejected": true, "pause_rejected_input": true, "manual_epoch": manual.header.epoch,
+            "elapsed_ms": started.elapsed().as_millis(), "frame": image_path, "export": export, "save": summary,
+            "limits": ["No physical cartridge test", "No audio playback", "Export checksum/party checks are not a full progress round trip"]
+        }))?
+    );
+    Ok(())
+}

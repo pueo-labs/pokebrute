@@ -1,0 +1,181 @@
+# Architecture proposal
+
+Updated: 2026-09-20. Status: target architecture with an initial Rust worker/session implementation. The [development guide](development.md) describes the implemented C ABI, worker protocol, and Windows experiment; remaining interfaces below are proposals.
+
+The design supports a live co-player, starter selection, and shiny hunting through the same session engine. The user owns the controller; automation operates within an objective and can be interrupted. Yellow is the first game, with Gen1Recomp and an original-ROM emulator being evaluated as separate runtime paths. The [product design](../DESIGN.md) defines the experience and the [specification](specification.md) defines required behavior.
+
+## Components
+
+```mermaid
+flowchart LR
+    G[Game runtime] --> O[Local observation]
+    O --> V[Validated game state]
+    V --> D[Decision provider]
+    D --> C[Action checks and controller]
+    U[User controls] --> C
+    C --> G
+    G --> W[Live view and events]
+    G --> S[Session saves and checkpoints]
+```
+
+| Component | Responsibility |
+| --- | --- |
+| Game runtime | Emulator core, Gen1Recomp integration, or a later standalone-game integration; frames, audio, inputs, and persistence |
+| Game adapter | Identify the build, decode state, supply game rules, and expose supported capabilities |
+| Observation provider | Read memory/text or interpret captured game pixels locally |
+| Decision provider | Select from allowed actions using Jev, a deterministic policy, or a future planner |
+| Controller | Own inputs, validate action preconditions, cancel work, and execute bounded routines |
+| Session store | Preserve source saves, working saves, checkpoints, candidates, and lineage |
+| User interface | Show the game, objective, control owner, stopping controls, results, and spending |
+
+Keep these boundaries independent of OS-specific input APIs and model runtimes. Rust is the planned language for the shared core, session supervisor, and workers. Evaluate Slint with Rust for a natively rendered desktop interface and a small Lua bridge for Gen1Recomp. The application must run on Windows, macOS, and Linux without a web frontend, embedded browser, or required Python/Node runtime. The final native binding and display path remain milestone 0 decisions. See the [stack decision](stack-decision.md).
+
+These components are logical modules, not mandatory services or dependencies. Prefer standard threads and bounded channels, one chosen UI toolkit, and only the game backend needed by the workflow. Keep local metadata in versioned files initially. Provider transport and visual inference are optional capabilities; no database server, container runtime, or model service is required for manual play or deterministic search. Audit the actual build graph and package footprint under the [dependency policy](stack-decision.md#dependency-policy).
+
+## Game runtime boundary
+
+Gen1Recomp is an early native-runtime candidate. Evaluate its mod API for observations and ordinary gameplay actions through a small local bridge. The bridge and external JSON/control protocol are work for PokéBrute to implement, not an existing Jev integration. Keep API credentials in the Rust supervisor, outside the game bridge. See the [source assessment](gen1recomp.md).
+
+Evaluate a Rust worker with a narrow interface to pinned `libmgba`, and compare an mGBA Lua bridge where it supplies the required operations. The public mGBA scripting interface exposes memory reads, input control, screenshots, and frame advancement. PyBoy remains reference material for GB/GBC integration, rather than a planned application dependency. [mGBA API](https://mgba.io/docs/scripting.html), [PyBoy API](https://docs.pyboy.dk/)
+
+The wrapper should expose capabilities equivalent to:
+
+- Start a specific game/build with a session-owned save.
+- Read a coherent state/frame at a known game update.
+- Apply/release a button set for a bounded number of frames.
+- Pause, reset, and stop the owned runtime.
+- Create/restore a supported checkpoint; native engine checkpoints have different capabilities from emulator states.
+- Flush and export the cartridge save through the chosen core or validated converter.
+
+These are interface requirements, not promises that each backend implements identical native methods. In particular, a screenshot or save-state API is not evidence of cartridge-save export. Verify that operation separately.
+
+Bind a worker to the runtime it created. Avoid window-title matching and global desktop screenshots. A headless worker and a visible worker must share the same game logic.
+
+Keep native engine execution, provider waits, and UI rendering separate. Prefer a worker process to contain native-core crashes; a worker mode of the same executable is a candidate that avoids an additional service stack. Bound execution and queues, discard obsolete viewing frames, and supervise unresponsive workers. Request cancellation alone cannot stop an arbitrary native call. A separate Gen1Recomp window cannot be assumed to embed portably; frame transport, audio, focus, and takeover are part of runtime/UI selection.
+
+A native recreation has its own timing, RNG, rulesets, and save representation. Do not reuse cartridge RAM addresses, reset timing assumptions, or an emulator save-state decoder for it. Record engine version, ruleset, enabled mods, and converter identity in addition to ROM identity. Native presentation mods can change the view while the bridge still supplies game state, subject to per-mod compatibility checks.
+
+## Local observation and JSON
+
+Use a layered reader:
+
+1. **Game decoder:** translate tested memory structures, native engine snapshots, and game text/tile encodings into named fields.
+2. **Visual baseline:** recognize known menus, cursors, and text using templates/font decoding or OCR.
+3. **Optional vision model:** interpret selected frames when simpler readers cannot resolve the scene.
+4. **Validator:** enforce types, ranges, build identity, freshness, and consistency before exposing state to a controller.
+
+The adapter decides which data is available. Memory reads still need correct addresses, bank selection, decoding, and game-state preconditions. A model producing syntactically valid JSON can still describe the wrong scene.
+
+An illustrative observation, not an implemented schema:
+
+```json
+{
+  "schema_version": 1,
+  "session_id": "example-session",
+  "branch_id": "example-branch",
+  "state_revision": 12,
+  "frame": 10420,
+  "game_id": "example-supported-build",
+  "observation_policy": "memory_assisted",
+  "scene": "battle_menu",
+  "lead": {"species": "Charmander", "hp": 12, "max_hp": 20},
+  "opponent": {"species": "Pidgey", "shiny": null},
+  "available_actions": ["choose_move", "open_bag", "open_party", "run", "wait"],
+  "evidence": {
+    "lead.hp": {"source": "game_decoder", "status": "verified"},
+    "opponent.shiny": {"source": "unavailable", "status": "unknown"}
+  }
+}
+```
+
+Use `null` or an explicit unknown state for unavailable facts. Include capture time, adapter version, model identity where relevant, and field evidence in the complete implementation. A model's self-reported confidence is not a substitute for measured extraction accuracy.
+
+`state_revision` changes when action-relevant state changes. Frame numbers can advance during harmless animation and can move backward after a checkpoint restore. Branch identity and a monotonic control epoch prevent an old response from applying after reset or handoff.
+
+### Observation policy
+
+| Policy | What decisions may use | Consequence |
+| --- | --- | --- |
+| Memory-assisted | Tested memory or native engine fields, including hidden stats where the selected mode permits them | Exact starter evaluation and deterministic shiny detection can be supported. |
+| Screen-only | Information obtained from displayed frames and remembered observations | Hidden IVs/DVs remain unknown or calculated ranges unless legitimately revealed by the game. |
+
+Reading state does not itself modify the game. The initial gameplay policy should obtain Pokémon through ordinary game actions and use the selected game rules. RNG editing, stat editing, and item creation are outside the initial implementation. For fan games with in-game stat editors, their use would need an explicit task policy.
+
+Game memory may label a private evaluation dataset even when testing screen-only inference, but it must not leak into that policy's runtime decision inputs.
+
+### Generation-specific targets
+
+The adapter supplies stat ranges, derived values, generation rules, and supported objectives. Red/Blue/Yellow starter selection uses four DVs from 0 to 15 with HP derived from their low bits; keep stat experience distinct from these fixed individual values. The original games have no native shiny presentation. Crystal's shiny DV requirements and Gen 3's IV/nature rules require separate target validators. An engine/mod that adds a Gen 1 shiny indicator declares that behavior explicitly. [Rule evidence](research.md#shiny-and-starter-correctness)
+
+## Local model choice and evaluation
+
+Trustworthy local state extraction is required for automation. A tested game decoder can provide it without OCR or a vision model. The following are evaluation candidates, not packages to ship together; adopt a visual reader only when it fills a measured capability gap.
+
+| Candidate | Proposed experiment | Limit to verify |
+| --- | --- | --- |
+| Font/tile decoder and image templates | Stable game text and menus | Build-specific layouts and transition frames |
+| PaddleOCR | Read cropped dialogue and numeric UI text | Pixel fonts, cursors, animations, and scaling |
+| SmolVLM2-500M-Video-Instruct | Small-model baseline for scene labels and visible objects | Accuracy on the selected game's sprites and text |
+| Qwen3-VL-4B-Instruct | Richer image interpretation through a supported local runtime | End-to-end latency, memory use, and extraction errors |
+
+PaddleOCR supports local deployment. The two vision-model candidates have public weights under Apache 2.0. Ollama documents schema-constrained outputs for vision models and publishes a Qwen3-VL 4B package. These facts establish candidates, not Pokémon benchmark results. [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR), [SmolVLM2](https://huggingface.co/HuggingFaceTB/SmolVLM2-500M-Video-Instruct), [Qwen3-VL](https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct), [Ollama structured outputs](https://docs.ollama.com/capabilities/structured-outputs), [Ollama package](https://ollama.com/library/qwen3-vl:4b)
+
+Capture the game's framebuffer, crop relevant regions, and wait for a stable observation when text is appearing. Call visual inference on meaningful changes or unresolved scenes. Keep rendering independent of inference. Benchmark the visual encoder and prompt processing as well as text generation; tokens per second alone do not describe screen-reading latency.
+
+Measure field accuracy, unknown/abstention rate, false shiny detections, menu-state mistakes, median/tail latency, RAM/VRAM, and downstream task completion. Split evaluation by play session, area, and build where relevant; adjacent frames from the same sequence must not appear in both training and held-out sets. Preserve errors for replay.
+
+If existing readers fail repeatedly, a small supervised classifier/detector becomes a candidate. Training follows evidence and a labeled dataset. Do not assume a model trained on one palette or menu layout generalizes to a fan remake.
+
+## Jev integration
+
+Use a decision-provider interface so the game engine can operate with a scripted baseline and with live Jev. OpenRouter's official SDK routes Decisions requests to `POST https://openrouter.ai/api/alpha/decisions`, with `model`, `state`, and typed `questions`. This is a separate endpoint from chat completions. Pin the integration contract and model version. [Endpoint implementation](https://github.com/OpenRouterTeam/typescript-sdk/blob/main/src/funcs/alphaDecisionsCreate.ts), [request schema](https://github.com/OpenRouterTeam/typescript-sdk/blob/main/src/models/decisionsrequest.ts)
+
+For mutually exclusive actions, use one Choice over the currently allowed options, including wait or request takeover. Prepare short descriptions using the observed state and game rules. Supply recent outcomes and the current objective because the application owns persistent memory.
+
+Perform damage estimates, pathfinding, stat comparisons, shiny formulas, and budget accounting in code. The model selects among meaningful options. Evaluate confidence thresholds on representative tasks; neither a high probability nor a constrained answer guarantees a correct action. [Jev limitations](https://docs.typesafe.ai/model-jaggedness/jev-1.13), [confidence](https://docs.typesafe.ai/confidence)
+
+The transport must have finite deadlines, cancellation, limited retries, and shared rate/spending limits. It should pause the affected task on uncertainty, unavailable funds, or persistent failure. It must never retry a completed game action merely because an API response was lost. Validate the current state before executing any returned choice.
+
+Keep the API key in the supervisor's environment or credential store. Send only task-relevant structured state. The native viewing interface and game bridge do not need the key. Decision logs record model, action, result, and cost without credentials. Jev mode requires a configured provider and spending cap; local manual play and deterministic starter/hunt routines remain available without it.
+
+## Controller handoff and gameplay routines
+
+Exactly one owner may issue inputs to a session: the user or the agent. Taking over cancels the current routine, releases held buttons, invalidates pending decisions, and admits manual input without waiting for inference or network completion. Measure latency against the agreed control budget. Handing back creates a fresh observation and checks whether the prior objective still makes sense.
+
+Implement routines such as navigating to a known tile, selecting a menu entry, healing, and choosing a battle action. Each routine has preconditions, a maximum frame/action budget, observable completion, and a recovery outcome. Replace fixed sleep sequences with state checks. Pause instead of endlessly repeating failed navigation.
+
+Keep local controls responsive during network calls and model inference. Show actual observed outcomes in the event timeline. Any generated narration must be based on that timeline and must not claim to expose Jev's internal reasoning.
+
+## Starter and shiny workflows
+
+Define targets as constraints plus a preference function: species, minimum stats, applicable nature/ability, shininess, and stopping conditions. Distinguish the best possible under proven rules from the best observed within a search budget.
+
+Yellow starter search begins on a fresh branch or a validated checkpoint before Pikachu generation. The identified local saves are post-starter progress fixtures and must not be reset in place. Crystal is the next official rules family for native shiny hunting; Gen 3 and fan builds get their own validated adapters.
+
+The game adapter supplies generation rules, stat decoding, shiny detection, encounter timing, and any restrictions. Check only after the candidate exists and is stable. Gen 2 and Gen 3 do not share a universal perfect-shiny formula. [Crystal check](https://github.com/pret/pokecrystal/blob/master/engine/gfx/color.asm), [Emerald generation and stats](https://github.com/pret/pokeemerald/blob/master/src/pokemon.c)
+
+Preserve a promising candidate's complete checkpoint and identity before continuing. A checkpoint taken during a wild encounter protects an opportunity; it is not a cartridge save containing a caught Pokémon. The acquisition workflow must finish the capture or gift event, save in-game, flush storage, and verify the result after reload.
+
+Use a local guard to protect confirmed discoveries from reset/flee/knockout actions. Unknown observations pause or trigger another observation instead of counting as a non-shiny. Budget expiration should retain the best valid result already found.
+
+## Saves and parallel sessions
+
+Keep three distinct artifacts:
+
+- **Source backup:** the imported cartridge/game save, preserved unchanged.
+- **Working save and export:** progress belonging to a specific session, game build, and branch.
+- **Runtime checkpoint:** emulator state or a native engine's supported semantic checkpoint, tied to backend/version and resumable-state limits.
+
+Write new exports to a temporary file, validate them, then publish atomically where the filesystem supports it. Maintain a manifest with hashes, game/build identity, parent, and intended destination. Handle RTC metadata explicitly. Playback can append RTC data, which its documentation says can affect compatibility with other emulators. [RTC behavior](https://www.epilogue.co/support/playing-games/real-time-clock)
+
+Workers must have independent paths and writer locks even if they start from the same backup. Diversify attempts through gameplay/input timing and audit repeated sequences. Global scheduling includes CPU load, available memory, rendering cost, API rate limits, and spending. Protect the foreground session's responsiveness.
+
+The scheduler targets a user-selected 1-16 hunt sessions and may admit more when measured budgets permit. Use dynamic worker/session collections rather than a fixed sixteen-slot engine. Start with one session; validate increasing counts and resource admission before enabling the multi-session interface. The current viewer owns one process-isolated session and is not a parallel hunt scheduler.
+
+Record attempts, observed distinct RNG states/sequences, repeated sequences, and duplicate outcomes separately where visible. Equal candidate stats do not prove an identical RNG sequence; different process IDs or checkpoints do not prove independence. State when visibility limits reliable deduplication. Separate branches remain separate collections until a supported trading workflow explicitly combines Pokémon.
+
+## Portability and release evidence
+
+The planned core must contain no unconditional Win32 imports, desktop key injection, CUDA requirement, or hard-coded user paths. Provide CPU execution for the core and original-game workflow; optional model runtimes report the backend actually used. Native game graphics and 3D mods retain their own requirements. The [compatibility matrix](compatibility.md) specifies platform targets and hardware evidence.
+
+Use deterministic fixtures for rules, parser contracts, handoff races, budget limits, and save integrity. Use native-runtime and emulator integration runs for actual game transitions. Rare-event fixtures make shiny protection testable without waiting for a random shiny. Physical cartridge checks and GPU inference benchmarks are separate recorded tests; neither is implied by a passing unit suite.

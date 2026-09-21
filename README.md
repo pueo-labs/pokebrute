@@ -1,0 +1,82 @@
+# PokéBrute
+
+PokéBrute is a planned Pokémon co-player for your own game and save. Hand over the controller to make progress, search for a better starter, or hunt a shiny. Watch the game live and take control whenever you want.
+
+**Status: an experimental Rust integration is running Yellow on Windows.** It includes a native game view, isolated emulator workers, manual controls, pause/resume, save inspection, and checked SRAM export. Automation and a supported application release are still ahead. The historical Crystal scripts have known problems documented in the [prototype review](docs/legacy-review.md).
+
+See the [development guide](docs/development.md) to build and run the current integration. In-game saving must be followed by an explicit export; automatic session resume, complete save round trips, audio, gamepads, and model integration are not delivered yet.
+
+## Three ways to play
+
+| Mode | Your objective | Intended behavior |
+| --- | --- | --- |
+| Play together | Train a team, finish a route, or work toward the next badge | Play the actual game, show progress, and let you take over without waiting for a model response. Begin with bounded grinding tasks before expanding story coverage. |
+| Find a starter | Meet stat requirements or keep the best candidate within an attempt budget | Generate candidates through gameplay, evaluate the game's actual rules, and preserve promising results. |
+| Shiny hunt | Find a specified encounter, starter, or hatched Pokémon | Run a verified hunt, recognize the result, protect a discovery, and save after obtaining it. |
+
+All three planned modes share game sessions, controller handoff, save backups, and a live view. Shiny hunting targets a configurable 1-16 simultaneous sessions, with higher counts available when tested resource budgets permit them. The main view follows a selected session. The current interface runs one session; the parallel hunt scheduler is a later milestone.
+
+Starter optimization includes Red, Blue, and Yellow. They use hidden DVs for Attack, Defense, Speed, and Special, with HP derived from those values. Better candidates can have greater stat potential even when their low-level summary screens look identical. See [game-rule findings](docs/research.md#shiny-and-starter-correctness).
+
+## How it will work
+
+1. Import a game and a working copy of its save.
+2. Choose an objective and its stopping conditions.
+3. Watch or play while the local session manages game state and controls.
+4. Hand control to the agent and take it back at any point.
+5. Preserve the result and export a compatible save for the intended cartridge or game.
+
+The proposed foundation combines a game runtime, game-specific state readers, local screen interpretation, and Jev for selected decisions. Runtimes can include an emulator or a native game recreation such as Gen1Recomp. Jev accepts structured text, so PokéBrute must prepare the state before asking it to choose an action. Exact stat calculations and shiny checks belong in game-specific code. [Jev capabilities](https://docs.typesafe.ai/concepts/system-one)
+
+Local state extraction comes first: use tested game readers and text decoding, then compare OCR and small vision models where they add useful information. Ollama is an optional inference runtime. Manual play and deterministic starter/hunt routines must work without a model service or API account; Jev co-play requires a configured provider and spending cap. See the [architecture](docs/architecture.md) and [research](docs/research.md) for the proposed evaluation.
+
+## Games and computers
+
+The application targets native desktop operation on Windows, macOS, and Linux, with a natively rendered interface and no embedded browser. CPU execution is the baseline for the core and original-game workflow; NVIDIA, AMD, and Apple inference acceleration are optional. Native games and 3D mods retain their own graphics requirements. Targeted support must be distinguished from configurations actually tested.
+
+The implementation uses a Rust core and workers, with a small Lua integration planned if Gen1Recomp is selected. The experimental Slint interface uses a native winit backend and software rendering; final toolkit selection still requires the remaining platform and interaction checks. Keep dependencies deliberate, with optional model services and game backends. The base application requires no Python, Node, Docker, or database server. Initial Windows dependency counts are recorded in the [development guide](docs/development.md#dependency-baseline) and [stack policy](docs/stack-decision.md).
+
+Yellow is the first target: its local ROM matches the canonical input hash, and early-game and later-progress save copies are available for testing. Evaluate Gen1Recomp for the native co-player experience and an emulator for original-game behavior and save verification. Crystal and additional games then introduce native shiny hunting and further rules families. Fixture inspection does not establish runtime compatibility. See the [local intake status](ROADMAP.md#local-input-status).
+
+Fan-made games are included in the roadmap:
+
+- Gen1Recomp is an early integration candidate for a native recreation and optional presentation mods. Its engine, enabled mods, and cartridge-save conversion need their own checks. See the [Gen1Recomp assessment](docs/gen1recomp.md).
+- ROM hacks such as Crystal Legacy, Emerald Legacy, Polished Crystal, Emerald Seaglass, Radical Red, and Unbound need adapters for the exact build and rules.
+- Standalone games such as Infinite Fusion need a separate game-control and observation integration.
+- Running a game, automating it, detecting shinies, and exporting its save are separate compatibility claims.
+
+These are research candidates, not a supported-game list. See the [compatibility plan](docs/compatibility.md) for project sources, platform targets, and admission requirements.
+
+## Returning to a cartridge
+
+The GB Operator can back up and upload saves through Epilogue's Playback application. The planned first integration exports a checked save for that documented workflow. A physical transfer replaces the destination save, so the original backup and selected result must remain identifiable. [Epilogue save transfers](https://www.epilogue.co/support/playing-games/transfer-saves)
+
+A cartridge save and an emulator save state serve different purposes. Fan-game saves also need the matching game build. A save from a ROM hack does not turn a retail cartridge into that hack. Separate hunts produce separate save branches; exporting one does not merge their collections.
+
+## Development order
+
+The [roadmap](ROADMAP.md) is ordered by dependencies and observable completion criteria, without calendar estimates. The first Windows integration has boot/control/frame evidence. Milestone 0 remains in progress while runtime comparison, performance budgets, and platform checks are completed. Reliable saves and controller behavior precede autonomous actions.
+
+| Document | Purpose |
+| --- | --- |
+| [Product design](DESIGN.md) | User experience, shared decisions, and document ownership |
+| [Specification](docs/specification.md) | Stable acceptance requirements for the planned application |
+| [Development guide](docs/development.md) | Build/run commands, current behavior, evidence, and limitations |
+| [Roadmap](ROADMAP.md) | Priorities, dependencies, and acceptance gates |
+| [Architecture](docs/architecture.md) | State extraction, local models, Jev, controls, and saves |
+| [Language and stack](docs/stack-decision.md) | Rust/Go tradeoffs, native UI, dependency policy, and quality gates |
+| [Compatibility](docs/compatibility.md) | Operating systems, hardware, official games, and fan games |
+| [Gen1Recomp](docs/gen1recomp.md) | Native co-player integration, visual mods, and cartridge-save limits |
+| [Research](docs/research.md) | Dated findings, primary sources, costs, and open experiments |
+| [Prototype review](docs/legacy-review.md) | What exists and why it cannot yet deliver the product |
+| [Historical files](WIP/README.md) | Earlier experiments and superseded notes |
+
+The legacy `requirements.txt` and Python launch scripts are historical inputs. Use Cargo and the native build instructions for the current application. Development is hosted in the [private repository](https://github.com/blisspixel/pokebrute). Game files and private evidence stay outside version control. [AGENTS.md](AGENTS.md) contains the shared engineering instructions.
+
+## License and project scope
+
+PokéBrute's original code and documentation are licensed under [Apache 2.0](LICENSE). Dependencies retain their own licenses and obligations; see [third-party notices](THIRD_PARTY_NOTICES.md). The project is unofficial and is not affiliated with, endorsed by, or sponsored by Nintendo, The Pokémon Company, Game Freak, or Creatures. Pokémon and related names belong to their respective rights holders.
+
+No commercial ROMs, firmware, game assets, or keys are included. Supply game files you are authorized to use and comply with applicable law and license terms. Owning a cartridge does not establish permission for every copying, modification, or distribution activity. The software is provided as-is under its license, without a warranty of save recovery, cartridge compatibility, or particular gameplay results. Keep independent backups before importing, experimenting, or transferring to a cartridge.
+
+The emulator runs locally and does not need its upstream website during play. The current backend is pinned mGBA; a retained source checkout can build it without fetching that engine again. [Backend continuity](docs/backend-continuity.md) tracks independent alternatives and offline rebuild requirements. Alternative engines must pass their own save and gameplay checks before use.

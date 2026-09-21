@@ -1,0 +1,89 @@
+# Repository instructions
+
+The only permitted author and public attribution identity is Nick Seal
+<32712898+blisspixel@users.noreply.github.com>, GitHub username blisspixel.
+Do not add assistant, model, vendor, tool, or coauthor credits to repository
+content, commits, pull requests, releases, or UI. Do not add attribution
+trailers or negative attribution disclaimers. Preserve third-party copyright,
+license, NOTICE, and other required legal attribution.
+
+Do not use emojis, em dashes, or en dashes. Keep writing concise and technical.
+Future GitHub hosting must be private unless the user changes that instruction.
+Keep ROMs, saves, credentials, private fixtures, and local evidence out of Git.
+Original project code uses Apache-2.0; retain separate dependency terms and the
+release obligations in THIRD_PARTY_NOTICES.md. Do not promise legal immunity.
+
+The current working project is this checkout; the earlier OneDrive folder is
+a retained backup. Do not modify the user's original game library.
+
+## Orient before changing code
+
+Read README.md and DESIGN.md for the native co-player vision, ROADMAP.md for
+dependency order, docs/specification.md for acceptance requirements, and
+docs/development.md for implemented behavior and evidence. Inspect relevant
+source, tests, manifests, lockfile, and git diff/history before editing. Code
+and reproducible evidence outrank stale prose. No supported release exists yet.
+The Crystal Python scripts and WIP/ are historical references, not the app.
+
+Keep the established Rust core, process-isolated game workers, and experimental
+Slint/mGBA integration. Windows is the locally exercised host; macOS/Linux are
+targets until tested. CPU/manual play must work without model services. Exact
+Yellow identity and save checks do not establish compatibility with other builds.
+
+## Canonical implementation boundaries
+
+- src/game.rs owns build identification and game-specific save/stat validation.
+- src/session.rs owns session files, writer locks, save publication, and recovery.
+- src/control.rs owns controller authority and monotonic epochs.
+- native/bridge.c and src/runtime.rs own the versioned native ABI and unsafe
+  lifetime contracts. Keep game rules and UI code safe Rust.
+- src/worker.rs owns bounded IPC, native worker lifetime, and watchdogs.
+- src/desktop.rs owns native presentation and the background supervisor. Never
+  hold a UI mutex during IPC, native execution, inference, or network waits.
+
+Extend these seams before adding parallel persistence, serialization, transport,
+or controller paths. Preserve source backups and prior valid results. Unknown or
+stale state must not authorize actions. Saves and engine checkpoints are different
+artifacts; separate sessions do not merge collections. Future 1-16+ hunting needs
+dynamic isolated workers and measured admission limits, not a fixed slot array.
+Provider keys belong outside workers and logs; live paid calls require an agreed
+spending cap. Cartridge writes require an identified destination and backup.
+
+## Verification and current dependencies
+
+Use the pinned toolchain and Cargo.lock. Before changing a dependency, native ABI,
+or platform API, check current primary documentation/release notes and existing
+features. Prefer stable versions, minimal features, and standard-library support;
+record justified additions and per-target footprint in docs/development.md.
+Do not upgrade the stack merely because a newer version exists.
+
+Run from the repository root for Rust changes:
+
+```text
+cargo fmt --all -- --check
+cargo test --locked --all-targets --features desktop
+cargo clippy --locked --all-targets --features desktop -- -D warnings
+```
+
+Also verify the headless feature set when changing shared code. Windows native
+builds use scripts/build.ps1. Native/save changes require the private fixture
+tests and real smoke workflow in docs/development.md; GUI changes require rendered
+inspection and relevant input/failure checks. Never describe synthetic tests or
+sixteen storage locks as real gameplay or sixteen concurrent hunts.
+
+Fix root causes instead of weakening checks, assertions, schemas, or lint rules.
+Test meaningful invariants and failure paths, especially interrupted saves,
+ownership changes, malformed files/messages, and recovery. Review the final diff
+and report exact verification limits; passing compilation is not runtime evidence.
+
+## Leave useful project state
+
+Keep shared guidance here; avoid duplicate instruction files. Use the existing
+gitignored .local/ for disposable plans, diagnostics, evidence, and caches, never
+credentials. Promote durable conclusions into the canonical docs or tests.
+Update development evidence and roadmap status when behavior changes; update
+design/specification only when the contract changes. Distinguish planned,
+implemented, tested, and released behavior. Preserve third-party legal notices.
+Before an authorized commit/push, review staged files for private data and confirm
+the author identity above and private remote. Instructions alone authorize no
+publishing, spending, destructive data changes, or physical cartridge writes.

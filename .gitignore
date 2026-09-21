@@ -1,0 +1,23 @@
+# Private game files, fixture copies, and machine-specific manifests.
+.local/
+*.gb
+*.gbc
+*.gba
+*.sav
+*.srm
+
+# Local credentials and generated runtime files.
+.env
+.env.*
+!.env.example
+__pycache__/
+*.py[cod]
+.venv/
+*.log
+
+# Rust/native build outputs and local benchmark artifacts.
+/target/
+/build/
+*.ppm
+*.dmp
+/WIP/*.zip

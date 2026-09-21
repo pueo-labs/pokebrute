@@ -1,0 +1,50 @@
+{
+    "A Button (Confirm)": [
+        "x",
+        45
+    ],
+    "B Button (Cancel)": [
+        "z",
+        44
+    ],
+    "L Button": [
+        "a",
+        30
+    ],
+    "R Button": [
+        "s",
+        31
+    ],
+    "Start (Menu Open)": [
+        "enter",
+        28
+    ],
+    "Select": [
+        "backspace",
+        14
+    ],
+    "D-Pad Up": [
+        "up",
+        72
+    ],
+    "D-Pad Down": [
+        "down",
+        80
+    ],
+    "D-Pad Left": [
+        "left",
+        75
+    ],
+    "D-Pad Right": [
+        "right",
+        77
+    ],
+    "f1": [
+        "f1",
+        59
+    ],
+    "f2": [
+        "f2",
+        60
+    ]
+}
