@@ -10,8 +10,8 @@ use super::{Dvs, tables};
 use crate::{
     Result,
     observation::{
-        Battle, BattleKind, Location, Moves, Observation, Player, Pokemon, Policy, SCHEMA_VERSION,
-        Scene,
+        Battle, BattleKind, Location, Menu, Moves, Observation, Player, Pokemon, Policy,
+        SCHEMA_VERSION, Scene, Stats,
     },
 };
 use std::collections::BTreeMap;
@@ -47,6 +47,8 @@ const CUR_MAP_WIDTH: u16 = 0xd368;
 const Y_COORD: u16 = 0xd360;
 const X_COORD: u16 = 0xd361;
 const STATUS_FLAGS_5: u16 = 0xd72f;
+const CURRENT_MENU_ITEM: u16 = 0xcc26;
+const MAX_MENU_ITEM: u16 = 0xcc28;
 const PARTY_STRUCT: usize = 44;
 const NAME_BYTES: usize = 11;
 
@@ -217,6 +219,25 @@ fn moves(bytes: &[u8], moves: usize, pp: usize) -> Moves {
     result
 }
 
+fn stats(record: &[u8], offset: usize) -> Stats {
+    let word = |at: usize| u16::from_be_bytes([record[offset + at], record[offset + at + 1]]);
+    Stats {
+        attack: word(0),
+        defense: word(2),
+        speed: word(4),
+        special: word(6),
+    }
+}
+
+fn menu(memory: &Snapshot, text: &[String]) -> Option<Menu> {
+    let line = text.iter().find(|line| line.contains('▶'))?;
+    Some(Menu {
+        cursor_line: line.trim().to_owned(),
+        current_item: memory.byte(CURRENT_MENU_ITEM),
+        max_item: memory.byte(MAX_MENU_ITEM),
+    })
+}
+
 fn checked(pokemon: Pokemon) -> Result<Pokemon> {
     if pokemon.species.is_none()
         || !(1..=100).contains(&pokemon.level)
@@ -240,7 +261,7 @@ fn party(memory: &Snapshot) -> Result<Vec<Pokemon>> {
             return Err(format!("party slot {} species list mismatch", index + 1).into());
         }
         let nickname = memory.slice(PARTY_NICKS + (index * NAME_BYTES) as u16, NAME_BYTES);
-        party.push(checked(Pokemon {
+        let pokemon = checked(Pokemon {
             species_index: record[0],
             species: species(record[0]),
             nickname: decode_text(nickname),
@@ -250,8 +271,26 @@ fn party(memory: &Snapshot) -> Result<Vec<Pokemon>> {
             status: record[4],
             dvs: Dvs::from_packed([record[27], record[28]]),
             moves: moves(record, 8, 29),
+            stats: stats(record, 36),
             experience: Some(u32::from_be_bytes([0, record[14], record[15], record[16]])),
-        })?);
+        })?;
+        // A torn or misread record rarely fits the stat formula.
+        let (stat_exp, stored) = super::gen1_party_stats(record);
+        if super::gen1_stats_consistent(
+            pokemon.species_index,
+            pokemon.level,
+            &pokemon.dvs,
+            stat_exp,
+            stored,
+        ) != Some(true)
+        {
+            return Err(format!(
+                "party slot {} stats do not fit species, level, DVs, and stat experience",
+                index + 1
+            )
+            .into());
+        }
+        party.push(pokemon);
     }
     Ok(party)
 }
@@ -270,6 +309,7 @@ fn battle_mon(memory: &Snapshot, address: u16, nick: u16) -> Result<Pokemon> {
         status: record[4],
         dvs: Dvs::from_packed([record[12], record[13]]),
         moves: moves(record, 8, 25),
+        stats: stats(record, 17),
         experience: None,
     })
 }
@@ -351,6 +391,7 @@ pub fn observe(previous: &Snapshot, current: &Snapshot, frame: u64) -> Observati
         player,
         party,
         battle,
+        menu: screen_text.as_deref().and_then(|text| menu(current, text)),
         screen_text,
         unknown,
     }
@@ -393,6 +434,10 @@ pub(crate) mod tests {
         record[29] = 30;
         record[33] = 5;
         record[34..36].copy_from_slice(&19u16.to_be_bytes());
+        // Level 5 stats for these DVs with no stat experience.
+        for (slot, value) in [11u16, 8, 14, 11].into_iter().enumerate() {
+            record[36 + slot * 2..38 + slot * 2].copy_from_slice(&value.to_be_bytes());
+        }
         set(PARTY_MONS, &record);
         set(
             PARTY_NICKS,
@@ -442,6 +487,13 @@ pub(crate) mod tests {
             observation.unknown["party"],
             "changed between consecutive frames"
         );
+
+        let mut bytes = with_pikachu(blank());
+        bytes[usize::from(PARTY_MONS - WRAM_START) + 41] += 3; // Speed off the formula
+        let torn = Snapshot::new(bytes).unwrap();
+        let observation = observe(&torn, &torn, 13);
+        assert!(observation.party.is_none());
+        assert!(observation.unknown["party"].contains("stats do not fit"));
 
         let mut bytes = with_pikachu(blank());
         bytes[usize::from(PARTY_MONS - WRAM_START) + 33] = 0; // level 0

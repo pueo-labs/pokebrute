@@ -136,6 +136,52 @@ pub fn inspect_yellow_save(save: &[u8]) -> Result<SaveSummary> {
     })
 }
 
+/// Gen 1 `CalcStat`: `ceil(sqrt(stat_exp))` capped at 255, then
+/// `((base + dv) * 2 + root / 4) * level / 100`, plus 5, or plus `level + 10`
+/// for HP, capped at 999.
+pub fn gen1_stat(base: u8, dv: u8, stat_exp: u16, level: u8, hp: bool) -> u16 {
+    let mut root = 0u32;
+    while root < 255 && root * root < u32::from(stat_exp) {
+        root += 1;
+    }
+    let value = ((u32::from(base) + u32::from(dv)) * 2 + root / 4) * u32::from(level) / 100
+        + if hp { u32::from(level) + 10 } else { 5 };
+    value.min(999) as u16
+}
+
+/// Whether stored stats (HP, Attack, Defense, Speed, Special) fit the species,
+/// level, DVs, and stat experience. The game recalculates stored stats only on
+/// events such as level-up, so each must lie between the value with no stat
+/// experience and the value with the current stat experience. None when the
+/// species has no base stats.
+pub fn gen1_stats_consistent(
+    species: u8,
+    level: u8,
+    dvs: &Dvs,
+    stat_exp: [u16; 5],
+    stored: [u16; 5],
+) -> Option<bool> {
+    let base = tables::BASE_STATS
+        .get(usize::from(species))
+        .copied()
+        .flatten()?;
+    let dv = [dvs.hp, dvs.attack, dvs.defense, dvs.speed, dvs.special];
+    Some((0..5).all(|stat| {
+        let low = gen1_stat(base[stat], dv[stat], 0, level, stat == 0);
+        let high = gen1_stat(base[stat], dv[stat], stat_exp[stat], level, stat == 0);
+        (low..=high).contains(&stored[stat])
+    }))
+}
+
+/// Stat experience then stored stats from a 44-byte Gen 1 party record.
+pub fn gen1_party_stats(record: &[u8]) -> ([u16; 5], [u16; 5]) {
+    let word = |offset: usize| u16::from_be_bytes([record[offset], record[offset + 1]]);
+    (
+        [word(17), word(19), word(21), word(23), word(25)],
+        [word(34), word(36), word(38), word(40), word(42)],
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -183,6 +229,38 @@ mod tests {
         assert!(inspect_yellow_save(&save).is_err());
         assert!(inspect_yellow_save(&save[..100]).is_err());
     }
+    #[test]
+    fn gen1_stats_follow_calcstat_and_bound_stored_values() {
+        // A received level 5 Pikachu has no stat experience.
+        assert_eq!(gen1_stat(35, 4, 0, 5, true), 18);
+        assert_eq!(gen1_stat(35, 5, 0, 5, true), 19);
+        assert_eq!(gen1_stat(35, 15, 0, 5, true), 20);
+        assert_eq!(gen1_stat(90, 10, 0, 5, false), 15);
+        // Stat experience uses ceil(sqrt(x)) capped at 255, then divides by 4.
+        assert_eq!(gen1_stat(100, 15, 65535, 100, false), 298);
+        // Chansey (base HP 250) reaches the well-known maximum of 703 HP.
+        assert_eq!(gen1_stat(250, 15, 65535, 100, true), 703);
+        let dvs = Dvs::from_packed([0xf3, 0x0b]);
+        let stored = [
+            gen1_stat(35, dvs.hp, 0, 5, true),
+            gen1_stat(55, 15, 0, 5, false),
+            gen1_stat(30, 3, 0, 5, false),
+            gen1_stat(90, 0, 0, 5, false),
+            gen1_stat(50, 11, 0, 5, false),
+        ];
+        assert_eq!(
+            gen1_stats_consistent(0x54, 5, &dvs, [0; 5], stored),
+            Some(true)
+        );
+        let mut wrong = stored;
+        wrong[3] += 3;
+        assert_eq!(
+            gen1_stats_consistent(0x54, 5, &dvs, [0; 5], wrong),
+            Some(false)
+        );
+        assert_eq!(gen1_stats_consistent(0x1f, 5, &dvs, [0; 5], stored), None);
+    }
+
     #[test]
     fn a_familiar_header_does_not_identify_a_rom() {
         let mut rom = vec![0; ROM_SIZE];
