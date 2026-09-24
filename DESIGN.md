@@ -15,7 +15,7 @@ PokéBrute lets you hand your own Pokémon game to a co-player, watch it make pr
 | First game | Yellow, using the identified ROM and isolated progress/early-save fixtures |
 | Runtime | mGBA through isolated native workers for original ROMs (decided 2026-09-24); Gen1Recomp is a later optional presentation track |
 | State | Memory-assisted game readers by default, with explicit unknown values; screen-only and visual extraction evaluated separately |
-| Decisions | Local routines own control and exact rules; Jev can choose bounded actions through OpenRouter |
+| Decisions | Local routines own control and exact rules; a scripted policy or an optional user-run local model chooses bounded actions; no paid services |
 | Hardware | CPU baseline for the core and original-game workflow; optional inference acceleration and separately declared game graphics requirements |
 | Cartridge | Checked save export for the documented GB Operator/Playback workflow; physical compatibility verified separately |
 
@@ -53,9 +53,9 @@ All searches obtain candidates through gameplay. A target can be impossible, unp
 
 ## Optional capabilities and failures
 
-Manual play, game decoding, and deterministic search must work without Jev, Ollama, or a downloaded model. Jev co-play requires a configured provider and spending cap. Visual inference is an optional reader for cases where it improves observation. Models, service processes, extra game engines, and presentation mods are selected capabilities, not unconditional startup requirements.
+Manual play, game decoding, and deterministic search must work without Ollama or a downloaded model. Co-play works with a scripted policy; a local model is an optional enhancement on the user's own hardware. No feature requires a paid service or account. Visual inference is an optional reader for cases where it improves observation. Models, service processes, extra game engines, and presentation mods are selected capabilities, not unconditional startup requirements.
 
-When an active task loses reliable state, its provider, or its budget, pause it with a concrete explanation and preserve the session. Manual controls remain available. Unknown builds may offer manual play if the runtime can handle them, but exact stat claims and compatible export require evidence.
+When an active task loses reliable state or its decision provider, pause it with a concrete explanation and preserve the session. Manual controls remain available. Unknown builds may offer manual play if the runtime can handle them, but exact stat claims and compatible export require evidence.
 
 Later parallel hunts offer a session count from 1 through 16, with higher counts permitted when tested CPU, memory, responsiveness, and request budgets allow. Start at one and let the user increase the count; sixteen is a target to validate, not a hard architectural ceiling or a promise for every computer. Each hunt has independent saves and results. Selecting a session for the main view does not give other workers its controller. Combining Pokémon across branches requires a future supported trading workflow.
 

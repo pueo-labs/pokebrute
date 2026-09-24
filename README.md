@@ -26,9 +26,9 @@ Starter optimization includes Red, Blue, and Yellow. They use hidden DVs for Att
 4. Hand control to the agent and take it back at any point.
 5. Preserve the result and export a compatible save for the intended cartridge or game.
 
-The proposed foundation combines a game runtime, game-specific state readers, local screen interpretation, and Jev for selected decisions. The runtime for original games is mGBA in isolated worker processes. Jev accepts structured text, so PokéBrute must prepare the state before asking it to choose an action. Exact stat calculations and shiny checks belong in game-specific code. [Jev capabilities](https://docs.typesafe.ai/concepts/system-one)
+The foundation combines a game runtime, game-specific state readers, local routines, and local decision making. The runtime for original games is mGBA in isolated worker processes. Co-play decisions come from a scripted policy, optionally assisted by a model you run on your own hardware; PokéBrute prepares structured state and a short list of allowed actions for it. Exact stat calculations and shiny checks belong in game-specific code. Nothing requires a paid service or account.
 
-Local state extraction comes first: use tested game readers and text decoding, then compare OCR and small vision models where they add useful information. Ollama is an optional inference runtime. Manual play and deterministic starter/hunt routines must work without a model service or API account; Jev co-play requires a configured provider and spending cap. See the [architecture](docs/architecture.md) and [research](docs/research.md) for the proposed evaluation.
+Local state extraction comes first: use tested game readers and text decoding, then compare OCR and small vision models where they add useful information. Ollama is an optional inference runtime. Manual play, deterministic starter/hunt routines, and scripted co-play work without any model service or account. See the [architecture](docs/architecture.md) and [research](docs/research.md) for the proposed evaluation.
 
 ## Games and computers
 
@@ -63,11 +63,11 @@ The [roadmap](ROADMAP.md) is ordered by dependencies and observable completion c
 | [Specification](docs/specification.md) | Stable acceptance requirements for the planned application |
 | [Development guide](docs/development.md) | Build/run commands, current behavior, evidence, and limitations |
 | [Roadmap](ROADMAP.md) | Priorities, dependencies, and acceptance gates |
-| [Architecture](docs/architecture.md) | State extraction, local models, Jev, controls, and saves |
+| [Architecture](docs/architecture.md) | State extraction, local decisions and models, controls, and saves |
 | [Language and stack](docs/stack-decision.md) | Rust/Go tradeoffs, native UI, dependency policy, and quality gates |
 | [Compatibility](docs/compatibility.md) | Operating systems, hardware, official games, and fan games |
 | [Gen1Recomp](docs/gen1recomp.md) | Deferred native recreation track, its limits, and revisit conditions |
-| [Research](docs/research.md) | Dated findings, primary sources, costs, and open experiments |
+| [Research](docs/research.md) | Dated findings, primary sources, and open experiments |
 | [Prototype review](docs/legacy-review.md) | What exists and why it cannot yet deliver the product |
 | [Historical files](WIP/README.md) | Earlier experiments and superseded notes |
 

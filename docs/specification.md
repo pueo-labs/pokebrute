@@ -62,9 +62,9 @@ Evaluate memory-assisted and screen-only policies separately. Hidden stats infer
 
 ### AI-01 Bounded provider decisions
 
-Jev integration must use a versioned provider contract, finite deadlines/retries, a spending cap, and currently allowed actions. Send only relevant structured state. Keep credentials out of source, logs, event history, and game bridges. Deterministic rule calculations and control checks remain local.
+Decision providers run locally: a scripted policy, or an optional model the user runs on their own hardware (for example through Ollama or llama.cpp). No paid service, account, or credential may be required. A provider must use a versioned decision contract, finite deadlines, cancellation, and only the currently allowed actions. Send only relevant structured state. Deterministic rule calculations and control checks remain local.
 
-Test valid/invalid responses, stale replies, timeouts, cancellation, exhausted budgets, and provider failures against a scripted baseline. Pause affected tasks recoverably when required decisions are unavailable. Network retries must never replay an already completed game action.
+Test valid/invalid responses, stale replies, timeouts, cancellation, and an unavailable provider against the scripted baseline. Route low-confidence or unavailable decisions to the scripted policy or a recoverable pause. A retried or delayed decision must never replay an already completed game action.
 
 ### TASK-01 Persistent objectives and measured coverage
 
@@ -86,7 +86,7 @@ Unknown detection must trigger observation or a pause and must never count as a 
 
 ### SCALE-01 Independent sessions and honest throughput
 
-Parallel workers must have isolated saves, checkpoints, input ownership, events, and attempt histories. Apply global CPU/memory/request/spending limits while protecting the foreground session. Separate branches must remain separate collections unless an explicit supported trading workflow combines them.
+Parallel workers must have isolated saves, checkpoints, input ownership, events, and attempt histories. Apply global CPU, memory, and local model limits while protecting the foreground session. Separate branches must remain separate collections unless an explicit supported trading workflow combines them.
 
 Expose a configurable count targeting 1-16 simultaneous hunt sessions, defaulting to one. Permit larger counts where measured budgets allow; sixteen must not be a hard architectural maximum. Benchmark 1, 2, 4, 8, and 16 sessions and report a supported count per tested configuration, with additional measurements for higher counts. Resource saturation must limit admission rather than silently degrade foreground control.
 
@@ -96,6 +96,6 @@ Measure attempted encounters, observed distinct RNG states/sequences, repeated s
 
 ### REL-01 Reproducible native releases
 
-Use a pinned stable toolchain, dependency lockfile, versioned data/protocols, and reviewed native boundaries. Package required libraries for each advertised target, preserve applicable legal notices, and document migrations and rollback behavior. Optional capabilities must report their actual backend and prerequisite versions.
+Use a pinned, current stable toolchain, dependency lockfile, versioned data/protocols, and reviewed native boundaries. PokéBrute is distributed as open source: every advertised target must build from source with documented steps. Optional release archives are unsigned, include the required native libraries, and preserve applicable legal notices. Document migrations and rollback behavior. Optional capabilities must report their actual backend and prerequisite versions.
 
-Release evidence must combine rules/parser fixtures, real runtime transitions, save reloads, interruption/handoff tests, platform packaging checks, and measured resource use. Hardware transfers and model acceleration need their own evidence. Documentation must state tested versions and limits; passing static or unit checks alone cannot establish runtime support.
+Release evidence must combine rules/parser fixtures, real runtime transitions, save reloads, interruption/handoff tests, per-platform source build checks, and measured resource use. Hardware transfers and model acceleration need their own evidence. Documentation must state tested versions and limits; passing static or unit checks alone cannot establish runtime support.
