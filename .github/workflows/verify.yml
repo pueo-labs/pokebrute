@@ -10,12 +10,37 @@ permissions:
   contents: read
 
 concurrency:
-  group: verify-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: verify-${{ github.ref }}
+  # Superseded PR runs are cancelled; every main push keeps a complete result.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  # CI builds do not need debug info; this shrinks caches and link time.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
+  lint:
+    name: Format and supply chain
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust tools
+        run: rustup show
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Check advisories, licenses, bans, and sources
+        uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+        with:
+          command: check all
+
   portable:
     name: Rust and native bridge (${{ matrix.os }})
+    needs: lint
     strategy:
       fail-fast: false
       matrix:
@@ -28,8 +53,21 @@ jobs:
           persist-credentials: false
       - name: Install pinned Rust tools
         run: rustup show
-      - name: Check formatting
-        run: cargo fmt --all -- --check
+      - name: Cache Cargo registry and targets
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Identify runner image
+        id: image
+        shell: bash
+        run: echo "version=${ImageOS}-${ImageVersion}" >> "$GITHUB_OUTPUT"
+      - name: Cache native bridge build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/native
+          # The image version covers compiler changes; CMake still verifies
+          # the cached mGBA checkout is clean and at the pinned commit.
+          key: native-${{ steps.image.outputs.version }}-${{ hashFiles('native/**') }}
       - name: Test portable core and IPC
         run: cargo test --locked --all-targets --no-default-features
       - name: Check portable core warnings
@@ -37,7 +75,7 @@ jobs:
       - name: Configure native bridge
         run: cmake -S native -B build/native -DCMAKE_BUILD_TYPE=Release
       - name: Build native bridge
-        run: cmake --build build/native --config Release --parallel 2
+        run: cmake --build build/native --config Release --parallel
       - name: Linux desktop prerequisites
         if: runner.os == 'Linux'
         run: |
