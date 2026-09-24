@@ -225,8 +225,16 @@ impl Worker {
                         return Ok(());
                     }
                     let bytes = self.runtime.save()?;
+                    let exporting = matches!(command, Command::Export);
+                    // SRAM without a checksum-valid save (a new game before its
+                    // first save, or a save still being written) holds no
+                    // progress to preserve; earlier revisions stay intact.
+                    // Exports still require a valid save.
+                    if !exporting && pokebrute::game::inspect_yellow_save(&bytes).is_err() {
+                        return Ok(());
+                    }
                     self.session.persist(&bytes)?;
-                    if matches!(command, Command::Export) {
+                    if exporting {
                         out.export =
                             Some(self.session.export(&bytes)?.to_string_lossy().into_owned());
                     }
@@ -264,8 +272,10 @@ pub fn run(session_path: &Path, backend: &Path, video: bool) -> Result<()> {
     loop {
         let mut line = String::new();
         if (&mut input).take(4097).read_line(&mut line)? == 0 {
-            if worker.session.recovery().is_none() {
-                let bytes = worker.runtime.save()?;
+            let bytes = worker.runtime.save()?;
+            if worker.session.recovery().is_none()
+                && pokebrute::game::inspect_yellow_save(&bytes).is_ok()
+            {
                 worker.session.persist(&bytes)?;
             }
             break;

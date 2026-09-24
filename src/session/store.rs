@@ -32,9 +32,9 @@ pub(super) struct Store {
 
 impl Store {
     pub(super) fn open(root: PathBuf, session_id: &str, baseline: Vec<u8>) -> Result<Self> {
-        if baseline != game::blank_save() {
-            game::inspect_yellow_save(&baseline)?;
-        }
+        // Session::open validates the baseline for its kind: an import matches its
+        // summary, a new game is blank SRAM, and a branch matches its lineage hash.
+        // Only checksum-valid saves are ever published as revisions.
         fs::create_dir_all(&root)?;
         let mut entries = BTreeMap::new();
         let mut interrupted = 0;

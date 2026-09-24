@@ -5,13 +5,21 @@
 
 use crate::{
     Result,
+    client::Client,
     game::Dvs,
     observation::{Observation, Scene},
     protocol::Segment,
     routine::{self, A, DOWN, Driver, START, UP, WorkerDriver},
+    session,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, time::Instant};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
+    time::Instant,
+};
 
 pub const REPORT_SCHEMA: u32 = 1;
 pub const BASE_LABEL: &str = "before starter";
@@ -83,6 +91,8 @@ pub struct Candidate {
     pub dvs: Dvs,
     /// Checkpoint just after Pikachu joined, preserved before the next attempt.
     pub checkpoint: String,
+    /// Branch session holding the checkpoint; None for the searched session.
+    pub session: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,6 +104,8 @@ pub struct Report {
     pub target: Option<Target>,
     pub target_met: bool,
     pub stop_reason: String,
+    /// Isolated workers used; attempts are split by delay across them.
+    pub workers: u32,
     pub attempts: Vec<Attempt>,
     /// Attempts with exact DVs.
     pub completed: u32,
@@ -207,80 +219,208 @@ pub fn search_one(driver: &mut WorkerDriver, base: &str, delay: u32) -> Result<D
     obtain(driver, delay)
 }
 
-/// Run up to `attempts` attempts from `base`, preserving each new best.
+/// Attempts and the best candidate from one worker.
+struct Tally {
+    attempts: Vec<Attempt>,
+    best: Option<Candidate>,
+    frames: u64,
+}
+
+/// Run the given delays from `base`, preserving each new best in the worker
+/// session before the next attempt. Stops early once `stop` is set.
+fn run_attempts(
+    driver: &mut WorkerDriver,
+    base: &str,
+    delays: impl Iterator<Item = u32>,
+    target: Option<Target>,
+    stop: &AtomicBool,
+    session: Option<&str>,
+) -> Result<Tally> {
+    let start_frames = driver.frames();
+    let mut tally = Tally {
+        attempts: Vec::new(),
+        best: None,
+        frames: 0,
+    };
+    for delay in delays {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        let mut attempt = Attempt {
+            index: delay,
+            delay,
+            dvs: None,
+            failure: None,
+        };
+        match search_one(driver, base, delay) {
+            Ok(dvs) => {
+                attempt.dvs = Some(dvs);
+                let better = tally
+                    .best
+                    .as_ref()
+                    .is_none_or(|best| score(&dvs) > score(&best.dvs));
+                if better {
+                    let checkpoint = driver.checkpoint(&format!("starter candidate {delay}"))?;
+                    tally.best = Some(Candidate {
+                        attempt: delay,
+                        delay,
+                        dvs,
+                        checkpoint,
+                        session: session.map(str::to_owned),
+                    });
+                }
+                if target.is_some_and(|target| target.met(&dvs)) {
+                    stop.store(true, Ordering::Release);
+                }
+            }
+            Err(error) => attempt.failure = Some(error.to_string()),
+        }
+        tally.attempts.push(attempt);
+    }
+    tally.frames = driver.frames() - start_frames;
+    Ok(tally)
+}
+
+fn report(
+    base: &str,
+    target: Option<Target>,
+    workers: u32,
+    mut tallies: Vec<Tally>,
+    started: Instant,
+) -> Result<Report> {
+    let mut attempts: Vec<Attempt> = tallies
+        .iter_mut()
+        .flat_map(|tally| tally.attempts.drain(..))
+        .collect();
+    attempts.sort_by_key(|attempt| attempt.index);
+    let mut outcomes: BTreeMap<[u8; 4], u32> = BTreeMap::new();
+    for dvs in attempts.iter().filter_map(|attempt| attempt.dvs) {
+        *outcomes
+            .entry([dvs.attack, dvs.defense, dvs.speed, dvs.special])
+            .or_default() += 1;
+    }
+    let completed = outcomes.values().sum::<u32>();
+    // Highest score wins; ties go to the earliest attempt.
+    let best = tallies
+        .iter()
+        .filter_map(|tally| tally.best.clone())
+        .max_by(|a, b| {
+            score(&a.dvs)
+                .cmp(&score(&b.dvs))
+                .then(b.attempt.cmp(&a.attempt))
+        });
+    let target_met = target.is_some_and(|target| {
+        attempts
+            .iter()
+            .filter_map(|attempt| attempt.dvs)
+            .any(|dvs| target.met(&dvs))
+    });
+    let distinct_outcomes = u32::try_from(outcomes.len())?;
+    Ok(Report {
+        schema_version: REPORT_SCHEMA,
+        game_id: "yellow-en-canonical".into(),
+        policy: "memory_assisted".into(),
+        base_checkpoint: base.into(),
+        target,
+        target_met,
+        stop_reason: if target_met {
+            "target met".into()
+        } else {
+            "attempt budget exhausted".into()
+        },
+        workers,
+        attempts,
+        completed,
+        distinct_outcomes,
+        duplicate_outcomes: completed - distinct_outcomes,
+        best,
+        frames: tallies.iter().map(|tally| tally.frames).sum(),
+        elapsed_ms: started.elapsed().as_millis(),
+    })
+}
+
+fn check_attempts(attempts: u32) -> Result<()> {
+    if attempts > MAX_DELAY + 1 {
+        return Err(format!("At most {} attempts are supported", MAX_DELAY + 1).into());
+    }
+    Ok(())
+}
+
+/// Run up to `attempts` attempts from `base` in one worker, preserving each
+/// new best. Attempt `n` waits `n` frames.
 pub fn search(
     driver: &mut WorkerDriver,
     base: &str,
     attempts: u32,
     target: Option<Target>,
 ) -> Result<Report> {
+    check_attempts(attempts)?;
     let started = Instant::now();
-    let start_frames = driver.frames();
-    let mut report = Report {
-        schema_version: REPORT_SCHEMA,
-        game_id: "yellow-en-canonical".into(),
-        policy: "memory_assisted".into(),
-        base_checkpoint: base.into(),
-        target,
-        target_met: false,
-        stop_reason: "attempt budget exhausted".into(),
-        attempts: Vec::new(),
-        completed: 0,
-        distinct_outcomes: 0,
-        duplicate_outcomes: 0,
-        best: None,
-        frames: 0,
-        elapsed_ms: 0,
-    };
-    if attempts > MAX_DELAY + 1 {
-        return Err(format!("At most {} attempts are supported", MAX_DELAY + 1).into());
+    let stop = AtomicBool::new(false);
+    let tally = run_attempts(driver, base, 0..attempts, target, &stop, None)?;
+    report(base, target, 1, vec![tally], started)
+}
+
+/// Run attempts across `workers` isolated headless workers. Each worker owns a
+/// session branched from the `base` checkpoint of `parent` and takes every
+/// `workers`-th delay. Candidates stay in their branch sessions; separate
+/// branches are separate collections.
+pub fn search_parallel(
+    executable: &Path,
+    backend: &Path,
+    parent: &Path,
+    base: &str,
+    workers: usize,
+    attempts: u32,
+    target: Option<Target>,
+) -> Result<Report> {
+    check_attempts(attempts)?;
+    if workers == 0 {
+        return Err("At least one worker is required".into());
     }
-    let mut outcomes: BTreeMap<[u8; 4], u32> = BTreeMap::new();
-    for index in 0..attempts {
-        let delay = index;
-        let result = search_one(driver, base, delay);
-        let mut attempt = Attempt {
-            index,
-            delay,
-            dvs: None,
-            failure: None,
-        };
-        match result {
-            Ok(dvs) => {
-                attempt.dvs = Some(dvs);
-                report.completed += 1;
-                *outcomes
-                    .entry([dvs.attack, dvs.defense, dvs.speed, dvs.special])
-                    .or_default() += 1;
-                let better = report
-                    .best
-                    .as_ref()
-                    .is_none_or(|best| score(&dvs) > score(&best.dvs));
-                if better {
-                    let checkpoint = driver.checkpoint(&format!("starter candidate {index}"))?;
-                    report.best = Some(Candidate {
-                        attempt: index,
-                        delay,
-                        dvs,
+    let started = Instant::now();
+    let root = parent
+        .parent()
+        .ok_or("Parent session has no containing directory")?;
+    let branches = (0..workers)
+        .map(|_| session::branch(parent, base, root))
+        .collect::<Result<Vec<_>>>()?;
+    let stop = AtomicBool::new(false);
+    let tallies = thread::scope(|scope| {
+        let handles: Vec<_> = branches
+            .iter()
+            .enumerate()
+            .map(|(index, (directory, checkpoint))| {
+                let stop = &stop;
+                scope.spawn(move || -> Result<Tally> {
+                    let mut client = Client::spawn_headless(executable, directory, backend)?;
+                    let mut driver = WorkerDriver::start(&mut client)?;
+                    let first = u32::try_from(index)?;
+                    let delays = (first..attempts).step_by(workers);
+                    let session = directory.to_string_lossy().into_owned();
+                    let tally = run_attempts(
+                        &mut driver,
                         checkpoint,
-                    });
-                }
-                if target.is_some_and(|target| target.met(&dvs)) {
-                    report.attempts.push(attempt);
-                    report.target_met = true;
-                    report.stop_reason = "target met".into();
-                    break;
-                }
-            }
-            Err(error) => attempt.failure = Some(error.to_string()),
-        }
-        report.attempts.push(attempt);
-    }
-    report.distinct_outcomes = u32::try_from(outcomes.len())?;
-    report.duplicate_outcomes = report.completed - report.distinct_outcomes;
-    report.frames = driver.frames() - start_frames;
-    report.elapsed_ms = started.elapsed().as_millis();
-    Ok(report)
+                        delays,
+                        target,
+                        stop,
+                        Some(&session),
+                    );
+                    if tally.is_err() {
+                        // One failed worker ends the search instead of skewing it.
+                        stop.store(true, Ordering::Release);
+                    }
+                    client.stop()?;
+                    tally
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().map_err(|_| "Search worker thread panicked")?)
+            .collect::<Result<Vec<_>>>()
+    })?;
+    report(base, target, u32::try_from(workers)?, tallies, started)
 }
 
 fn cursor_line(observation: &Observation) -> Option<String> {

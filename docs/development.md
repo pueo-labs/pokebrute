@@ -44,7 +44,7 @@ The 2026-09-20 upstream check found [Rust 1.98.1](https://blog.rust-lang.org/202
 pokebrute inspect --rom FILE --save FILE
 pokebrute prepare --rom FILE [--save FILE] --sessions DIRECTORY
 pokebrute smoke --session DIRECTORY --backend LIBRARY
-pokebrute starter-search --session DIRECTORY --backend LIBRARY [--attempts N] [--target ATK,DEF,SPD,SPC] [--checkpoint ID] [--save best]
+pokebrute starter-search --session DIRECTORY --backend LIBRARY [--attempts N] [--target ATK,DEF,SPD,SPC] [--checkpoint ID] [--workers N] [--save best]
 pokebrute play --session DIRECTORY --backend LIBRARY
 ```
 
@@ -114,6 +114,24 @@ Windows evidence from 2026-09-24:
 
 An interleaved A/B benchmark (`bench_throughput`) measured raw emulation on 2026-09-24 on the Windows laptop, over three rounds of 72,000 frames each: 2,064 to 2,637 frames per second with video and 2,931 to 3,466 headless, about 25 to 50% faster. Results vary with host load and frequency scaling. Starter-search attempts have additional overhead (observation, checkpoint restore, and new-best publication), and the next throughput step is parallel attempts across isolated workers.
 
+### Parallel starter search
+
+`starter-search --workers N` runs attempts across `N` isolated headless workers. The command first creates or reuses the pre-starter checkpoint in the given session, then creates `N` branch sessions from it. Each branch holds a verified copy of the checkpoint, the parent session and checkpoint identity, and the starting SRAM hash. Worker `i` takes delays `i`, `i + N`, `i + 2N`, and so on, and preserves its own best candidates in its branch. A target match or a worker failure stops the others after their current attempt. The report merges attempts by delay and names the branch session that holds the best candidate. `--save best` saves and exports from that branch. The default is one worker.
+
+The `native_starter` parallel test checks that four branch workers reproduce exactly the serial search's DVs for the same delays. It also checks recorded lineage, an unchanged parent manifest, refusal of a branch whose starting SRAM was altered, and early stop when a target is met.
+
+Scaling on 2026-09-24 (Windows laptop, 16 logical CPUs, release build, one shared pre-starter checkpoint, 96 attempts per run, all outcomes distinct):
+
+| Workers | Elapsed | Attempts per second | Emulated frames per second |
+| --- | --- | --- | --- |
+| 1 | 95.6 s | 1.00 | 2,360 |
+| 2 | 64.7 s | 1.48 | 3,490 |
+| 4 | 32.5 s | 2.95 | 6,942 |
+| 8 | 26.6 s | 3.61 | 8,489 |
+| 16 | 24.5 s | 3.92 | 9,213 |
+
+Throughput saturates near 8 workers on this host. The count is user-selected, and measured admission is not implemented. Graceful stop no longer fails when SRAM holds partial writes that are not a valid save: such SRAM has no progress to preserve, and export still refuses it. Previously this made a new game unclosable before its first save.
+
 ## Dependency baseline
 
 Measured from Cargo.lock for `x86_64-pc-windows-msvc`, excluding the root package and deduplicating package/version pairs:
@@ -142,11 +160,12 @@ Reproduce counts with `cargo tree --target x86_64-pc-windows-msvc --features des
 ## Implemented boundaries
 
 - `src/game.rs`: exact ROM identity, bounded file reading, and limited Yellow save/DV decoding.
-- `src/session.rs` and `src/session/store.rs`: session schema 2 (schema 1 imports still open), revision schema 1, isolated copies, new-game sessions from blank SRAM, writer locks, append-only revisions, recovery acknowledgment, and staged multi-file directory publication.
+- `src/session.rs` and `src/session/store.rs`: session schema 3 (schema 1 and 2 sessions still open; schema 3 adds branch lineage), revision schema 1, isolated copies, new-game sessions from blank SRAM, writer locks, append-only revisions, recovery acknowledgment, and staged multi-file directory publication.
 - `src/session/checkpoint.rs`: checkpoint schema 1 with state/SRAM hashes, engine build, state format, hardware model, frame, and parent save revision. Identifiers are validated before any path is formed.
 - `src/game/observe.rs` and `src/observation.rs`: pinned pret/pokeyellow symbol addresses, Gen 1 text decoding including menu cursors, observation schema 1, and two-sample stability checks. Title, intro, naming, and save-summary screens are `outside_map`. They are identified from loaded map dimensions and sprite updates, and their stale map coordinates are reported as unknown. This matters in practice: the save-summary screen already holds the loaded save in WRAM, and an earlier fixed input sequence stopped there while a weaker heuristic reported the overworld. Other scene classification is a heuristic validated on the screens the starter route exercises.
 - `src/routine.rs`: budgeted routines for new-game setup, dialogue, settling after warps, tile walking with sidesteps, and continuing a saved game, driven through the worker protocol as the agent owner.
-- `src/search.rs`: the Yellow starter route, search, candidate preservation, and in-game save.
+- `src/search.rs`: the Yellow starter route, serial and parallel search, candidate preservation, and in-game save.
+- Session branching (`session::branch`): verified checkpoint copies into new sessions with recorded lineage (session schema 3, checkpoint receipt schema 2).
 - `src/control.rs`: owner transitions and monotonic control epochs.
 - `native/bridge.c`: ABI version 3 with owned C handles, an optional headless mode that selects mGBA's dummy renderer, memory-backed ROM/SRAM, per-frame key schedules up to 7200 frames, optional pixel conversion, side-effect-free WRAM/HRAM reads through `rawRead8`, SRAM cloning, raw engine state save/restore with the previous state and SRAM reinstated on failure, audio capture resampled by blip_buf, and the verified engine revision. It maps only explicit mGBA defaults because `mCoreLoadConfig` would read a user's installed mGBA configuration (BIOS, model, buffers) and change emulation. The Named state API is avoided because loading its embedded SRAM silently masks live save data. No C pointers cross into game-rule code.
 - `src/runtime.rs`: reviewed unsafe calls with library/handle lifetime and thread ownership.

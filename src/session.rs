@@ -22,9 +22,21 @@ pub struct Manifest {
     pub rom_sha256: String,
     /// None for a new game started from blank SRAM (schema 2 and later).
     pub source_save: Option<SaveSummary>,
+    /// Lineage of a session branched from another session's checkpoint
+    /// (schema 3). Its starting SRAM is that checkpoint's SRAM.
+    #[serde(default)]
+    pub parent: Option<Parent>,
 }
 
-pub const SCHEMA_VERSION: u32 = 2;
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Parent {
+    pub session_id: String,
+    pub checkpoint: String,
+    pub save_sha256: String,
+}
+
+pub const SCHEMA_VERSION: u32 = 3;
 
 pub fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
@@ -61,6 +73,7 @@ pub fn prepare(rom_path: &Path, save_path: Option<&Path>, root: &Path) -> Result
         game_id: "yellow-en-canonical".into(),
         rom_sha256: game::YELLOW_SHA256.into(),
         source_save: summary,
+        parent: None,
     };
     // Publish the manifest last. An interrupted import is not a usable session.
     write_new(
@@ -68,6 +81,70 @@ pub fn prepare(rom_path: &Path, save_path: Option<&Path>, root: &Path) -> Result
         &serde_json::to_vec_pretty(&manifest)?,
     )?;
     Ok(fs::canonicalize(directory)?)
+}
+
+/// Create a new session whose starting point is a verified checkpoint of an
+/// existing session. The parent is only read; its writer may keep running.
+/// Returns the new session directory and its copy of the checkpoint.
+pub fn branch(parent: &Path, checkpoint_id: &str, root: &Path) -> Result<(PathBuf, String)> {
+    let parent = fs::canonicalize(parent)?;
+    let parent_manifest: Manifest =
+        serde_json::from_slice(&game::read_bounded(&parent.join("session.json"), 16384)?)?;
+    if !(1..=SCHEMA_VERSION).contains(&parent_manifest.schema_version)
+        || parent_manifest.game_id != "yellow-en-canonical"
+        || parent_manifest.rom_sha256 != game::YELLOW_SHA256
+    {
+        return Err("Unsupported parent session identity or schema".into());
+    }
+    let rom = game::read_bounded(&parent.join("game.gb"), game::ROM_SIZE)?;
+    game::verify_yellow(&rom)?;
+    let source = checkpoint::load_verified(
+        &parent.join("checkpoints"),
+        checkpoint_id,
+        &parent_manifest.session_id,
+    )?;
+    // The starting SRAM is exactly the checkpoint's; it may hold partial game
+    // writes that are not a valid save. Its hash is recorded as lineage.
+    fs::create_dir_all(root)?;
+    let id = format!("yellow-branch-{}", store::unique_name()?);
+    let directory = root.join(&id);
+    fs::create_dir(&directory)?;
+    write_new(&directory.join("game.gb"), &rom)?;
+    write_new(&directory.join("working.sav"), &source.save)?;
+    let copy = checkpoint::create(
+        &directory.join("checkpoints"),
+        checkpoint::Capture {
+            session_id: &id,
+            engine: &source.receipt.engine,
+            frame: source.receipt.frame,
+            label: &source.receipt.label,
+            save_revision: 0,
+            state: &source.state,
+            save: &source.save,
+            origin: Some(checkpoint::Origin {
+                session_id: parent_manifest.session_id.clone(),
+                checkpoint: checkpoint_id.into(),
+            }),
+        },
+    )?;
+    let manifest = Manifest {
+        schema_version: SCHEMA_VERSION,
+        session_id: id,
+        game_id: "yellow-en-canonical".into(),
+        rom_sha256: game::YELLOW_SHA256.into(),
+        source_save: None,
+        parent: Some(Parent {
+            session_id: parent_manifest.session_id,
+            checkpoint: checkpoint_id.into(),
+            save_sha256: source.receipt.save_sha256,
+        }),
+    };
+    // Publish the manifest last. An interrupted branch is not a usable session.
+    write_new(
+        &directory.join("session.json"),
+        &serde_json::to_vec_pretty(&manifest)?,
+    )?;
+    Ok((fs::canonicalize(directory)?, copy))
 }
 
 pub struct Session {
@@ -100,6 +177,8 @@ impl Session {
         // Schema 1 predates new-game sessions and always recorded an import.
         if !(1..=SCHEMA_VERSION).contains(&manifest.schema_version)
             || (manifest.schema_version == 1 && manifest.source_save.is_none())
+            || (manifest.schema_version < 3 && manifest.parent.is_some())
+            || (manifest.parent.is_some() && manifest.source_save.is_some())
             || manifest.game_id != "yellow-en-canonical"
             || manifest.rom_sha256 != game::YELLOW_SHA256
         {
@@ -108,8 +187,15 @@ impl Session {
         let rom = game::read_bounded(&directory.join("game.gb"), game::ROM_SIZE)?;
         game::verify_yellow(&rom)?;
         let save = game::read_bounded(&directory.join("working.sav"), game::SAVE_SIZE)?;
-        match &manifest.source_save {
-            Some(summary) => {
+        match (&manifest.source_save, &manifest.parent) {
+            (_, Some(parent)) => {
+                if directory.join("source.sav").exists()
+                    || game::sha256(&save) != parent.save_sha256
+                {
+                    return Err("Branch starting save differs from its parent checkpoint".into());
+                }
+            }
+            (Some(summary), None) => {
                 let source = game::read_bounded(&directory.join("source.sav"), game::SAVE_SIZE)?;
                 if &game::inspect_yellow_save(&source)? != summary {
                     return Err("Session source backup differs from its manifest".into());
@@ -118,7 +204,7 @@ impl Session {
                     return Err("Session starting save differs from its immutable import".into());
                 }
             }
-            None => {
+            (None, None) => {
                 if directory.join("source.sav").exists() || save != game::blank_save() {
                     return Err("New-game session files differ from blank SRAM".into());
                 }
@@ -188,6 +274,7 @@ impl Session {
                 save_revision: self.revision(),
                 state,
                 save,
+                origin: None,
             },
         )
     }
