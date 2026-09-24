@@ -161,7 +161,7 @@ fn smoke(directory: &Path, backend: &Path) -> Result<()> {
         return Err("Reopened session differs from the exported saved progress".into());
     }
     let mut ppm = b"P6\n160 144\n255\n".to_vec();
-    for pixel in reply.pixels.chunks_exact(4) {
+    for pixel in reply.pixels.as_chunks::<4>().0 {
         ppm.extend_from_slice(&pixel[..3]);
     }
     let image_path = directory.join("smoke-frame.ppm");

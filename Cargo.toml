@@ -2,7 +2,7 @@
 name = "pokebrute"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.97"
+rust-version = "1.98"
 authors = ["Nick Seal <32712898+blisspixel@users.noreply.github.com>"]
 publish = false
 license = "Apache-2.0"

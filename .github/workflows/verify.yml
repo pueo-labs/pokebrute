@@ -23,7 +23,7 @@ env:
 jobs:
   lint:
     name: Format and supply chain
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -44,7 +44,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2022, ubuntu-24.04, macos-15]
+        os: [windows-2025, ubuntu-26.04, macos-26]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
