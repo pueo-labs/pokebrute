@@ -12,7 +12,7 @@ Each session has an OS-level exclusive writer lock. The controller rejects stale
 
 Save inspection covers the main checksum and party records, including exact DVs and derived HP. It does not validate all box records, flags, or game progress. The store publishes immutable revisions and separate export directories after flushing and reading back their contents. Reopen selects the latest valid revision. Recovery from damaged or unfinished newer publications starts paused and requires acknowledgment. Graceful close flushes current SRAM; failed preservation keeps the window open. Save inside the game first. See [save preservation](save-safety.md) for the storage contract and limits.
 
-Audio playback, gamepads, UI speed controls, full progress equivalence, Jev, local inference, starter search, shiny hunting, and the parallel scheduler are not implemented. The native bridge can capture audio samples; no UI plays them yet. The current UI owns one session. The planned hunt interface targets 1-16 simultaneous sessions, with higher counts subject to measured resource limits.
+Yellow starter search works headlessly (see below). Audio playback, gamepads, UI speed controls, full progress equivalence, Jev, local inference, shiny hunting, and the parallel scheduler are not implemented. The native bridge can capture audio samples; no UI plays them yet. The current UI owns one session. The planned hunt interface targets 1-16 simultaneous sessions, with higher counts subject to measured resource limits.
 
 ## Build on Windows, macOS, and Linux
 
@@ -44,6 +44,7 @@ The 2026-09-20 upstream check found [Rust 1.98.1](https://blog.rust-lang.org/202
 pokebrute inspect --rom FILE --save FILE
 pokebrute prepare --rom FILE [--save FILE] --sessions DIRECTORY
 pokebrute smoke --session DIRECTORY --backend LIBRARY
+pokebrute starter-search --session DIRECTORY --backend LIBRARY [--attempts N] [--target ATK,DEF,SPD,SPC] [--checkpoint ID] [--save best]
 pokebrute play --session DIRECTORY --backend LIBRARY
 ```
 
@@ -63,6 +64,7 @@ The ordinary suite uses synthetic data. Both feature sets are required when shar
 cargo test --locked --no-default-features --test private_fixtures -- --ignored
 cargo test --locked --no-default-features --test native_recovery -- --ignored
 cargo test --locked --no-default-features --test native_checkpoints -- --ignored
+cargo test --locked --release --no-default-features --test native_starter -- --ignored
 ```
 
 These portable Rust tests require user-owned `.local/fixtures/yellow/{yellow.gb,progress.sav,early.sav}`. The native recovery test additionally requires the built bridge at the platform path above, or an explicit `POKEBRUTE_BACKEND` environment override. The storage test covers sixteen independent session directories, writer exclusion, latest-save reopen, exports, lock release, and unchanged fixtures. It does not run sixteen emulators or establish hunt throughput.
@@ -80,6 +82,20 @@ The [initial matrix run](https://github.com/blisspixel/pokebrute/actions/runs/35
 Current Windows evidence includes nine passing unit/protocol tests, the separately passing private sixteen-session storage test, and a real native smoke run. An exported save was imported into a fresh session, booted again, and retained the checked party/DV values. Native UI automation verified that pause stopped frame advancement, resume restarted it, export produced a new save, and graceful close completed. The updated smoke verifies byte-identical saved revision/export reopen. The complete window was inspected at the laptop's 200% display scale. Original and fixture hashes remained unchanged.
 
 The full toolkit decision still needs keyboard/focus edge cases, screen-reader evaluation, complete save/progress round trips, declared performance budgets, packaging, and macOS/Linux gameplay runs. mGBA's build emits upstream MSVC warnings; they remain recorded integration work rather than application warnings being silently suppressed.
+
+## Yellow starter search
+
+`starter-search` searches Pikachu DVs through ordinary gameplay under the memory-assisted policy. On a new-game session it drives the title, intro, and naming screens (choosing preset names), walks through Red's house and Pallet Town, lets Oak's scene play, and stops in Oak's lab facing the Poke Ball with an empty party. It publishes that point as the `before starter` checkpoint. Pass `--checkpoint ID` to reuse an existing one.
+
+Attempt `n` restores the checkpoint, waits `n` frames, and advances the dialogue until Pikachu joins the party. It then reads the exact DVs from two agreeing memory samples. Each new best candidate is published as a checkpoint before the next attempt. The search stops at the attempt budget or when all four `--target` minimums are met. The JSON report lists every attempt, exact DVs or the failure reason, distinct and duplicate DV outcomes, the best candidate, frames, and elapsed time. Every attempt uses a distinct input schedule; equal DVs are reported as duplicate outcomes, not as proof of a repeated RNG sequence. `--save best` restores the best candidate, saves through the in-game start menu, exports the SRAM, and verifies that the export contains that Pikachu.
+
+No game memory, RNG state, or stat is written. Routines are observation-driven with frame budgets (`src/routine.rs`); a stall returns an error instead of looping. The route and dialogue handling are specific to this English Yellow build.
+
+Windows evidence from 2026-09-24:
+
+- The `native_starter` test passes. From blank SRAM it reaches the lab. It completes 32 of 32 attempts, all with distinct outcomes. Replaying the best delay reproduces the same DVs. It saves and exports that candidate, then boots the saved revision in a new worker and continues the game with the identical Pikachu in Oak's lab.
+- A release `starter-search --attempts 200 --save best` run completed 200 of 200 attempts with 200 distinct DV outcomes. The best was Attack 15, Defense 14, Speed 14, Special 13 (attempt 140). The run took 480,700 frames in 277 s, about 1,700 emulated frames per second or 1.4 s per attempt, and the verified export contained that Pikachu.
+- Throughput has not been optimized. Video rendering still runs in search workers, and parallel search is not implemented.
 
 ## Dependency baseline
 
@@ -109,7 +125,9 @@ Reproduce counts with `cargo tree --target x86_64-pc-windows-msvc --features des
 - `src/game.rs`: exact ROM identity, bounded file reading, and limited Yellow save/DV decoding.
 - `src/session.rs` and `src/session/store.rs`: session schema 2 (schema 1 imports still open), revision schema 1, isolated copies, new-game sessions from blank SRAM, writer locks, append-only revisions, recovery acknowledgment, and staged multi-file directory publication.
 - `src/session/checkpoint.rs`: checkpoint schema 1 with state/SRAM hashes, engine build, state format, hardware model, frame, and parent save revision. Identifiers are validated before any path is formed.
-- `src/game/observe.rs` and `src/observation.rs`: pinned pret/pokeyellow symbol addresses, Gen 1 text decoding, observation schema 1, and two-sample stability checks. Scene classification is a heuristic still being validated against more real screens.
+- `src/game/observe.rs` and `src/observation.rs`: pinned pret/pokeyellow symbol addresses, Gen 1 text decoding including menu cursors, observation schema 1, and two-sample stability checks. Title, intro, naming, and save-summary screens are `outside_map`. They are identified from loaded map dimensions and sprite updates, and their stale map coordinates are reported as unknown. This matters in practice: the save-summary screen already holds the loaded save in WRAM, and an earlier fixed input sequence stopped there while a weaker heuristic reported the overworld. Other scene classification is a heuristic validated on the screens the starter route exercises.
+- `src/routine.rs`: budgeted routines for new-game setup, dialogue, settling after warps, tile walking with sidesteps, and continuing a saved game, driven through the worker protocol as the agent owner.
+- `src/search.rs`: the Yellow starter route, search, candidate preservation, and in-game save.
 - `src/control.rs`: owner transitions and monotonic control epochs.
 - `native/bridge.c`: ABI version 2 with owned C handles, memory-backed ROM/SRAM, per-frame key schedules up to 7200 frames, optional pixel conversion, side-effect-free WRAM/HRAM reads through `rawRead8`, SRAM cloning, raw engine state save/restore with the previous state and SRAM reinstated on failure, audio capture resampled by blip_buf, and the verified engine revision. It maps only explicit mGBA defaults because `mCoreLoadConfig` would read a user's installed mGBA configuration (BIOS, model, buffers) and change emulation. The Named state API is avoided because loading its embedded SRAM silently masks live save data. No C pointers cross into game-rule code.
 - `src/runtime.rs`: reviewed unsafe calls with library/handle lifetime and thread ownership.

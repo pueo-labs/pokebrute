@@ -2,7 +2,7 @@
 
 PokéBrute is a planned Pokémon co-player for your own game and save. Hand over the controller to make progress, search for a better starter, or hunt a shiny. Watch the game live and take control whenever you want.
 
-**Status: an experimental Rust integration is running Yellow on Windows.** It includes a native game view, isolated emulator workers, manual controls, pause/resume, save inspection, and checked SRAM export. Automation and a supported application release are still ahead. The historical Crystal scripts have known problems documented in the [prototype review](docs/legacy-review.md).
+**Status: an experimental Rust integration is running Yellow on Windows.** It includes a native game view, isolated emulator workers, manual controls, pause/resume, save inspection, checked SRAM export, deterministic runtime checkpoints, and memory-assisted game-state observation. A headless Yellow starter search runs through ordinary gameplay: it finds Pikachu candidates by exact DVs, keeps the best one, saves it in the game, and exports a verified save. Agent co-play, shiny hunting, and a supported application release are still ahead. The historical Crystal scripts have known problems documented in the [prototype review](docs/legacy-review.md).
 
 See the [development guide](docs/development.md) to build and run the current integration. Valid in-game saves are preserved as immutable revisions and reopened automatically; recovery from damaged newer revisions requires acknowledgment. [Save protection](docs/save-safety.md) describes the limits: unsaved runtime checkpoints, shiny discovery protection, complete progress round trips, audio, gamepads, and model integration remain unfinished.
 

@@ -88,6 +88,8 @@ Requirements: [AI-01](docs/specification.md#ai-01-bounded-provider-decisions), [
 
 Requirements: [START-01](docs/specification.md#start-01-correct-starter-search), [SAVE-01](docs/specification.md#save-01-source-protection-and-recovery), [SAVE-02](docs/specification.md#save-02-verified-export-and-cartridge-route).
 
+**Current evidence (Windows, memory-assisted):** `starter-search` drives a new game to a pre-starter checkpoint in Oak's lab. Each attempt varies the frame delay and records exact Pikachu DVs, and each new best is preserved as a checkpoint. The chosen candidate is saved in the game and exported. A 200-attempt run produced 200 distinct DV outcomes with a best of 15/14/14/13. An automated test reproduces the best by replay and verifies that the exported save boots and continues with the same Pikachu. See [development](docs/development.md#yellow-starter-search). Still open: a screen-only range evaluator, throughput work, parallel search, a physical-cartridge restore, and UI integration.
+
 - Begin with Yellow's Pikachu acquisition path in a separate fresh-game branch or a verified checkpoint before generation. Preserve the imported progress fixtures. This deterministic mode does not require Jev, a vision model, or native shinies.
 - Define target constraints using the game's DVs/IVs, applicable natures/abilities, and a stat preference. Validate any requested shiny/stat combination against the game rules before search.
 - Validate the four 0-15 Gen 1 DVs, derived HP DV, and stat experience. Screen-only evaluation must retain ambiguous DV ranges caused by level/stat rounding.

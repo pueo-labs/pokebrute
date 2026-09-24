@@ -1,12 +1,10 @@
 use pokebrute::{
     client::Client,
     control::Owner,
-    game::{
-        self,
-        observe::{SNAPSHOT_BYTES, Snapshot, observe},
-    },
-    observation::{Observation, Scene},
+    game,
+    observation::Scene,
     protocol::{Command, Reply, Segment},
+    routine::{self, WorkerDriver},
     session,
 };
 use std::{
@@ -77,23 +75,6 @@ fn run(client: &mut Client, epoch: u64, segments: &[(u8, u16)], observe: bool) -
     reply
 }
 
-fn observation(reply: &Reply) -> Observation {
-    assert_eq!(reply.memory.len(), 2 * SNAPSHOT_BYTES);
-    let previous = Snapshot::new(reply.memory[..SNAPSHOT_BYTES].to_vec()).unwrap();
-    let current = Snapshot::new(reply.memory[SNAPSHOT_BYTES..].to_vec()).unwrap();
-    observe(&previous, &current, reply.header.frame)
-}
-
-/// Title screen, then Continue on the saved game, then let the map load.
-const CONTINUE: &[(u8, u16)] = &[
-    (0, 720),
-    (8, 8),
-    (0, 240),
-    (1, 8),
-    (0, 240),
-    (1, 8),
-    (0, 240),
-];
 /// Walk and press buttons so a replay has meaningful state to diverge on.
 const WANDER: &[(u8, u16)] = &[
     (64, 32),
@@ -120,15 +101,11 @@ fn checkpoints_replay_deterministically_and_memory_matches_the_save() {
     let executable = Path::new(env!("CARGO_BIN_EXE_pokebrute"));
     let backend = native_backend(&project);
     let mut client = Client::spawn(executable, &directory, &backend).unwrap();
-    let epoch = client
-        .request(Command::Control {
-            owner: Owner::Agent,
-        })
-        .unwrap()
-        .header
-        .epoch;
-
-    let loaded = observation(&run(&mut client, epoch, CONTINUE, true));
+    // Continue until the player controls the map; the save summary screen
+    // already holds the loaded party but is not free control.
+    let mut driver = WorkerDriver::start(&mut client).unwrap();
+    let loaded = routine::continue_saved_game(&mut driver, 6000).unwrap();
+    let epoch = driver.epoch;
     assert_eq!(loaded.scene, Scene::Overworld, "{loaded:?}");
     let party = loaded.party.as_ref().expect("party is observed");
     assert_eq!(party.len(), expected.party.len());
