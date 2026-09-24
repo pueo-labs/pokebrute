@@ -1,21 +1,40 @@
 use libloading::Library;
-use pokebrute::Result;
-use std::{ffi::c_void, marker::PhantomData, path::Path, ptr::NonNull, rc::Rc};
+use pokebrute::{Result, game::observe::SNAPSHOT_BYTES, session::checkpoint::STATE_BYTES};
+use std::{
+    ffi::{CStr, c_char, c_void},
+    marker::PhantomData,
+    path::Path,
+    ptr::NonNull,
+    rc::Rc,
+};
 
 pub use pokebrute::protocol::FRAME_BYTES as PIXELS;
+pub const ABI_VERSION: u32 = 2;
+pub const MAX_RUN_FRAMES: usize = pokebrute::protocol::MAX_RUN_FRAMES as usize;
+
 type Create = unsafe extern "C" fn(*const u8, usize, *const u8, usize) -> *mut c_void;
 type Destroy = unsafe extern "C" fn(*mut c_void);
-type Step = unsafe extern "C" fn(*mut c_void, u32, u32, *mut u8, usize) -> i32;
+type Run = unsafe extern "C" fn(*mut c_void, *const u8, u32, *mut u8, usize) -> i32;
+type AudioConfigure = unsafe extern "C" fn(*mut c_void, u32) -> i32;
+type AudioRead = unsafe extern "C" fn(*mut c_void, *mut i16, usize) -> usize;
+type ReadMemory = unsafe extern "C" fn(*mut c_void, *mut u8, usize) -> i32;
 type Read8 = unsafe extern "C" fn(*mut c_void, u32) -> u32;
-type Save = unsafe extern "C" fn(*mut c_void, *mut u8, usize) -> i32;
+type Buffer = unsafe extern "C" fn(*mut c_void, *mut u8, usize) -> i32;
+type StateLoad = unsafe extern "C" fn(*mut c_void, *const u8, usize, *const u8, usize) -> i32;
 
 /// A single-thread owner of our pinned C bridge. The library outlives its handle.
 pub struct Runtime {
     handle: NonNull<c_void>,
     destroy: Destroy,
-    step: Step,
+    run: Run,
+    audio_configure: AudioConfigure,
+    audio_read: AudioRead,
+    read_memory: ReadMemory,
     read8: Read8,
-    save: Save,
+    save: Buffer,
+    state_save: Buffer,
+    state_load: StateLoad,
+    engine: String,
     _library: Library,
     _thread_bound: PhantomData<Rc<()>>,
 }
@@ -23,61 +42,116 @@ pub struct Runtime {
 impl Runtime {
     pub fn open(path: &Path, rom: &[u8], save: &[u8]) -> Result<Self> {
         // SAFETY: This developer-selected path must be the trusted bridge built from
-        // native/CMakeLists.txt. ROMs never select executable libraries. We retain
-        // the Library for all symbol calls and check our versioned C ABI first.
-        let (library, create, destroy, step, read8, save_fn) = unsafe {
-            let library = Library::new(path)?;
+        // native/CMakeLists.txt. ROMs never select executable libraries.
+        let library = unsafe { Library::new(path)? };
+        // SAFETY: Each signature below matches native/bridge.c for ABI version 2,
+        // which is verified first. Copied function pointers stay valid because
+        // the Library is stored in the returned Runtime and dropped after the handle.
+        let runtime = unsafe {
             let version = library.get::<unsafe extern "C" fn() -> u32>(b"pb_abi_version\0")?;
-            if version() != 1 {
+            if version() != ABI_VERSION {
                 return Err("Unsupported native bridge ABI".into());
             }
+            let state_size = library.get::<unsafe extern "C" fn() -> usize>(b"pb_state_size\0")?;
+            if state_size() != STATE_BYTES {
+                return Err("Native bridge reports an unexpected checkpoint size".into());
+            }
+            let engine = library.get::<unsafe extern "C" fn() -> *const c_char>(b"pb_engine\0")?;
+            // The bridge returns a static NUL-terminated string literal.
+            let engine = CStr::from_ptr(engine()).to_str()?.to_owned();
             let create = *library.get::<Create>(b"pb_create\0")?;
             let destroy = *library.get::<Destroy>(b"pb_destroy\0")?;
-            let step = *library.get::<Step>(b"pb_step\0")?;
+            let run = *library.get::<Run>(b"pb_run\0")?;
+            let audio_configure = *library.get::<AudioConfigure>(b"pb_audio_configure\0")?;
+            let audio_read = *library.get::<AudioRead>(b"pb_audio_read\0")?;
+            let read_memory = *library.get::<ReadMemory>(b"pb_read_memory\0")?;
             let read8 = *library.get::<Read8>(b"pb_read8\0")?;
-            let save_fn = *library.get::<Save>(b"pb_save\0")?;
-            (library, create, destroy, step, read8, save_fn)
-        };
-        // SAFETY: Both slices remain live for the call; pb_create copies their data
-        // into native memory and returns an exclusively owned handle or null.
-        let handle =
-            NonNull::new(unsafe { create(rom.as_ptr(), rom.len(), save.as_ptr(), save.len()) })
+            let save_fn = *library.get::<Buffer>(b"pb_save\0")?;
+            let state_save = *library.get::<Buffer>(b"pb_state_save\0")?;
+            let state_load = *library.get::<StateLoad>(b"pb_state_load\0")?;
+            // Create last so no fallible lookup can leak the native handle.
+            // pb_create copies both live slices into native memory and returns an
+            // exclusively owned handle or null.
+            let handle = NonNull::new(create(rom.as_ptr(), rom.len(), save.as_ptr(), save.len()))
                 .ok_or("The native core could not load this session")?;
-        Ok(Self {
-            handle,
-            destroy,
-            step,
-            read8,
-            save: save_fn,
-            _library: library,
-            _thread_bound: PhantomData,
-        })
+            Self {
+                handle,
+                destroy,
+                run,
+                audio_configure,
+                audio_read,
+                read_memory,
+                read8,
+                save: save_fn,
+                state_save,
+                state_load,
+                engine,
+                _library: library,
+                _thread_bound: PhantomData,
+            }
+        };
+        Ok(runtime)
     }
 
-    pub fn step(&mut self, keys: u8, frames: u32) -> Result<Vec<u8>> {
-        if frames > 120 {
-            return Err("Frame budget exceeds 120".into());
+    pub fn engine(&self) -> &str {
+        &self.engine
+    }
+
+    /// Run one frame per key mask. Returns RGBA pixels only when requested.
+    pub fn run(&mut self, keys: &[u8], video: bool) -> Result<Option<Vec<u8>>> {
+        if keys.is_empty() || keys.len() > MAX_RUN_FRAMES {
+            return Err("Frame schedule is empty or exceeds the run budget".into());
         }
-        let mut rgba = vec![0; PIXELS];
-        // SAFETY: The live handle is exclusively borrowed; output has the exact
-        // size required by the ABI and C writes no more than this buffer.
-        if unsafe {
-            (self.step)(
-                self.handle.as_ptr(),
-                keys.into(),
-                frames,
-                rgba.as_mut_ptr(),
-                rgba.len(),
-            )
-        } != 1
+        let mut rgba = if video { vec![0; PIXELS] } else { Vec::new() };
+        let (pointer, length) = if video {
+            (rgba.as_mut_ptr(), rgba.len())
+        } else {
+            (std::ptr::null_mut(), 0)
+        };
+        let frames = u32::try_from(keys.len())?;
+        // SAFETY: The live handle is exclusively borrowed. `keys` holds exactly
+        // the requested frame count; output is null or exactly one RGBA frame.
+        if unsafe { (self.run)(self.handle.as_ptr(), keys.as_ptr(), frames, pointer, length) } != 1
         {
             return Err("Native frame execution failed".into());
         }
-        Ok(rgba)
+        Ok(video.then_some(rgba))
     }
 
-    pub fn read8(&mut self, address: u16) -> u8 {
-        // SAFETY: The handle is live, exclusively borrowed, and the address is 16 bit.
+    /// Zero disables capture; otherwise audio is resampled to this output rate.
+    pub fn configure_audio(&mut self, rate: u32) -> Result<()> {
+        // SAFETY: The handle is live and exclusively borrowed; the bridge validates rate.
+        if unsafe { (self.audio_configure)(self.handle.as_ptr(), rate) } != 1 {
+            return Err("Unsupported audio output rate".into());
+        }
+        Ok(())
+    }
+
+    /// Drain interleaved stereo samples, bounded by `max_frames`.
+    pub fn read_audio(&mut self, max_frames: usize) -> Vec<i16> {
+        let mut samples = vec![0; max_frames * 2];
+        // SAFETY: The buffer has room for max_frames stereo frames; the bridge
+        // writes at most that many and returns the count written.
+        let frames =
+            unsafe { (self.audio_read)(self.handle.as_ptr(), samples.as_mut_ptr(), max_frames) };
+        samples.truncate(frames.min(max_frames) * 2);
+        samples
+    }
+
+    /// Side-effect-free copy of WRAM then HRAM.
+    pub fn read_memory(&mut self) -> Result<Vec<u8>> {
+        let mut bytes = vec![0; SNAPSHOT_BYTES];
+        // SAFETY: The output buffer has exactly the size the bridge requires.
+        if unsafe { (self.read_memory)(self.handle.as_ptr(), bytes.as_mut_ptr(), bytes.len()) } != 1
+        {
+            return Err("Native memory snapshot failed".into());
+        }
+        Ok(bytes)
+    }
+
+    /// Read a ROM byte (0000-7FFF) without bus side effects.
+    pub fn read_rom8(&mut self, address: u16) -> u8 {
+        // SAFETY: The handle is live and exclusively borrowed; the bridge bounds the address.
         unsafe { (self.read8)(self.handle.as_ptr(), address.into()) as u8 }
     }
 
@@ -88,6 +162,39 @@ impl Runtime {
             return Err("Native SRAM size is incompatible with Yellow".into());
         }
         Ok(save)
+    }
+
+    /// Raw engine state without SRAM. Pair it with `save()` for a checkpoint.
+    pub fn save_state(&mut self) -> Result<Vec<u8>> {
+        let mut state = vec![0; STATE_BYTES];
+        // SAFETY: The buffer has exactly the fixed state size checked at open.
+        if unsafe { (self.state_save)(self.handle.as_ptr(), state.as_mut_ptr(), state.len()) } != 1
+        {
+            return Err("Native checkpoint capture failed".into());
+        }
+        Ok(state)
+    }
+
+    /// Restore engine state and SRAM together; the bridge reinstates the
+    /// previous pair if either half fails.
+    pub fn load_state(&mut self, state: &[u8], save: &[u8]) -> Result<()> {
+        if state.len() != STATE_BYTES || save.len() != pokebrute::game::SAVE_SIZE {
+            return Err("Checkpoint has the wrong size".into());
+        }
+        // SAFETY: Both slices are live, exactly sized, and only read by the bridge.
+        let loaded = unsafe {
+            (self.state_load)(
+                self.handle.as_ptr(),
+                state.as_ptr(),
+                state.len(),
+                save.as_ptr(),
+                save.len(),
+            )
+        };
+        if loaded != 1 {
+            return Err("Native checkpoint restore failed".into());
+        }
+        Ok(())
     }
 }
 

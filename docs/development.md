@@ -1,16 +1,18 @@
 # Development and current integration
 
-Updated: 2026-09-20. This is a development build, not a packaged release. Source is hosted in the [private repository](https://github.com/blisspixel/pokebrute). The active checkout is under `C:\github\pokebrute`; the earlier OneDrive project is a retained backup.
+Updated: 2026-09-24. This is a development build, not a packaged release. Source is hosted in the [private repository](https://github.com/blisspixel/pokebrute). The active checkout is under `C:\github\pokebrute`; the earlier OneDrive project is a retained backup.
 
 ## What works now
 
-The Rust integration identifies the exact English Yellow ROM by SHA-256, checks the main save checksum and party structure, and creates a separate session directory. A native mGBA worker boots that game from memory-backed copies, accepts bounded input, returns real 160x144 RGBA frames, and exposes a known ROM byte for the integration check. The experimental Slint window displays those frames and provides keyboard/on-screen controls, pause/resume, and explicit export.
+The Rust integration identifies the exact English Yellow ROM by SHA-256, checks the main save checksum and party structure, and creates a separate session directory from an imported save or, for a new game, from blank SRAM. A native mGBA worker boots that game from memory-backed copies, runs bounded per-frame input schedules with or without video conversion, returns real 160x144 RGBA frames, and exposes a known ROM byte for the integration check.
+
+Runtime checkpoints capture the raw engine state and SRAM together as immutable, hash-verified artifacts bound to the session, ROM, and exact engine build. Restoring one advances the control epoch so actions planned before the restore are refused. A real-game test shows that a restored checkpoint replays byte-identical WRAM, HRAM, and frames in the same process and in a new worker process. Memory-assisted observation decodes location, player, party (species, level, HP, status, moves/PP, experience, exact DVs), battle participants, scene, and screen text from two consecutive side-effect-free WRAM/HRAM samples. Fields that disagree between samples or fail structural checks are reported as unknown. The experimental Slint window displays those frames and provides keyboard/on-screen controls, pause/resume, and explicit export.
 
 Each session has an OS-level exclusive writer lock. The controller rejects stale epochs and input while paused. A five-second request watchdog terminates an unresponsive worker; a failed worker leaves a stopped interface rather than enabling imaginary control. This is crash containment, not a filesystem sandbox or verified checkpoint recovery.
 
 Save inspection covers the main checksum and party records, including exact DVs and derived HP. It does not validate all box records, flags, or game progress. The store publishes immutable revisions and separate export directories after flushing and reading back their contents. Reopen selects the latest valid revision. Recovery from damaged or unfinished newer publications starts paused and requires acknowledgment. Graceful close flushes current SRAM; failed preservation keeps the window open. Save inside the game first. See [save preservation](save-safety.md) for the storage contract and limits.
 
-Audio, gamepads, speed controls, runtime checkpoints, full progress equivalence, Jev, local inference, starter search, shiny hunting, and the parallel scheduler are not implemented. The current UI owns one session. The planned hunt interface targets 1-16 simultaneous sessions, with higher counts subject to measured resource limits.
+Audio playback, gamepads, UI speed controls, full progress equivalence, Jev, local inference, starter search, shiny hunting, and the parallel scheduler are not implemented. The native bridge can capture audio samples; no UI plays them yet. The current UI owns one session. The planned hunt interface targets 1-16 simultaneous sessions, with higher counts subject to measured resource limits.
 
 ## Build on Windows, macOS, and Linux
 
@@ -40,12 +42,12 @@ The 2026-09-20 upstream check found [Rust 1.98.1](https://blog.rust-lang.org/202
 
 ```text
 pokebrute inspect --rom FILE --save FILE
-pokebrute prepare --rom FILE --save FILE --sessions DIRECTORY
+pokebrute prepare --rom FILE [--save FILE] --sessions DIRECTORY
 pokebrute smoke --session DIRECTORY --backend LIBRARY
 pokebrute play --session DIRECTORY --backend LIBRARY
 ```
 
-`inspect` reads files and emits JSON. `prepare` writes new session copies. `smoke` boots a child worker, exercises bounded title/menu input, verifies ROM/frame output, rejects stale/paused actions, and writes a checked export plus a PPM frame into that private session. It does not prove full gameplay or hardware compatibility. `play` requires the `desktop` Cargo feature and reopens the latest valid saved revision. `prepare` always creates a separate session; give it the private ROM/save paths you want to copy. `worker` is an internal child-process mode and is not an interactive entry point.
+`inspect` reads files and emits JSON. `prepare` writes new session copies. `smoke` boots a child worker, exercises bounded title/menu input, verifies ROM/frame output, rejects stale/paused actions, and writes a checked export plus a PPM frame into that private session. It does not prove full gameplay or hardware compatibility. `play` requires the `desktop` Cargo feature and reopens the latest valid saved revision. `prepare` always creates a separate session; give it the private ROM/save paths you want to copy, or omit `--save` to start a new game from blank SRAM. `worker` is an internal child-process mode and is not an interactive entry point.
 
 ```sh
 cargo fmt --all -- --check
@@ -60,11 +62,14 @@ The ordinary suite uses synthetic data. Both feature sets are required when shar
 ```text
 cargo test --locked --no-default-features --test private_fixtures -- --ignored
 cargo test --locked --no-default-features --test native_recovery -- --ignored
+cargo test --locked --no-default-features --test native_checkpoints -- --ignored
 ```
 
 These portable Rust tests require user-owned `.local/fixtures/yellow/{yellow.gb,progress.sav,early.sav}`. The native recovery test additionally requires the built bridge at the platform path above, or an explicit `POKEBRUTE_BACKEND` environment override. The storage test covers sixteen independent session directories, writer exclusion, latest-save reopen, exports, lock release, and unchanged fixtures. It does not run sixteen emulators or establish hunt throughput.
 
 The native recovery test forces a publication failure, checks pause and stale-control rejection, verifies that failed shutdown keeps the worker usable, retries successfully, terminates/reopens a worker, corrupts a revision outside the main checksum, and verifies explicit recovery plus source protection. All modifications occur in a newly created temporary session. No physical cartridge or original library file is written.
+
+The checkpoint test continues the progress save, compares observed party species, levels, and DVs with the save decoder, captures a checkpoint, replays an input schedule after restoring it in the same and a new worker, and requires identical memory and frames. It also checks stale-epoch and malformed-identifier refusal. A new-game test boots from blank SRAM and verifies that no revision or export is created from it.
 
 A second native test starts sixteen owned emulator processes, advances them concurrently, terminates one, and verifies the remaining workers can continue, reject stale input, export, and reopen their own saves. This exercises process isolation on Windows. It does not establish sustained throughput, resource admission, distinct RNG attempts, or a parallel hunt scheduler.
 
@@ -102,15 +107,17 @@ Reproduce counts with `cargo tree --target x86_64-pc-windows-msvc --features des
 ## Implemented boundaries
 
 - `src/game.rs`: exact ROM identity, bounded file reading, and limited Yellow save/DV decoding.
-- `src/session.rs` and `src/session/store.rs`: session/revision schema 1, isolated copies, writer locks, append-only revisions, recovery acknowledgment, and staged directory publication.
+- `src/session.rs` and `src/session/store.rs`: session schema 2 (schema 1 imports still open), revision schema 1, isolated copies, new-game sessions from blank SRAM, writer locks, append-only revisions, recovery acknowledgment, and staged multi-file directory publication.
+- `src/session/checkpoint.rs`: checkpoint schema 1 with state/SRAM hashes, engine build, state format, hardware model, frame, and parent save revision. Identifiers are validated before any path is formed.
+- `src/game/observe.rs` and `src/observation.rs`: pinned pret/pokeyellow symbol addresses, Gen 1 text decoding, observation schema 1, and two-sample stability checks. Scene classification is a heuristic still being validated against more real screens.
 - `src/control.rs`: owner transitions and monotonic control epochs.
-- `native/bridge.c`: ABI version 1 with owned C handles, memory-backed ROM/SRAM, bounded frame execution, reads, and save cloning. No C pointers cross into game-rule code.
+- `native/bridge.c`: ABI version 2 with owned C handles, memory-backed ROM/SRAM, per-frame key schedules up to 7200 frames, optional pixel conversion, side-effect-free WRAM/HRAM reads through `rawRead8`, SRAM cloning, raw engine state save/restore with the previous state and SRAM reinstated on failure, audio capture resampled by blip_buf, and the verified engine revision. It maps only explicit mGBA defaults because `mCoreLoadConfig` would read a user's installed mGBA configuration (BIOS, model, buffers) and change emulation. The Named state API is avoided because loading its embedded SRAM silently masks live save data. No C pointers cross into game-rule code.
 - `src/runtime.rs`: reviewed unsafe calls with library/handle lifetime and thread ownership.
-- `src/protocol.rs`: protocol version 2, bounded typed commands/metadata and fixed-size raw frames.
+- `src/protocol.rs`: protocol version 3, bounded typed commands/metadata, input schedules (at most 128 segments and 7200 frames), checkpoint/restore under control authority, and fixed-size frame, memory, and audio payloads.
 - `src/client.rs`: child-process ownership, a narrow OS/locale/temp environment allowlist, five-second watchdog, graceful stop, and forced termination fallback. Provider credentials are not inherited as environment variables; the process is still not a filesystem sandbox.
-- `src/worker.rs`: controller checks, frame execution, stable-save sampling, persistence, and failed-save pause.
+- `src/worker.rs`: controller checks, schedule execution, observation sampling, checkpoint capture/restore, stable-save sampling, persistence, and failed-save pause.
 - `src/desktop.rs`: native rendering, manual input, latest-frame delivery, and a background supervisor. No UI mutex is held during a worker request.
 
-The current IPC implements session ownership through a dedicated process and its writer lock. Full branch/revision validation, resumable checkpoints, objective history, and normalized live game observations remain separate work; the architecture's example observation is not this transport's implemented schema.
+The current IPC implements session ownership through a dedicated process and its writer lock. Checkpoints and observations are implemented as described above; checkpoint lineage, discovery guards, and objective history remain separate work.
 
 Keep `.local/`, `target/`, and `build/` out of Git. Preserve the [third-party notices](../THIRD_PARTY_NOTICES.md) and complete the dependency license/package audit before distribution. No upstream engine source is copied into the tracked application tree.

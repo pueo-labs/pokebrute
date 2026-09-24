@@ -45,7 +45,7 @@ fn run() -> Result<()> {
             "{}",
             session::prepare(
                 Path::new(option("--rom")?),
-                Path::new(option("--save")?),
+                options.get("--save").map(Path::new),
                 Path::new(option("--sessions")?)
             )?
             .display()
@@ -64,7 +64,7 @@ fn run() -> Result<()> {
             Path::new(option("--backend")?),
         )?,
         "help" | "--help" => println!(
-            "Pokebrute integration build\n\ninspect --rom FILE --save FILE\nprepare --rom FILE --save FILE --sessions DIRECTORY\nsmoke --session DIRECTORY --backend LIBRARY\nplay --session DIRECTORY --backend LIBRARY (requires desktop feature)"
+            "Pokebrute integration build\n\ninspect --rom FILE --save FILE\nprepare --rom FILE [--save FILE] --sessions DIRECTORY\nsmoke --session DIRECTORY --backend LIBRARY\nplay --session DIRECTORY --backend LIBRARY (requires desktop feature)"
         ),
         _ => return Err(format!("Unknown command: {command}").into()),
     }

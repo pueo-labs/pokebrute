@@ -1,0 +1,440 @@
+//! Memory-assisted Yellow observation from WRAM/HRAM snapshots.
+//!
+//! Addresses come from pret/pokeyellow's published symbols (symbols branch
+//! 573535d742a347c6b20ab74f962df4c9820a0bbb, built from master
+//! e89ead154b9968aa50eed9328ff2b38b6c194382), which targets the exact ROM this
+//! adapter accepts. Reads never modify the game. A field is reported only when
+//! two samples from consecutive frames agree and pass structural checks.
+
+use super::{Dvs, tables};
+use crate::{
+    Result,
+    observation::{
+        Battle, BattleKind, Location, Moves, Observation, Player, Pokemon, Policy, SCHEMA_VERSION,
+        Scene,
+    },
+};
+use std::collections::BTreeMap;
+
+pub const WRAM_START: u16 = 0xc000;
+pub const WRAM_BYTES: usize = 0x2000;
+pub const HRAM_START: u16 = 0xff80;
+pub const HRAM_BYTES: usize = 0x7f;
+/// WRAM followed by HRAM, as transported by the worker protocol.
+pub const SNAPSHOT_BYTES: usize = WRAM_BYTES + HRAM_BYTES;
+
+const TILE_MAP: u16 = 0xc3a0;
+const SIMULATED_JOYPAD_INDEX: u16 = 0xcd38;
+const JOY_IGNORE: u16 = 0xcd6b;
+const FONT_LOADED: u16 = 0xcfc3;
+const ENEMY_MON: u16 = 0xcfe4;
+const ENEMY_MON_NICK: u16 = 0xcfd9;
+const BATTLE_MON: u16 = 0xd013;
+const BATTLE_MON_NICK: u16 = 0xd008;
+const IS_IN_BATTLE: u16 = 0xd056;
+const PLAYER_NAME: u16 = 0xd157;
+const PARTY_COUNT: u16 = 0xd162;
+const PARTY_SPECIES: u16 = 0xd163;
+const PARTY_MONS: u16 = 0xd16a;
+const PARTY_NICKS: u16 = 0xd2b4;
+const PLAYER_MONEY: u16 = 0xd346;
+const OBTAINED_BADGES: u16 = 0xd355;
+const PLAYER_ID: u16 = 0xd358;
+const CUR_MAP: u16 = 0xd35d;
+const Y_COORD: u16 = 0xd360;
+const X_COORD: u16 = 0xd361;
+const STATUS_FLAGS_5: u16 = 0xd72f;
+const PARTY_STRUCT: usize = 44;
+const NAME_BYTES: usize = 11;
+
+/// One coherent copy of work RAM and high RAM taken at a frame boundary.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Snapshot {
+    bytes: Vec<u8>,
+}
+
+impl Snapshot {
+    pub fn new(bytes: Vec<u8>) -> Result<Self> {
+        if bytes.len() != SNAPSHOT_BYTES {
+            return Err("Memory snapshot has the wrong size".into());
+        }
+        Ok(Self { bytes })
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn byte(&self, address: u16) -> u8 {
+        self.slice(address, 1)[0]
+    }
+
+    /// Panics on addresses outside WRAM/HRAM; callers use fixed symbols.
+    pub fn slice(&self, address: u16, length: usize) -> &[u8] {
+        let offset = match address {
+            WRAM_START..=0xdfff => usize::from(address - WRAM_START),
+            HRAM_START..=0xfffe => WRAM_BYTES + usize::from(address - HRAM_START),
+            _ => panic!("address {address:#06x} is outside the snapshot"),
+        };
+        &self.bytes[offset..offset + length]
+    }
+
+    fn word(&self, address: u16) -> u16 {
+        let bytes = self.slice(address, 2);
+        u16::from_be_bytes([bytes[0], bytes[1]])
+    }
+}
+
+/// Decode Gen 1 text bytes up to the 0x50 terminator. Unmapped bytes fail.
+pub fn decode_text(bytes: &[u8]) -> Option<String> {
+    let mut text = String::new();
+    for &byte in bytes {
+        if byte == 0x50 {
+            return Some(text);
+        }
+        text.push_str(glyph(byte)?);
+    }
+    None
+}
+
+fn glyph(byte: u8) -> Option<&'static str> {
+    const UPPER: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ():;[]";
+    const LOWER: &str = "abcdefghijklmnopqrstuvwxyzé";
+    const DIGITS: &str = "0123456789";
+    Some(match byte {
+        0x80..=0x9f => &UPPER[usize::from(byte - 0x80)..usize::from(byte - 0x7f)],
+        0xa0..=0xb9 => &LOWER[usize::from(byte - 0xa0)..usize::from(byte - 0x9f)],
+        0xba => "é",
+        0xbb => "'d",
+        0xbc => "'l",
+        0xbd => "'s",
+        0xbe => "'t",
+        0xbf => "'v",
+        0xe0 => "'",
+        0xe1 => "PK",
+        0xe2 => "MN",
+        0xe3 => "-",
+        0xe4 => "'r",
+        0xe5 => "'m",
+        0xe6 => "?",
+        0xe7 => "!",
+        0xe8 => ".",
+        0xef => "♂",
+        0xf0 => "¥",
+        0xf1 => "×",
+        0xf3 => "/",
+        0xf4 => ",",
+        0xf5 => "♀",
+        0xf6..=0xff => &DIGITS[usize::from(byte - 0xf6)..usize::from(byte - 0xf5)],
+        0x7f => " ",
+        _ => return None,
+    })
+}
+
+fn screen_text(memory: &Snapshot) -> Vec<String> {
+    memory
+        .slice(TILE_MAP, 20 * 18)
+        .chunks_exact(20)
+        .map(|row| {
+            // Borders, cursors, and sprites are not text; render them as spaces.
+            let line: String = row.iter().map(|&tile| glyph(tile).unwrap_or(" ")).collect();
+            line.trim_end().to_owned()
+        })
+        .collect()
+}
+
+fn scene(memory: &Snapshot) -> Scene {
+    let battle = memory.byte(IS_IN_BATTLE);
+    if battle == 1 || battle == 2 {
+        return Scene::Battle;
+    }
+    if battle != 0 {
+        return Scene::Unknown;
+    }
+    if memory.byte(FONT_LOADED) & 1 != 0 {
+        return Scene::TextOrMenu;
+    }
+    let flags = memory.byte(STATUS_FLAGS_5);
+    if memory.byte(JOY_IGNORE) != 0
+        || memory.byte(SIMULATED_JOYPAD_INDEX) != 0
+        || flags & 0b0010_0001 != 0
+    {
+        return Scene::Scripted;
+    }
+    Scene::Overworld
+}
+
+fn species(index: u8) -> Option<String> {
+    tables::SPECIES
+        .get(usize::from(index))
+        .copied()
+        .flatten()
+        .map(str::to_owned)
+}
+
+fn bcd(bytes: &[u8]) -> Option<u32> {
+    bytes.iter().try_fold(0u32, |value, &byte| {
+        let (high, low) = (byte >> 4, byte & 15);
+        (high < 10 && low < 10).then(|| value * 100 + u32::from(high) * 10 + u32::from(low))
+    })
+}
+
+fn player(memory: &Snapshot) -> Result<Player> {
+    let name = decode_text(memory.slice(PLAYER_NAME, NAME_BYTES)).ok_or("unterminated name")?;
+    let money = bcd(memory.slice(PLAYER_MONEY, 3)).ok_or("money is not decimal")?;
+    Ok(Player {
+        name,
+        trainer_id: memory.word(PLAYER_ID),
+        money,
+        badges: memory.byte(OBTAINED_BADGES),
+    })
+}
+
+fn moves(bytes: &[u8], moves: usize, pp: usize) -> Moves {
+    let mut result = Moves {
+        ids: [0; 4],
+        pp: [0; 4],
+    };
+    result.ids.copy_from_slice(&bytes[moves..moves + 4]);
+    // The top two bits hold PP Ups; the remaining six are current PP.
+    for (slot, value) in bytes[pp..pp + 4].iter().enumerate() {
+        result.pp[slot] = value & 0x3f;
+    }
+    result
+}
+
+fn checked(pokemon: Pokemon) -> Result<Pokemon> {
+    if pokemon.species.is_none()
+        || !(1..=100).contains(&pokemon.level)
+        || pokemon.max_hp == 0
+        || pokemon.hp > pokemon.max_hp
+    {
+        return Err("record fails species, level, or HP checks".into());
+    }
+    Ok(pokemon)
+}
+
+fn party(memory: &Snapshot) -> Result<Vec<Pokemon>> {
+    let count = usize::from(memory.byte(PARTY_COUNT));
+    if count > 6 || memory.byte(PARTY_SPECIES + count as u16) != 0xff {
+        return Err("invalid party count or terminator".into());
+    }
+    let mut party = Vec::with_capacity(count);
+    for index in 0..count {
+        let record = memory.slice(PARTY_MONS + (index * PARTY_STRUCT) as u16, PARTY_STRUCT);
+        if record[0] != memory.byte(PARTY_SPECIES + index as u16) {
+            return Err(format!("party slot {} species list mismatch", index + 1).into());
+        }
+        let nickname = memory.slice(PARTY_NICKS + (index * NAME_BYTES) as u16, NAME_BYTES);
+        party.push(checked(Pokemon {
+            species_index: record[0],
+            species: species(record[0]),
+            nickname: decode_text(nickname),
+            level: record[33],
+            hp: u16::from_be_bytes([record[1], record[2]]),
+            max_hp: u16::from_be_bytes([record[34], record[35]]),
+            status: record[4],
+            dvs: Dvs::from_packed([record[27], record[28]]),
+            moves: moves(record, 8, 29),
+            experience: Some(u32::from_be_bytes([0, record[14], record[15], record[16]])),
+        })?);
+    }
+    Ok(party)
+}
+
+/// Battle structures: species, HP, party slot, status, types, catch rate,
+/// moves, DVs, level, max HP, four stats, PP.
+fn battle_mon(memory: &Snapshot, address: u16, nick: u16) -> Result<Pokemon> {
+    let record = memory.slice(address, 29);
+    checked(Pokemon {
+        species_index: record[0],
+        species: species(record[0]),
+        nickname: decode_text(memory.slice(nick, NAME_BYTES)),
+        level: record[14],
+        hp: u16::from_be_bytes([record[1], record[2]]),
+        max_hp: u16::from_be_bytes([record[15], record[16]]),
+        status: record[4],
+        dvs: Dvs::from_packed([record[12], record[13]]),
+        moves: moves(record, 8, 25),
+        experience: None,
+    })
+}
+
+fn battle(memory: &Snapshot) -> Result<Option<Battle>> {
+    let kind = match memory.byte(IS_IN_BATTLE) {
+        0 => return Ok(None),
+        1 => BattleKind::Wild,
+        2 => BattleKind::Trainer,
+        _ => return Err("battle is ending or in an unrecognized state".into()),
+    };
+    Ok(Some(Battle {
+        kind,
+        player: battle_mon(memory, BATTLE_MON, BATTLE_MON_NICK)?,
+        opponent: battle_mon(memory, ENEMY_MON, ENEMY_MON_NICK)?,
+    }))
+}
+
+fn location(memory: &Snapshot) -> Location {
+    let map_id = memory.byte(CUR_MAP);
+    Location {
+        map_id,
+        map: tables::MAPS[usize::from(map_id)].map(str::to_owned),
+        x: memory.byte(X_COORD),
+        y: memory.byte(Y_COORD),
+    }
+}
+
+/// Decode a field from two consecutive samples, recording why it is unknown.
+fn stable<T: PartialEq>(
+    unknown: &mut BTreeMap<String, String>,
+    name: &str,
+    first: Result<T>,
+    second: Result<T>,
+) -> Option<T> {
+    match (first, second) {
+        (Ok(first), Ok(second)) if first == second => Some(second),
+        (Ok(_), Ok(_)) => {
+            unknown.insert(name.into(), "changed between consecutive frames".into());
+            None
+        }
+        (Err(error), _) | (_, Err(error)) => {
+            unknown.insert(name.into(), error.to_string());
+            None
+        }
+    }
+}
+
+/// Build an observation from samples taken at the end of two consecutive frames.
+pub fn observe(previous: &Snapshot, current: &Snapshot, frame: u64) -> Observation {
+    let mut unknown = BTreeMap::new();
+    let scene = match (scene(previous), scene(current)) {
+        (first, second) if first == second => second,
+        _ => Scene::Unknown,
+    };
+    let location = stable(
+        &mut unknown,
+        "location",
+        Ok(location(previous)),
+        Ok(location(current)),
+    );
+    let player = stable(&mut unknown, "player", player(previous), player(current));
+    let party = stable(&mut unknown, "party", party(previous), party(current));
+    let battle = stable(&mut unknown, "battle", battle(previous), battle(current)).flatten();
+    let screen_text =
+        (scene == Scene::TextOrMenu || scene == Scene::Battle).then(|| screen_text(current));
+    Observation {
+        schema_version: SCHEMA_VERSION,
+        game_id: "yellow-en-canonical".into(),
+        policy: Policy::MemoryAssisted,
+        frame,
+        scene,
+        location,
+        player,
+        party,
+        battle,
+        screen_text,
+        unknown,
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub(crate) fn blank() -> Vec<u8> {
+        let mut bytes = vec![0; SNAPSHOT_BYTES];
+        let mut set = |address: u16, values: &[u8]| {
+            let offset = usize::from(address - WRAM_START);
+            bytes[offset..offset + values.len()].copy_from_slice(values);
+        };
+        set(
+            PLAYER_NAME,
+            &[0x80 + 13, 0x80 + 8, 0x80 + 2, 0x80 + 10, 0x50],
+        );
+        set(PLAYER_MONEY, &[0x00, 0x30, 0x00]);
+        set(PARTY_SPECIES, &[0xff]);
+        set(CUR_MAP, &[0x26]);
+        bytes
+    }
+
+    pub(crate) fn with_pikachu(mut bytes: Vec<u8>) -> Vec<u8> {
+        let mut set = |address: u16, values: &[u8]| {
+            let offset = usize::from(address - WRAM_START);
+            bytes[offset..offset + values.len()].copy_from_slice(values);
+        };
+        set(PARTY_COUNT, &[1, 0x54, 0xff]);
+        let mut record = [0u8; PARTY_STRUCT];
+        record[0] = 0x54;
+        record[1..3].copy_from_slice(&19u16.to_be_bytes());
+        record[8] = 84;
+        record[27] = 0xa7;
+        record[28] = 0x3c;
+        record[29] = 30;
+        record[33] = 5;
+        record[34..36].copy_from_slice(&19u16.to_be_bytes());
+        set(PARTY_MONS, &record);
+        set(
+            PARTY_NICKS,
+            &[0x8f, 0x88, 0x8a, 0x80, 0x82, 0x87, 0x94, 0x50],
+        );
+        bytes
+    }
+
+    #[test]
+    fn decodes_text_and_rejects_unterminated_or_unmapped_bytes() {
+        assert_eq!(
+            decode_text(&[0x8f, 0xa8, 0xe7, 0xf7, 0x50]).unwrap(),
+            "Pi!1"
+        );
+        assert!(decode_text(&[0x80, 0x81]).is_none());
+        assert!(decode_text(&[0x80, 0x01, 0x50]).is_none());
+    }
+
+    #[test]
+    fn reports_empty_party_before_the_starter_and_exact_dvs_after() {
+        let empty = Snapshot::new(blank()).unwrap();
+        let observation = observe(&empty, &empty, 10);
+        assert_eq!(observation.party, Some(vec![]));
+        assert_eq!(observation.scene, Scene::Overworld);
+        assert_eq!(observation.player.unwrap().money, 3000);
+        assert_eq!(
+            observation.location.unwrap().map.as_deref(),
+            Some("REDS_HOUSE_2F")
+        );
+        assert!(observation.unknown.is_empty(), "{:?}", observation.unknown);
+
+        let got = Snapshot::new(with_pikachu(blank())).unwrap();
+        let party = observe(&got, &got, 11).party.unwrap();
+        assert_eq!(party[0].species.as_deref(), Some("Pikachu"));
+        assert_eq!(party[0].nickname.as_deref(), Some("PIKACHU"));
+        assert_eq!(party[0].dvs, Dvs::from_packed([0xa7, 0x3c]));
+        assert_eq!(party[0].moves.pp[0], 30);
+    }
+
+    #[test]
+    fn disagreeing_or_malformed_samples_stay_unknown() {
+        let before = Snapshot::new(blank()).unwrap();
+        let after = Snapshot::new(with_pikachu(blank())).unwrap();
+        let observation = observe(&before, &after, 12);
+        assert!(observation.party.is_none());
+        assert_eq!(
+            observation.unknown["party"],
+            "changed between consecutive frames"
+        );
+
+        let mut bytes = with_pikachu(blank());
+        bytes[usize::from(PARTY_MONS - WRAM_START) + 33] = 0; // level 0
+        let broken = Snapshot::new(bytes).unwrap();
+        let observation = observe(&broken, &broken, 13);
+        assert!(observation.party.is_none());
+        assert!(observation.unknown.contains_key("party"));
+
+        let mut bytes = blank();
+        bytes[usize::from(IS_IN_BATTLE - WRAM_START)] = 0xff;
+        let ending = Snapshot::new(bytes).unwrap();
+        let observation = observe(&ending, &ending, 14);
+        assert_eq!(observation.scene, Scene::Unknown);
+        assert!(observation.unknown.contains_key("battle"));
+        assert!(Snapshot::new(vec![0; 10]).is_err());
+    }
+}

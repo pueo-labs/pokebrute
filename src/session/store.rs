@@ -32,7 +32,9 @@ pub(super) struct Store {
 
 impl Store {
     pub(super) fn open(root: PathBuf, session_id: &str, baseline: Vec<u8>) -> Result<Self> {
-        game::inspect_yellow_save(&baseline)?;
+        if baseline != game::blank_save() {
+            game::inspect_yellow_save(&baseline)?;
+        }
         fs::create_dir_all(&root)?;
         let mut entries = BTreeMap::new();
         let mut interrupted = 0;
@@ -104,10 +106,11 @@ impl Store {
         if self.recovery.is_some() {
             return Err("Acknowledge recovered progress before writing a new revision".into());
         }
-        let summary = game::inspect_yellow_save(bytes)?;
+        // Unchanged data, including a new game's untouched SRAM, needs no revision.
         if bytes == self.save {
             return Ok(self.sequence());
         }
+        let summary = game::inspect_yellow_save(bytes)?;
         let next = self
             .next
             .checked_add(1)
@@ -123,8 +126,10 @@ impl Store {
         publish(
             &self.root,
             &format!("revision-{:020}", revision.sequence),
-            bytes,
-            &serde_json::to_vec_pretty(&revision)?,
+            &[
+                ("save.sav", bytes),
+                ("receipt.json", &serde_json::to_vec_pretty(&revision)?),
+            ],
         )?;
         self.next = next;
         self.save = bytes.to_vec();
@@ -171,9 +176,10 @@ pub(super) fn unique_name() -> Result<String> {
     ))
 }
 
-/// Stage on the same filesystem, flush/read back both files, then publish the
+/// Stage on the same filesystem, flush/read back every file, then publish the
 /// complete directory. Never mutate committed directories or clean up evidence.
-pub(super) fn publish(root: &Path, name: &str, bytes: &[u8], receipt: &[u8]) -> Result<PathBuf> {
+/// Returns the published directory.
+pub(super) fn publish(root: &Path, name: &str, files: &[(&str, &[u8])]) -> Result<PathBuf> {
     fs::create_dir_all(root)?;
     let target = root.join(name);
     match fs::symlink_metadata(&target) {
@@ -183,19 +189,20 @@ pub(super) fn publish(root: &Path, name: &str, bytes: &[u8], receipt: &[u8]) -> 
     }
     let pending = root.join(format!(".pending-{}", unique_name()?));
     fs::create_dir(&pending)?;
-    write_new(&pending.join("save.sav"), bytes)?;
-    write_new(&pending.join("receipt.json"), receipt)?;
-    if game::read_bounded(&pending.join("save.sav"), game::SAVE_SIZE)? != bytes
-        || game::read_bounded(&pending.join("receipt.json"), 16384)? != receipt
-    {
-        return Err("Save publication readback differs from its input".into());
+    for (file, bytes) in files {
+        write_new(&pending.join(file), bytes)?;
+    }
+    for (file, bytes) in files {
+        if game::read_bounded(&pending.join(file), bytes.len())? != *bytes {
+            return Err("Save publication readback differs from its input".into());
+        }
     }
     sync_directory(&pending)?;
     // The session lock excludes cooperating writers; committed target directories
     // are nonempty, so rename cannot replace a previously published result.
     fs::rename(&pending, &target)?;
     sync_directory(root)?;
-    Ok(target.join("save.sav"))
+    Ok(target)
 }
 
 fn sync_directory(path: &Path) -> Result<()> {
@@ -305,8 +312,9 @@ mod tests {
         let foreign = Store::open(scratch.0.clone(), "second", original.clone()).unwrap();
         assert_eq!(foreign.save(), original);
         assert!(foreign.recovery().is_some());
-        let path = publish(&scratch.0, "export", &original, b"{}").unwrap();
-        assert!(publish(&scratch.0, "export", &changed, b"{}").is_err());
-        assert_eq!(fs::read(path).unwrap(), original);
+        let files = |save| [("save.sav", save), ("receipt.json", &b"{}"[..])];
+        let path = publish(&scratch.0, "export", &files(&original)).unwrap();
+        assert!(publish(&scratch.0, "export", &files(&changed)).is_err());
+        assert_eq!(fs::read(path.join("save.sav")).unwrap(), original);
     }
 }

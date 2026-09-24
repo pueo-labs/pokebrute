@@ -2,7 +2,7 @@ use crate::runtime::Runtime;
 use pokebrute::{
     Result,
     control::{Control, Owner},
-    protocol::{Command, Header, VERSION, write_reply},
+    protocol::{Command, Header, MAX_AUDIO_FRAMES, Reply, Segment, VERSION, write_reply},
     session::Session,
 };
 use std::{
@@ -10,38 +10,122 @@ use std::{
     path::Path,
 };
 
-pub fn run(session_path: &Path, backend: &Path) -> Result<()> {
-    let mut session = Session::open(session_path)?;
-    let mut runtime = Runtime::open(backend, &session.rom, &session.save)?;
-    let mut control = Control::default();
-    let mut frame = 0;
-    let mut observed_save = None;
-    let mut checked_frame = 0;
-    let mut input = BufReader::new(io::stdin().lock());
-    let mut output = io::stdout().lock();
-    loop {
-        let mut line = String::new();
-        if (&mut input).take(4097).read_line(&mut line)? == 0 {
-            if session.recovery().is_none() {
-                session.persist(&runtime.save()?)?;
+/// Worker-owned execution state for one session and one native core.
+struct Worker {
+    session: Session,
+    runtime: Runtime,
+    control: Control,
+    frame: u64,
+    observed_save: Option<Vec<u8>>,
+    checked_frame: u64,
+    audio: bool,
+    /// Memory at the end of the most recent frame, when it was sampled.
+    last_memory: Option<(u64, Vec<u8>)>,
+}
+
+#[derive(Default)]
+struct Outcome {
+    pixels: Vec<u8>,
+    memory: Vec<u8>,
+    export: Option<String>,
+    checkpoint: Option<String>,
+    error: Option<String>,
+    save_error: Option<String>,
+    stopping: bool,
+}
+
+impl Worker {
+    /// Authority for state-changing commands other than frame execution.
+    fn authorized(&self, owner: Owner, epoch: u64) -> bool {
+        self.control.owner() == owner && self.control.epoch() == epoch
+    }
+
+    fn run(
+        &mut self,
+        segments: &[Segment],
+        video: bool,
+        observe: bool,
+        out: &mut Outcome,
+    ) -> Result<()> {
+        let total = Command::schedule_frames(segments)? as usize;
+        let mut keys = Vec::with_capacity(total);
+        for segment in segments {
+            // Opposing directions cannot be pressed together on hardware.
+            let mut mask = segment.keys;
+            if mask & 48 == 48 {
+                mask &= !48;
             }
-            break;
+            if mask & 192 == 192 {
+                mask &= !192;
+            }
+            keys.extend(std::iter::repeat_n(mask, usize::from(segment.frames)));
         }
-        if line.len() > 4096 || !line.ends_with('\n') {
-            return Err("Worker command is truncated or too large".into());
+        let start = self.frame;
+        let previous = if observe && total >= 2 {
+            self.runtime.run(&keys[..total - 1], false)?;
+            let memory = self.runtime.read_memory()?;
+            if let Some(pixels) = self.runtime.run(&keys[total - 1..], video)? {
+                out.pixels = pixels;
+            }
+            Some(memory)
+        } else {
+            if let Some(pixels) = self.runtime.run(&keys, video)? {
+                out.pixels = pixels;
+            }
+            // A one-frame observation pairs with the sample ending the prior frame.
+            self.last_memory
+                .take()
+                .filter(|(frame, _)| observe && *frame == start)
+                .map(|(_, memory)| memory)
+        };
+        self.frame += total as u64;
+        if observe {
+            let current = self.runtime.read_memory()?;
+            if let Some(mut previous) = previous {
+                previous.extend_from_slice(&current);
+                out.memory = previous;
+            }
+            self.last_memory = Some((self.frame, current));
         }
-        let command: Command = serde_json::from_str(&line)?;
-        let mut pixels = Vec::new();
-        let mut export = None;
-        let mut error = None;
-        let mut save_error = None;
-        let mut stopping = false;
+        self.autosave(out);
+        Ok(())
+    }
+
+    /// Compare valid SRAM across at least 60 emulated frames. This avoids
+    /// publishing ordinary mid-save writes as autosaves.
+    fn autosave(&mut self, out: &mut Outcome) {
+        if self.frame.saturating_sub(self.checked_frame) < 60 {
+            return;
+        }
+        self.checked_frame = self.frame;
+        let bytes = match self.runtime.save() {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                out.save_error = Some(error.to_string());
+                self.control.transition(Owner::Paused);
+                return;
+            }
+        };
+        if pokebrute::game::inspect_yellow_save(&bytes).is_ok() {
+            if self.observed_save.as_ref() == Some(&bytes)
+                && let Err(reason) = self.session.persist(&bytes)
+            {
+                out.save_error = Some(reason.to_string());
+                self.control.transition(Owner::Paused);
+            }
+            self.observed_save = Some(bytes);
+        } else {
+            self.observed_save = None;
+        }
+    }
+
+    fn handle(&mut self, command: Command, out: &mut Outcome) -> Result<()> {
         match command {
             Command::Control { owner } => {
-                if owner != Owner::Paused && session.recovery().is_some() {
-                    error = Some("Acknowledge recovered progress before taking control".into());
+                if owner != Owner::Paused && self.session.recovery().is_some() {
+                    out.error = Some("Acknowledge recovered progress before taking control".into());
                 } else {
-                    control.transition(owner);
+                    self.control.transition(owner);
                 }
             }
             Command::Step {
@@ -50,75 +134,170 @@ pub fn run(session_path: &Path, backend: &Path) -> Result<()> {
                 epoch,
                 owner,
             } => {
-                if frames > 120 || !control.accepts(owner, epoch) {
-                    error = Some(
+                if frames == 0 || frames > 120 || !self.control.accepts(owner, epoch) {
+                    out.error = Some(
                         "Rejected stale authority, paused state, or excessive frame budget".into(),
                     );
                 } else {
-                    pixels = runtime.step(keys, frames)?;
-                    frame += u64::from(frames);
-                    // Compare valid SRAM across at least 60 emulated frames. This
-                    // avoids publishing ordinary mid-save writes as autosaves.
-                    if frame - checked_frame >= 60 {
-                        checked_frame = frame;
-                        let bytes = runtime.save()?;
-                        if pokebrute::game::inspect_yellow_save(&bytes).is_ok() {
-                            if observed_save.as_ref() == Some(&bytes)
-                                && let Err(reason) = session.persist(&bytes)
-                            {
-                                save_error = Some(reason.to_string());
-                                control.transition(Owner::Paused);
-                            }
-                            observed_save = Some(bytes);
-                        } else {
-                            observed_save = None;
-                        }
+                    let segment = Segment {
+                        keys,
+                        frames: u16::try_from(frames)?,
+                    };
+                    self.run(&[segment], true, false, out)?;
+                }
+            }
+            Command::Run {
+                segments,
+                epoch,
+                owner,
+                video,
+                observe,
+            } => {
+                if !self.control.accepts(owner, epoch) {
+                    out.error = Some("Rejected stale authority or paused state".into());
+                } else if let Err(error) = Command::schedule_frames(&segments) {
+                    out.error = Some(error.to_string());
+                } else {
+                    self.run(&segments, video, observe, out)?;
+                }
+            }
+            Command::Checkpoint {
+                label,
+                epoch,
+                owner,
+            } => {
+                if !self.authorized(owner, epoch) {
+                    out.error = Some("Rejected stale checkpoint authority".into());
+                } else {
+                    let state = self.runtime.save_state()?;
+                    let save = self.runtime.save()?;
+                    let engine = self.runtime.engine().to_owned();
+                    match self
+                        .session
+                        .checkpoint(&engine, self.frame, &label, &state, &save)
+                    {
+                        Ok(id) => out.checkpoint = Some(id),
+                        Err(error) => out.save_error = Some(error.to_string()),
                     }
                 }
             }
-            Command::AcknowledgeRecovery => session.acknowledge_recovery(),
+            Command::Restore {
+                checkpoint,
+                epoch,
+                owner,
+            } => {
+                if !self.authorized(owner, epoch) {
+                    out.error = Some("Rejected stale restore authority".into());
+                } else {
+                    let engine = self.runtime.engine().to_owned();
+                    match self.session.load_checkpoint(&checkpoint, &engine) {
+                        Ok(loaded) => {
+                            self.runtime.load_state(&loaded.state, &loaded.save)?;
+                            self.frame = loaded.receipt.frame;
+                            self.checked_frame = self.frame;
+                            self.observed_save = None;
+                            self.last_memory = None;
+                            // Plans made before the restore no longer apply.
+                            self.control.transition(owner);
+                            out.checkpoint = Some(checkpoint);
+                        }
+                        Err(error) => out.error = Some(error.to_string()),
+                    }
+                }
+            }
+            Command::Audio { rate } => match self.runtime.configure_audio(rate) {
+                Ok(()) => self.audio = rate != 0,
+                Err(error) => out.error = Some(error.to_string()),
+            },
+            Command::AcknowledgeRecovery => self.session.acknowledge_recovery(),
             Command::Export | Command::Flush | Command::Stop => {
-                let stopping_requested = matches!(command, Command::Stop);
+                let stopping = matches!(command, Command::Stop);
                 let result = (|| -> Result<()> {
                     // Closing a recovered session without playing preserves all
                     // existing evidence and needs no new revision.
-                    if stopping_requested && session.recovery().is_some() {
+                    if stopping && self.session.recovery().is_some() {
                         return Ok(());
                     }
-                    let bytes = runtime.save()?;
-                    session.persist(&bytes)?;
+                    let bytes = self.runtime.save()?;
+                    self.session.persist(&bytes)?;
                     if matches!(command, Command::Export) {
-                        export = Some(session.export(&bytes)?.to_string_lossy().into_owned());
+                        out.export =
+                            Some(self.session.export(&bytes)?.to_string_lossy().into_owned());
                     }
                     Ok(())
                 })();
                 match result {
-                    Ok(()) => stopping = stopping_requested,
+                    Ok(()) => out.stopping = stopping,
                     Err(reason) => {
-                        save_error = Some(reason.to_string());
-                        control.transition(Owner::Paused);
+                        out.save_error = Some(reason.to_string());
+                        self.control.transition(Owner::Paused);
                     }
                 }
             }
         }
-        write_reply(
-            &mut output,
-            &Header {
-                protocol: VERSION,
-                frame,
-                epoch: control.epoch(),
-                owner: control.owner(),
-                title_byte: runtime.read8(0x134),
-                pixel_bytes: pixels.len(),
-                export,
-                revision: session.revision(),
-                recovery: session.recovery().map(str::to_owned),
-                save_error,
-                error,
-            },
-            &pixels,
-        )?;
-        if stopping {
+        Ok(())
+    }
+}
+
+pub fn run(session_path: &Path, backend: &Path) -> Result<()> {
+    let session = Session::open(session_path)?;
+    let runtime = Runtime::open(backend, &session.rom, &session.save)?;
+    let mut worker = Worker {
+        session,
+        runtime,
+        control: Control::default(),
+        frame: 0,
+        observed_save: None,
+        checked_frame: 0,
+        audio: false,
+        last_memory: None,
+    };
+    let mut input = BufReader::new(io::stdin().lock());
+    let mut output = io::stdout().lock();
+    loop {
+        let mut line = String::new();
+        if (&mut input).take(4097).read_line(&mut line)? == 0 {
+            if worker.session.recovery().is_none() {
+                let bytes = worker.runtime.save()?;
+                worker.session.persist(&bytes)?;
+            }
+            break;
+        }
+        if line.len() > 4096 || !line.ends_with('\n') {
+            return Err("Worker command is truncated or too large".into());
+        }
+        let command: Command = serde_json::from_str(&line)?;
+        let mut out = Outcome::default();
+        worker.handle(command, &mut out)?;
+        let audio = if worker.audio {
+            worker.runtime.read_audio(MAX_AUDIO_FRAMES)
+        } else {
+            Vec::new()
+        };
+        let header = Header {
+            protocol: VERSION,
+            frame: worker.frame,
+            epoch: worker.control.epoch(),
+            owner: worker.control.owner(),
+            title_byte: worker.runtime.read_rom8(0x134),
+            pixel_bytes: out.pixels.len(),
+            memory_bytes: out.memory.len(),
+            audio_frames: audio.len() / 2,
+            export: out.export,
+            checkpoint: out.checkpoint,
+            revision: worker.session.revision(),
+            recovery: worker.session.recovery().map(str::to_owned),
+            save_error: out.save_error,
+            error: out.error,
+        };
+        let reply = Reply {
+            header,
+            pixels: out.pixels,
+            memory: out.memory,
+            audio,
+        };
+        write_reply(&mut output, &reply)?;
+        if out.stopping {
             break;
         }
     }

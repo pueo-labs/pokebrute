@@ -35,3 +35,5 @@ add_library(pokebrute_runtime SHARED bridge.c)
 target_link_libraries(pokebrute_runtime PRIVATE mgba)
 target_compile_definitions(pokebrute_runtime PRIVATE BUILD_STATIC)
 set_target_properties(pokebrute_runtime PROPERTIES C_STANDARD 11)
+# Checkpoints record the exact verified engine revision they came from.
+target_compile_definitions(pokebrute_runtime PRIVATE PB_ENGINE_REVISION="${MGBA_REVISION}")

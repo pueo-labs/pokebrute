@@ -1,6 +1,6 @@
 # Save preservation and recovery
 
-Updated: 2026-09-20. This describes the implemented Yellow SRAM store and the
+Updated: 2026-09-24. This describes the implemented Yellow SRAM store and the
 remaining protection work. A cartridge save records the last in-game save;
 it does not preserve the current battle or every frame of unsaved play.
 
@@ -8,12 +8,13 @@ it does not preserve the current battle or every frame of unsaved play.
 
 | Artifact | Meaning |
 | --- | --- |
-| `game.gb`, `source.sav`, `working.sav` | Exact imported ROM, immutable source backup, and immutable starting save |
+| `game.gb`, `source.sav`, `working.sav` | Exact imported ROM, immutable source backup, and immutable starting save. New-game sessions have no `source.sav` and start from blank SRAM, which is never published as a revision or export |
 | `session.json` | Schema 1 session identity, exact ROM fingerprint, source fingerprint and limited validation summary |
 | `writer.lock` | OS exclusive lock held for the session owner's lifetime |
 | `revisions/revision-N/` | Published revision: `save.sav` plus `receipt.json`; N is a zero-padded 20-digit sequence |
 | `revisions/.pending-*/` | Unfinished publication, never selected for play or automatically deleted |
 | `exports/yellow-ID/` | Separate cartridge SRAM and receipt; use its `save.sav` for the intended transfer workflow |
+| `checkpoints/checkpoint-ID/` | Immutable runtime checkpoint: raw engine `state.bin`, the SRAM captured with it, and a receipt binding session, ROM, engine build, model, frame, and hashes. Never exported as a cartridge save |
 
 Revision receipts bind schema, session, ROM, sequence, parent revision, and
 SHA-256 of the entire save. Revision 0 means the starting save. Existing schema 1
@@ -74,8 +75,9 @@ prove all party, box, event, or progress fields in gameplay or physical hardware
 
 Before autonomous hunting, implement and test:
 
-1. Complete runtime checkpoints with engine/build identity and SRAM captured
-   together, so an uncaught encounter can survive process failure.
+1. Runtime checkpoints with engine/build identity and SRAM captured together
+   are implemented and replay deterministically in a new worker. Checkpoint
+   lineage and automatic capture at discovery time remain to be added.
 2. A durable discovery guard that blocks reset, flee, destructive actions, and
    pruning until protection succeeds. Restore the guard after restart.
 3. Acquisition, in-game saving, export/reload verification, and an explicit

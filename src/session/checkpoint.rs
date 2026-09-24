@@ -1,0 +1,262 @@
+//! Immutable runtime checkpoints: raw engine state plus the SRAM captured with
+//! it. A checkpoint resumes play in the exact engine build that produced it; it
+//! is never a cartridge save and is never offered for export.
+
+use super::store::{publish, unique_name};
+use crate::{Result, game};
+use serde::{Deserialize, Serialize};
+use std::{fs, path::Path};
+
+pub const SCHEMA_VERSION: u32 = 1;
+/// Raw mGBA 0.10.5 GB core state size.
+pub const STATE_BYTES: usize = 0x11800;
+/// mGBA GB state header: magic 0x00400000 plus serialization version 3.
+pub const STATE_MAGIC: u32 = 0x0040_0003;
+const MAX_LABEL: usize = 64;
+const PREFIX: &str = "checkpoint-";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Receipt {
+    pub schema_version: u32,
+    pub id: String,
+    pub session_id: String,
+    pub rom_sha256: String,
+    /// Exact engine build; restores require the same value.
+    pub engine: String,
+    pub state_format: u32,
+    /// Emulated hardware model recorded in the state header.
+    pub model: u8,
+    pub frame: u64,
+    pub label: String,
+    /// Latest published save revision when captured (0 for the starting save).
+    pub save_revision: u64,
+    pub state_sha256: String,
+    pub save_sha256: String,
+}
+
+pub struct Checkpoint {
+    pub receipt: Receipt,
+    pub state: Vec<u8>,
+    pub save: Vec<u8>,
+}
+
+/// Header fields of a raw GB state, checked before any file is written.
+pub fn state_header(state: &[u8]) -> Result<(u32, u8)> {
+    if state.len() != STATE_BYTES {
+        return Err("Engine state has the wrong size".into());
+    }
+    let format = u32::from_le_bytes([state[0], state[1], state[2], state[3]]);
+    if format != STATE_MAGIC {
+        return Err("Engine state format is not supported".into());
+    }
+    Ok((format, state[8]))
+}
+
+fn valid_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= MAX_LABEL
+        && label
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || " -_.".contains(c))
+}
+
+fn valid_id(id: &str) -> bool {
+    id.strip_prefix(PREFIX).is_some_and(|rest| {
+        !rest.is_empty() && rest.len() <= 64 && rest.chars().all(|c| c.is_ascii_digit() || c == '-')
+    })
+}
+
+pub struct Capture<'a> {
+    pub session_id: &'a str,
+    pub engine: &'a str,
+    pub frame: u64,
+    pub label: &'a str,
+    pub save_revision: u64,
+    pub state: &'a [u8],
+    pub save: &'a [u8],
+}
+
+pub(super) fn create(root: &Path, capture: Capture) -> Result<String> {
+    if !valid_label(capture.label) {
+        return Err("Checkpoint labels use 1-64 letters, digits, spaces, or -_.".into());
+    }
+    if capture.save.len() != game::SAVE_SIZE {
+        return Err("Checkpoint SRAM has the wrong size".into());
+    }
+    let (state_format, model) = state_header(capture.state)?;
+    let id = format!("{PREFIX}{}", unique_name()?);
+    let receipt = Receipt {
+        schema_version: SCHEMA_VERSION,
+        id: id.clone(),
+        session_id: capture.session_id.into(),
+        rom_sha256: game::YELLOW_SHA256.into(),
+        engine: capture.engine.into(),
+        state_format,
+        model,
+        frame: capture.frame,
+        label: capture.label.into(),
+        save_revision: capture.save_revision,
+        state_sha256: game::sha256(capture.state),
+        save_sha256: game::sha256(capture.save),
+    };
+    publish(
+        root,
+        &id,
+        &[
+            ("state.bin", capture.state),
+            ("save.sav", capture.save),
+            ("receipt.json", &serde_json::to_vec_pretty(&receipt)?),
+        ],
+    )?;
+    Ok(id)
+}
+
+pub(super) fn load(root: &Path, id: &str, session_id: &str, engine: &str) -> Result<Checkpoint> {
+    if !valid_id(id) {
+        return Err("Invalid checkpoint identifier".into());
+    }
+    let directory = root.join(id);
+    if !fs::symlink_metadata(&directory)?.file_type().is_dir() {
+        return Err("Checkpoint must be an owned directory".into());
+    }
+    for name in ["state.bin", "save.sav", "receipt.json"] {
+        if !fs::symlink_metadata(directory.join(name))?
+            .file_type()
+            .is_file()
+        {
+            return Err("Checkpoint files must be regular files".into());
+        }
+    }
+    let receipt: Receipt =
+        serde_json::from_slice(&game::read_bounded(&directory.join("receipt.json"), 16384)?)?;
+    if receipt.schema_version != SCHEMA_VERSION
+        || receipt.id != id
+        || receipt.session_id != session_id
+        || receipt.rom_sha256 != game::YELLOW_SHA256
+    {
+        return Err("Checkpoint identity differs from this session".into());
+    }
+    if receipt.engine != engine {
+        return Err(format!(
+            "Checkpoint requires engine {}, but this worker runs {engine}",
+            receipt.engine
+        )
+        .into());
+    }
+    let state = game::read_bounded(&directory.join("state.bin"), STATE_BYTES)?;
+    let save = game::read_bounded(&directory.join("save.sav"), game::SAVE_SIZE)?;
+    if save.len() != game::SAVE_SIZE
+        || game::sha256(&state) != receipt.state_sha256
+        || game::sha256(&save) != receipt.save_sha256
+        || state_header(&state)? != (receipt.state_format, receipt.model)
+    {
+        return Err("Checkpoint contents do not match their receipt".into());
+    }
+    Ok(Checkpoint {
+        receipt,
+        state,
+        save,
+    })
+}
+
+/// Receipts of every readable checkpoint, oldest first. Unreadable entries are
+/// skipped here and reported by `load` when explicitly requested.
+pub(super) fn list(root: &Path, session_id: &str, engine: &str) -> Result<Vec<Receipt>> {
+    let mut receipts = Vec::new();
+    let Ok(entries) = fs::read_dir(root) else {
+        return Ok(receipts);
+    };
+    for entry in entries {
+        let name = entry?.file_name();
+        if let Some(name) = name.to_str().filter(|name| valid_id(name))
+            && let Ok(checkpoint) = load(root, name, session_id, engine)
+        {
+            receipts.push(checkpoint.receipt);
+        }
+    }
+    receipts.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(receipts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            assert_eq!(
+                self.0.parent(),
+                Some(fs::canonicalize(std::env::temp_dir()).unwrap().as_path())
+            );
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    fn state() -> Vec<u8> {
+        let mut state = vec![7; STATE_BYTES];
+        state[..4].copy_from_slice(&STATE_MAGIC.to_le_bytes());
+        state[8] = 0x80;
+        state
+    }
+
+    fn capture<'a>(state: &'a [u8], save: &'a [u8], label: &'a str) -> Capture<'a> {
+        Capture {
+            session_id: "session",
+            engine: "engine-a",
+            frame: 99,
+            label,
+            save_revision: 0,
+            state,
+            save,
+        }
+    }
+
+    #[test]
+    fn checkpoints_round_trip_and_bind_session_engine_and_contents() {
+        let root =
+            std::env::temp_dir().join(format!("pokebrute-checkpoint-{}", unique_name().unwrap()));
+        fs::create_dir(&root).unwrap();
+        let scratch = Scratch(fs::canonicalize(root).unwrap());
+        let (state, save) = (state(), game::blank_save());
+        let id = create(&scratch.0, capture(&state, &save, "before starter")).unwrap();
+        let loaded = load(&scratch.0, &id, "session", "engine-a").unwrap();
+        assert_eq!((loaded.state, loaded.save), (state.clone(), save.clone()));
+        assert_eq!(loaded.receipt.model, 0x80);
+        assert_eq!(loaded.receipt.frame, 99);
+        assert!(load(&scratch.0, &id, "other", "engine-a").is_err());
+        assert!(load(&scratch.0, &id, "session", "engine-b").is_err());
+        assert!(load(&scratch.0, "../revisions", "session", "engine-a").is_err());
+        assert!(load(&scratch.0, "checkpoint-1/../x", "session", "engine-a").is_err());
+
+        let mut altered = state.clone();
+        altered[100] ^= 1;
+        fs::write(scratch.0.join(&id).join("state.bin"), altered).unwrap();
+        assert!(load(&scratch.0, &id, "session", "engine-a").is_err());
+        assert!(list(&scratch.0, "session", "engine-a").unwrap().is_empty());
+
+        let second = create(&scratch.0, capture(&state, &save, "candidate 1")).unwrap();
+        let listed = list(&scratch.0, "session", "engine-a").unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, second);
+    }
+
+    #[test]
+    fn rejects_unknown_formats_sizes_and_labels() {
+        let root =
+            std::env::temp_dir().join(format!("pokebrute-checkpoint-{}", unique_name().unwrap()));
+        fs::create_dir(&root).unwrap();
+        let scratch = Scratch(fs::canonicalize(root).unwrap());
+        let save = game::blank_save();
+        let mut foreign = state();
+        foreign[0] = 2;
+        assert!(create(&scratch.0, capture(&foreign, &save, "x")).is_err());
+        assert!(create(&scratch.0, capture(&state()[1..], &save, "x")).is_err());
+        assert!(create(&scratch.0, capture(&state(), &save[1..], "x")).is_err());
+        assert!(create(&scratch.0, capture(&state(), &save, "../x")).is_err());
+        assert!(create(&scratch.0, capture(&state(), &save, "")).is_err());
+        assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 0);
+    }
+}

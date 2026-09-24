@@ -1,9 +1,23 @@
-use crate::{Result, control::Owner};
+use crate::{Result, control::Owner, game::observe::SNAPSHOT_BYTES};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 pub const FRAME_BYTES: usize = 160 * 144 * 4;
+/// Two snapshots from consecutive frames, so readers can reject torn state.
+pub const MEMORY_BYTES: usize = 2 * SNAPSHOT_BYTES;
+/// Upper bound for one reply's stereo audio frames (about 1.4 s at 48 kHz).
+pub const MAX_AUDIO_FRAMES: usize = 65_536;
+pub const MAX_RUN_FRAMES: u32 = 7200;
+pub const MAX_SEGMENTS: usize = 128;
+const MAX_METADATA: usize = 4096;
+
+/// Hold `keys` for `frames` consecutive frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Segment {
+    pub keys: u8,
+    pub frames: u16,
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", deny_unknown_fields)]
@@ -17,10 +31,56 @@ pub enum Command {
         epoch: u64,
         owner: Owner,
     },
+    /// Run an input schedule. `video` returns the final frame; `observe`
+    /// returns WRAM/HRAM from the last two frames.
+    Run {
+        segments: Vec<Segment>,
+        epoch: u64,
+        owner: Owner,
+        video: bool,
+        observe: bool,
+    },
+    /// Capture the engine state and SRAM together as an immutable checkpoint.
+    Checkpoint {
+        label: String,
+        epoch: u64,
+        owner: Owner,
+    },
+    /// Restore a checkpoint. Advances the control epoch for the same owner so
+    /// actions planned before the restore are rejected.
+    Restore {
+        checkpoint: String,
+        epoch: u64,
+        owner: Owner,
+    },
+    /// Zero disables audio; otherwise replies carry samples at this rate.
+    Audio {
+        rate: u32,
+    },
     Export,
     Flush,
     AcknowledgeRecovery,
     Stop,
+}
+
+impl Command {
+    /// Validate a schedule and return its total frame count.
+    pub fn schedule_frames(segments: &[Segment]) -> Result<u32> {
+        if segments.is_empty() || segments.len() > MAX_SEGMENTS {
+            return Err("Input schedule is empty or has too many segments".into());
+        }
+        let mut total = 0u32;
+        for segment in segments {
+            if segment.frames == 0 {
+                return Err("Input schedule contains an empty segment".into());
+            }
+            total += u32::from(segment.frames);
+        }
+        if total > MAX_RUN_FRAMES {
+            return Err("Input schedule exceeds the frame budget".into());
+        }
+        Ok(total)
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -32,7 +92,10 @@ pub struct Header {
     pub owner: Owner,
     pub title_byte: u8,
     pub pixel_bytes: usize,
+    pub memory_bytes: usize,
+    pub audio_frames: usize,
     pub export: Option<String>,
+    pub checkpoint: Option<String>,
     pub revision: u64,
     pub recovery: Option<String>,
     pub save_error: Option<String>,
@@ -42,22 +105,38 @@ pub struct Header {
 pub struct Reply {
     pub header: Header,
     pub pixels: Vec<u8>,
+    /// Empty, or two consecutive WRAM/HRAM snapshots.
+    pub memory: Vec<u8>,
+    /// Interleaved stereo i16 samples.
+    pub audio: Vec<i16>,
 }
 
-pub fn write_reply(writer: &mut impl Write, header: &Header, pixels: &[u8]) -> Result<()> {
-    if header.protocol != VERSION
-        || header.pixel_bytes != pixels.len()
-        || (!pixels.is_empty() && pixels.len() != FRAME_BYTES)
+fn valid_sizes(header: &Header) -> bool {
+    header.protocol == VERSION
+        && (header.pixel_bytes == 0 || header.pixel_bytes == FRAME_BYTES)
+        && (header.memory_bytes == 0 || header.memory_bytes == MEMORY_BYTES)
+        && header.audio_frames <= MAX_AUDIO_FRAMES
+}
+
+pub fn write_reply(writer: &mut impl Write, reply: &Reply) -> Result<()> {
+    let header = &reply.header;
+    if !valid_sizes(header)
+        || header.pixel_bytes != reply.pixels.len()
+        || header.memory_bytes != reply.memory.len()
+        || header.audio_frames * 2 != reply.audio.len()
     {
-        return Err("Invalid outgoing worker frame".into());
+        return Err("Invalid outgoing worker reply".into());
     }
     let json = serde_json::to_vec(header)?;
-    if json.len() > 4096 {
+    if json.len() > MAX_METADATA {
         return Err("Worker response metadata is too large".into());
     }
     writer.write_all(&(json.len() as u32).to_le_bytes())?;
     writer.write_all(&json)?;
-    writer.write_all(pixels)?;
+    writer.write_all(&reply.pixels)?;
+    writer.write_all(&reply.memory)?;
+    let audio: Vec<u8> = reply.audio.iter().flat_map(|s| s.to_le_bytes()).collect();
+    writer.write_all(&audio)?;
     writer.flush()?;
     Ok(())
 }
@@ -66,38 +145,108 @@ pub fn read_reply(reader: &mut impl Read) -> Result<Reply> {
     let mut length = [0; 4];
     reader.read_exact(&mut length)?;
     let length = u32::from_le_bytes(length) as usize;
-    if length == 0 || length > 4096 {
+    if length == 0 || length > MAX_METADATA {
         return Err("Invalid worker metadata length".into());
     }
     let mut json = vec![0; length];
     reader.read_exact(&mut json)?;
     let header: Header = serde_json::from_slice(&json)?;
-    if header.protocol != VERSION || (header.pixel_bytes != 0 && header.pixel_bytes != FRAME_BYTES)
-    {
-        return Err("Invalid worker protocol or frame dimensions".into());
+    if !valid_sizes(&header) {
+        return Err("Invalid worker protocol or payload sizes".into());
     }
     let mut pixels = vec![0; header.pixel_bytes];
     reader.read_exact(&mut pixels)?;
-    Ok(Reply { header, pixels })
+    let mut memory = vec![0; header.memory_bytes];
+    reader.read_exact(&mut memory)?;
+    let mut audio = vec![0; header.audio_frames * 4];
+    reader.read_exact(&mut audio)?;
+    let audio = audio
+        .chunks_exact(2)
+        .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    Ok(Reply {
+        header,
+        pixels,
+        memory,
+        audio,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn header() -> Header {
+        Header {
+            protocol: VERSION,
+            frame: 7,
+            epoch: 1,
+            owner: Owner::Agent,
+            title_byte: b'P',
+            pixel_bytes: 0,
+            memory_bytes: MEMORY_BYTES,
+            audio_frames: 2,
+            export: None,
+            checkpoint: Some("checkpoint-1".into()),
+            revision: 0,
+            recovery: None,
+            save_error: None,
+            error: None,
+        }
+    }
+
     #[test]
     fn rejects_oversized_and_truncated_worker_packets() {
         assert!(read_reply(&mut &5000u32.to_le_bytes()[..]).is_err());
         assert!(read_reply(&mut &4u32.to_le_bytes()[..]).is_err());
-        for (protocol, pixel_bytes) in [(1, 0), (VERSION, 100_000_000)] {
-            let json = serde_json::to_vec(&serde_json::json!({
-                "protocol": protocol, "frame": 0, "epoch": 0, "owner": "Paused",
-                "title_byte": 80, "pixel_bytes": pixel_bytes, "export": null,
-                "revision": 0, "recovery": null, "save_error": null, "error": null
-            }))
-            .unwrap();
+        for (protocol, pixel_bytes, memory_bytes, audio_frames) in [
+            (2, 0, 0, 0),
+            (VERSION, 100_000_000, 0, 0),
+            (VERSION, 0, 17, 0),
+            (VERSION, 0, 0, MAX_AUDIO_FRAMES + 1),
+        ] {
+            let mut value = serde_json::to_value(header()).unwrap();
+            value["protocol"] = protocol.into();
+            value["pixel_bytes"] = pixel_bytes.into();
+            value["memory_bytes"] = memory_bytes.into();
+            value["audio_frames"] = audio_frames.into();
+            let json = serde_json::to_vec(&value).unwrap();
             let mut packet = (json.len() as u32).to_le_bytes().to_vec();
             packet.extend(json);
             assert!(read_reply(&mut packet.as_slice()).is_err());
         }
+    }
+
+    #[test]
+    fn round_trips_memory_and_audio_payloads() {
+        let reply = Reply {
+            header: header(),
+            pixels: Vec::new(),
+            memory: vec![9; MEMORY_BYTES],
+            audio: vec![-3, 4, i16::MIN, i16::MAX],
+        };
+        let mut bytes = Vec::new();
+        write_reply(&mut bytes, &reply).unwrap();
+        let decoded = read_reply(&mut bytes.as_slice()).unwrap();
+        assert_eq!(decoded.memory, reply.memory);
+        assert_eq!(decoded.audio, reply.audio);
+        assert_eq!(decoded.header.checkpoint.as_deref(), Some("checkpoint-1"));
+        // A declared payload that does not match the data is refused before writing.
+        let mut mismatched = reply;
+        mismatched.header.audio_frames = 3;
+        assert!(write_reply(&mut Vec::new(), &mismatched).is_err());
+    }
+
+    #[test]
+    fn schedules_are_bounded() {
+        let segment = |frames| Segment { keys: 1, frames };
+        assert_eq!(
+            Command::schedule_frames(&[segment(10), segment(20)]).unwrap(),
+            30
+        );
+        assert!(Command::schedule_frames(&[]).is_err());
+        assert!(Command::schedule_frames(&[segment(0)]).is_err());
+        assert!(Command::schedule_frames(&[segment(7000), segment(201)]).is_err());
+        assert!(Command::schedule_frames(&vec![segment(1); MAX_SEGMENTS + 1]).is_err());
     }
 }

@@ -93,7 +93,7 @@ fn failed_writes_crashes_and_corrupt_revisions_preserve_recoverable_progress() {
     let original_save = fs::read(&save_path).unwrap();
     let backend = native_backend(&project);
     let scratch = Scratch::new();
-    let directory = session::prepare(&rom_path, &save_path, &scratch.0).unwrap();
+    let directory = session::prepare(&rom_path, Some(&save_path), &scratch.0).unwrap();
     let spawn = || {
         Client::spawn(
             std::path::Path::new(env!("CARGO_BIN_EXE_pokebrute")),
@@ -214,7 +214,7 @@ fn sixteen_native_workers_keep_control_saves_and_failures_isolated() {
     let executable = std::path::Path::new(env!("CARGO_BIN_EXE_pokebrute"));
     let mut workers = Vec::new();
     for _ in 0..16 {
-        let directory = session::prepare(&rom, &save, &scratch.0).unwrap();
+        let directory = session::prepare(&rom, Some(&save), &scratch.0).unwrap();
         let mut client = Client::spawn(executable, &directory, &backend).unwrap();
         let control = client
             .request(Command::Control {
