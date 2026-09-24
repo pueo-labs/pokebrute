@@ -27,7 +27,7 @@ fn sixteen_sessions_have_independent_files_and_exclusive_writers() {
     ));
     fs::create_dir(&scratch).unwrap();
     let directories: Vec<_> = (0..16)
-        .map(|_| session::prepare(&rom_path, &save_path, &scratch).unwrap())
+        .map(|_| session::prepare(&rom_path, Some(&save_path), &scratch).unwrap())
         .collect();
     let mut owners: Vec<_> = directories
         .iter()

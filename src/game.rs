@@ -1,4 +1,7 @@
 use crate::Result;
+
+pub mod observe;
+mod tables;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{fs::File, io::Read, path::Path};
@@ -6,6 +9,11 @@ use std::{fs::File, io::Read, path::Path};
 pub const YELLOW_SHA256: &str = "8cbaa499397e4f1a679c992ea9382a2dd7942ab398b48c19829c2d9529de47bf";
 pub const SAVE_SIZE: usize = 32_768;
 pub const ROM_SIZE: usize = 1_048_576;
+
+/// Uninitialized cartridge SRAM as a new game sees it; never a valid save.
+pub fn blank_save() -> Vec<u8> {
+    vec![0xff; SAVE_SIZE]
+}
 
 pub fn sha256(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
