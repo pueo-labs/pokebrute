@@ -249,7 +249,6 @@ Decided on 2026-09-24: mGBA is the runtime, and memory-assisted observation is t
 Remaining choices for implementation:
 
 1. The first bounded co-player task and its target (for example grinding in a named area to a target level). The Yellow progress fixture supports evaluating it.
-2. Whether and when to take the Dependabot Rust toolchain update. The pinned 1.97.1 is unaffected by the regression that 1.98.1 fixes; upgrades require evidence.
 
 Needed when the relevant milestone begins:
 

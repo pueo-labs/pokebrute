@@ -1,0 +1,26 @@
+name: Freshness
+
+# Weekly read-only report of pinned inputs with newer releases. Findings are
+# warning annotations; updates are made and verified as ordinary commits.
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  report:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust tools
+        run: rustup show
+      - name: Report outdated inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/check-freshness.sh

@@ -4,7 +4,9 @@ The only permitted author and public attribution identity is Nick Seal
 <32712898+blisspixel@users.noreply.github.com>, GitHub username blisspixel.
 Do not add assistant, model, vendor, tool, or coauthor credits to repository
 content, commits, pull requests, releases, or UI. Do not add attribution
-trailers or negative attribution disclaimers. Preserve third-party copyright,
+trailers or negative attribution disclaimers. Do not use bots or services that
+author commits or pull requests (such as Dependabot); make updates as ordinary
+commits under the identity above. Preserve third-party copyright,
 license, NOTICE, and other required legal attribution.
 
 Do not use emojis, em dashes, or en dashes. Keep writing concise and technical.
@@ -47,16 +49,21 @@ or controller paths. Preserve source backups and prior valid results. Unknown or
 stale state must not authorize actions. Saves and engine checkpoints are different
 artifacts; separate sessions do not merge collections. Future 1-16+ hunting needs
 dynamic isolated workers and measured admission limits, not a fixed slot array.
-Provider keys belong outside workers and logs; live paid calls require an agreed
-spending cap. Cartridge writes require an identified destination and backup.
+The project incurs no paid cloud spend: no paid APIs or model providers, code
+signing services, or paid CI. Decision and inference providers run locally.
+Cartridge writes require an identified destination and backup.
 
 ## Verification and current dependencies
 
-Use the pinned toolchain and Cargo.lock. Before changing a dependency, native ABI,
-or platform API, check current primary documentation/release notes and existing
-features. Prefer stable versions, minimal features, and standard-library support;
-record justified additions and per-target footprint in docs/development.md.
-Do not upgrade the stack merely because a newer version exists.
+Use the pinned toolchain and Cargo.lock, and keep them current: the Rust
+toolchain, crates, lockfile, GitHub Actions, runner images, and pinned native
+sources move to their latest stable releases once verified. Run
+`scripts/check-freshness.sh` (also a weekly read-only workflow) to find updates.
+Before changing a dependency, native ABI, or platform API, check current primary
+documentation/release notes. Prefer stable versions, minimal features, and
+standard-library support; record justified additions and per-target footprint
+in docs/development.md. An upgrade that breaks verification is fixed at the
+root cause, not skipped.
 
 Run from the repository root for Rust changes:
 

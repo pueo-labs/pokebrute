@@ -142,7 +142,9 @@ fn glyph(byte: u8) -> Option<&'static str> {
 fn screen_text(memory: &Snapshot) -> Vec<String> {
     memory
         .slice(TILE_MAP, 20 * 18)
-        .chunks_exact(20)
+        .as_chunks::<20>()
+        .0
+        .iter()
         .map(|row| {
             // Borders, cursors, and sprites are not text; render them as spaces.
             let line: String = row.iter().map(|&tile| glyph(tile).unwrap_or(" ")).collect();

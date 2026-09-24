@@ -77,7 +77,7 @@ Primary-source research for the next milestones. Local results are marked as obs
 
 ### Delivery, CI, and supply chain
 
-- `windows-2022` remains supported (the latest Windows images moved to VS 2026). `macos-26` and `ubuntu-26.04` are generally available; the pinned images stay until packaging requires newer ones.
+- `windows-2022` remains supported (the latest Windows images moved to VS 2026). `macos-26` and `ubuntu-26.04` are generally available. CI moved to windows-2025, ubuntu-26.04, and macos-26 on 2026-09-24 to stay current.
 - cargo-deny now gates advisories, licenses, bans, and sources. Slint crates declare `GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-3.0`; the distribution route is chosen before release.
 - Artifact attestations on private repositories require GitHub Enterprise Cloud. [Docs](https://docs.github.com/en/actions/concepts/security/artifact-attestations)
 - cargo-packager is the recommended packaging evaluation (Windows installers, macOS app and DMG with notarization, Linux AppImage and deb).
