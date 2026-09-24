@@ -65,6 +65,7 @@ cargo test --locked --no-default-features --test private_fixtures -- --ignored
 cargo test --locked --no-default-features --test native_recovery -- --ignored
 cargo test --locked --no-default-features --test native_checkpoints -- --ignored
 cargo test --locked --release --no-default-features --test native_starter -- --ignored
+cargo test --locked --release --no-default-features --test bench_throughput -- --ignored --nocapture
 ```
 
 These portable Rust tests require user-owned `.local/fixtures/yellow/{yellow.gb,progress.sav,early.sav}`. The native recovery test additionally requires the built bridge at the platform path above, or an explicit `POKEBRUTE_BACKEND` environment override. The storage test covers sixteen independent session directories, writer exclusion, latest-save reopen, exports, lock release, and unchanged fixtures. It does not run sixteen emulators or establish hunt throughput.
@@ -105,7 +106,13 @@ Windows evidence from 2026-09-24:
 
 - The `native_starter` test passes. From blank SRAM it reaches the lab. It completes 32 of 32 attempts, all with distinct outcomes. Replaying the best delay reproduces the same DVs. It saves and exports that candidate, then boots the saved revision in a new worker and continues the game with the identical Pikachu in Oak's lab.
 - A release `starter-search --attempts 200 --save best` run completed 200 of 200 attempts with 200 distinct DV outcomes. The best was Attack 15, Defense 14, Speed 14, Special 13 (attempt 140). The run took 480,700 frames in 277 s, about 1,700 emulated frames per second or 1.4 s per attempt, and the verified export contained that Pikachu.
-- Throughput has not been optimized. Video rendering still runs in search workers, and parallel search is not implemented.
+- Search workers now run headless (below). Parallel search across workers is not implemented.
+
+### Headless search workers
+
+`starter-search` spawns its worker with `--video off`. The bridge then creates the core without a video buffer, so mGBA selects its dummy renderer. The emulated LCD registers, VRAM, and OAM still run; only pixel drawing is skipped. A headless worker refuses `Step` and any `Run` that requests video. The checkpoint test restores a checkpoint captured by a video worker in a headless worker and requires byte-identical memory after the same input schedule.
+
+An interleaved A/B benchmark (`bench_throughput`) measured raw emulation on 2026-09-24 on the Windows laptop, over three rounds of 72,000 frames each: 2,064 to 2,637 frames per second with video and 2,931 to 3,466 headless, about 25 to 50% faster. Results vary with host load and frequency scaling. Starter-search attempts have additional overhead (observation, checkpoint restore, and new-best publication), and the next throughput step is parallel attempts across isolated workers.
 
 ## Dependency baseline
 
@@ -141,7 +148,7 @@ Reproduce counts with `cargo tree --target x86_64-pc-windows-msvc --features des
 - `src/routine.rs`: budgeted routines for new-game setup, dialogue, settling after warps, tile walking with sidesteps, and continuing a saved game, driven through the worker protocol as the agent owner.
 - `src/search.rs`: the Yellow starter route, search, candidate preservation, and in-game save.
 - `src/control.rs`: owner transitions and monotonic control epochs.
-- `native/bridge.c`: ABI version 2 with owned C handles, memory-backed ROM/SRAM, per-frame key schedules up to 7200 frames, optional pixel conversion, side-effect-free WRAM/HRAM reads through `rawRead8`, SRAM cloning, raw engine state save/restore with the previous state and SRAM reinstated on failure, audio capture resampled by blip_buf, and the verified engine revision. It maps only explicit mGBA defaults because `mCoreLoadConfig` would read a user's installed mGBA configuration (BIOS, model, buffers) and change emulation. The Named state API is avoided because loading its embedded SRAM silently masks live save data. No C pointers cross into game-rule code.
+- `native/bridge.c`: ABI version 3 with owned C handles, an optional headless mode that selects mGBA's dummy renderer, memory-backed ROM/SRAM, per-frame key schedules up to 7200 frames, optional pixel conversion, side-effect-free WRAM/HRAM reads through `rawRead8`, SRAM cloning, raw engine state save/restore with the previous state and SRAM reinstated on failure, audio capture resampled by blip_buf, and the verified engine revision. It maps only explicit mGBA defaults because `mCoreLoadConfig` would read a user's installed mGBA configuration (BIOS, model, buffers) and change emulation. The Named state API is avoided because loading its embedded SRAM silently masks live save data. No C pointers cross into game-rule code.
 - `src/runtime.rs`: reviewed unsafe calls with library/handle lifetime and thread ownership.
 - `src/protocol.rs`: protocol version 3, bounded typed commands/metadata, input schedules (at most 128 segments and 7200 frames), checkpoint/restore under control authority, and fixed-size frame, memory, and audio payloads.
 - `src/client.rs`: child-process ownership, a narrow OS/locale/temp environment allowlist, five-second watchdog, graceful stop, and forced termination fallback. Provider credentials are not inherited as environment variables; the process is still not a filesystem sandbox.
