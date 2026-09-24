@@ -43,12 +43,12 @@ Toolchain, crates, lockfile, actions, runner images, and pinned native sources a
 ```text
 pokebrute inspect --rom FILE --save FILE
 pokebrute prepare --rom FILE [--save FILE] --sessions DIRECTORY
-pokebrute smoke --session DIRECTORY --backend LIBRARY
-pokebrute starter-search --session DIRECTORY --backend LIBRARY [--attempts N] [--target ATK,DEF,SPD,SPC] [--checkpoint ID] [--workers N] [--save best]
-pokebrute play --session DIRECTORY --backend LIBRARY
+pokebrute smoke --session DIRECTORY [--backend LIBRARY]
+pokebrute starter-search --session DIRECTORY [--backend LIBRARY] [--attempts N] [--target ATK,DEF,SPD,SPC] [--checkpoint ID] [--workers N] [--save best]
+pokebrute play --session DIRECTORY [--backend LIBRARY]
 ```
 
-`inspect` reads files and emits JSON. `prepare` writes new session copies. `smoke` boots a child worker, exercises bounded title/menu input, verifies ROM/frame output, rejects stale/paused actions, and writes a checked export plus a PPM frame into that private session. It does not prove full gameplay or hardware compatibility. `play` requires the `desktop` Cargo feature and reopens the latest valid saved revision. `prepare` always creates a separate session; give it the private ROM/save paths you want to copy, or omit `--save` to start a new game from blank SRAM. `worker` is an internal child-process mode and is not an interactive entry point.
+Without `--backend`, the native bridge is found next to the executable, or in `build/native/Release` or `build/native` when running from `target/<profile>/`. Otherwise the command stops with a clear error. `inspect` reads files and emits JSON. `prepare` writes new session copies. `smoke` boots a child worker, exercises bounded title/menu input, verifies ROM/frame output, rejects stale/paused actions, and writes a checked export plus a PPM frame into that private session. It does not prove full gameplay or hardware compatibility. `play` requires the `desktop` Cargo feature and reopens the latest valid saved revision. `prepare` always creates a separate session; give it the private ROM/save paths you want to copy, or omit `--save` to start a new game from blank SRAM. `worker` is an internal child-process mode and is not an interactive entry point.
 
 ```sh
 cargo fmt --all -- --check

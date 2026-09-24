@@ -1,5 +1,8 @@
 use pokebrute::{Result, game, session};
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 #[cfg(feature = "desktop")]
 mod desktop;
 mod runtime;
@@ -52,25 +55,26 @@ fn run() -> Result<()> {
         ),
         "worker" => worker::run(
             Path::new(option("--session")?),
-            Path::new(option("--backend")?),
+            &backend(&options)?,
             match options.get("--video").map(String::as_str) {
                 None | Some("on") => true,
                 Some("off") => false,
                 Some(_) => return Err("--video accepts on or off".into()),
             },
         )?,
-        "smoke" => smoke(
-            Path::new(option("--session")?),
-            Path::new(option("--backend")?),
-        )?,
+        "smoke" => smoke(Path::new(option("--session")?), &backend(&options)?)?,
         "starter-search" => starter_search(&options)?,
         #[cfg(feature = "desktop")]
-        "play" => desktop::run(
-            Path::new(option("--session")?),
-            Path::new(option("--backend")?),
-        )?,
+        "play" => desktop::run(Path::new(option("--session")?), &backend(&options)?)?,
         "help" | "--help" => println!(
-            "Pokebrute integration build\n\ninspect --rom FILE --save FILE\nprepare --rom FILE [--save FILE] --sessions DIRECTORY\nsmoke --session DIRECTORY --backend LIBRARY\nplay --session DIRECTORY --backend LIBRARY (requires desktop feature)"
+            "Pokebrute integration build\n\n\
+             inspect --rom FILE --save FILE\n\
+             prepare --rom FILE [--save FILE] --sessions DIRECTORY\n\
+             smoke --session DIRECTORY [--backend LIBRARY]\n\
+             starter-search --session DIRECTORY [--backend LIBRARY] [--attempts N] \
+             [--target ATK,DEF,SPD,SPC] [--checkpoint ID] [--workers N] [--save best]\n\
+             play --session DIRECTORY [--backend LIBRARY] (requires the desktop feature)\n\n\
+             Without --backend, the native bridge is found next to the executable or in build/native."
         ),
         _ => return Err(format!("Unknown command: {command}").into()),
     }
@@ -185,7 +189,7 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
     use pokebrute::{client::Client, routine::WorkerDriver, search};
     let get = |key: &str| options.get(key).map(String::as_str);
     let directory = Path::new(get("--session").ok_or("Missing --session")?);
-    let backend = Path::new(get("--backend").ok_or("Missing --backend")?);
+    let backend = &backend(options)?;
     let attempts = get("--attempts").map_or(Ok(64), str::parse::<u32>)?;
     let workers = get("--workers").map_or(Ok(1), str::parse::<usize>)?;
     if !(1..=64).contains(&workers) {
@@ -258,4 +262,28 @@ fn finish_best(
     }
     client.stop()?;
     Ok(path)
+}
+
+/// The native bridge from --backend, or else next to the executable, or else
+/// in the build/native tree when running from target/<profile>/.
+fn backend(options: &BTreeMap<String, String>) -> Result<PathBuf> {
+    if let Some(path) = options.get("--backend") {
+        return Ok(PathBuf::from(path));
+    }
+    let name = format!(
+        "{}pokebrute_runtime{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    );
+    let executable = std::env::current_exe()?;
+    let directory = executable.parent().ok_or("Executable has no directory")?;
+    let mut candidates = vec![directory.join(&name)];
+    if let Some(project) = directory.parent().and_then(Path::parent) {
+        candidates.push(project.join("build/native/Release").join(&name));
+        candidates.push(project.join("build/native").join(&name));
+    }
+    candidates
+        .into_iter()
+        .find(|candidate| candidate.is_file())
+        .ok_or_else(|| format!("Native bridge {name} not found; pass --backend LIBRARY").into())
 }
