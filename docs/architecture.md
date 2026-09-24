@@ -23,10 +23,10 @@ flowchart LR
 | Game runtime | Emulator core (mGBA today) or a later standalone-game integration; frames, audio, inputs, and persistence |
 | Game adapter | Identify the build, decode state, supply game rules, and expose supported capabilities |
 | Observation provider | Read memory/text or interpret captured game pixels locally |
-| Decision provider | Select from allowed actions using Jev, a deterministic policy, or a future planner |
+| Decision provider | Select from allowed actions using a scripted policy or an optional local model |
 | Controller | Own inputs, validate action preconditions, cancel work, and execute bounded routines |
 | Session store | Preserve source saves, working saves, checkpoints, candidates, and lineage |
-| User interface | Show the game, objective, control owner, stopping controls, results, and spending |
+| User interface | Show the game, objective, control owner, stopping controls, and results |
 
 Keep these boundaries independent of OS-specific input APIs and model runtimes. Rust is the planned language for the shared core, session supervisor, and workers. Slint with Rust is the natively rendered desktop interface candidate. The application must run on Windows, macOS, and Linux without a web frontend, embedded browser, or required Python/Node runtime. The native binding is implemented; the UI toolkit decision remains open in milestone 0. See the [stack decision](stack-decision.md).
 
@@ -121,17 +121,15 @@ Measure field accuracy, unknown/abstention rate, false shiny detections, menu-st
 
 If existing readers fail repeatedly, a small supervised classifier/detector becomes a candidate. Training follows evidence and a labeled dataset. Do not assume a model trained on one palette or menu layout generalizes to a fan remake.
 
-## Jev integration
+## Local decision provider
 
-Use a decision-provider interface so the game engine can operate with a scripted baseline and with live Jev. OpenRouter exposes two routes billed to the same key: `POST https://openrouter.ai/api/alpha/decisions`, used by the OpenRouter SDKs, and `POST https://openrouter.ai/api/v1/systemone`, used by TypeSafe's SDK when pointed at OpenRouter. The Decisions request carries `model`, `state`, and typed `questions`, with optional `provider`, `sessionId`, `trace`, and `user`. There is no timeout field, so deadlines are enforced by the client. Pin `typesafe/jev-1.13` rather than the moving `~typesafe/jev-latest` alias. [OpenRouter Jev guide](https://openrouter.ai/docs/guides/community/jev), [request schema](https://github.com/OpenRouterTeam/typescript-sdk/blob/main/src/models/decisionsrequest.ts), [TypeSafe API](https://docs.typesafe.ai/api)
+Use a decision-provider interface so the game engine runs the same task with a scripted policy or an optional local model. The project incurs no paid cloud spend, so no provider may require an account, credential, or paid API. A local model runs behind a user-operated Ollama or llama.cpp endpoint; the supervisor talks to it over the local network only, and the base install never requires it. The earlier Jev/OpenRouter evaluation is withdrawn; its findings remain in [research](research.md) as history.
 
-Ask event-driven questions: when a battle menu opens, a battle ends, an HP threshold is crossed, or a routine finishes, never per frame. Batch the questions for one decision point into a single request; they are answered in parallel. For mutually exclusive actions, use one Choice over the currently legal macro actions, including wait or pause-for-user. Each option carries a description of its locally computed consequence (for example type effectiveness, PP remaining, likely knockout). Menu cursors and button sequences stay in deterministic routines (`src/routine.rs`); never offer raw buttons, which public harnesses found unreliable. Route a low confidence answer to the scripted baseline or a pause; calibrate the threshold on representative tasks. Supply recent outcomes and the current objective because the application owns persistent memory. Do not let a model write persistent notes; public long-running agents propagated errors through them.
+Ask event-driven questions: when a battle menu opens, a battle ends, an HP threshold is crossed, or a routine finishes, never per frame. For mutually exclusive actions, offer one typed choice over the currently legal macro actions, including wait or pause-for-user. Each option carries a description of its locally computed consequence (for example type effectiveness, PP remaining, likely knockout). Menu cursors and button sequences stay in deterministic routines (`src/routine.rs`); never offer raw buttons, which public harnesses found unreliable. Constrain a local model's output to the allowed choices (for example with a JSON schema) and route low confidence, a timeout, or an invalid answer to the scripted policy or a pause. Supply recent outcomes and the current objective because the application owns persistent memory. Do not let a model write persistent notes; public long-running agents propagated errors through them.
 
-Perform damage estimates, pathfinding, stat comparisons, shiny formulas, and budget accounting in code. The model selects among meaningful options. Evaluate confidence thresholds on representative tasks; neither a high probability nor a constrained answer guarantees a correct action. [Jev limitations](https://docs.typesafe.ai/model-jaggedness/jev-1.13), [confidence](https://docs.typesafe.ai/confidence)
+Perform damage estimates, pathfinding, stat comparisons, and shiny formulas in code. A provider selects among meaningful options; neither a constrained answer nor a high self-reported confidence guarantees a correct action, so evaluate thresholds on representative tasks against the scripted baseline.
 
-The transport must have finite deadlines (about 1.5 s is a starting point to measure against), cancellation, at most one retry and only before any action executes, and shared rate/spending limits. OpenRouter has no idempotency key, and cancelling a non-streaming request still bills it. It should pause the affected task on uncertainty, unavailable funds, or persistent failure. It must never retry a completed game action merely because an API response was lost. Validate the current state before executing any returned choice.
-
-Keep the API key in the supervisor's environment or credential store. Send only task-relevant structured state. The native viewing interface and game bridge do not need the key. Decision logs record model, action, result, and cost without credentials. Jev mode requires a configured provider and spending cap; local manual play and deterministic starter/hunt routines remain available without it.
+The decision call must have finite deadlines (measure a local model's latency on the target hardware and budget from it), cancellation, and at most one retry before any action executes. It must never retry a completed game action. Validate the current state before executing any returned choice. Decision logs record provider, model, action, result, and latency. Manual play and deterministic starter/hunt routines never depend on a model.
 
 ## Controller handoff and gameplay routines
 
@@ -139,7 +137,7 @@ Exactly one owner may issue inputs to a session: the user or the agent. Taking o
 
 Initial routines are implemented for Yellow (new-game setup, dialogue, settling after warps, tile walking, continuing a saved game, and saving through the start menu); see [development](development.md#yellow-starter-search). Extend them to pathfinding over a decoded collision map, healing, and battle actions. Each routine has preconditions, a maximum frame/action budget, observable completion, and a recovery outcome. Replace fixed sleep sequences with state checks. Pause instead of endlessly repeating failed navigation.
 
-Keep local controls responsive during network calls and model inference. Show actual observed outcomes in the event timeline. Any generated narration must be based on that timeline and must not claim to expose Jev's internal reasoning.
+Keep local controls responsive during model inference. Show actual observed outcomes in the event timeline. Any generated narration must be based on that timeline and must not claim to expose a model's internal reasoning.
 
 ## Starter and shiny workflows
 
@@ -165,7 +163,7 @@ Write new exports to a temporary file, validate them, then publish atomically wh
 
 The implemented Yellow store uses complete staged directories for both revisions and exports. See [save preservation](save-safety.md) for exact publication, recovery, and shutdown behavior. `src/session.rs` and its store module are the canonical persistence path. Protected encounter checkpoints and discovery guards remain required before hunting can be enabled.
 
-Workers must have independent paths and writer locks even if they start from the same backup. Diversify attempts through gameplay/input timing and audit repeated sequences. Global scheduling includes CPU load, available memory, rendering cost, API rate limits, and spending. Protect the foreground session's responsiveness.
+Workers must have independent paths and writer locks even if they start from the same backup. Diversify attempts through gameplay/input timing and audit repeated sequences. Global scheduling includes CPU load, available memory, rendering cost, and local model capacity. Protect the foreground session's responsiveness.
 
 The scheduler targets a user-selected 1-16 hunt sessions and may admit more when measured budgets permit. Use dynamic worker/session collections rather than a fixed sixteen-slot engine. Start with one session; validate increasing counts and resource admission before enabling the multi-session interface. The current viewer owns one process-isolated session and is not a parallel hunt scheduler.
 

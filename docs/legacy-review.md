@@ -6,7 +6,7 @@ Reviewed: 2026-09-20. Scope: source, configuration, existing logs, and syntax/co
 
 The root [crystal_brute.py](../crystal_brute.py) attempts to launch mGBA instances, execute a key sequence, inspect screenshots, log results, and stop after detecting a shiny. Configuration selects Totodile, perfect mode, and a single emulator in test mode. Earlier experiments remain in [WIP](../WIP/README.md).
 
-The original intent matches two planned modes: starter selection and shiny hunting. It does not yet implement the proposed co-player, portable native application, Jev integration, optional local inference, or reliable cartridge export.
+The original intent matches two planned modes: starter selection and shiny hunting. It does not yet implement the proposed co-player, portable native application, local decision making, optional local inference, or reliable cartridge export.
 
 ## Findings
 

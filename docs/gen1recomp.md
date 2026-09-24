@@ -28,9 +28,9 @@ The engine has a native mod platform. Its documented surfaces include map inform
 Proposed integration:
 
 1. A small local bridge reads supported native state and normalizes it into PokéBrute JSON.
-2. A local deterministic policy or optional Jev provider selects among permitted actions for the current objective.
+2. A local deterministic policy or optional local model selects among permitted actions for the current objective.
 3. Local routines apply ordinary game inputs or equivalent validated native actions.
-4. Controller ownership, cancellation, spending limits, and observation freshness stay in PokéBrute.
+4. Controller ownership, cancellation, and observation freshness stay in PokéBrute.
 5. The game renders normally, including a separately tested visual mod if desired.
 
 This is an engineering proposal. The external bridge, transport, hidden-stat reader, and manual takeover behavior still need implementation and evaluation. Where public hooks are insufficient, document the missing field or operation before relying on version-sensitive engine internals.

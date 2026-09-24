@@ -33,6 +33,14 @@ Revisit when it offers a stable mod-API version, an external control or headless
 
 Memory-assisted observation is the default for starter search and the first agent task. It reads exact values without writing memory, RNG, or stats. Screen-only observation remains a separately evaluated policy; hidden values stay unknown or ranged under it.
 
+### Local decisions and no paid services
+
+PokéBrute incurs no paid cloud spend: no paid APIs or model providers, no code-signing services, and no paid CI. Decisions come from local scripted policies first and optionally from a model the user runs on their own hardware through Ollama or llama.cpp. The earlier plan to call Jev through OpenRouter is withdrawn; its dated findings stay in [research](docs/research.md) as history.
+
+### Open-source distribution
+
+PokéBrute is open source, not a published store application. Distribution means building from source on each platform, with optional unsigned release archives later. Code signing, notarization, and installer-store work are out of scope. Dependencies stay current through ordinary commits informed by the read-only Freshness workflow; no bot authors commits or pull requests.
+
 ## Next steps
 
 Ordered by value and dependency. Each item names why it comes now.
@@ -41,14 +49,14 @@ Completed on 2026-09-24: search workers run headless with mGBA's dummy renderer 
 
 1. **Worker admission and per-attempt overhead.** Why: parallel starter search now works, and on the development laptop (16 logical CPUs) it saturates near 8 workers. Replace the user-chosen `--workers` count with measured admission that respects the foreground session, CPU and memory budgets, and a user maximum, as [SCALE-01](docs/specification.md#scale-01-independent-sessions-and-honest-throughput) requires. Reduce per-attempt cost: keep a verified checkpoint in worker memory instead of re-reading and hashing it on every restore, and observe less often while dialogue advances. Record results per host configuration.
 2. **Observation hardening.** Progress on 2026-09-24: observation schema 2 adds stored stats and menu cursors, party records must fit the Gen 1 stat formula, and a real rival-battle test checks both sides of the battle. Why: routines and future agent decisions are only as reliable as the scene and field readers. Build a labeled set of real screens (title, intro, naming, overworld, text, menus, battles, save summary, transitions) with expected observations. Add battle and menu fields (whose turn, the menu and cursor, move PP). Add a validator that recomputes stats from base stats, DVs, stat experience, and level. Keep unknown-over-guess behavior.
-3. **Milestone 3 bounded co-play design, then a capped trial.** Why: it is the product's primary mode, and the research shows what works.
-   - State comes from RAM, with pathfinding done locally. The model makes event-driven, typed decisions over macro actions such as a battle move, healing, or continuing to grind. It never chooses raw buttons.
-   - Implementation: an OpenRouter Decisions client with client-side deadlines and at most one retry before any action executes; local A* over a RAM-decoded collision map; a scripted baseline run alongside; and safety rules in code (heal floor, no 0-PP battles, stop at target).
-   - Metrics align with the PokeAgent benchmark (completion, time, actions, tokens, cost), plus interventions and fallbacks.
-   - A live trial needs a user-provided key and an agreed spending cap.
+3. **Milestone 3 local co-play: scripted baseline first, then an optional local model.** Why: it is the product's primary mode, the research shows what works, and it must run without paid services.
+   - State comes from RAM, with pathfinding done locally. Decisions are event-driven, typed choices over macro actions such as a battle move, healing, or continuing to grind. No decision provider chooses raw buttons.
+   - First a scripted grinding policy built on the existing routines and battle routine, with local A* over a RAM-decoded collision map and safety rules in code (heal floor, no 0-PP battles, stop at target). The current naive battle routine loses the first rival battle, so move choice is the first gap to close.
+   - Then an optional local model through a user-run Ollama or llama.cpp endpoint, behind the same decision contract: finite deadlines, confidence routing to the scripted fallback, and no network beyond the local endpoint.
+   - Metrics align with the PokeAgent benchmark (completion, time, actions), plus interventions, fallbacks, and local inference latency.
 4. **UI integration of starter search and checkpoints.** Why: the search works headlessly but is not yet visible or controllable from the application. Show progress, candidates, and stop limits. Checkpoints and branch lineage need their own view, and the user must be able to take over at any time.
 5. **Crystal adapter preparation.** Why: Crystal is the first native shiny-hunt rules family. Pin pokecrystal symbols for the exact build (1.0 and 1.1 differ) and implement the shiny DV rule (Defense, Speed, and Special 10; Attack with bit 1 set). Pin the MBC3 clock in hunt workers for reproducibility, and strip the 48-byte clock footer to export exactly 32,768 bytes.
-6. **Packaging prerequisites.** Why: every milestone must stay distributable. This needs a native backend path relative to the executable (today `--backend` is required), generated crate notices (cargo-about), and an evaluation of cargo-packager for Windows, macOS app bundles, and Linux AppImage/deb. Signing needs cost agreements first (Azure Artifact Signing, Apple Developer ID).
+6. **Source distribution prerequisites.** Why: every milestone must stay buildable by anyone from source. This needs a native backend path relative to the executable (today `--backend` is required), tested source build instructions per platform, generated third-party notices (cargo-about) for any binary archive, and optionally unsigned release archives. No signing, notarization, or installer-store work is planned.
 7. **Second backend candidate.** Why: continuity without depending on one upstream. Evaluate SameBoy (Expat license, library build, BESS state to buffers) behind the same worker ABI once the primary workflow is stable. gambatte-core and GSE serve only as external cross-checks of Pokemon RNG timing; they are GPL and are not bundled.
 
 ## Priority and dependencies
@@ -58,7 +66,7 @@ Completed on 2026-09-24: search workers run headless with mGBA's dummy renderer 
 | 0 | Game contract and portable integration | Identified Yellow ROM and baseline fixtures | A tested integration, native UI decision, dependency audit, and state contract (runtime decided: mGBA) |
 | 1 | Playable session and save preservation | 0 | Play, pause, resume, and reopen an exported working save |
 | 2 | Trustworthy local observation | 1 | Game state becomes validated JSON; uncertain fields remain unknown |
-| 3 | Jev co-player for a bounded task | 2 | Watch it grind, interrupt it, and hand the controller back |
+| 3 | Local co-player for a bounded task | 2 | Watch it grind, interrupt it, and hand the controller back |
 | 4 | Starter search | 2 and save guarantees from 1 | Distinct attempts, preserved candidates, and a verified selected starter |
 | 5 | Second game and first fan-game adapter | 2; reuse control/search contracts from 3 or 4 as available | Reuse the shared engine without inheriting incorrect rules |
 | 6 | One complete shiny hunt | 4's search/preservation routines and a shiny-capable adapter from 5 | Verify detection, acquisition, and a saved result |
@@ -109,7 +117,7 @@ Requirements: [VIEW-01](docs/specification.md#view-01-live-game-and-understandab
 See [save preservation](docs/save-safety.md). The desktop plays game audio at the device rate, accepts gamepads, and offers 1x/2x/4x speed. UI automation measured the expected frame rates, and a native test confirmed audio sample timing. Still open: checkpoint lineage and UI, protected discoveries, full progress equivalence, a physical gamepad check, and a physical restore.
 
 - Provide a live game window, audio, keyboard/controller input, pause, and speed control.
-- Establish explicit manual, agent, paused, and stopped states; use a scripted controller to test ownership before live Jev integration. Manual control must work without any model service, API account, or network connection.
+- Establish explicit manual, agent, paused, and stopped states; use a scripted controller to test ownership before any model-driven decisions. Manual control must work without any model service, API account, or network connection.
 - Copy the imported save into a session workspace. Keep the original unchanged and prevent two processes from writing the same working save.
 - Separate emulator checkpoints from cartridge-format saves. Record game/build identity and parent branch on both.
 - Preserve append-only validated save revisions and explicit recovery evidence. Never automatically prune protected discoveries or their checkpoints; halt destructive hunt actions until preservation succeeds, including after worker restart.
@@ -137,21 +145,23 @@ Still open: a labeled evaluation set, battle and menu state fields, a stat recom
 
 **Done when:** release-critical fields pass the curated fixtures without silent misclassification, invalid observations cannot issue actions, and reported performance includes uncertainty and unsupported cases. Memory-assisted and screen-only results are evaluated separately. A visual model is optional if simpler extraction already meets the requirements.
 
-## 3. Hand a bounded task to Jev
+## 3. Hand a bounded task to a local co-player
 
 Requirements: [AI-01](docs/specification.md#ai-01-bounded-provider-decisions), [TASK-01](docs/specification.md#task-01-persistent-objectives-and-measured-coverage), [CTRL-01](docs/specification.md#ctrl-01-single-controller-owner), [VIEW-01](docs/specification.md#view-01-live-game-and-understandable-controls).
 
-- Add the OpenRouter Decisions integration with a pinned model ID (`typesafe/jev-1.13`), client-side deadlines (the request has no timeout field), cancellation, at most one retry before any action executes, and a shared spending limit. There is no idempotency key; never replay a completed action.
-- Offer Jev one typed Choice per decision point over currently legal macro actions (for example a battle move, going to heal, or continuing to grind), each described with locally computed consequences. Menu cursors and buttons stay in deterministic routines; do not offer raw buttons.
-- Plan movement with local A* over a RAM-decoded collision map and live warps. Enforce safety rules in code regardless of the choice. Detect loops locally (no progress, repeated position, repeated failure) and pause.
-- Run a scripted baseline in every evaluation. Report completion, wall-clock time, actions, tokens, and cost (aligned with the PokeAgent benchmark), plus interventions, fallbacks, low-confidence and stale discards, and latency percentiles.
-- Supply only the current objective, relevant observations, recent outcomes, and allowed actions.
-- Start with one task such as training in a specified area to a target level, including healing and a clear stopping condition.
-- Execute choices through local navigation and battle routines. Validate outcomes and detect loops.
-- Admit takeover without waiting for a model response, cancel queued actions, release held buttons, and reject delayed responses from before the handoff. Measure takeover latency against a declared responsiveness budget.
-- Show the live game, objective, control owner, progress, and observed events. Labels must distinguish actual actions from suggested actions.
+**Current evidence:** budgeted routines drive new-game setup, walking, dialogue, saving, and battles on Windows. A battle routine plays the first rival battle to its end and judges the outcome inside the battle; its naive move choice loses. No grinding task, pathfinding, or model-driven decision exists yet.
 
-**Done when:** the task finishes across multiple starting fixtures, a takeover works during movement and an API wait, and handing back resumes from the new state. Network failure, exhausted budget, and an uncertain observation lead to a recoverable pause. Measure task completion and interventions against a scripted baseline.
+- Start with one task such as training in a specified area to a target level, including healing and a clear stopping condition.
+- Implement a scripted policy first. Plan movement with local A* over a RAM-decoded collision map and live warps. Choose battle moves from locally computed consequences (type effectiveness, PP, expected damage). Enforce safety rules in code regardless of the choice. Detect loops locally (no progress, repeated position, repeated failure) and pause.
+- Define the decision contract so an optional local model can replace the scripted choice: one typed choice per decision point over currently legal macro actions (for example a battle move, going to heal, or continuing to grind), each described with locally computed consequences. Menu cursors and buttons stay in deterministic routines; do not offer raw buttons.
+- Evaluate a local model only through a user-run Ollama or llama.cpp endpoint on the same machine or network. Apply finite deadlines, cancellation, and confidence routing to the scripted fallback. No paid provider, account, or credential is required.
+- Supply only the current objective, relevant observations, recent outcomes, and allowed actions.
+- Execute choices through local navigation and battle routines. Validate outcomes and never replay a completed action.
+- Admit takeover without waiting for a decision, cancel queued actions, release held buttons, and reject delayed decisions from before the handoff. Measure takeover latency against a declared responsiveness budget.
+- Show the live game, objective, control owner, progress, and observed events. Labels must distinguish actual actions from suggested actions.
+- Report completion, wall-clock time, and actions (aligned with the PokeAgent benchmark), plus interventions, fallbacks, low-confidence and stale discards, and decision latency percentiles, against the scripted baseline.
+
+**Done when:** the task finishes across multiple starting fixtures, a takeover works during movement and during a pending local-model decision, and handing back resumes from the new state. An unavailable local model and an uncertain observation lead to a recoverable pause or the scripted fallback. Measure task completion and interventions against the scripted baseline.
 
 ## 4. Search and preserve better starters
 
@@ -159,12 +169,12 @@ Requirements: [START-01](docs/specification.md#start-01-correct-starter-search),
 
 **Current evidence (Windows, memory-assisted):** `starter-search` drives a new game to a pre-starter checkpoint in Oak's lab. Each attempt varies the frame delay and records exact Pikachu DVs, and each new best is preserved as a checkpoint. The chosen candidate is saved in the game and exported. A 200-attempt run produced 200 distinct DV outcomes with a best of 15/14/14/13. An automated test reproduces the best by replay and verifies that the exported save boots and continues with the same Pikachu. See [development](docs/development.md#yellow-starter-search). Search workers run headless. `--workers N` splits attempts across isolated sessions branched from the pre-starter checkpoint; each branch reproduces the serial outcome for the same delay. Still open: a screen-only range evaluator, measured worker admission, a physical-cartridge restore, and UI integration.
 
-- Begin with Yellow's Pikachu acquisition path in a separate fresh-game branch or a verified checkpoint before generation. Preserve the imported progress fixtures. This deterministic mode does not require Jev, a vision model, or native shinies.
+- Begin with Yellow's Pikachu acquisition path in a separate fresh-game branch or a verified checkpoint before generation. Preserve the imported progress fixtures. This deterministic mode does not require a decision model, a vision model, or native shinies.
 - Define target constraints using the game's DVs/IVs, applicable natures/abilities, and a stat preference. Validate any requested shiny/stat combination against the game rules before search.
 - Validate the four 0-15 Gen 1 DVs, derived HP DV, and stat experience. Screen-only evaluation must retain ambiguous DV ranges caused by level/stat rounding.
 - Reject known impossible combinations. Label reachability that has not been established instead of promising a perfect result.
 - Generate candidates through gameplay. Vary input timing or gameplay paths and track repeated outcomes/RNG states where supported.
-- Preserve the best candidate and its compatible checkpoint before another attempt. Stop on a target match or the user's attempt/spending limit.
+- Preserve the best candidate and its compatible checkpoint before another attempt. Stop on a target match or the user's attempt limit.
 - Complete the starter acquisition, preservation, and compatible save export. An all-max-DV Gen 1 target cannot also meet the Gen 2 shiny DV constraint.
 
 **Done when:** positive/negative fixtures verify the selected game's stat rules, retries cannot overwrite a preserved candidate, and the selected starter survives a fresh game boot. Report exact DVs separately from inferred ranges. Record attempt count, observable repeated RNG sequences, and duplicate stat outcomes separately; matching stats alone do not prove a repeated attempt sequence.
@@ -203,7 +213,7 @@ Requirements: [TASK-01](docs/specification.md#task-01-persistent-objectives-and-
 - Persist objectives and completed steps outside the model context. Reconcile them after manual play or checkpoint loading.
 - Test recovery from losing battles, blocked paths, depleted items, and interrupted dialogue.
 - Add a readable event timeline, checkpoints, highlights, and optional narration driven by actual game events.
-- Consider a separate planning model only if tests show that longer reasoning improves completion enough to justify latency and cost.
+- Consider a larger local planning model only if tests show that longer reasoning improves completion enough to justify its latency and hardware requirements.
 
 **Done when:** each advertised story segment has repeatable success evidence and intervention statistics. A full-game claim requires a full-game run on the advertised build. The watch interface remains responsive while the agent works and while the user plays.
 
@@ -215,7 +225,7 @@ Requirements: [SCALE-01](docs/specification.md#scale-01-independent-sessions-and
 
 - Give each worker its own save, checkpoints, event stream, RNG history, and input ownership.
 - Provide a configurable session count targeting 1-16 concurrent hunts. Allow counts above 16 when resource limits and measured responsiveness permit them; do not hard-code sixteen as the engine ceiling. Default to one until the user increases it.
-- Add scheduling, memory limits, model concurrency limits, and a global request/spending budget.
+- Add scheduling, memory limits, and local model concurrency limits.
 - Render the selected session smoothly; throttle or disable rendering for background sessions where supported.
 - Track observed RNG states/sequences and duplicate outcomes separately across workers. Equal stats alone do not prove a repeated RNG sequence. Do not treat duplicated deterministic sequences as independent trials; report when state visibility prevents reliable deduplication.
 - Preserve a discovery immediately and route it into the acquisition workflow. Other workers cannot overwrite it.
@@ -253,7 +263,6 @@ Remaining choices for implementation:
 Needed when the relevant milestone begins:
 
 - A working local Ollama endpoint and a model to benchmark, if using visual inference. This does not block direct state-reader work.
-- An OpenRouter key configured locally and an agreed spending cap before live Jev evaluation. Do not put the key in documentation, logs, or source control.
-- Agreement on signing costs (Azure Artifact Signing, Apple Developer ID) before signed packages.
+- A working local Ollama or llama.cpp endpoint and a model, if evaluating model-driven co-play decisions. The scripted policy does not need one.
 - A specific fan game and release for the first fan adapter, plus the physical destination if cartridge play is wanted.
 - Access to macOS/Linux and additional GPU configurations before marking them verified. Core portability work does not wait for all test hardware.

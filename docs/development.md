@@ -12,7 +12,7 @@ Each session has an OS-level exclusive writer lock. The controller rejects stale
 
 Save inspection covers the main checksum and party records, including exact DVs and derived HP. It does not validate all box records, flags, or game progress. The store publishes immutable revisions and separate export directories after flushing and reading back their contents. Reopen selects the latest valid revision. Recovery from damaged or unfinished newer publications starts paused and requires acknowledgment. Graceful close flushes current SRAM; failed preservation keeps the window open. Save inside the game first. See [save preservation](save-safety.md) for the storage contract and limits.
 
-Yellow starter search works headlessly (see below). Full progress equivalence, Jev, local inference, shiny hunting, and the parallel scheduler are not implemented. Gamepad input has not been exercised with a physical controller, including input while the window is unfocused. The current UI owns one session. The planned hunt interface targets 1-16 simultaneous sessions, with higher counts subject to measured resource limits.
+Yellow starter search works headlessly (see below). Full progress equivalence, co-play decision making (scripted or local model), local inference, shiny hunting, and the parallel scheduler are not implemented. Gamepad input has not been exercised with a physical controller, including input while the window is unfocused. The current UI owns one session. The planned hunt interface targets 1-16 simultaneous sessions, with higher counts subject to measured resource limits.
 
 ## Build on Windows, macOS, and Linux
 

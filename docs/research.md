@@ -22,6 +22,8 @@ Minimal dependencies does not mean that a Rust GUI has a small resolved graph au
 
 ## Jev through OpenRouter
 
+> Decision 2026-09-24: PokéBrute uses no paid services, so Jev through OpenRouter is not planned. These findings are kept as history.
+
 OpenRouter lists `typesafe/jev-1.13` with a 32K context window and a price of $0.042 per million input tokens, with no output-token charge. On 2026-09-24 its public API listing showed endpoint `typesafe/jev-1.13-20260917`, while the model web page returned 404; recheck before relying on either. [Model listing](https://openrouter.ai/typesafe/jev-1.13)
 
 The official SDK implementation confirms a separate `POST https://openrouter.ai/api/alpha/decisions` route. Its request contains `model`, `state`, and a map of typed questions; a Choice supplies named criteria and instructions. Use that schema rather than assuming a chat-completions client accepts the same payload. [Transport](https://github.com/OpenRouterTeam/typescript-sdk/blob/main/src/funcs/alphaDecisionsCreate.ts), [request](https://github.com/OpenRouterTeam/typescript-sdk/blob/main/src/models/decisionsrequest.ts), [Choice](https://github.com/OpenRouterTeam/typescript-sdk/blob/main/src/models/decisionschoicequestion.ts)
@@ -63,6 +65,8 @@ Primary-source research for the next milestones. Local results are marked as obs
 
 ### Jev, OpenRouter, and public Pokemon agents
 
+> Decision 2026-09-24: PokéBrute uses no paid services, so Jev through OpenRouter is not planned. These findings are kept as history.
+
 - Jev answers typed Choice, Score, and yes/no questions over supplied state; it produces no free text. Questions in one request are answered in parallel. [API](https://docs.typesafe.ai/api), [limitations](https://docs.typesafe.ai/model-jaggedness/jev-1.13)
 - OpenRouter routes: `/api/alpha/decisions` (SDKs) and `/api/v1/systemone` (TypeSafe SDK). The Decisions request has no timeout field and there is no idempotency key. Cancelling a non-streaming request still bills it. Per-key credit limits and `GET /api/v1/key` report remaining budget; 402 and 429 responses need distinct handling. [Jev guide](https://openrouter.ai/docs/guides/community/jev), [limits](https://openrouter.ai/docs/api_reference/limits), [streaming](https://openrouter.ai/docs/api_reference/streaming)
 - Public harnesses (Gemini, Claude, and GPT Plays Pokemon; jev-plays-pokemon) converge on a few lessons:
@@ -80,8 +84,8 @@ Primary-source research for the next milestones. Local results are marked as obs
 - `windows-2022` remains supported (the latest Windows images moved to VS 2026). `macos-26` and `ubuntu-26.04` are generally available. CI moved to windows-2025, ubuntu-26.04, and macos-26 on 2026-09-24 to stay current.
 - cargo-deny now gates advisories, licenses, bans, and sources. Slint crates declare `GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-3.0`; the distribution route is chosen before release.
 - Artifact attestations on private repositories require GitHub Enterprise Cloud. [Docs](https://docs.github.com/en/actions/concepts/security/artifact-attestations)
-- cargo-packager is the recommended packaging evaluation (Windows installers, macOS app and DMG with notarization, Linux AppImage and deb).
-- Azure Artifact Signing costs money and has eligibility limits, so it needs agreement first. [Pricing](https://azure.microsoft.com/en-us/pricing/details/artifact-signing/)
+- cargo-packager could build Windows installers, macOS app bundles, and Linux AppImage and deb packages. Decision 2026-09-24: PokéBrute is open source and distributed as source builds with optional unsigned archives, so installers, code signing (Azure Artifact Signing is paid), and notarization are not planned.
+- Dependency updates are found by the read-only Freshness workflow and made as ordinary commits; bot-authored update tools are not used.
 - Slint 1.18.1 fixes a blank window at startup with winit and software rendering. [Changelog](https://github.com/slint-ui/slint/blob/v1.18.1/CHANGELOG.md)
 
 ### Runtimes, clocks, and cartridges
@@ -145,10 +149,10 @@ A hacked game and its save must match the destination runtime. Epilogue separate
 ## Experiments still required
 
 1. Complete UI measurements (focus, accessibility, performance budgets) and runtime evidence on macOS and Linux. The runtime itself is selected.
-2. Search throughput with a dummy renderer, then parallel starter search across isolated workers.
+2. Measured worker admission for parallel search (the dummy renderer and parallel starter search are done).
 3. Compare game decoding, OCR, and local vision on the same labeled frames.
-4. Run a capped Jev evaluation against a scripted baseline, then a bounded game task.
-5. Measure controller takeover while a request or local inference is in flight.
+4. Build a scripted grinding baseline, then compare an optional local model (Ollama or llama.cpp) against it on a bounded game task.
+5. Measure controller takeover while local inference is in flight.
 6. Target Crystal as the second official rules family, then test one exact fan build for adapter isolation.
 7. Measure duplicate attempts, CPU/memory saturation, and encounter throughput at 1, 2, 4, 8, and 16 sessions, then higher counts where resources allow.
 8. Verify a physical cartridge round trip using the exact intended destination.
