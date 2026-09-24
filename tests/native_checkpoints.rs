@@ -234,3 +234,55 @@ fn new_game_sessions_boot_from_blank_sram_without_publishing_revisions() {
     assert_eq!(reopened.revision(), 0);
     assert_eq!(reopened.save, game::blank_save());
 }
+
+#[test]
+#[ignore = "Requires the private Yellow ROM and built native bridge; see docs/development.md"]
+fn audio_capture_tracks_emulated_time_and_can_be_disabled() {
+    let project = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let rom_path = project.join(".local/fixtures/yellow/yellow.gb");
+    let scratch = Scratch::new();
+    let directory = session::prepare(&rom_path, None, &scratch.0).unwrap();
+    let executable = Path::new(env!("CARGO_BIN_EXE_pokebrute"));
+    let mut client = Client::spawn(executable, &directory, &native_backend(&project)).unwrap();
+    let epoch = client
+        .request(Command::Control {
+            owner: Owner::Agent,
+        })
+        .unwrap()
+        .header
+        .epoch;
+    assert!(
+        client
+            .request(Command::Audio { rate: 7 })
+            .unwrap()
+            .header
+            .error
+            .is_some()
+    );
+    let configured = client.request(Command::Audio { rate: 48_000 }).unwrap();
+    assert!(configured.header.error.is_none());
+    // Let the title music start, then measure one emulated second in pieces.
+    run(&mut client, epoch, &[(0, 600)], false);
+    let mut samples = Vec::new();
+    for _ in 0..10 {
+        let reply = run(&mut client, epoch, &[(0, 60)], false);
+        assert_eq!(reply.audio.len(), reply.header.audio_frames * 2);
+        samples.extend(reply.audio);
+    }
+    // 600 frames at 59.7275 Hz is 10.0456 s of audio at 48 kHz. Individual
+    // emulated frames can run long (for example with the LCD off), so allow
+    // 1%; the earlier undrained implementation lost over 80% of samples.
+    let frames = samples.len() / 2;
+    let expected = 48_000.0 * 600.0 / 59.7275;
+    assert!(
+        (frames as f64 - expected).abs() < expected * 0.01,
+        "{frames} frames for {expected}"
+    );
+    assert!(
+        samples.iter().any(|&sample| sample != 0),
+        "title music is silent"
+    );
+    client.request(Command::Audio { rate: 0 }).unwrap();
+    assert!(run(&mut client, epoch, &[(0, 60)], false).audio.is_empty());
+    client.stop().unwrap();
+}

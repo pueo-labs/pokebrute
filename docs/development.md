@@ -6,17 +6,17 @@ Updated: 2026-09-24. This is a development build, not a packaged release. Source
 
 The Rust integration identifies the exact English Yellow ROM by SHA-256, checks the main save checksum and party structure, and creates a separate session directory from an imported save or, for a new game, from blank SRAM. A native mGBA worker boots that game from memory-backed copies, runs bounded per-frame input schedules with or without video conversion, returns real 160x144 RGBA frames, and exposes a known ROM byte for the integration check.
 
-Runtime checkpoints capture the raw engine state and SRAM together as immutable, hash-verified artifacts bound to the session, ROM, and exact engine build. Restoring one advances the control epoch so actions planned before the restore are refused. A real-game test shows that a restored checkpoint replays byte-identical WRAM, HRAM, and frames in the same process and in a new worker process. Memory-assisted observation decodes location, player, party (species, level, HP, status, moves/PP, experience, exact DVs), battle participants, scene, and screen text from two consecutive side-effect-free WRAM/HRAM samples. Fields that disagree between samples or fail structural checks are reported as unknown. The experimental Slint window displays those frames and provides keyboard/on-screen controls, pause/resume, and explicit export.
+Runtime checkpoints capture the raw engine state and SRAM together as immutable, hash-verified artifacts bound to the session, ROM, and exact engine build. Restoring one advances the control epoch so actions planned before the restore are refused. A real-game test shows that a restored checkpoint replays byte-identical WRAM, HRAM, and frames in the same process and in a new worker process. Memory-assisted observation decodes location, player, party (species, level, HP, status, moves/PP, experience, exact DVs), battle participants, scene, and screen text from two consecutive side-effect-free WRAM/HRAM samples. Fields that disagree between samples or fail structural checks are reported as unknown. The experimental Slint window displays those frames and plays game audio through the default output device. It provides keyboard, gamepad, and on-screen controls, 1x/2x/4x speed, pause/resume, and explicit export. The worker resamples audio to the device rate with mGBA's blip_buf and drains it after every emulated frame. The window keeps about 100 ms buffered by adjusting its frame period by at most 0.5%. Underruns play silence, and faster speeds mute audio. Gamepads are polled with gilrs using a positional Nintendo layout: the east face button is A, the south face button is B, and the d-pad or left stick moves. If no audio device or gamepad backend is available, the game still plays.
 
 Each session has an OS-level exclusive writer lock. The controller rejects stale epochs and input while paused. A five-second request watchdog terminates an unresponsive worker; a failed worker leaves a stopped interface rather than enabling imaginary control. This is crash containment, not a filesystem sandbox or verified checkpoint recovery.
 
 Save inspection covers the main checksum and party records, including exact DVs and derived HP. It does not validate all box records, flags, or game progress. The store publishes immutable revisions and separate export directories after flushing and reading back their contents. Reopen selects the latest valid revision. Recovery from damaged or unfinished newer publications starts paused and requires acknowledgment. Graceful close flushes current SRAM; failed preservation keeps the window open. Save inside the game first. See [save preservation](save-safety.md) for the storage contract and limits.
 
-Yellow starter search works headlessly (see below). Audio playback, gamepads, UI speed controls, full progress equivalence, Jev, local inference, shiny hunting, and the parallel scheduler are not implemented. The native bridge can capture audio samples; no UI plays them yet. The current UI owns one session. The planned hunt interface targets 1-16 simultaneous sessions, with higher counts subject to measured resource limits.
+Yellow starter search works headlessly (see below). Full progress equivalence, Jev, local inference, shiny hunting, and the parallel scheduler are not implemented. Gamepad input has not been exercised with a physical controller, including input while the window is unfocused. The current UI owns one session. The planned hunt interface targets 1-16 simultaneous sessions, with higher counts subject to measured resource limits.
 
 ## Build on Windows, macOS, and Linux
 
-Use Rust/Cargo and CMake for shared implementation, builds, and tests. PowerShell helpers are optional Windows conveniences. Install a C/C++ toolchain, Git, CMake, Rust, and the [Slint desktop prerequisites](https://docs.slint.dev/latest/docs/slint/guide/backends-and-renderers/backend_winit/) for the host. Rust is pinned to 1.97.1 with rustfmt and Clippy. The locally verified Windows native toolchain is Visual Studio 2022 Build Tools with Windows SDK and CMake 4.3.2.
+Use Rust/Cargo and CMake for shared implementation, builds, and tests. PowerShell helpers are optional Windows conveniences. Install a C/C++ toolchain, Git, CMake, Rust, and the [Slint desktop prerequisites](https://docs.slint.dev/latest/docs/slint/guide/backends-and-renderers/backend_winit/) for the host. Linux desktop builds also need ALSA and udev development headers (for example `libasound2-dev` and `libudev-dev`) for audio and gamepads. Rust is pinned to 1.97.1 with rustfmt and Clippy. The locally verified Windows native toolchain is Visual Studio 2022 Build Tools with Windows SDK and CMake 4.3.2.
 
 From the project root, on all three platforms:
 
@@ -36,7 +36,7 @@ CMake fetches the pinned mGBA source unless supplied an existing clean checkout 
 
 The Rust binary is under `target/release/`, with `.exe` on Windows. For a headless build, omit `--features desktop`. The optional Windows `scripts/build.ps1` and `scripts/run-yellow.ps1` wrap these native/Cargo workflows. No application behavior or shared test depends on PowerShell.
 
-The 2026-09-20 upstream check found [Rust 1.98.1](https://blog.rust-lang.org/2026/09/03/Rust-1.98.1/) as current stable, [Slint 1.18.0](https://docs.rs/slint/1.18.0/slint/) matching the UI pin, and [mGBA 0.10.5](https://github.com/mgba-emu/mgba/releases/tag/0.10.5) matching the engine pin. The tested Rust 1.97.1 remains pinned; upgrades require build/runtime evidence. CMake now uses the supported `FetchContent_MakeAvailable` path and verifies the cached source is at the pinned commit and clean.
+The 2026-09-20 upstream check found [Rust 1.98.1](https://blog.rust-lang.org/2026/09/03/Rust-1.98.1/) as current stable, [Slint 1.18.0](https://docs.rs/slint/1.18.0/slint/) matching the then UI pin, and [mGBA 0.10.5](https://github.com/mgba-emu/mgba/releases/tag/0.10.5) matching the engine pin. The tested Rust 1.97.1 remains pinned; upgrades require build/runtime evidence. CMake now uses the supported `FetchContent_MakeAvailable` path and verifies the cached source is at the pinned commit and clean.
 
 ## Commands and verification
 
@@ -81,6 +81,16 @@ The [initial matrix run](https://github.com/blisspixel/pokebrute/actions/runs/35
 
 Current Windows evidence includes nine passing unit/protocol tests, the separately passing private sixteen-session storage test, and a real native smoke run. An exported save was imported into a fresh session, booted again, and retained the checked party/DV values. Native UI automation verified that pause stopped frame advancement, resume restarted it, export produced a new save, and graceful close completed. The updated smoke verifies byte-identical saved revision/export reopen. The complete window was inspected at the laptop's 200% display scale. Original and fixture hashes remained unchanged.
 
+Desktop audio, gamepad, and speed evidence from 2026-09-24 (Windows, release build, progress fixture):
+
+- UI automation measured 59.3, 118.0, and 236.0 emulated frames per second at 1x, 2x, and 4x, then 59.0 after returning to 1x.
+- The window opened a 48 kHz output stream and reported muting while fast. It closed gracefully with exit code 0.
+- A native test measured 483,422 stereo frames for 600 emulated frames at 48 kHz, within 0.3% of nominal, with non-silent title music. Disabling audio stops capture.
+- Two defects were found and fixed while building this. The first undrained implementation lost over 80% of samples. And the configuration isolation that stopped reading a user's mGBA configuration had left the master volume at 0, so the bridge now sets it explicitly.
+- Screenshots must copy the presented window: `PrintWindow` captured partially updated software-rendered buffers, while the on-screen window was consistent.
+
+Slint is pinned to 1.18.1, which fixes a blank window at startup with winit and software rendering (slint-ui/slint#13500), our exact configuration.
+
 The full toolkit decision still needs keyboard/focus edge cases, screen-reader evaluation, complete save/progress round trips, declared performance budgets, packaging, and macOS/Linux gameplay runs. mGBA's build emits upstream MSVC warnings; they remain recorded integration work rather than application warnings being silently suppressed.
 
 ## Yellow starter search
@@ -104,7 +114,7 @@ Measured from Cargo.lock for `x86_64-pc-windows-msvc`, excluding the root packag
 | Cargo feature set | Direct dependencies | Packages reachable through normal edges | Including build edges |
 | --- | --- | --- | --- |
 | Default/headless | 4 | 22 | 22 |
-| `desktop` | 5 | 239 | 244 |
+| `desktop` | 7 | 245 | 250 |
 
 These are dependency-graph counts, not separate installed services or DLLs. Normal edges also reach procedural-macro dependencies; the columns are not a count of code necessarily linked into the final executable. Cargo.lock also contains optional/other-platform packages outside the active Windows build. Keep feature and platform scope with every future count.
 
@@ -115,8 +125,10 @@ These are dependency-graph counts, not separate installed services or DLLs. Norm
 | `sha2` | Exact ROM/save fingerprints | Maintained SHA-256 implementation |
 | `libloading` | Versioned native bridge with retained library lifetime | Small portable wrapper around OS library loading |
 | `slint` | Native desktop UI | Optional; defaults disabled; winit, software rendering, accessibility, std, and required compatibility features |
+| `cpal` | Audio output | Optional with `desktop`; default features (WASAPI, CoreAudio, ALSA). Adds cpal and dasp_sample on Windows; the `windows` crates were already present |
+| `gilrs` | Gamepad input | Optional with `desktop`; default features. Adds gilrs, gilrs-core, fnv, and vec_map on Windows; Slint and winit have no gamepad events |
 
-The observed Windows GUI executable plus native bridge is approximately 11.3 MiB before notices or packaging. This is a development artifact measurement, not an installer-size or startup guarantee. The GUI graph is substantial despite five direct dependencies, so Slint remains subject to the toolkit evaluation. The headless/core workflow does not require it. There is no application HTTP client, async runtime, model runner, database, or server in the current stack.
+The observed Windows GUI executable plus native bridge is approximately 12.2 MiB before notices or packaging (12,485,120 plus 295,936 bytes on 2026-09-24). This is a development artifact measurement, not an installer-size or startup guarantee. The GUI graph is substantial despite seven direct dependencies, so Slint remains subject to the toolkit evaluation. The headless/core workflow does not require it. There is no application HTTP client, async runtime, model runner, database, or server in the current stack.
 
 Reproduce counts with `cargo tree --target x86_64-pc-windows-msvc --features desktop -e normal,build --prefix none --format '{p}'`, removing repeated `(*)` markers and deduplicating package/version pairs. Compare with `--no-default-features`. Review features with `cargo tree -e features`; a source download alone does not mean that crate is compiled for the active target.
 

@@ -1,3 +1,6 @@
+mod audio;
+mod gamepad;
+
 use crate::runtime;
 use pokebrute::{Result, client::Client, control::Owner, protocol::Command};
 use slint::{
@@ -26,6 +29,8 @@ slint::slint! {
         in property <bool> recovering: false;
         in property <bool> closing: false;
         in property <bool> close-failed: false;
+        in property <string> speed-text: "Speed 1x";
+        in property <string> io-text: "Audio starting";
         callback toggle-pause();
         callback export-save();
         callback key-input(int, bool);
@@ -33,6 +38,7 @@ slint::slint! {
         callback release-keys();
         callback focus-game();
         callback force-close();
+        callback cycle-speed();
         focus-game => { game-input.focus(); }
         function key-code(text: string) -> int {
             if text == Key.UpArrow { return 64; }
@@ -92,13 +98,14 @@ slint::slint! {
                     Text { text: "Manual play"; color: #f4f0df; font-size: 22px; font-weight: 600; }
                     Button { text: root.failed ? "Session stopped" : root.recovering ? "Resume recovered save" : root.paused ? "Resume game" : "Pause game"; enabled: !root.failed && !root.closing; height: 40px; clicked => { root.toggle-pause(); root.focus-game(); } }
                     Button { text: "Export saved progress"; enabled: !root.failed && !root.closing && !root.recovering; height: 40px; clicked => { root.export-save(); } }
+                    Button { text: root.speed-text; accessible-label: "Game speed. Faster speeds mute audio."; enabled: !root.failed && !root.closing; height: 34px; clicked => { root.cycle-speed(); root.focus-game(); } }
                     if root.close-failed: Button { text: "Close using last saved revision"; clicked => { root.force-close(); } }
                     Rectangle { height: 1px; background: #354447; }
                     Text { text: "CONTROLLER"; color: #a7b4b5; font-size: 11px; letter-spacing: 1px; }
                     HorizontalLayout { height: 34px; spacing: 6px; Button { text: "Left"; clicked => { root.pulse-input(32); } } Button { text: "Up"; clicked => { root.pulse-input(64); } } Button { text: "Right"; clicked => { root.pulse-input(16); } } }
                     HorizontalLayout { height: 34px; spacing: 6px; Button { text: "A"; clicked => { root.pulse-input(1); } } Button { text: "Down"; clicked => { root.pulse-input(128); } } Button { text: "B"; clicked => { root.pulse-input(2); } } }
                     HorizontalLayout { height: 34px; spacing: 6px; Button { text: "Select"; clicked => { root.pulse-input(4); } } Button { text: "Start"; clicked => { root.pulse-input(8); } } }
-                    Text { text: "Click the game to use the keyboard.\nArrows move. Z / X are A / B.\nEnter is Start. Space is Select."; color: #a7b4b5; wrap: word-wrap; font-size: 12px; }
+                    Text { text: "Click the game to use the keyboard.\nArrows move. Z / X are A / B.\nEnter is Start. Space is Select.\nGamepads: east face button is A, south is B."; color: #a7b4b5; wrap: word-wrap; font-size: 12px; }
                     Rectangle { vertical-stretch: 1; background: transparent; }
                     Text { text: "Save inside the game to keep progress. Valid saved progress is preserved automatically. Exports are separate files."; color: #b8c5c4; wrap: word-wrap; font-size: 12px; }
                 }
@@ -107,7 +114,7 @@ slint::slint! {
                 height: root.close-failed || root.recovering ? 108px : 60px; background: #1c2729; border-radius: 8px;
                 VerticalLayout { padding: 13px; spacing: 5px;
                     Text { text: root.status-text; color: #e5c15b; wrap: root.close-failed || root.recovering ? word-wrap : no-wrap; overflow: elide; }
-                    Text { text: "Integration build: audio, gamepads, and agent tasks are not enabled yet."; color: #9cadad; font-size: 12px; }
+                    Text { text: root.io-text; color: #9cadad; font-size: 12px; }
                 }
             }
         }
@@ -131,6 +138,10 @@ struct State {
     revision: u64,
     status: String,
     frame_received: Instant,
+    /// Emulated frames per displayed frame: 1, 2, or 4.
+    speed: u32,
+    gamepads: usize,
+    audio: String,
 }
 
 pub fn run(session: &Path, backend: &Path) -> Result<()> {
@@ -157,7 +168,33 @@ pub fn run(session: &Path, backend: &Path) -> Result<()> {
         revision: 0,
         status: "Starting your session...".into(),
         frame_received: Instant::now(),
+        speed: 1,
+        gamepads: 0,
+        audio: String::new(),
     }));
+    // The stream stays on this thread; the supervisor only feeds its queue.
+    let (_output, sink) = match audio::Output::start() {
+        Ok((output, sink)) => {
+            state.lock().unwrap().audio = format!("Audio {} Hz", output.rate);
+            let rate = output.rate;
+            (Some(output), Some((rate, sink)))
+        }
+        Err(error) => {
+            state.lock().unwrap().audio = format!("Audio unavailable: {error}");
+            (None, None)
+        }
+    };
+    {
+        let state = Arc::clone(&state);
+        app.on_cycle_speed(move || {
+            let mut state = state.lock().unwrap();
+            state.speed = match state.speed {
+                1 => 2,
+                2 => 4,
+                _ => 1,
+            };
+        });
+    }
     {
         let state = Arc::clone(&state);
         app.on_toggle_pause(move || {
@@ -236,7 +273,7 @@ pub fn run(session: &Path, backend: &Path) -> Result<()> {
         let session = session.to_owned();
         let backend = backend.to_owned();
         thread::spawn(move || {
-            if let Err(error) = supervise(&state, &session, &backend) {
+            if let Err(error) = supervise(&state, &session, &backend, sink) {
                 let mut state = state.lock().unwrap();
                 state.owner = Owner::Paused;
                 state.failed = true;
@@ -270,6 +307,15 @@ pub fn run(session: &Path, backend: &Path) -> Result<()> {
             app.set_close_failed(state.close_failed);
             app.set_recovering(state.recovering);
             app.set_status_text(state.status.clone().into());
+            app.set_speed_text(format!("Speed {}x", state.speed).into());
+            let muted = if state.speed > 1 { " (muted while fast)" } else { "" };
+            app.set_io_text(
+                format!(
+                    "{}{muted}  |  Gamepads connected: {}  |  Agent tasks are not enabled in this build.",
+                    state.audio, state.gamepads
+                )
+                .into(),
+            );
             app.set_frame_text(
                 format!(
                     "Frame {}  |  Save revision {}  |  Updated {} ms ago",
@@ -291,8 +337,16 @@ pub fn run(session: &Path, backend: &Path) -> Result<()> {
     Ok(())
 }
 
-fn supervise(state: &Arc<Mutex<State>>, session: &Path, backend: &Path) -> Result<()> {
+fn supervise(
+    state: &Arc<Mutex<State>>,
+    session: &Path,
+    backend: &Path,
+    audio: Option<(u32, audio::Sink)>,
+) -> Result<()> {
     let mut client = Client::spawn(&std::env::current_exe()?, session, backend)?;
+    let mut pads = gamepad::Pads::new();
+    // Audio is captured only at normal speed; 0 disables it in the worker.
+    let mut audio_rate = 0;
     let initial = client.request(Command::Control {
         owner: Owner::Paused,
     })?;
@@ -309,9 +363,11 @@ fn supervise(state: &Arc<Mutex<State>>, session: &Path, backend: &Path) -> Resul
     let mut epoch = 0;
     loop {
         let started = Instant::now();
-        let (desired, mut keys, export, closed, force_close, acknowledge) = {
+        let (pad_keys, connected) = pads.poll();
+        let (desired, mut keys, export, closed, force_close, acknowledge, speed) = {
             let mut state = state.lock().unwrap();
-            let keys = state.keys | if state.pulse.1 > 0 { state.pulse.0 } else { 0 };
+            state.gamepads = connected;
+            let keys = state.keys | pad_keys | if state.pulse.1 > 0 { state.pulse.0 } else { 0 };
             state.pulse.1 = state.pulse.1.saturating_sub(1);
             let export = std::mem::take(&mut state.export);
             let acknowledge = std::mem::take(&mut state.acknowledge_recovery);
@@ -322,8 +378,20 @@ fn supervise(state: &Arc<Mutex<State>>, session: &Path, backend: &Path) -> Resul
                 state.closed,
                 state.force_close,
                 acknowledge,
+                state.speed,
             )
         };
+        if let Some((rate, sink)) = &audio {
+            let wanted = if speed == 1 { *rate } else { 0 };
+            if wanted != audio_rate {
+                let reply = client.request(Command::Audio { rate: wanted })?;
+                if let Some(error) = reply.header.error {
+                    return Err(error.into());
+                }
+                audio_rate = wanted;
+                sink.clear();
+            }
+        }
         if closed {
             if force_close {
                 state.lock().unwrap().finished = true;
@@ -394,11 +462,16 @@ fn supervise(state: &Arc<Mutex<State>>, session: &Path, backend: &Path) -> Resul
                 keys &= !192;
             }
             let reply = client.request(Command::Step {
-                frames: 1,
+                frames: speed,
                 keys,
                 epoch,
                 owner,
             })?;
+            if let Some((_, sink)) = &audio
+                && audio_rate != 0
+            {
+                sink.push(&reply.audio);
+            }
             if let Some(error) = reply.header.error {
                 return Err(error.into());
             }
@@ -418,7 +491,19 @@ fn supervise(state: &Arc<Mutex<State>>, session: &Path, backend: &Path) -> Resul
             state.frame = reply.header.frame;
             state.frame_received = Instant::now();
         }
-        thread::sleep(Duration::from_nanos(16_742_706).saturating_sub(started.elapsed()));
+        thread::sleep(frame_period(audio.as_ref(), audio_rate).saturating_sub(started.elapsed()));
     }
     Ok(())
+}
+
+/// One Game Boy frame (59.7275 Hz). While audio plays, stretch or shorten the
+/// period by at most 0.5% to keep about 100 ms buffered without resampling.
+fn frame_period(audio: Option<&(u32, audio::Sink)>, audio_rate: u32) -> Duration {
+    const FRAME_NANOS: f64 = 16_742_706.0;
+    let Some((_, sink)) = audio.filter(|_| audio_rate != 0) else {
+        return Duration::from_nanos(FRAME_NANOS as u64);
+    };
+    let target = f64::from(audio_rate) / 10.0;
+    let error = ((sink.buffered_frames() as f64 - target) / target).clamp(-1.0, 1.0);
+    Duration::from_nanos((FRAME_NANOS * (1.0 + 0.005 * error)) as u64)
 }

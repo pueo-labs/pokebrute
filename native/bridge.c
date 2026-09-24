@@ -21,11 +21,15 @@
 #define PB_MAX_FRAMES 7200
 #define PB_WRAM_BYTES 0x2000
 #define PB_HRAM_BYTES 0x7f
-#define PB_AUDIO_CAPACITY 8192
+#define PB_BLIP_CAPACITY 8192
+/* Stereo frames held between reads: about 1.4 s at 48 kHz. */
+#define PB_AUDIO_FRAMES 65536
 
 struct pb_runtime {
     struct mCore* core;
     int audio_enabled;
+    size_t audio_frames;
+    int16_t audio[PB_AUDIO_FRAMES * 2];
     color_t pixels[PB_WIDTH * PB_HEIGHT];
 };
 
@@ -50,6 +54,30 @@ PB_API void pb_destroy(struct pb_runtime* runtime) {
 static void drain_audio(struct pb_runtime* runtime) {
     blip_clear(runtime->core->getAudioChannel(runtime->core, 0));
     blip_clear(runtime->core->getAudioChannel(runtime->core, 1));
+    runtime->audio_frames = 0;
+}
+
+/* blip_buf stops accepting samples once PB_BLIP_CAPACITY are pending, so move
+ * them into the runtime buffer after every frame. On overflow the oldest
+ * audio is discarded so playback stays current. */
+static void collect_audio(struct pb_runtime* runtime) {
+    struct blip_t* left = runtime->core->getAudioChannel(runtime->core, 0);
+    struct blip_t* right = runtime->core->getAudioChannel(runtime->core, 1);
+    int available = blip_samples_avail(left);
+    if (available > blip_samples_avail(right)) available = blip_samples_avail(right);
+    if (available <= 0) return;
+    size_t count = (size_t)available;
+    if (count > PB_AUDIO_FRAMES) count = PB_AUDIO_FRAMES;
+    if (runtime->audio_frames + count > PB_AUDIO_FRAMES) {
+        size_t discard = runtime->audio_frames + count - PB_AUDIO_FRAMES;
+        memmove(runtime->audio, runtime->audio + discard * 2,
+                (runtime->audio_frames - discard) * 2 * sizeof(int16_t));
+        runtime->audio_frames -= discard;
+    }
+    int16_t* target = runtime->audio + runtime->audio_frames * 2;
+    blip_read_samples(left, target, (int)count, 1);
+    blip_read_samples(right, target + 1, (int)count, 1);
+    runtime->audio_frames += count;
 }
 
 PB_API struct pb_runtime* pb_create(const unsigned char* rom, size_t rom_size,
@@ -63,6 +91,9 @@ PB_API struct pb_runtime* pb_create(const unsigned char* rom, size_t rom_size,
     if (!runtime->core->init(runtime->core)) { free(runtime->core); free(runtime); return NULL; }
     mCoreInitConfig(runtime->core, NULL);
     mCoreConfigSetDefaultIntValue(&runtime->core->config, "logLevel", 0);
+    /* Full-scale output; without a config file mGBA's master volume maps to 0. */
+    mCoreConfigSetDefaultIntValue(&runtime->core->config, "volume", 0x100);
+    mCoreConfigSetDefaultIntValue(&runtime->core->config, "mute", 0);
     /* Map only these explicit defaults. mCoreLoadConfig would also read a user's
      * installed mGBA configuration (BIOS, model, buffers) and change emulation. */
     mCoreLoadForeignConfig(runtime->core, &runtime->core->config);
@@ -96,7 +127,8 @@ PB_API int pb_run(struct pb_runtime* runtime, const unsigned char* keys, unsigne
     for (unsigned frame = 0; frame < frames; ++frame) {
         runtime->core->setKeys(runtime->core, keys[frame]);
         runtime->core->runFrame(runtime->core);
-        if (!runtime->audio_enabled) drain_audio(runtime);
+        if (runtime->audio_enabled) collect_audio(runtime);
+        else drain_audio(runtime);
     }
     runtime->core->setKeys(runtime->core, 0);
     if (rgba) {
@@ -117,7 +149,7 @@ PB_API int pb_audio_configure(struct pb_runtime* runtime, unsigned rate) {
     drain_audio(runtime);
     runtime->audio_enabled = rate != 0;
     if (rate) {
-        runtime->core->setAudioBufferSize(runtime->core, PB_AUDIO_CAPACITY);
+        runtime->core->setAudioBufferSize(runtime->core, PB_BLIP_CAPACITY);
         for (int channel = 0; channel < 2; ++channel) {
             blip_set_rates(runtime->core->getAudioChannel(runtime->core, channel),
                            runtime->core->frequency(runtime->core), rate);
@@ -126,18 +158,16 @@ PB_API int pb_audio_configure(struct pb_runtime* runtime, unsigned rate) {
     return 1;
 }
 
-/* Drain up to max_frames interleaved stereo samples; returns frames written. */
+/* Move up to max_frames of the oldest buffered interleaved stereo samples;
+ * returns frames written. */
 PB_API size_t pb_audio_read(struct pb_runtime* runtime, int16_t* samples, size_t max_frames) {
     if (!runtime || !samples || !runtime->audio_enabled) return 0;
-    struct blip_t* left = runtime->core->getAudioChannel(runtime->core, 0);
-    struct blip_t* right = runtime->core->getAudioChannel(runtime->core, 1);
-    int available = blip_samples_avail(left);
-    if (available > blip_samples_avail(right)) available = blip_samples_avail(right);
-    if ((size_t)available > max_frames) available = (int)max_frames;
-    if (available <= 0) return 0;
-    blip_read_samples(left, samples, available, 1);
-    blip_read_samples(right, samples + 1, available, 1);
-    return (size_t)available;
+    size_t count = runtime->audio_frames < max_frames ? runtime->audio_frames : max_frames;
+    memcpy(samples, runtime->audio, count * 2 * sizeof(int16_t));
+    memmove(runtime->audio, runtime->audio + count * 2,
+            (runtime->audio_frames - count) * 2 * sizeof(int16_t));
+    runtime->audio_frames -= count;
+    return count;
 }
 
 /* Copy current-bank WRAM (C000-DFFF) then HRAM (FF80-FFFE) without bus side
