@@ -1,6 +1,6 @@
 use crate::{
     Result,
-    game::{self, SaveSummary},
+    game::{self, Game, SaveSummary},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -37,6 +37,22 @@ pub struct Parent {
 
 pub const SCHEMA_VERSION: u32 = 3;
 
+/// The game a manifest names, if its identity and ROM hash agree.
+fn manifest_game(manifest: &Manifest) -> Result<Game> {
+    let game = Game::from_id(&manifest.game_id).ok_or("Unsupported session game")?;
+    if manifest.rom_sha256 != game.rom_sha256() {
+        return Err("Session ROM identity differs from its game".into());
+    }
+    Ok(game)
+}
+
+fn prefix(game: Game) -> &'static str {
+    match game {
+        Game::Yellow => "yellow",
+        Game::Crystal => "crystal",
+    }
+}
+
 pub fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
     file.write_all(bytes)?;
@@ -46,32 +62,35 @@ pub fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
 
 /// Create an isolated session. Without a save, the game starts from blank SRAM.
 pub fn prepare(rom_path: &Path, save_path: Option<&Path>, root: &Path) -> Result<PathBuf> {
-    let rom = game::read_bounded(rom_path, game::ROM_SIZE)?;
-    game::verify_yellow(&rom)?;
-    let (save, summary) = match save_path {
+    let rom = game::read_bounded(rom_path, game::MAX_ROM_SIZE)?;
+    let game = Game::identify(&rom)?;
+    // The source keeps the exact imported file, including any clock footer;
+    // the working save is the cartridge SRAM alone.
+    let (source, save, summary) = match save_path {
         Some(path) => {
-            let save = game::read_bounded(path, game::SAVE_SIZE)?;
-            let summary = game::inspect_yellow_save(&save)?;
-            (save, Some(summary))
+            let source = game::read_bounded(path, game::MAX_IMPORTED_SAVE)?;
+            let sram = game::cartridge_sram(&source)?.to_vec();
+            let summary = game.inspect_save(&sram)?;
+            (Some(source), sram, Some(summary))
         }
-        None => (game::blank_save(), None),
+        None => (None, game::blank_save(), None),
     };
     fs::create_dir_all(root)?;
     // Time, process id, and a per-process counter: two prepares in one
     // process within the same clock tick still get distinct sessions.
-    let id = format!("yellow-{}", store::unique_name()?);
+    let id = format!("{}-{}", prefix(game), store::unique_name()?);
     let directory = root.join(&id);
     fs::create_dir(&directory)?;
     write_new(&directory.join("game.gb"), &rom)?;
-    if summary.is_some() {
-        write_new(&directory.join("source.sav"), &save)?;
+    if let Some(source) = &source {
+        write_new(&directory.join("source.sav"), source)?;
     }
     write_new(&directory.join("working.sav"), &save)?;
     let manifest = Manifest {
         schema_version: SCHEMA_VERSION,
         session_id: id,
-        game_id: "yellow-en-canonical".into(),
-        rom_sha256: game::YELLOW_SHA256.into(),
+        game_id: game.id().into(),
+        rom_sha256: game.rom_sha256().into(),
         source_save: summary,
         parent: None,
     };
@@ -90,23 +109,24 @@ pub fn branch(parent: &Path, checkpoint_id: &str, root: &Path) -> Result<(PathBu
     let parent = fs::canonicalize(parent)?;
     let parent_manifest: Manifest =
         serde_json::from_slice(&game::read_bounded(&parent.join("session.json"), 16384)?)?;
-    if !(1..=SCHEMA_VERSION).contains(&parent_manifest.schema_version)
-        || parent_manifest.game_id != "yellow-en-canonical"
-        || parent_manifest.rom_sha256 != game::YELLOW_SHA256
-    {
-        return Err("Unsupported parent session identity or schema".into());
+    if !(1..=SCHEMA_VERSION).contains(&parent_manifest.schema_version) {
+        return Err("Unsupported parent session schema".into());
     }
-    let rom = game::read_bounded(&parent.join("game.gb"), game::ROM_SIZE)?;
-    game::verify_yellow(&rom)?;
+    let game = manifest_game(&parent_manifest)?;
+    let rom = game::read_bounded(&parent.join("game.gb"), game::MAX_ROM_SIZE)?;
+    if Game::identify(&rom)? != game {
+        return Err("Parent session ROM differs from its manifest".into());
+    }
     let source = checkpoint::load_verified(
         &parent.join("checkpoints"),
         checkpoint_id,
         &parent_manifest.session_id,
+        game.rom_sha256(),
     )?;
     // The starting SRAM is exactly the checkpoint's; it may hold partial game
     // writes that are not a valid save. Its hash is recorded as lineage.
     fs::create_dir_all(root)?;
-    let id = format!("yellow-branch-{}", store::unique_name()?);
+    let id = format!("{}-branch-{}", prefix(game), store::unique_name()?);
     let directory = root.join(&id);
     fs::create_dir(&directory)?;
     write_new(&directory.join("game.gb"), &rom)?;
@@ -115,6 +135,7 @@ pub fn branch(parent: &Path, checkpoint_id: &str, root: &Path) -> Result<(PathBu
         &directory.join("checkpoints"),
         checkpoint::Capture {
             session_id: &id,
+            rom_sha256: game.rom_sha256(),
             engine: &source.receipt.engine,
             frame: source.receipt.frame,
             label: &source.receipt.label,
@@ -130,8 +151,8 @@ pub fn branch(parent: &Path, checkpoint_id: &str, root: &Path) -> Result<(PathBu
     let manifest = Manifest {
         schema_version: SCHEMA_VERSION,
         session_id: id,
-        game_id: "yellow-en-canonical".into(),
-        rom_sha256: game::YELLOW_SHA256.into(),
+        game_id: game.id().into(),
+        rom_sha256: game.rom_sha256().into(),
         source_save: None,
         parent: Some(Parent {
             session_id: parent_manifest.session_id,
@@ -150,6 +171,7 @@ pub fn branch(parent: &Path, checkpoint_id: &str, root: &Path) -> Result<(PathBu
 pub struct Session {
     pub directory: PathBuf,
     pub manifest: Manifest,
+    pub game: Game,
     pub rom: Vec<u8>,
     pub save: Vec<u8>,
     store: store::Store,
@@ -179,13 +201,14 @@ impl Session {
             || (manifest.schema_version == 1 && manifest.source_save.is_none())
             || (manifest.schema_version < 3 && manifest.parent.is_some())
             || (manifest.parent.is_some() && manifest.source_save.is_some())
-            || manifest.game_id != "yellow-en-canonical"
-            || manifest.rom_sha256 != game::YELLOW_SHA256
         {
-            return Err("Unsupported session identity or schema".into());
+            return Err("Unsupported session schema".into());
         }
-        let rom = game::read_bounded(&directory.join("game.gb"), game::ROM_SIZE)?;
-        game::verify_yellow(&rom)?;
+        let game = manifest_game(&manifest)?;
+        let rom = game::read_bounded(&directory.join("game.gb"), game::MAX_ROM_SIZE)?;
+        if Game::identify(&rom)? != game {
+            return Err("Session ROM differs from its manifest".into());
+        }
         let save = game::read_bounded(&directory.join("working.sav"), game::SAVE_SIZE)?;
         match (&manifest.source_save, &manifest.parent) {
             (_, Some(parent)) => {
@@ -196,11 +219,12 @@ impl Session {
                 }
             }
             (Some(summary), None) => {
-                let source = game::read_bounded(&directory.join("source.sav"), game::SAVE_SIZE)?;
-                if &game::inspect_yellow_save(&source)? != summary {
+                let source =
+                    game::read_bounded(&directory.join("source.sav"), game::MAX_IMPORTED_SAVE)?;
+                if &game.inspect_save(game::cartridge_sram(&source)?)? != summary {
                     return Err("Session source backup differs from its manifest".into());
                 }
-                if &game::inspect_yellow_save(&save)? != summary {
+                if &game.inspect_save(&save)? != summary {
                     return Err("Session starting save differs from its immutable import".into());
                 }
             }
@@ -210,11 +234,17 @@ impl Session {
                 }
             }
         }
-        let store = store::Store::open(directory.join("revisions"), &manifest.session_id, save)?;
+        let store = store::Store::open(
+            directory.join("revisions"),
+            &manifest.session_id,
+            game,
+            save,
+        )?;
         let save = store.save().to_vec();
         Ok(Self {
             directory,
             manifest,
+            game,
             rom,
             save,
             store,
@@ -240,7 +270,7 @@ impl Session {
 
     /// Export an immutable result; never replace the input or last successful result.
     pub fn export(&self, save: &[u8]) -> Result<PathBuf> {
-        let summary = game::inspect_yellow_save(save)?;
+        let summary = self.game.inspect_save(save)?;
         let directory = self.directory.join("exports");
         let receipt = serde_json::to_vec_pretty(&serde_json::json!({
             "schema_version": 1, "session_id": self.manifest.session_id,
@@ -249,7 +279,7 @@ impl Session {
         }))?;
         Ok(store::publish(
             &directory,
-            &format!("yellow-{}", store::unique_name()?),
+            &format!("{}-{}", prefix(self.game), store::unique_name()?),
             &[("save.sav", save), ("receipt.json", &receipt)],
         )?
         .join("save.sav"))
@@ -268,6 +298,7 @@ impl Session {
             &self.directory.join("checkpoints"),
             checkpoint::Capture {
                 session_id: &self.manifest.session_id,
+                rom_sha256: &self.manifest.rom_sha256,
                 engine,
                 frame,
                 label,
@@ -285,6 +316,7 @@ impl Session {
             &self.directory.join("checkpoints"),
             id,
             &self.manifest.session_id,
+            &self.manifest.rom_sha256,
             engine,
         )
     }
@@ -293,6 +325,7 @@ impl Session {
         checkpoint::list(
             &self.directory.join("checkpoints"),
             &self.manifest.session_id,
+            &self.manifest.rom_sha256,
             engine,
         )
     }

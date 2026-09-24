@@ -9,7 +9,7 @@ use std::{
 };
 
 pub use pokebrute::protocol::FRAME_BYTES as PIXELS;
-pub const ABI_VERSION: u32 = 3;
+pub const ABI_VERSION: u32 = 4;
 const HEADLESS: u32 = 1;
 pub const MAX_RUN_FRAMES: usize = pokebrute::protocol::MAX_RUN_FRAMES as usize;
 
@@ -47,7 +47,7 @@ impl Runtime {
         // SAFETY: This developer-selected path must be the trusted bridge built from
         // native/CMakeLists.txt. ROMs never select executable libraries.
         let library = unsafe { Library::new(path)? };
-        // SAFETY: Each signature below matches native/bridge.c for ABI version 3,
+        // SAFETY: Each signature below matches native/bridge.c for ABI version 4,
         // which is verified first. Copied function pointers stay valid because
         // the Library is stored in the returned Runtime and dropped after the handle.
         let runtime = unsafe {

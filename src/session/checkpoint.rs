@@ -80,6 +80,7 @@ fn valid_id(id: &str) -> bool {
 
 pub struct Capture<'a> {
     pub session_id: &'a str,
+    pub rom_sha256: &'a str,
     pub engine: &'a str,
     pub frame: u64,
     pub label: &'a str,
@@ -102,7 +103,7 @@ pub(super) fn create(root: &Path, capture: Capture) -> Result<String> {
         schema_version: SCHEMA_VERSION,
         id: id.clone(),
         session_id: capture.session_id.into(),
-        rom_sha256: game::YELLOW_SHA256.into(),
+        rom_sha256: capture.rom_sha256.into(),
         engine: capture.engine.into(),
         state_format,
         model,
@@ -125,8 +126,14 @@ pub(super) fn create(root: &Path, capture: Capture) -> Result<String> {
     Ok(id)
 }
 
-pub(super) fn load(root: &Path, id: &str, session_id: &str, engine: &str) -> Result<Checkpoint> {
-    let checkpoint = load_verified(root, id, session_id)?;
+pub(super) fn load(
+    root: &Path,
+    id: &str,
+    session_id: &str,
+    rom_sha256: &str,
+    engine: &str,
+) -> Result<Checkpoint> {
+    let checkpoint = load_verified(root, id, session_id, rom_sha256)?;
     if checkpoint.receipt.engine != engine {
         return Err(format!(
             "Checkpoint requires engine {}, but this worker runs {engine}",
@@ -138,7 +145,12 @@ pub(super) fn load(root: &Path, id: &str, session_id: &str, engine: &str) -> Res
 }
 
 /// Verify identity, files, and hashes without requiring a running engine.
-pub(super) fn load_verified(root: &Path, id: &str, session_id: &str) -> Result<Checkpoint> {
+pub(super) fn load_verified(
+    root: &Path,
+    id: &str,
+    session_id: &str,
+    rom_sha256: &str,
+) -> Result<Checkpoint> {
     if !valid_id(id) {
         return Err("Invalid checkpoint identifier".into());
     }
@@ -160,7 +172,7 @@ pub(super) fn load_verified(root: &Path, id: &str, session_id: &str) -> Result<C
         || (receipt.schema_version == 1 && receipt.origin.is_some())
         || receipt.id != id
         || receipt.session_id != session_id
-        || receipt.rom_sha256 != game::YELLOW_SHA256
+        || receipt.rom_sha256 != rom_sha256
     {
         return Err("Checkpoint identity differs from this session".into());
     }
@@ -182,7 +194,12 @@ pub(super) fn load_verified(root: &Path, id: &str, session_id: &str) -> Result<C
 
 /// Receipts of every readable checkpoint, oldest first. Unreadable entries are
 /// skipped here and reported by `load` when explicitly requested.
-pub(super) fn list(root: &Path, session_id: &str, engine: &str) -> Result<Vec<Receipt>> {
+pub(super) fn list(
+    root: &Path,
+    session_id: &str,
+    rom_sha256: &str,
+    engine: &str,
+) -> Result<Vec<Receipt>> {
     let mut receipts = Vec::new();
     let Ok(entries) = fs::read_dir(root) else {
         return Ok(receipts);
@@ -190,7 +207,7 @@ pub(super) fn list(root: &Path, session_id: &str, engine: &str) -> Result<Vec<Re
     for entry in entries {
         let name = entry?.file_name();
         if let Some(name) = name.to_str().filter(|name| valid_id(name))
-            && let Ok(checkpoint) = load(root, name, session_id, engine)
+            && let Ok(checkpoint) = load(root, name, session_id, rom_sha256, engine)
         {
             receipts.push(checkpoint.receipt);
         }
@@ -225,6 +242,7 @@ mod tests {
     fn capture<'a>(state: &'a [u8], save: &'a [u8], label: &'a str) -> Capture<'a> {
         Capture {
             session_id: "session",
+            rom_sha256: game::YELLOW_SHA256,
             engine: "engine-a",
             frame: 99,
             label,
@@ -243,23 +261,45 @@ mod tests {
         let scratch = Scratch(fs::canonicalize(root).unwrap());
         let (state, save) = (state(), game::blank_save());
         let id = create(&scratch.0, capture(&state, &save, "before starter")).unwrap();
-        let loaded = load(&scratch.0, &id, "session", "engine-a").unwrap();
+        let loaded = load(&scratch.0, &id, "session", game::YELLOW_SHA256, "engine-a").unwrap();
         assert_eq!((loaded.state, loaded.save), (state.clone(), save.clone()));
         assert_eq!(loaded.receipt.model, 0x80);
         assert_eq!(loaded.receipt.frame, 99);
-        assert!(load(&scratch.0, &id, "other", "engine-a").is_err());
-        assert!(load(&scratch.0, &id, "session", "engine-b").is_err());
-        assert!(load(&scratch.0, "../revisions", "session", "engine-a").is_err());
-        assert!(load(&scratch.0, "checkpoint-1/../x", "session", "engine-a").is_err());
+        assert!(load(&scratch.0, &id, "other", game::YELLOW_SHA256, "engine-a").is_err());
+        assert!(load(&scratch.0, &id, "session", game::YELLOW_SHA256, "engine-b").is_err());
+        assert!(
+            load(
+                &scratch.0,
+                "../revisions",
+                "session",
+                game::YELLOW_SHA256,
+                "engine-a"
+            )
+            .is_err()
+        );
+        assert!(
+            load(
+                &scratch.0,
+                "checkpoint-1/../x",
+                "session",
+                game::YELLOW_SHA256,
+                "engine-a"
+            )
+            .is_err()
+        );
 
         let mut altered = state.clone();
         altered[100] ^= 1;
         fs::write(scratch.0.join(&id).join("state.bin"), altered).unwrap();
-        assert!(load(&scratch.0, &id, "session", "engine-a").is_err());
-        assert!(list(&scratch.0, "session", "engine-a").unwrap().is_empty());
+        assert!(load(&scratch.0, &id, "session", game::YELLOW_SHA256, "engine-a").is_err());
+        assert!(
+            list(&scratch.0, "session", game::YELLOW_SHA256, "engine-a")
+                .unwrap()
+                .is_empty()
+        );
 
         let second = create(&scratch.0, capture(&state, &save, "candidate 1")).unwrap();
-        let listed = list(&scratch.0, "session", "engine-a").unwrap();
+        let listed = list(&scratch.0, "session", game::YELLOW_SHA256, "engine-a").unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, second);
     }
@@ -279,7 +319,7 @@ mod tests {
         receipt.as_object_mut().unwrap().remove("origin");
         fs::write(&path, serde_json::to_vec(&receipt).unwrap()).unwrap();
         assert!(
-            load(&scratch.0, &id, "session", "engine-a")
+            load(&scratch.0, &id, "session", game::YELLOW_SHA256, "engine-a")
                 .unwrap()
                 .receipt
                 .origin
@@ -288,7 +328,7 @@ mod tests {
         receipt["origin"] =
             serde_json::json!({"session_id": "parent", "checkpoint": "checkpoint-1"});
         fs::write(&path, serde_json::to_vec(&receipt).unwrap()).unwrap();
-        assert!(load(&scratch.0, &id, "session", "engine-a").is_err());
+        assert!(load(&scratch.0, &id, "session", game::YELLOW_SHA256, "engine-a").is_err());
     }
 
     #[test]

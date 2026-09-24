@@ -37,6 +37,8 @@ slint::slint! {
         in property <bool> close-failed: false;
         in property <string> speed-text: "Speed 1x";
         in property <bool> task-running: false;
+        in property <string> game-name: "";
+        in property <bool> co-play-supported: false;
         in property <string> io-text: "Audio starting";
         callback toggle-pause();
         callback export-save();
@@ -67,7 +69,7 @@ slint::slint! {
                     Text { text: "PokéBrute"; color: #f4f0df; font-size: 28px; font-weight: 700; }
                     Text { text: "YOUR GAME. YOUR CONTROLLER."; color: #a7b4b5; font-size: 11px; letter-spacing: 1px; }
                 }
-                Text { text: "YELLOW"; color: #e5c15b; horizontal-alignment: right; vertical-alignment: center; font-weight: 700; }
+                Text { text: root.game-name; color: #e5c15b; horizontal-alignment: right; vertical-alignment: center; font-weight: 700; }
             }
             HorizontalLayout {
                 spacing: 24px;
@@ -105,7 +107,7 @@ slint::slint! {
                     Text { text: root.task-running ? "Co-player playing" : "Manual play"; color: #f4f0df; font-size: 22px; font-weight: 600; }
                     Button { text: root.failed ? "Session stopped" : root.recovering ? "Resume recovered save" : root.paused ? "Resume game" : "Pause game"; enabled: !root.failed && !root.closing; height: 40px; clicked => { root.toggle-pause(); root.focus-game(); } }
                     Button { text: "Export saved progress"; enabled: !root.failed && !root.closing && !root.recovering; height: 40px; clicked => { root.export-save(); } }
-                    Button { text: root.task-running ? "Take control" : "Co-play: grind one level"; accessible-label: root.task-running ? "Take control from the co-player" : "Let the local co-player grind one level on Route 1"; enabled: !root.failed && !root.closing && !root.recovering; height: 40px; clicked => { root.co-play(); root.focus-game(); } }
+                    Button { text: root.task-running ? "Take control" : "Co-play: grind one level"; accessible-label: root.task-running ? "Take control from the co-player" : "Let the local co-player grind one level on Route 1"; enabled: root.co-play-supported && !root.failed && !root.closing && !root.recovering; height: 40px; clicked => { root.co-play(); root.focus-game(); } }
                     Button { text: root.speed-text; accessible-label: "Game speed. Faster speeds mute audio."; enabled: !root.failed && !root.closing; height: 34px; clicked => { root.cycle-speed(); root.focus-game(); } }
                     if root.close-failed: Button { text: "Close using last saved revision"; clicked => { root.force-close(); } }
                     Rectangle { height: 1px; background: #354447; }
@@ -159,6 +161,15 @@ pub fn run(session: &Path, backend: &Path) -> Result<()> {
         .renderer_name("software".into())
         .select()?;
     let app = App::new()?;
+    // The game comes from the session manifest; the worker validates it again.
+    let manifest: pokebrute::session::Manifest = serde_json::from_slice(
+        &pokebrute::game::read_bounded(&session.join("session.json"), 16384)?,
+    )?;
+    let game =
+        pokebrute::game::Game::from_id(&manifest.game_id).ok_or("Unsupported session game")?;
+    app.set_game_name(game.name().to_uppercase().into());
+    // Co-play routines use Yellow's maps, text, and memory.
+    app.set_co_play_supported(game == pokebrute::game::Game::Yellow);
     let state = Arc::new(Mutex::new(State {
         owner: Owner::Manual,
         keys: 0,

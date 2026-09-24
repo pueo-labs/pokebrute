@@ -14,7 +14,11 @@
 
 #define PB_WIDTH 160
 #define PB_HEIGHT 144
-#define PB_ROM_SIZE 1048576
+#define PB_ROM_MIN 1048576
+#define PB_ROM_MAX 2097152
+/* 2026-01-01T12:00:00Z in milliseconds. The cartridge clock starts here and
+ * advances with emulated frames, so runs and checkpoints are reproducible. */
+#define PB_RTC_EPOCH_MS 1767268800000LL
 #define PB_SAVE_SIZE 32768
 #define PB_STATE_SIZE 0x11800
 #define PB_STATE_MAGIC 0x00400003u
@@ -45,7 +49,7 @@ static void quiet_log(struct mLogger* logger, int category, enum mLogLevel level
 }
 static struct mLogger logger = { .log = quiet_log };
 
-PB_API unsigned pb_abi_version(void) { return 3; }
+PB_API unsigned pb_abi_version(void) { return 4; }
 
 PB_API void pb_destroy(struct pb_runtime* runtime) {
     if (!runtime) return;
@@ -88,7 +92,8 @@ static void collect_audio(struct pb_runtime* runtime) {
 PB_API struct pb_runtime* pb_create(const unsigned char* rom, size_t rom_size,
                                     const unsigned char* save, size_t save_size,
                                     unsigned flags) {
-    if (!rom || rom_size != PB_ROM_SIZE || !save || save_size != PB_SAVE_SIZE ||
+    if (!rom || rom_size < PB_ROM_MIN || rom_size > PB_ROM_MAX || (rom_size & (rom_size - 1)) ||
+        !save || save_size != PB_SAVE_SIZE ||
         (flags & ~PB_HEADLESS)) return NULL;
     mLogSetDefaultLogger(&logger);
     struct pb_runtime* runtime = calloc(1, sizeof(*runtime));
@@ -117,6 +122,9 @@ PB_API struct pb_runtime* pb_create(const unsigned char* rom, size_t rom_size,
         if (save_file) save_file->close(save_file);
         pb_destroy(runtime); return NULL;
     }
+    /* Never read host time: pin MBC3 clocks to a frame-driven fixed epoch. */
+    runtime->core->rtc.override = RTC_FAKE_EPOCH;
+    runtime->core->rtc.value = PB_RTC_EPOCH_MS;
     runtime->core->reset(runtime->core);
     unsigned width, height;
     runtime->core->desiredVideoDimensions(runtime->core, &width, &height);
@@ -201,7 +209,9 @@ PB_API int pb_save(struct pb_runtime* runtime, unsigned char* buffer, size_t len
     if (!runtime || !buffer || length != PB_SAVE_SIZE) return 0;
     void* cloned = NULL;
     size_t size = runtime->core->savedataClone(runtime->core, &cloned);
-    int valid = cloned && size == length;
+    /* MBC3 saves may carry a 48-byte clock footer after the cartridge SRAM;
+     * only the SRAM is returned. */
+    int valid = cloned && size >= length;
     if (valid) memcpy(buffer, cloned, length);
     free(cloned);
     return valid;

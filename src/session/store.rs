@@ -1,5 +1,8 @@
 use super::write_new;
-use crate::{Result, game};
+use crate::{
+    Result,
+    game::{self, Game},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -24,6 +27,7 @@ pub struct Revision {
 pub(super) struct Store {
     root: PathBuf,
     session_id: String,
+    game: Game,
     head: Option<Revision>,
     next: u64,
     save: Vec<u8>,
@@ -31,7 +35,12 @@ pub(super) struct Store {
 }
 
 impl Store {
-    pub(super) fn open(root: PathBuf, session_id: &str, baseline: Vec<u8>) -> Result<Self> {
+    pub(super) fn open(
+        root: PathBuf,
+        session_id: &str,
+        game: Game,
+        baseline: Vec<u8>,
+    ) -> Result<Self> {
         // Session::open validates the baseline for its kind: an import matches its
         // summary, a new game is blank SRAM, and a branch matches its lineage hash.
         // Only checksum-valid saves are ever published as revisions.
@@ -61,6 +70,7 @@ impl Store {
         let mut store = Self {
             root,
             session_id: session_id.to_owned(),
+            game,
             head: None,
             next,
             save: baseline,
@@ -68,7 +78,7 @@ impl Store {
         };
         let mut rejected = 0;
         for (sequence, path) in entries.iter().rev() {
-            match read_revision(path, session_id, *sequence) {
+            match read_revision(path, session_id, game, *sequence) {
                 Ok((revision, bytes)) => {
                     store.head = Some(revision);
                     store.save = bytes;
@@ -110,7 +120,7 @@ impl Store {
         if bytes == self.save {
             return Ok(self.sequence());
         }
-        let summary = game::inspect_yellow_save(bytes)?;
+        let summary = self.game.inspect_save(bytes)?;
         let next = self
             .next
             .checked_add(1)
@@ -120,7 +130,7 @@ impl Store {
             sequence: self.next,
             parent: self.head.as_ref().map(|head| head.sequence),
             session_id: self.session_id.clone(),
-            rom_sha256: game::YELLOW_SHA256.into(),
+            rom_sha256: self.game.rom_sha256().into(),
             save_sha256: summary.sha256,
         };
         publish(
@@ -138,7 +148,12 @@ impl Store {
     }
 }
 
-fn read_revision(path: &Path, session_id: &str, sequence: u64) -> Result<(Revision, Vec<u8>)> {
+fn read_revision(
+    path: &Path,
+    session_id: &str,
+    game: Game,
+    sequence: u64,
+) -> Result<(Revision, Vec<u8>)> {
     if !fs::symlink_metadata(path)?.file_type().is_dir() {
         return Err("Revision must be an owned directory".into());
     }
@@ -151,7 +166,7 @@ fn read_revision(path: &Path, session_id: &str, sequence: u64) -> Result<(Revisi
         serde_json::from_slice(&game::read_bounded(&path.join("receipt.json"), 16384)?)?;
     if revision.schema_version != 1
         || revision.session_id != session_id
-        || revision.rom_sha256 != game::YELLOW_SHA256
+        || revision.rom_sha256 != game.rom_sha256()
         || revision.sequence != sequence
         || revision
             .parent
@@ -160,7 +175,7 @@ fn read_revision(path: &Path, session_id: &str, sequence: u64) -> Result<(Revisi
         return Err("Revision identity or schema differs from its session".into());
     }
     let bytes = game::read_bounded(&path.join("save.sav"), game::SAVE_SIZE)?;
-    if game::inspect_yellow_save(&bytes)?.sha256 != revision.save_sha256 {
+    if game.inspect_save(&bytes)?.sha256 != revision.save_sha256 {
         return Err("Revision fingerprint does not match its receipt".into());
     }
     Ok((revision, bytes))
@@ -256,7 +271,8 @@ mod tests {
     fn reopen_preserves_latest_revision_and_rejects_invalid_updates() {
         let scratch = Scratch::new();
         let original = baseline();
-        let mut store = Store::open(scratch.0.clone(), "test", original.clone()).unwrap();
+        let mut store =
+            Store::open(scratch.0.clone(), "test", Game::Yellow, original.clone()).unwrap();
         let mut changed = original.clone();
         changed[0] = 42;
         assert_eq!(store.persist(&changed).unwrap(), 1);
@@ -265,7 +281,7 @@ mod tests {
         broken[0x2600] ^= 1;
         assert!(store.persist(&broken).is_err());
         drop(store);
-        let reopened = Store::open(scratch.0.clone(), "test", original).unwrap();
+        let reopened = Store::open(scratch.0.clone(), "test", Game::Yellow, original).unwrap();
         assert_eq!(reopened.save(), changed);
         assert_eq!(reopened.sequence(), 1);
         assert!(reopened.recovery().is_none());
@@ -275,7 +291,8 @@ mod tests {
     fn corrupt_latest_and_interrupted_writes_preserve_previous_revision() {
         let scratch = Scratch::new();
         let original = baseline();
-        let mut store = Store::open(scratch.0.clone(), "test", original.clone()).unwrap();
+        let mut store =
+            Store::open(scratch.0.clone(), "test", Game::Yellow, original.clone()).unwrap();
         let mut first = original.clone();
         first[0] = 1;
         store.persist(&first).unwrap();
@@ -290,7 +307,7 @@ mod tests {
         let unfinished = scratch.0.join(".pending-interrupted");
         fs::create_dir(&unfinished).unwrap();
         fs::write(unfinished.join("save.sav"), b"partial").unwrap();
-        let mut recovered = Store::open(scratch.0.clone(), "test", original).unwrap();
+        let mut recovered = Store::open(scratch.0.clone(), "test", Game::Yellow, original).unwrap();
         assert_eq!(recovered.save(), first);
         assert!(recovered.recovery().is_some());
         assert!(recovered.persist(&first).is_err());
@@ -305,11 +322,13 @@ mod tests {
     fn foreign_identity_and_existing_exports_cannot_replace_good_data() {
         let scratch = Scratch::new();
         let original = baseline();
-        let mut store = Store::open(scratch.0.clone(), "first", original.clone()).unwrap();
+        let mut store =
+            Store::open(scratch.0.clone(), "first", Game::Yellow, original.clone()).unwrap();
         let mut changed = original.clone();
         changed[0] = 1;
         store.persist(&changed).unwrap();
-        let foreign = Store::open(scratch.0.clone(), "second", original.clone()).unwrap();
+        let foreign =
+            Store::open(scratch.0.clone(), "second", Game::Yellow, original.clone()).unwrap();
         assert_eq!(foreign.save(), original);
         assert!(foreign.recovery().is_some());
         let files = |save| [("save.sav", save), ("receipt.json", &b"{}"[..])];
