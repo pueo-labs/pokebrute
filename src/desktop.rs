@@ -2,7 +2,13 @@ mod audio;
 mod gamepad;
 
 use crate::runtime;
-use pokebrute::{Result, client::Client, control::Owner, protocol::Command};
+use pokebrute::{
+    Result,
+    client::Client,
+    control::Owner,
+    observation::Observation,
+    protocol::{Command, Segment},
+};
 use slint::{
     CloseRequestResponse, ComponentHandle, Image, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode,
 };
@@ -30,6 +36,7 @@ slint::slint! {
         in property <bool> closing: false;
         in property <bool> close-failed: false;
         in property <string> speed-text: "Speed 1x";
+        in property <bool> task-running: false;
         in property <string> io-text: "Audio starting";
         callback toggle-pause();
         callback export-save();
@@ -38,6 +45,7 @@ slint::slint! {
         callback focus-game();
         callback force-close();
         callback cycle-speed();
+        callback co-play();
         focus-game => { game-input.focus(); }
         function key-code(text: string) -> int {
             if text == Key.UpArrow { return 64; }
@@ -94,9 +102,10 @@ slint::slint! {
                 }
                 VerticalLayout {
                     width: 240px; spacing: 8px;
-                    Text { text: "Manual play"; color: #f4f0df; font-size: 22px; font-weight: 600; }
+                    Text { text: root.task-running ? "Co-player playing" : "Manual play"; color: #f4f0df; font-size: 22px; font-weight: 600; }
                     Button { text: root.failed ? "Session stopped" : root.recovering ? "Resume recovered save" : root.paused ? "Resume game" : "Pause game"; enabled: !root.failed && !root.closing; height: 40px; clicked => { root.toggle-pause(); root.focus-game(); } }
                     Button { text: "Export saved progress"; enabled: !root.failed && !root.closing && !root.recovering; height: 40px; clicked => { root.export-save(); } }
+                    Button { text: root.task-running ? "Take control" : "Co-play: grind one level"; accessible-label: root.task-running ? "Take control from the co-player" : "Let the local co-player grind one level on Route 1"; enabled: !root.failed && !root.closing && !root.recovering; height: 40px; clicked => { root.co-play(); root.focus-game(); } }
                     Button { text: root.speed-text; accessible-label: "Game speed. Faster speeds mute audio."; enabled: !root.failed && !root.closing; height: 34px; clicked => { root.cycle-speed(); root.focus-game(); } }
                     if root.close-failed: Button { text: "Close using last saved revision"; clicked => { root.force-close(); } }
                     Rectangle { height: 1px; background: #354447; }
@@ -137,6 +146,10 @@ struct State {
     speed: u32,
     gamepads: usize,
     audio: String,
+    /// The user asked the co-player to start.
+    task_requested: bool,
+    /// The co-player holds the controller.
+    task_running: bool,
 }
 
 pub fn run(session: &Path, backend: &Path) -> Result<()> {
@@ -165,6 +178,8 @@ pub fn run(session: &Path, backend: &Path) -> Result<()> {
         speed: 1,
         gamepads: 0,
         audio: String::new(),
+        task_requested: false,
+        task_running: false,
     }));
     // The stream stays on this thread; the supervisor only feeds its queue.
     let (_output, sink) = match audio::Output::start() {
@@ -180,6 +195,15 @@ pub fn run(session: &Path, backend: &Path) -> Result<()> {
     };
     {
         let state = Arc::clone(&state);
+        let co_play = Arc::clone(&state);
+        app.on_co_play(move || {
+            let mut state = co_play.lock().unwrap();
+            if state.task_running {
+                state.owner = Owner::Manual;
+            } else if !state.failed && !state.recovering {
+                state.task_requested = true;
+            }
+        });
         app.on_cycle_speed(move || {
             let mut state = state.lock().unwrap();
             state.speed = match state.speed {
@@ -208,6 +232,10 @@ pub fn run(session: &Path, backend: &Path) -> Result<()> {
         let state = Arc::clone(&state);
         app.on_key_input(move |keys, down| {
             let mut state = state.lock().unwrap();
+            if down && state.task_running {
+                // Any key takes the controller back immediately.
+                state.owner = Owner::Manual;
+            }
             if state.failed || state.closed || state.owner != Owner::Manual {
                 return;
             }
@@ -291,10 +319,11 @@ pub fn run(session: &Path, backend: &Path) -> Result<()> {
             app.set_recovering(state.recovering);
             app.set_status_text(state.status.clone().into());
             app.set_speed_text(format!("Speed {}x", state.speed).into());
+            app.set_task_running(state.task_running);
             let muted = if state.speed > 1 { " (muted while fast)" } else { "" };
             app.set_io_text(
                 format!(
-                    "{}{muted}  |  Gamepads connected: {}  |  Agent tasks are not enabled in this build.",
+                    "{}{muted}  |  Gamepads connected: {}  |  Co-play is local and scripted; no model or network.",
                     state.audio, state.gamepads
                 )
                 .into(),
@@ -395,6 +424,13 @@ fn supervise(
                 }
             }
         }
+        let requested = std::mem::take(&mut state.lock().unwrap().task_requested);
+        if requested {
+            let (next_owner, next_epoch) = co_play(&mut client, state, audio.as_ref(), audio_rate)?;
+            owner = next_owner;
+            epoch = next_epoch;
+            continue;
+        }
         if acknowledge {
             let reply = client.request(Command::AcknowledgeRecovery)?;
             if let Some(error) = reply.header.error {
@@ -408,9 +444,11 @@ fn supervise(
                 return Err(error.into());
             }
             epoch = reply.header.epoch;
+            // Leaving a co-player task keeps the task's own closing message.
+            let from_task = owner == Owner::Agent;
             owner = desired;
             let mut state = state.lock().unwrap();
-            if !state.close_failed || owner != Owner::Paused {
+            if !from_task && (!state.close_failed || owner != Owner::Paused) {
                 state.status = if owner == Owner::Paused {
                     "Paused. Save inside the game to preserve new progress."
                 } else {
@@ -487,4 +525,192 @@ fn frame_period(audio: Option<&(u32, audio::Sink)>, audio_rate: u32) -> Duration
     let target = f64::from(audio_rate) / 10.0;
     let error = ((sink.buffered_frames() as f64 - target) / target).clamp(-1.0, 1.0);
     Duration::from_nanos((FRAME_NANOS * (1.0 + 0.005 * error)) as u64)
+}
+
+/// Error text marking a user takeover, which ends a task without failure.
+const TAKEN_OVER: &str = "You took the controller";
+
+/// Drives the worker for a routine while rendering each step in the window.
+/// Schedules are split into chunks of `speed` frames and paced to real time
+/// (times the chosen speed). Before every chunk it checks whether the user
+/// paused or took the controller, and stops the routine if so.
+struct UiDriver<'a> {
+    client: &'a mut Client,
+    state: &'a Arc<Mutex<State>>,
+    audio: Option<&'a (u32, audio::Sink)>,
+    audio_rate: u32,
+    epoch: u64,
+    frames: u64,
+}
+
+impl pokebrute::routine::Driver for UiDriver<'_> {
+    fn run(&mut self, segments: &[Segment]) -> Result<Observation> {
+        let mut keys: Vec<u8> = Vec::new();
+        for segment in segments {
+            keys.extend(std::iter::repeat_n(
+                segment.keys,
+                usize::from(segment.frames),
+            ));
+        }
+        let speed = self.state.lock().unwrap().speed.max(1) as usize;
+        let mut chunks: Vec<&[u8]> = keys.chunks(speed).collect();
+        // The observed final request needs at least two frames.
+        if chunks.len() >= 2 && chunks[chunks.len() - 1].len() < 2 {
+            let last = chunks.len() - 2;
+            chunks[last] = &keys[last * speed..];
+            chunks.pop();
+        }
+        let mut observation = None;
+        for (index, chunk) in chunks.iter().enumerate() {
+            let started = Instant::now();
+            {
+                let state = self.state.lock().unwrap();
+                if state.owner != Owner::Agent || state.closed {
+                    return Err(TAKEN_OVER.into());
+                }
+            }
+            let last = index + 1 == chunks.len();
+            let mut schedule: Vec<Segment> = Vec::new();
+            for &key in chunk.iter() {
+                match schedule.last_mut() {
+                    Some(segment) if segment.keys == key => segment.frames += 1,
+                    _ => schedule.push(Segment {
+                        keys: key,
+                        frames: 1,
+                    }),
+                }
+            }
+            let reply = self.client.request(Command::Run {
+                segments: schedule,
+                epoch: self.epoch,
+                owner: Owner::Agent,
+                video: true,
+                observe: last,
+            })?;
+            if let Some(error) = reply.header.error.clone() {
+                // A rejected epoch means the controller changed hands.
+                let state = self.state.lock().unwrap();
+                if state.owner != Owner::Agent {
+                    return Err(TAKEN_OVER.into());
+                }
+                return Err(error.into());
+            }
+            if let Some(error) = reply.header.save_error.clone() {
+                return Err(format!("Save preservation failed: {error}").into());
+            }
+            if let Some((_, sink)) = self.audio
+                && self.audio_rate != 0
+            {
+                sink.push(&reply.audio);
+            }
+            self.frames += chunk.len() as u64;
+            {
+                let mut state = self.state.lock().unwrap();
+                state.revision = reply.header.revision;
+                state.frame = reply.header.frame;
+                state.frame_received = Instant::now();
+                if !reply.pixels.is_empty() {
+                    state.pixels = Some(reply.pixels.clone());
+                }
+            }
+            if last {
+                let current = pokebrute::routine::WorkerDriver::observation(&reply)?;
+                let summary = current
+                    .party
+                    .as_ref()
+                    .and_then(|party| party.first())
+                    .map(|lead| {
+                        format!(
+                            "Co-player grinding: {} Lv{} HP {}/{}",
+                            lead.species.as_deref().unwrap_or("?"),
+                            lead.level,
+                            lead.hp,
+                            lead.max_hp
+                        )
+                    });
+                if let Some(summary) = summary {
+                    self.state.lock().unwrap().status = summary;
+                }
+                observation = Some(current);
+            }
+            let period = Duration::from_nanos(16_742_706 * chunk.len() as u64 / speed as u64);
+            thread::sleep(period.saturating_sub(started.elapsed()));
+        }
+        observation.ok_or_else(|| "Empty schedule".into())
+    }
+
+    fn frames(&self) -> u64 {
+        self.frames
+    }
+}
+
+/// Run the local co-player (grind one level on Route 1) with live rendering.
+/// Returns the controller owner and epoch the supervisor continues with.
+fn co_play(
+    client: &mut Client,
+    state: &Arc<Mutex<State>>,
+    audio: Option<&(u32, audio::Sink)>,
+    audio_rate: u32,
+) -> Result<(Owner, u64)> {
+    let reply = client.request(Command::Control {
+        owner: Owner::Agent,
+    })?;
+    if let Some(error) = reply.header.error {
+        state.lock().unwrap().status = format!("Co-player unavailable: {error}");
+        return Ok((reply.header.owner, reply.header.epoch));
+    }
+    {
+        let mut state = state.lock().unwrap();
+        state.owner = Owner::Agent;
+        state.task_running = true;
+        state.keys = 0;
+        state.status = "Co-player starting. Press any key to take the controller.".into();
+    }
+    let mut driver = UiDriver {
+        client,
+        state,
+        audio,
+        audio_rate,
+        epoch: reply.header.epoch,
+        frames: 0,
+    };
+    let result = (|| -> Result<pokebrute::grind::Report> {
+        let mut start = pokebrute::routine::settle(&mut driver, 2000)?;
+        if start.scene == pokebrute::observation::Scene::OutsideMap {
+            // From the title screen, continue the saved game first.
+            start = pokebrute::routine::continue_saved_game(&mut driver, 6000)?;
+        }
+        let level = start
+            .party
+            .as_ref()
+            .and_then(|party| party.first())
+            .map(|lead| lead.level)
+            .ok_or("Start or continue a game with a party first")?;
+        pokebrute::grind::to_route_1(&mut driver)?;
+        let goal = pokebrute::grind::Goal {
+            target_level: level.saturating_add(1),
+            heal_below_percent: 40,
+            max_battles: 30,
+        };
+        pokebrute::grind::grind(&mut driver, goal, pokebrute::grind::heal_at_home, 600_000)
+    })();
+    let mut state = state.lock().unwrap();
+    state.task_running = false;
+    state.keys = 0;
+    state.status = match result {
+        Ok(report) => format!(
+            "Co-player finished ({}): Lv{} to Lv{}, {} battles won, {} heals. You have the controller.",
+            report.stop_reason, report.start_level, report.end_level, report.won, report.heals
+        ),
+        Err(error) if error.to_string() == TAKEN_OVER => {
+            "You took the controller. The co-player stopped; nothing it planned will run.".into()
+        }
+        Err(error) => format!("Co-player paused: {error}. You have the controller."),
+    };
+    // Hand back to the user unless they paused; the supervisor then issues
+    // the new owner, which advances the epoch and revokes the co-player.
+    if state.owner == Owner::Agent {
+        state.owner = Owner::Manual;
+    }
+    Ok((Owner::Agent, driver.epoch))
 }
