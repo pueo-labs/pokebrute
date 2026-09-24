@@ -421,6 +421,16 @@ fn crystal_sessions_replay_deterministically_and_export_cartridge_sram() {
     assert_eq!(location.map_group, Some(24));
     assert_eq!(observed.party, Some(vec![]));
     assert!(!observed.player.as_ref().unwrap().name.is_empty());
+    // The ROM-backed map view drives navigation into Elm's lab (6, 3).
+    let view = observed.map_view.clone().expect("Crystal map view");
+    assert_eq!(view.len(), 9);
+    assert_eq!(view[4].as_bytes()[4], b'@');
+    let entered = routine::navigate_to(&mut driver, 4, 6, 3, 20_000).unwrap();
+    let lab = entered.location.as_ref().unwrap();
+    assert_eq!(
+        (lab.map_group, lab.map.as_deref()),
+        (Some(24), Some("ELMS_LAB"))
+    );
     client.stop().unwrap();
     assert_eq!(fs::read(&save_path).unwrap(), original);
 }

@@ -39,6 +39,17 @@ const PARTY_SPECIES: u16 = 0xdcd8;
 const PARTY_MONS: u16 = 0xdcdf;
 const PARTY_NICKS: u16 = 0xde41;
 const PARTY_MON: usize = 48;
+const OVERWORLD_MAP_BLOCKS: u16 = 0xc800;
+const OVERWORLD_MAP_BLOCKS_END: u16 = 0xcd14;
+const OBJECT_STRUCTS: u16 = 0xd4d6;
+const OBJECT_LENGTH: u16 = 0x28;
+const MAP_WIDTH: u16 = 0xd19f;
+const COLLISION_BANK: u16 = 0xd1df;
+const COLLISION_ADDRESS: u16 = 0xd1e0;
+const COLL_LONG_GRASS: u8 = 0x14;
+const COLL_TALL_GRASS: u8 = 0x18;
+/// Map blocks carry a three-block border on each side (six steps).
+const BORDER_STEPS: i32 = 6;
 const NAME_BYTES: usize = 11;
 /// MAPSTATUS_HANDLE: the map engine is running the overworld.
 const MAP_HANDLE: u8 = 2;
@@ -204,8 +215,86 @@ fn location(memory: &Snapshot) -> Location {
     }
 }
 
+/// Walkability of the 10 by 9 steps around the player, in the same format as
+/// Yellow's map view. Each step is a quadrant of a 4 by 4 tile block; its
+/// collision id comes from the tileset's collision table in the ROM, and the
+/// game's permission table decides land, water, or wall.
+fn map_view(memory: &Snapshot, rom: &[u8]) -> Option<Vec<String>> {
+    let width = usize::from(memory.byte(MAP_WIDTH));
+    if width == 0 {
+        return None;
+    }
+    let stride = width + 6;
+    let bank = usize::from(memory.byte(COLLISION_BANK));
+    let address = usize::from(u16::from_le_bytes([
+        memory.byte(COLLISION_ADDRESS),
+        memory.byte(COLLISION_ADDRESS + 1),
+    ]));
+    if !(0x4000..0x8000).contains(&address) {
+        return None;
+    }
+    let table = bank * 0x4000 + address - 0x4000;
+    let blocks = memory.slice(
+        OVERWORLD_MAP_BLOCKS,
+        usize::from(OVERWORLD_MAP_BLOCKS_END - OVERWORLD_MAP_BLOCKS),
+    );
+    let (px, py) = (
+        i32::from(memory.byte(X_COORD)),
+        i32::from(memory.byte(Y_COORD)),
+    );
+    let mut grid = [[b'#'; 10]; 9];
+    for (row, cells) in grid.iter_mut().enumerate() {
+        for (column, cell) in cells.iter_mut().enumerate() {
+            let gx = px + column as i32 - 4 + BORDER_STEPS;
+            let gy = py + row as i32 - 4 + BORDER_STEPS;
+            if gx < 0 || gy < 0 {
+                continue;
+            }
+            let index = (gy as usize / 2) * stride + gx as usize / 2;
+            let Some(&block) = blocks.get(index) else {
+                continue;
+            };
+            let offset = table + usize::from(block) * 4 + (gy as usize % 2) * 2 + gx as usize % 2;
+            let Some(&collision) = rom.get(offset) else {
+                continue;
+            };
+            if tables::CRYSTAL_LAND[usize::from(collision)] {
+                *cell = if collision == COLL_LONG_GRASS || collision == COLL_TALL_GRASS {
+                    b','
+                } else {
+                    b'.'
+                };
+            }
+        }
+    }
+    // Object structs keep map coordinates offset by 4; slot 0 is the player.
+    for slot in 1..13u16 {
+        let object = memory.slice(OBJECT_STRUCTS + slot * OBJECT_LENGTH, 0x14);
+        if object[0] == 0 {
+            continue;
+        }
+        let column = i32::from(object[0x10]) - 4 - px + 4;
+        let row = i32::from(object[0x11]) - 4 - py + 4;
+        if (0..10).contains(&column) && (0..9).contains(&row) {
+            grid[row as usize][column as usize] = b'o';
+        }
+    }
+    grid[4][4] = b'@';
+    Some(
+        grid.iter()
+            .map(|row| String::from_utf8_lossy(row).into_owned())
+            .collect(),
+    )
+}
+
 /// Build a Crystal observation from samples ending two consecutive frames.
-pub fn observe(previous: &Snapshot, current: &Snapshot, frame: u64) -> Observation {
+/// Without the ROM the map view is reported unknown.
+pub fn observe(
+    rom: Option<&[u8]>,
+    previous: &Snapshot,
+    current: &Snapshot,
+    frame: u64,
+) -> Observation {
     let mut unknown = BTreeMap::new();
     let scene = match (scene(previous), scene(current)) {
         (first, second) if first == second => second,
@@ -234,10 +323,14 @@ pub fn observe(previous: &Snapshot, current: &Snapshot, frame: u64) -> Observati
             current_item: current.byte(MENU_CURSOR_Y),
             max_item: 0,
         });
-    unknown.insert(
-        "map_view".into(),
-        "Crystal collision decoding is not implemented".into(),
-    );
+    let map_view = match (scene, rom) {
+        (Scene::Overworld, Some(rom)) => map_view(current, rom),
+        (Scene::Overworld, None) => {
+            unknown.insert("map_view".into(), "the session ROM is not available".into());
+            None
+        }
+        _ => None,
+    };
     Observation {
         schema_version: SCHEMA_VERSION,
         game_id: super::Game::Crystal.id().into(),
@@ -250,7 +343,7 @@ pub fn observe(previous: &Snapshot, current: &Snapshot, frame: u64) -> Observati
         battle,
         screen_text,
         menu,
-        map_view: None,
+        map_view,
         unknown,
     }
 }
@@ -277,7 +370,7 @@ mod tests {
     #[test]
     fn decodes_elms_lab_and_a_shiny_starter() {
         let empty = snapshot(|_| {});
-        let observation = observe(&empty, &empty, 1);
+        let observation = observe(None, &empty, &empty, 1);
         assert_eq!(observation.scene, Scene::Overworld);
         let location = observation.location.unwrap();
         assert_eq!(
@@ -298,19 +391,58 @@ mod tests {
             record[36..38].copy_from_slice(&20u16.to_be_bytes());
             set(PARTY_MONS, &record);
         });
-        let party = observe(&with_starter, &with_starter, 2).party.unwrap();
+        let party = observe(None, &with_starter, &with_starter, 2)
+            .party
+            .unwrap();
         assert_eq!(party[0].species.as_deref(), Some("Cyndaquil"));
         assert_eq!(party[0].shiny, Some(true));
     }
 
     #[test]
+    fn map_view_reads_block_collision_from_the_rom_table() {
+        // A 2-block-wide map: stride 8 with the 3-block border.
+        let view_of = |player: (u8, u8)| {
+            let memory = snapshot(|set| {
+                set(MAP_WIDTH, &[2]);
+                set(COLLISION_BANK, &[1]);
+                set(COLLISION_ADDRESS, &0x4000u16.to_le_bytes());
+                set(X_COORD, &[player.0]);
+                set(Y_COORD, &[player.1]);
+                // Block 1 everywhere, block 2 at map block (1, 0).
+                let mut blocks = vec![1u8; 8 * 9];
+                blocks[3 * 8 + 4] = 2;
+                set(OVERWORLD_MAP_BLOCKS, &blocks);
+                // An NPC at map step (0, 1), stored with the +4 object offset.
+                let mut object = [0u8; 0x14];
+                object[0] = 1;
+                object[0x10] = 4;
+                object[0x11] = 5;
+                set(OBJECT_STRUCTS + OBJECT_LENGTH, &object);
+            });
+            // Collision table in bank 1: block 1 is floor, block 2 is wall on
+            // its top row and tall grass on its bottom row.
+            let mut rom = vec![0u8; 0x8000];
+            rom[0x4000 + 4..0x4000 + 8].copy_from_slice(&[0x00; 4]);
+            rom[0x4000 + 8..0x4000 + 12].copy_from_slice(&[0x07, 0x07, 0x18, 0x18]);
+            map_view(&memory, &rom).unwrap()
+        };
+        let view = view_of((0, 0));
+        assert_eq!(view[4].as_bytes()[4], b'@');
+        // Map steps (2, 0) and (3, 0) are walls; (2, 1) and (3, 1) are grass.
+        assert_eq!(&view[4][6..8], "##");
+        assert_eq!(&view[5][6..8], ",,");
+        assert_eq!(view[5].as_bytes()[4], b'o');
+        assert_eq!(view[4].as_bytes()[5], b'.');
+    }
+
+    #[test]
     fn title_screens_and_changing_records_stay_unknown() {
         let title = snapshot(|set| set(MAP_STATUS, &[0]));
-        let observation = observe(&title, &title, 3);
+        let observation = observe(None, &title, &title, 3);
         assert_eq!(observation.scene, Scene::OutsideMap);
         assert!(observation.location.is_none());
         let before = snapshot(|_| {});
         let after = snapshot(|set| set(MAP_GROUP, &[24, 4]));
-        assert!(observe(&before, &after, 4).location.is_none());
+        assert!(observe(None, &before, &after, 4).location.is_none());
     }
 }

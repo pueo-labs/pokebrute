@@ -1830,3 +1830,25 @@ pub const CRYSTAL_SPECIES: [&str; 252] = [
     "Ho-Oh",
     "Celebi",
 ];
+
+/// Walkable (land) collision ids, from data/collision/collision_permissions.asm.
+pub const CRYSTAL_LAND: [bool; 256] = [
+    true, true, true, true, true, true, true, false, true, true, true, true, true, true, true,
+    false, true, true, false, true, true, false, true, true, true, true, false, true, true, false,
+    true, true, false, false, false, true, false, false, false, false, false, false, false, true,
+    false, false, false, false, false, false, false, false, false, false, false, false, false,
+    false, false, false, false, false, false, false, true, true, true, true, true, true, true,
+    true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true,
+    true, true, true, true, true, true, true, true, true, true, true, false, true, true, true,
+    true, true, true, true, false, true, true, true, true, true, true, true, true, true, true,
+    true, true, true, true, true, true, true, true, true, true, true, false, false, false, false,
+    false, true, true, true, false, false, false, false, false, true, true, true, false, false,
+    false, false, false, false, false, false, false, false, false, false, false, false, false,
+    false, true, true, true, true, true, true, true, true, true, true, true, true, true, true,
+    true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true,
+    true, true, false, false, false, false, false, false, false, false, false, false, false, false,
+    false, false, false, false, true, true, true, true, true, true, true, true, true, true, true,
+    true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true,
+    true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true,
+    true, true, true, true, false,
+];
