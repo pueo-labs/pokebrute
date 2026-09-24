@@ -40,7 +40,10 @@ const PARTY_NICKS: u16 = 0xd2b4;
 const PLAYER_MONEY: u16 = 0xd346;
 const OBTAINED_BADGES: u16 = 0xd355;
 const PLAYER_ID: u16 = 0xd358;
+const UPDATE_SPRITES_ENABLED: u16 = 0xcfca;
 const CUR_MAP: u16 = 0xd35d;
+const CUR_MAP_HEIGHT: u16 = 0xd367;
+const CUR_MAP_WIDTH: u16 = 0xd368;
 const Y_COORD: u16 = 0xd360;
 const X_COORD: u16 = 0xd361;
 const STATUS_FLAGS_5: u16 = 0xd72f;
@@ -119,6 +122,9 @@ fn glyph(byte: u8) -> Option<&'static str> {
         0xe6 => "?",
         0xe7 => "!",
         0xe8 => ".",
+        0xec => "▷",
+        0xed => "▶",
+        0xee => "▼",
         0xef => "♂",
         0xf0 => "¥",
         0xf1 => "×",
@@ -150,6 +156,14 @@ fn scene(memory: &Snapshot) -> Scene {
     }
     if battle != 0 {
         return Scene::Unknown;
+    }
+    // Init clears WRAM, and the title/intro write map variables before any map
+    // loads. Loaded dimensions plus sprite updates indicate the map engine.
+    if memory.byte(CUR_MAP_HEIGHT) == 0
+        || memory.byte(CUR_MAP_WIDTH) == 0
+        || memory.byte(UPDATE_SPRITES_ENABLED) != 1
+    {
+        return Scene::OutsideMap;
     }
     if memory.byte(FONT_LOADED) & 1 != 0 {
         return Scene::TextOrMenu;
@@ -311,17 +325,22 @@ pub fn observe(previous: &Snapshot, current: &Snapshot, frame: u64) -> Observati
         (first, second) if first == second => second,
         _ => Scene::Unknown,
     };
-    let location = stable(
-        &mut unknown,
-        "location",
-        Ok(location(previous)),
-        Ok(location(current)),
-    );
+    let location = if scene == Scene::OutsideMap {
+        unknown.insert("location".into(), "map engine is not active".into());
+        None
+    } else {
+        stable(
+            &mut unknown,
+            "location",
+            Ok(location(previous)),
+            Ok(location(current)),
+        )
+    };
     let player = stable(&mut unknown, "player", player(previous), player(current));
     let party = stable(&mut unknown, "party", party(previous), party(current));
     let battle = stable(&mut unknown, "battle", battle(previous), battle(current)).flatten();
-    let screen_text =
-        (scene == Scene::TextOrMenu || scene == Scene::Battle).then(|| screen_text(current));
+    let screen_text = matches!(scene, Scene::TextOrMenu | Scene::Battle | Scene::OutsideMap)
+        .then(|| screen_text(current));
     Observation {
         schema_version: SCHEMA_VERSION,
         game_id: "yellow-en-canonical".into(),
@@ -354,6 +373,8 @@ pub(crate) mod tests {
         set(PLAYER_MONEY, &[0x00, 0x30, 0x00]);
         set(PARTY_SPECIES, &[0xff]);
         set(CUR_MAP, &[0x26]);
+        set(CUR_MAP_HEIGHT, &[4, 4]);
+        set(UPDATE_SPRITES_ENABLED, &[1]);
         bytes
     }
 
@@ -436,5 +457,17 @@ pub(crate) mod tests {
         assert_eq!(observation.scene, Scene::Unknown);
         assert!(observation.unknown.contains_key("battle"));
         assert!(Snapshot::new(vec![0; 10]).is_err());
+    }
+
+    #[test]
+    fn title_and_intro_screens_do_not_report_stale_map_positions() {
+        let mut bytes = blank();
+        bytes[usize::from(CUR_MAP_HEIGHT - WRAM_START)] = 0;
+        let intro = Snapshot::new(bytes).unwrap();
+        let observation = observe(&intro, &intro, 15);
+        assert_eq!(observation.scene, Scene::OutsideMap);
+        assert!(observation.location.is_none());
+        assert!(observation.unknown.contains_key("location"));
+        assert!(observation.screen_text.is_some());
     }
 }

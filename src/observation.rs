@@ -17,6 +17,8 @@ pub enum Policy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Scene {
+    /// Title, intro, naming, or another screen outside the map engine.
+    OutsideMap,
     /// The player can move freely on the map.
     Overworld,
     /// A wild or trainer battle is active.
@@ -94,7 +96,7 @@ pub struct Observation {
     pub party: Option<Vec<Pokemon>>,
     /// None with no `unknown["battle"]` entry means no battle is active.
     pub battle: Option<Battle>,
-    /// Decoded tile-map text rows while a font-backed screen is open.
+    /// Decoded tile-map text rows on text, menu, battle, and outside-map screens.
     pub screen_text: Option<Vec<String>>,
     /// Field path to the reason it could not be established.
     pub unknown: BTreeMap<String, String>,

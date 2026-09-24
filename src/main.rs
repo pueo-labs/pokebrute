@@ -58,6 +58,7 @@ fn run() -> Result<()> {
             Path::new(option("--session")?),
             Path::new(option("--backend")?),
         )?,
+        "starter-search" => starter_search(&options)?,
         #[cfg(feature = "desktop")]
         "play" => desktop::run(
             Path::new(option("--session")?),
@@ -169,6 +170,50 @@ fn smoke(directory: &Path, backend: &Path) -> Result<()> {
             "elapsed_ms": started.elapsed().as_millis(), "frame": image_path, "export": export, "save": summary,
             "limits": ["No physical cartridge test", "No audio playback", "Export checksum/party checks are not a full progress round trip"]
         }))?
+    );
+    Ok(())
+}
+
+/// Search Yellow starter DVs through gameplay. Without --checkpoint, a new-game
+/// session is driven to Oak's lab and a pre-starter checkpoint is created.
+fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
+    use pokebrute::{client::Client, routine::WorkerDriver, search};
+    let get = |key: &str| options.get(key).map(String::as_str);
+    let directory = Path::new(get("--session").ok_or("Missing --session")?);
+    let backend = Path::new(get("--backend").ok_or("Missing --backend")?);
+    let attempts = get("--attempts").map_or(Ok(64), str::parse::<u32>)?;
+    let target = get("--target").map(search::Target::parse).transpose()?;
+    let save_best = match get("--save") {
+        None => false,
+        Some("best") => true,
+        Some(_) => return Err("--save accepts only: best".into()),
+    };
+    let mut client = Client::spawn(&std::env::current_exe()?, directory, backend)?;
+    let mut driver = WorkerDriver::start(&mut client)?;
+    let base = match get("--checkpoint") {
+        Some(id) => id.to_owned(),
+        None => {
+            search::route_to_starter(&mut driver)?;
+            driver.checkpoint(search::BASE_LABEL)?
+        }
+    };
+    let report = search::search(&mut driver, &base, attempts, target)?;
+    let mut export = None;
+    if save_best && let Some(best) = &report.best {
+        driver.restore(&best.checkpoint)?;
+        search::save_in_game(&mut driver)?;
+        let path = driver.export()?;
+        let saved =
+            game::inspect_yellow_save(&game::read_bounded(Path::new(&path), game::SAVE_SIZE)?)?;
+        if saved.party.first().map(|member| member.dvs) != Some(best.dvs) {
+            return Err("Exported save does not contain the selected starter".into());
+        }
+        export = Some(path);
+    }
+    client.stop()?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({ "report": report, "export": export }))?
     );
     Ok(())
 }

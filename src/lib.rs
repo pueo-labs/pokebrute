@@ -5,6 +5,8 @@ pub mod control;
 pub mod game;
 pub mod observation;
 pub mod protocol;
+pub mod routine;
+pub mod search;
 pub mod session;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
