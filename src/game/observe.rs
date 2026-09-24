@@ -24,6 +24,8 @@ pub const HRAM_BYTES: usize = 0x7f;
 pub const SNAPSHOT_BYTES: usize = WRAM_BYTES + HRAM_BYTES;
 
 const TILE_MAP: u16 = 0xc3a0;
+const SPRITE_STATE_1: u16 = 0xc100;
+const CUR_MAP_TILESET: u16 = 0xd366;
 const SIMULATED_JOYPAD_INDEX: u16 = 0xcd38;
 const JOY_IGNORE: u16 = 0xcd6b;
 const FONT_LOADED: u16 = 0xcfc3;
@@ -221,6 +223,52 @@ fn moves(bytes: &[u8], moves: usize, pp: usize) -> Moves {
     result
 }
 
+/// Visible steps: 10 columns by 9 rows of 2x2 tiles around the player.
+pub const VIEW_COLUMNS: usize = 10;
+pub const VIEW_ROWS: usize = 9;
+/// The player's step in the view.
+pub const VIEW_PLAYER: (usize, usize) = (4, 4);
+
+/// The game tests the bottom-left tile of each 2x2 step for collision (the
+/// player stands on screen tile 8, 9) against the tileset's passable list.
+fn map_view(memory: &Snapshot) -> Option<Vec<String>> {
+    let tileset = usize::from(memory.byte(CUR_MAP_TILESET));
+    let passable = tables::PASSABLE_TILES.get(tileset)?;
+    let grass = tables::GRASS_TILE.get(tileset).copied().flatten();
+    let screen = memory.slice(TILE_MAP, 20 * 18);
+    let mut grid = [[b'#'; VIEW_COLUMNS]; VIEW_ROWS];
+    for (row, cells) in grid.iter_mut().enumerate() {
+        for (column, cell) in cells.iter_mut().enumerate() {
+            let tile = screen[(row * 2 + 1) * 20 + column * 2];
+            if passable.contains(&tile) {
+                *cell = if Some(tile) == grass { b',' } else { b'.' };
+            }
+        }
+    }
+    // Sprite 0 is the player; others block the steps they touch. Moving
+    // sprites can straddle two steps, so both are marked.
+    for sprite in 1..16u16 {
+        let data = memory.slice(SPRITE_STATE_1 + sprite * 16, 16);
+        if data[0] == 0 || data[2] == 0xff {
+            continue;
+        }
+        let (y, x) = (usize::from(data[4]) + 4, usize::from(data[6]));
+        for row in [y / 16, y.div_ceil(16)] {
+            for column in [x / 16, x.div_ceil(16)] {
+                if row < VIEW_ROWS && column < VIEW_COLUMNS {
+                    grid[row][column] = b'o';
+                }
+            }
+        }
+    }
+    grid[VIEW_PLAYER.1][VIEW_PLAYER.0] = b'@';
+    Some(
+        grid.iter()
+            .map(|row| String::from_utf8_lossy(row).into_owned())
+            .collect(),
+    )
+}
+
 fn stats(record: &[u8], offset: usize) -> Stats {
     let word = |at: usize| u16::from_be_bytes([record[offset + at], record[offset + at + 1]]);
     Stats {
@@ -394,6 +442,9 @@ pub fn observe(previous: &Snapshot, current: &Snapshot, frame: u64) -> Observati
         party,
         battle,
         menu: screen_text.as_deref().and_then(|text| menu(current, text)),
+        map_view: (scene == Scene::Overworld)
+            .then(|| map_view(current))
+            .flatten(),
         screen_text,
         unknown,
     }

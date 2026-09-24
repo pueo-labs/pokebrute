@@ -5,8 +5,9 @@ use crate::game::Dvs;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Schema 2 adds stored stats and the visible menu cursor.
-pub const SCHEMA_VERSION: u32 = 2;
+/// Schema 2 adds stored stats and the visible menu cursor; schema 3 adds
+/// the walkable map view.
+pub const SCHEMA_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -121,6 +122,10 @@ pub struct Observation {
     pub screen_text: Option<Vec<String>>,
     /// Present when a menu cursor is visible in the screen text.
     pub menu: Option<Menu>,
+    /// Walkability of the visible 10x9 step grid while the player can move:
+    /// `@` player, `.` walkable, `,` grass, `o` another sprite, `#` blocked.
+    /// Rows run top to bottom; the player is always at column 4, row 4.
+    pub map_view: Option<Vec<String>>,
     /// Field path to the reason it could not be established.
     pub unknown: BTreeMap<String, String>,
 }
