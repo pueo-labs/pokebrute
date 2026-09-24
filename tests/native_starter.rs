@@ -126,3 +126,80 @@ fn yellow_starter_search_preserves_saves_and_survives_a_fresh_boot() {
     assert_eq!(fs::read(&rom).unwrap(), original_rom);
     println!("{}", serde_json::to_string(&report.best).unwrap());
 }
+
+#[test]
+#[ignore = "Requires the private Yellow ROM and built native bridge; see docs/development.md"]
+fn parallel_search_branches_sessions_and_matches_serial_outcomes() {
+    let project = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let rom = project.join(".local/fixtures/yellow/yellow.gb");
+    let scratch = Scratch::new();
+    let parent = session::prepare(&rom, None, &scratch.0).unwrap();
+    let executable = Path::new(env!("CARGO_BIN_EXE_pokebrute"));
+    let backend = native_backend(&project);
+    let mut client = Client::spawn_headless(executable, &parent, &backend).unwrap();
+    let mut driver = WorkerDriver::start(&mut client).unwrap();
+    search::route_to_starter(&mut driver).unwrap();
+    let base = driver.checkpoint(search::BASE_LABEL).unwrap();
+    let serial = search::search(&mut driver, &base, 12, None).unwrap();
+    client.stop().unwrap();
+    drop(client);
+    let parent_manifest = fs::read(parent.join("session.json")).unwrap();
+
+    let workers = 4;
+    let parallel =
+        search::search_parallel(executable, &backend, &parent, &base, workers, 48, None).unwrap();
+    println!(
+        "serial 12 attempts {} ms; parallel 48 attempts on {workers} workers {} ms; best {:?}",
+        serial.elapsed_ms, parallel.elapsed_ms, parallel.best
+    );
+    assert_eq!(parallel.workers, 4);
+    assert_eq!(parallel.completed, 48, "{:?}", parallel.attempts);
+    // Branch sessions replay the same checkpoint: equal delays give equal DVs.
+    for (a, b) in serial.attempts.iter().zip(&parallel.attempts) {
+        assert_eq!((a.delay, a.dvs), (b.delay, b.dvs));
+    }
+    let best = parallel.best.clone().unwrap();
+    let branch = PathBuf::from(best.session.clone().unwrap());
+    let manifest: session::Manifest =
+        serde_json::from_slice(&fs::read(branch.join("session.json")).unwrap()).unwrap();
+    let lineage = manifest.parent.unwrap();
+    assert_eq!(lineage.checkpoint, base);
+    assert_eq!(
+        fs::read(parent.join("session.json")).unwrap(),
+        parent_manifest
+    );
+    let branches = fs::read_dir(&scratch.0)
+        .unwrap()
+        .filter(|entry| {
+            entry
+                .as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("yellow-branch-")
+        })
+        .count();
+    assert_eq!(branches, workers);
+
+    // A branch whose starting SRAM no longer matches its lineage is refused.
+    let reopened = session::Session::open(&branch).unwrap();
+    drop(reopened);
+    let working = branch.join("working.sav");
+    let mut bytes = fs::read(&working).unwrap();
+    bytes[0] ^= 1;
+    fs::write(&working, &bytes).unwrap();
+    assert!(session::Session::open(&branch).is_err());
+
+    // A reachable target stops every worker early.
+    let target = search::Target {
+        attack: 0,
+        defense: 0,
+        speed: 0,
+        special: 0,
+    };
+    let stopped =
+        search::search_parallel(executable, &backend, &parent, &base, 2, 200, Some(target))
+            .unwrap();
+    assert!(stopped.target_met);
+    assert!(stopped.attempts.len() < 10, "{}", stopped.attempts.len());
+}

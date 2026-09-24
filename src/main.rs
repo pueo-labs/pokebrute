@@ -187,13 +187,18 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
     let directory = Path::new(get("--session").ok_or("Missing --session")?);
     let backend = Path::new(get("--backend").ok_or("Missing --backend")?);
     let attempts = get("--attempts").map_or(Ok(64), str::parse::<u32>)?;
+    let workers = get("--workers").map_or(Ok(1), str::parse::<usize>)?;
+    if !(1..=64).contains(&workers) {
+        return Err("--workers must be from 1 to 64".into());
+    }
     let target = get("--target").map(search::Target::parse).transpose()?;
     let save_best = match get("--save") {
         None => false,
         Some("best") => true,
         Some(_) => return Err("--save accepts only: best".into()),
     };
-    let mut client = Client::spawn_headless(&std::env::current_exe()?, directory, backend)?;
+    let executable = std::env::current_exe()?;
+    let mut client = Client::spawn_headless(&executable, directory, backend)?;
     let mut driver = WorkerDriver::start(&mut client)?;
     let base = match get("--checkpoint") {
         Some(id) => id.to_owned(),
@@ -202,23 +207,55 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
             driver.checkpoint(search::BASE_LABEL)?
         }
     };
-    let report = search::search(&mut driver, &base, attempts, target)?;
-    let mut export = None;
-    if save_best && let Some(best) = &report.best {
-        driver.restore(&best.checkpoint)?;
-        search::save_in_game(&mut driver)?;
-        let path = driver.export()?;
-        let saved =
-            game::inspect_yellow_save(&game::read_bounded(Path::new(&path), game::SAVE_SIZE)?)?;
-        if saved.party.first().map(|member| member.dvs) != Some(best.dvs) {
-            return Err("Exported save does not contain the selected starter".into());
-        }
-        export = Some(path);
-    }
+    let report = if workers == 1 {
+        search::search(&mut driver, &base, attempts, target)?
+    } else {
+        // Branch sessions only read this one; the parallel workers do the search.
+        search::search_parallel(
+            &executable,
+            backend,
+            directory,
+            &base,
+            workers,
+            attempts,
+            target,
+        )?
+    };
     client.stop()?;
+    let export = match (&report.best, save_best) {
+        (Some(best), true) => Some(finish_best(
+            &executable,
+            backend,
+            best.session.as_deref().map_or(directory, Path::new),
+            best,
+        )?),
+        _ => None,
+    };
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({ "report": report, "export": export }))?
     );
     Ok(())
+}
+
+/// Save the chosen candidate in game from the session that holds it, export it,
+/// and confirm the export contains that starter.
+fn finish_best(
+    executable: &Path,
+    backend: &Path,
+    session: &Path,
+    best: &pokebrute::search::Candidate,
+) -> Result<String> {
+    use pokebrute::{client::Client, routine::WorkerDriver, search};
+    let mut client = Client::spawn_headless(executable, session, backend)?;
+    let mut driver = WorkerDriver::start(&mut client)?;
+    driver.restore(&best.checkpoint)?;
+    search::save_in_game(&mut driver)?;
+    let path = driver.export()?;
+    let saved = game::inspect_yellow_save(&game::read_bounded(Path::new(&path), game::SAVE_SIZE)?)?;
+    if saved.party.first().map(|member| member.dvs) != Some(best.dvs) {
+        return Err("Exported save does not contain the selected starter".into());
+    }
+    client.stop()?;
+    Ok(path)
 }

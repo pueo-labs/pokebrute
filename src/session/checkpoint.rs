@@ -7,7 +7,8 @@ use crate::{Result, game};
 use serde::{Deserialize, Serialize};
 use std::{fs, path::Path};
 
-pub const SCHEMA_VERSION: u32 = 1;
+/// Schema 2 adds `origin`; schema 1 receipts remain readable.
+pub const SCHEMA_VERSION: u32 = 2;
 /// Raw mGBA 0.10.5 GB core state size.
 pub const STATE_BYTES: usize = 0x11800;
 /// mGBA GB state header: magic 0x00400000 plus serialization version 3.
@@ -33,6 +34,16 @@ pub struct Receipt {
     pub save_revision: u64,
     pub state_sha256: String,
     pub save_sha256: String,
+    /// The parent session checkpoint this copy was branched from, if any.
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Origin {
+    pub session_id: String,
+    pub checkpoint: String,
 }
 
 pub struct Checkpoint {
@@ -75,6 +86,7 @@ pub struct Capture<'a> {
     pub save_revision: u64,
     pub state: &'a [u8],
     pub save: &'a [u8],
+    pub origin: Option<Origin>,
 }
 
 pub(super) fn create(root: &Path, capture: Capture) -> Result<String> {
@@ -99,6 +111,7 @@ pub(super) fn create(root: &Path, capture: Capture) -> Result<String> {
         save_revision: capture.save_revision,
         state_sha256: game::sha256(capture.state),
         save_sha256: game::sha256(capture.save),
+        origin: capture.origin,
     };
     publish(
         root,
@@ -113,6 +126,19 @@ pub(super) fn create(root: &Path, capture: Capture) -> Result<String> {
 }
 
 pub(super) fn load(root: &Path, id: &str, session_id: &str, engine: &str) -> Result<Checkpoint> {
+    let checkpoint = load_verified(root, id, session_id)?;
+    if checkpoint.receipt.engine != engine {
+        return Err(format!(
+            "Checkpoint requires engine {}, but this worker runs {engine}",
+            checkpoint.receipt.engine
+        )
+        .into());
+    }
+    Ok(checkpoint)
+}
+
+/// Verify identity, files, and hashes without requiring a running engine.
+pub(super) fn load_verified(root: &Path, id: &str, session_id: &str) -> Result<Checkpoint> {
     if !valid_id(id) {
         return Err("Invalid checkpoint identifier".into());
     }
@@ -130,19 +156,13 @@ pub(super) fn load(root: &Path, id: &str, session_id: &str, engine: &str) -> Res
     }
     let receipt: Receipt =
         serde_json::from_slice(&game::read_bounded(&directory.join("receipt.json"), 16384)?)?;
-    if receipt.schema_version != SCHEMA_VERSION
+    if !(1..=SCHEMA_VERSION).contains(&receipt.schema_version)
+        || (receipt.schema_version == 1 && receipt.origin.is_some())
         || receipt.id != id
         || receipt.session_id != session_id
         || receipt.rom_sha256 != game::YELLOW_SHA256
     {
         return Err("Checkpoint identity differs from this session".into());
-    }
-    if receipt.engine != engine {
-        return Err(format!(
-            "Checkpoint requires engine {}, but this worker runs {engine}",
-            receipt.engine
-        )
-        .into());
     }
     let state = game::read_bounded(&directory.join("state.bin"), STATE_BYTES)?;
     let save = game::read_bounded(&directory.join("save.sav"), game::SAVE_SIZE)?;
@@ -211,6 +231,7 @@ mod tests {
             save_revision: 0,
             state,
             save,
+            origin: None,
         }
     }
 
@@ -241,6 +262,33 @@ mod tests {
         let listed = list(&scratch.0, "session", "engine-a").unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, second);
+    }
+
+    #[test]
+    fn schema_one_receipts_still_load_but_cannot_claim_an_origin() {
+        let root =
+            std::env::temp_dir().join(format!("pokebrute-checkpoint-{}", unique_name().unwrap()));
+        fs::create_dir(&root).unwrap();
+        let scratch = Scratch(fs::canonicalize(root).unwrap());
+        let (state, save) = (state(), game::blank_save());
+        let id = create(&scratch.0, capture(&state, &save, "old format")).unwrap();
+        let path = scratch.0.join(&id).join("receipt.json");
+        let mut receipt: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        receipt["schema_version"] = 1.into();
+        receipt.as_object_mut().unwrap().remove("origin");
+        fs::write(&path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+        assert!(
+            load(&scratch.0, &id, "session", "engine-a")
+                .unwrap()
+                .receipt
+                .origin
+                .is_none()
+        );
+        receipt["origin"] =
+            serde_json::json!({"session_id": "parent", "checkpoint": "checkpoint-1"});
+        fs::write(&path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+        assert!(load(&scratch.0, &id, "session", "engine-a").is_err());
     }
 
     #[test]
