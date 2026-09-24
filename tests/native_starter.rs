@@ -15,8 +15,11 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new() -> Self {
+        // Tests in one process can start within the same clock tick.
+        static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!(
-            "pokebrute-native-starter-{}-{}",
+            "pokebrute-native-starter-{}-{}-{serial}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -223,7 +226,7 @@ fn rival_battle_observation_matches_the_party_and_the_battle_ends() {
     let party = free.party.clone().unwrap();
     assert_eq!(party[0].dvs, dvs);
     // Leaving the lab makes the rival challenge the player.
-    let challenged = routine::walk_to(&mut driver, routine::OAKS_LAB, 5, 11, 6000).unwrap();
+    let challenged = routine::navigate_to(&mut driver, routine::OAKS_LAB, 5, 11, 6000).unwrap();
     let in_battle = routine::advance_until(&mut driver, 6000, |o| o.battle.is_some()).unwrap();
     println!(
         "challenged at {:?}; battle {:?}",

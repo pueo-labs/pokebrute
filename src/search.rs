@@ -119,25 +119,23 @@ pub struct Report {
 }
 
 /// Oak's lab facing the Eevee Poke Ball, the last point of free control
-/// before the starter scene. Waypoints avoid Pallet's door tiles.
+/// before the starter scene, reached by map-view navigation.
 pub fn route_to_starter(driver: &mut impl Driver) -> Result<Observation> {
     routine::start_new_game(driver, 30_000)?;
     for (map, x, y) in [
         (routine::REDS_HOUSE_2F, 7, 1),
+        // One step past the door tile leaves the house.
         (routine::REDS_HOUSE_1F, 3, 8),
-        (routine::PALLET_TOWN, 9, 6),
-        (routine::PALLET_TOWN, 9, 2),
-        (routine::PALLET_TOWN, 10, 2),
-        // Oak stops the player here and walks them to the lab.
+        // Oak stops the player at the north exit and walks them to the lab.
         (routine::PALLET_TOWN, 10, 0),
     ] {
-        routine::walk_to(driver, map, x, y, 6000)?;
+        routine::navigate_to(driver, map, x, y, 6000)?;
     }
     routine::advance_until(driver, 20_000, |o| {
         o.scene == Scene::Overworld
             && routine::position(o).is_some_and(|p| p.0 == routine::OAKS_LAB)
     })?;
-    routine::walk_to(driver, routine::OAKS_LAB, 7, 4, 3000)?;
+    routine::navigate_to(driver, routine::OAKS_LAB, 7, 4, 3000)?;
     let observation = driver.run(&[
         Segment {
             keys: UP,

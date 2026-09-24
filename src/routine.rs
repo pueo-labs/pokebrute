@@ -338,9 +338,53 @@ pub fn fight(driver: &mut impl Driver, budget: u64) -> Result<(Observation, Batt
     }
 }
 
-/// Walk one tile at a time toward (x, y) on `map`. Blocked moves try the other
-/// axis, then a sidestep. Stops when the map changes or the target is reached.
-pub fn walk_to(
+/// Shortest walkable path in the observed map view from the player to the
+/// step nearest `target` (view coordinates, possibly outside the view).
+/// Returns the first direction to press, or None when no reachable step is
+/// closer to the target than the player's own.
+pub fn plan_step(view: &[String], target: (i32, i32)) -> Option<u8> {
+    use std::collections::VecDeque;
+    let rows: Vec<&[u8]> = view.iter().map(|row| row.as_bytes()).collect();
+    let height = rows.len() as i32;
+    let width = rows.first().map_or(0, |row| row.len()) as i32;
+    let open = |x: i32, y: i32| {
+        (0..width).contains(&x)
+            && (0..height).contains(&y)
+            && matches!(rows[y as usize][x as usize], b'.' | b',' | b'@')
+    };
+    let start = (4, 4);
+    let distance = |(x, y): (i32, i32)| (x - target.0).abs() + (y - target.1).abs();
+    // Breadth-first search records the first move that reaches each step.
+    let mut first = vec![vec![None::<u8>; width as usize]; height as usize];
+    let mut seen = vec![vec![false; width as usize]; height as usize];
+    seen[4][4] = true;
+    let mut queue = VecDeque::from([start]);
+    let mut best = (distance(start), 0, start);
+    let mut depth = vec![vec![0u32; width as usize]; height as usize];
+    while let Some((x, y)) = queue.pop_front() {
+        let here = (distance((x, y)), depth[y as usize][x as usize], (x, y));
+        if (here.0, here.1) < (best.0, best.1) {
+            best = here;
+        }
+        for (dx, dy, key) in [(0, -1, UP), (0, 1, DOWN), (-1, 0, LEFT), (1, 0, RIGHT)] {
+            let (nx, ny) = (x + dx, y + dy);
+            if open(nx, ny) && !seen[ny as usize][nx as usize] {
+                seen[ny as usize][nx as usize] = true;
+                depth[ny as usize][nx as usize] = depth[y as usize][x as usize] + 1;
+                first[ny as usize][nx as usize] = first[y as usize][x as usize].or(Some(key));
+                queue.push_back((nx, ny));
+            }
+        }
+    }
+    let (_, _, (bx, by)) = best;
+    first[by as usize][bx as usize]
+}
+
+/// Walk to (x, y) on `map` using the observed map view: plan a path each
+/// step (sprites move), and press toward the target directly when no
+/// visible step is closer, which covers doors and map edges. Dismisses text,
+/// waits out scripts, and returns on arrival, a map change, or a battle.
+pub fn navigate_to(
     driver: &mut impl Driver,
     map: u8,
     x: u8,
@@ -349,23 +393,18 @@ pub fn walk_to(
 ) -> Result<Observation> {
     let limit = driver.frames() + budget;
     let mut observation = settle(driver, budget)?;
-    let mut sidestep = 0usize;
+    let mut stalls = 0;
     loop {
-        let Some((current_map, px, py)) = position(&observation) else {
-            observation = driver.run(&[Segment { keys: 0, frames: 8 }])?;
-            continue;
-        };
-        if current_map != map || (px, py) == (x, y) {
-            return Ok(observation);
-        }
         if driver.frames() >= limit {
-            return Err(format!("Walk to ({x}, {y}) stalled at ({px}, {py})").into());
+            return Err(format!(
+                "Navigation to ({x}, {y}) stalled at {:?}",
+                position(&observation)
+            )
+            .into());
         }
         match observation.scene {
             Scene::Overworld => {}
-            // A battle interrupts the walk; the caller decides how to fight it.
             Scene::Battle => return Ok(observation),
-            // Dismiss text that interrupts the walk; wait out scripted movement.
             Scene::TextOrMenu => {
                 observation = driver.run(&press(A, 4, 12))?;
                 continue;
@@ -375,35 +414,94 @@ pub fn walk_to(
                 continue;
             }
         }
-        let horizontal = match px.cmp(&x) {
-            std::cmp::Ordering::Less => Some(RIGHT),
-            std::cmp::Ordering::Greater => Some(LEFT),
-            std::cmp::Ordering::Equal => None,
+        let (Some((current_map, px, py)), Some(view)) =
+            (position(&observation), observation.map_view.as_ref())
+        else {
+            observation = driver.run(&[Segment { keys: 0, frames: 8 }])?;
+            continue;
         };
-        let vertical = match py.cmp(&y) {
-            std::cmp::Ordering::Less => Some(DOWN),
-            std::cmp::Ordering::Greater => Some(UP),
-            std::cmp::Ordering::Equal => None,
-        };
-        let mut candidates: Vec<u8> = [vertical, horizontal].into_iter().flatten().collect();
-        let sides = if horizontal.is_some() {
-            [UP, DOWN]
-        } else {
-            [LEFT, RIGHT]
-        };
-        candidates.push(sides[sidestep % 2]);
-        let mut moved = false;
-        for direction in candidates {
-            let next = driver.run(&press(direction, 16, 2))?;
-            if position(&next) != Some((current_map, px, py)) || next.scene != Scene::Overworld {
-                observation = next;
-                moved = true;
-                break;
+        if current_map != map || (px, py) == (x, y) {
+            return Ok(observation);
+        }
+        let target = (
+            4 + i32::from(x) - i32::from(px),
+            4 + i32::from(y) - i32::from(py),
+        );
+        let direction = plan_step(view, target).unwrap_or({
+            // Nothing visible is closer: push toward the target (a door,
+            // warp, or the edge of the view) along its longer axis.
+            let (dx, dy) = (target.0 - 4, target.1 - 4);
+            if dx.abs() >= dy.abs() {
+                if dx > 0 { RIGHT } else { LEFT }
+            } else if dy > 0 {
+                DOWN
+            } else {
+                UP
             }
-            observation = next;
+        });
+        let next = driver.run(&press(direction, 16, 2))?;
+        if position(&next) == Some((current_map, px, py)) && next.scene == Scene::Overworld {
+            stalls += 1;
+            if stalls > 8 {
+                return Err(format!("Navigation is blocked at ({px}, {py})").into());
+            }
+        } else {
+            stalls = 0;
         }
-        if !moved {
-            sidestep += 1;
-        }
+        observation = next;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn view(rows: &[&str]) -> Vec<String> {
+        rows.iter().map(|row| (*row).to_owned()).collect()
+    }
+
+    #[test]
+    fn plans_around_walls_and_toward_off_view_targets() {
+        let grid = view(&[
+            "##########",
+            "#........#",
+            "#.######.#",
+            "#.#....#.#",
+            "#.#.@#.#.#",
+            "#.#..#.#.#",
+            "#.####.#.#",
+            "#........#",
+            "##########",
+        ]);
+        // The target right of the wall is reached around it, through row 3.
+        assert_eq!(plan_step(&grid, (6, 4)), Some(UP));
+        // A step directly beside the player is taken directly.
+        assert_eq!(plan_step(&grid, (3, 4)), Some(LEFT));
+        // Nothing reachable is closer to a target beyond a solid wall.
+        let boxed = view(&[
+            "##########",
+            "##########",
+            "##########",
+            "###...####",
+            "###.@.####",
+            "###...####",
+            "##########",
+            "##########",
+            "##########",
+        ]);
+        assert_eq!(plan_step(&boxed, (4, 20)), Some(DOWN));
+        assert_eq!(plan_step(&boxed, (4, 5)), Some(DOWN));
+        let stuck = view(&[
+            "##########",
+            "##########",
+            "##########",
+            "##########",
+            "####@#####",
+            "##########",
+            "##########",
+            "##########",
+            "##########",
+        ]);
+        assert_eq!(plan_step(&stuck, (4, 20)), None);
     }
 }

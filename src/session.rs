@@ -7,7 +7,6 @@ use std::{
     fs::{self, File, OpenOptions, TryLockError},
     io::Write,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 pub mod checkpoint;
@@ -58,8 +57,9 @@ pub fn prepare(rom_path: &Path, save_path: Option<&Path>, root: &Path) -> Result
         None => (game::blank_save(), None),
     };
     fs::create_dir_all(root)?;
-    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let id = format!("yellow-{timestamp}-{}", std::process::id());
+    // Time, process id, and a per-process counter: two prepares in one
+    // process within the same clock tick still get distinct sessions.
+    let id = format!("yellow-{}", store::unique_name()?);
     let directory = root.join(&id);
     fs::create_dir(&directory)?;
     write_new(&directory.join("game.gb"), &rom)?;
@@ -306,8 +306,8 @@ mod tests {
         let path = std::env::temp_dir().join(format!(
             "pokebrute-{}-{}.test",
             std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
         ));
