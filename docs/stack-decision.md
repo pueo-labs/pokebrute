@@ -1,6 +1,6 @@
 # Language and stack decision
 
-Reviewed: 2026-09-20. Status: Rust is implemented in the initial Windows integration, with a pinned mGBA C bridge and an experimental Slint software-rendered view. The production runtime/UI decision and wider platform checks remain open. See the [development guide](development.md) for current evidence.
+Reviewed: 2026-09-24. Status: Rust is implemented in the initial Windows integration, with a pinned mGBA C bridge and an experimental Slint software-rendered view. The production runtime/UI decision and wider platform checks remain open. See the [development guide](development.md) for current evidence.
 
 ## Implementation direction
 
@@ -14,7 +14,7 @@ This direction prioritizes resource ownership, correctness, native integration, 
 
 ## Dependency policy
 
-Optimize maintenance burden, native build requirements, shipped size, and required services as well as package count. A short list of direct crates can conceal a large transitive graph. Cargo.toml and Cargo.lock now define the experimental stack: four direct dependencies for headless operation and five with the desktop feature. The [initial Windows audit](development.md#dependency-baseline) records 22 dependency packages for headless operation and 244 including normal/build edges for the desktop. Final package and startup acceptance checks remain open.
+Optimize maintenance burden, native build requirements, shipped size, and required services as well as package count. A short list of direct crates can conceal a large transitive graph. Cargo.toml and Cargo.lock now define the experimental stack: four direct dependencies for headless operation and seven with the desktop feature (adding Slint, cpal for audio, and gilrs for gamepads). The [Windows audit](development.md#dependency-baseline) records 22 dependency packages for headless operation and 250 including normal/build edges for the desktop. Final package and startup acceptance checks remain open.
 
 - Select one native UI toolkit for the product. Slint, Qt, Iced, and egui are evaluation alternatives, not a bundle to ship together.
 - Start with standard-library threads, bounded channels, files, and synchronization where adequate. Add an async runtime only when the selected transport or measured workload warrants it. Do not introduce a web server, plugin framework, or extra service solely to separate internal modules.
