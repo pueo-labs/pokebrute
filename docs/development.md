@@ -45,6 +45,7 @@ pokebrute inspect --rom FILE --save FILE
 pokebrute prepare --rom FILE [--save FILE] --sessions DIRECTORY
 pokebrute smoke --session DIRECTORY [--backend LIBRARY]
 pokebrute starter-search --session DIRECTORY [--backend LIBRARY] [--attempts N] [--target ATK,DEF,SPD,SPC] [--checkpoint ID] [--workers N] [--save best]
+pokebrute grind --session DIRECTORY [--backend LIBRARY] --target-level N [--heal-below PERCENT] [--max-battles N] [--save true]
 pokebrute play --session DIRECTORY [--backend LIBRARY]
 ```
 
@@ -135,6 +136,19 @@ Throughput saturates near 8 workers on this host. The count is user-selected, an
 ### Battle observation
 
 The `native_starter` rival test obtains Pikachu, walks toward the lab exit until the rival challenges, and checks the battle observation. The player side must be Pikachu with the party DVs and stats; the opponent must be Eevee at level 5 in a trainer battle. The fight routine then plays the battle to its end. With delay 1 the naive first-move strategy lost. The game restores the party after this battle, which is why outcomes are judged inside the battle. Menu and battle observation has been exercised on the screens these routes reach; wild battles, switching, items, and move-learning prompts are not yet covered.
+
+### Local scripted co-play
+
+`grind` continues a session's saved game and walks to Route 1 from Red's house, Oak's lab, or Pallet Town, fighting any battle on the way. It then raises the party lead to `--target-level` (`src/grind.rs`). It paces through grass visible in the map view. Each encounter is fought with a local policy: the usable move with the best expected damage, computed from power, accuracy, a same-type bonus, and type effectiveness (`game::move_score`, with moves, types, and matchups generated from pinned pret data). It declines to replace moves on level-up. When the lead falls below `--heal-below` percent HP, it walks home and talks to Mom, which heals the party in these games, then returns.
+
+The task stops at the target level, `--max-battles`, its frame budget, a blackout, or when no grass is visible for eight readings. Stops that need the user are counted as interventions. The JSON report lists battles won, lost, and ended, heals, levels, frames, elapsed time, and a timeline of battle, level, heal, and stop events. `--save true` saves in game and exports afterward. No model, account, or network is involved.
+
+Navigation remembers tiles the game refused, such as furniture the tileset table marks as floor, and plans around them. Moving between maps goes through `grind::travel` and `grind::leave_map`, which fight battles on the way and are bounded; an earlier unbounded step loop could hang when a battle started mid-trip.
+
+Evidence on 2026-09-24 (Windows):
+
+- The `native_starter` grind test goes from a new game, through the rival, onto Route 1. It grinded two levels (14 battles won) and then one more with forced healing (5 battles, 1 heal trip), with no interventions.
+- A CLI run chained `starter-search --workers 4 --save best` and `grind --target-level 9 --save true` on the resulting branch session. It won 19 battles, made 1 heal trip, and took level 6 to 9 in about 17.5 s. The final export holds the searched Pikachu (DVs 13/8/12/15) at level 9.
 
 ### Navigation
 

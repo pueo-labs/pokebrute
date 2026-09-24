@@ -253,3 +253,49 @@ fn rival_battle_observation_matches_the_party_and_the_battle_ends() {
     assert_eq!(after.party.unwrap()[0].dvs, dvs);
     client.stop().unwrap();
 }
+
+#[test]
+#[ignore = "Requires the private Yellow ROM and built native bridge; see docs/development.md"]
+fn local_scripted_grind_raises_the_lead_on_route_1() {
+    use pokebrute::grind;
+    let project = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let rom = project.join(".local/fixtures/yellow/yellow.gb");
+    let scratch = Scratch::new();
+    let directory = session::prepare(&rom, None, &scratch.0).unwrap();
+    let executable = Path::new(env!("CARGO_BIN_EXE_pokebrute"));
+    let mut client =
+        Client::spawn_headless(executable, &directory, &native_backend(&project)).unwrap();
+    let mut driver = WorkerDriver::start(&mut client).unwrap();
+    search::route_to_starter(&mut driver).unwrap();
+    let base = driver.checkpoint(search::BASE_LABEL).unwrap();
+    search::search_one(&mut driver, &base, 1).unwrap();
+    routine::advance_until(&mut driver, 6000, |o| o.scene == Scene::Overworld).unwrap();
+    grind::to_route_1(&mut driver).unwrap();
+    let start = routine::settle(&mut driver, 2000).unwrap();
+    assert_eq!(routine::position(&start).map(|p| p.0), Some(grind::ROUTE_1));
+    let level = start.party.as_ref().unwrap()[0].level;
+    let goal = grind::Goal {
+        target_level: level + 2,
+        heal_below_percent: 40,
+        max_battles: 40,
+    };
+    let report = grind::grind(&mut driver, goal, grind::heal_at_home, 400_000).unwrap();
+    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+    assert_eq!(report.stop_reason, "target level reached", "{report:?}");
+    assert!(report.end_level >= level + 2);
+    assert!(report.won >= 1);
+    assert_eq!(report.interventions_needed, 0);
+
+    // Heal after any damage so the trip home to Mom and back is exercised.
+    let eager = grind::Goal {
+        target_level: report.end_level + 1,
+        heal_below_percent: 100,
+        max_battles: 40,
+    };
+    let healed = grind::grind(&mut driver, eager, grind::heal_at_home, 600_000).unwrap();
+    println!("{}", serde_json::to_string_pretty(&healed).unwrap());
+    assert_eq!(healed.stop_reason, "target level reached", "{healed:?}");
+    assert!(healed.heals >= 1, "{healed:?}");
+    assert_eq!(healed.interventions_needed, 0);
+    client.stop().unwrap();
+}

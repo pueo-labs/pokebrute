@@ -3,6 +3,7 @@
 pub mod client;
 pub mod control;
 pub mod game;
+pub mod grind;
 pub mod observation;
 pub mod protocol;
 pub mod routine;

@@ -182,6 +182,78 @@ pub fn gen1_party_stats(record: &[u8]) -> ([u16; 5], [u16; 5]) {
     )
 }
 
+/// A move from the pinned move table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MoveData {
+    pub name: &'static str,
+    pub effect: &'static str,
+    pub power: u8,
+    pub kind: u8,
+    pub accuracy: u8,
+    pub pp: u8,
+}
+
+pub fn move_data(id: u8) -> Option<MoveData> {
+    let (name, effect, power, kind, accuracy, pp) =
+        tables::MOVES.get(usize::from(id)).copied().flatten()?;
+    Some(MoveData {
+        name,
+        effect,
+        power,
+        kind,
+        accuracy,
+        pp,
+    })
+}
+
+pub fn species_types(species: u8) -> Option<[u8; 2]> {
+    tables::SPECIES_TYPES
+        .get(usize::from(species))
+        .copied()
+        .flatten()
+}
+
+/// Type effectiveness in tenths (10 neutral) of `kind` against both of the
+/// defender's types; a single-type defender lists its type twice.
+pub fn effectiveness(kind: u8, defender: [u8; 2]) -> u32 {
+    let one = |target: u8| {
+        tables::TYPE_MATCHUPS
+            .iter()
+            .find(|(attacker, defending, _)| *attacker == kind && *defending == target)
+            .map_or(10, |(_, _, multiplier)| u32::from(*multiplier))
+    };
+    let first = one(defender[0]);
+    if defender[1] == defender[0] {
+        first
+    } else {
+        first * one(defender[1]) / 10
+    }
+}
+
+/// Expected-damage preference for choosing a move, in arbitrary units:
+/// power times accuracy, 1.5x for a type the attacker shares, times type
+/// effectiveness. Status moves, self-destructing moves, and one-hit KO moves
+/// score 0; fixed-damage moves count as power 40.
+pub fn move_score(id: u8, attacker: [u8; 2], defender: [u8; 2]) -> u32 {
+    let Some(data) = move_data(id) else {
+        return 0;
+    };
+    if data.power == 0 || data.effect == "EXPLODE_EFFECT" || data.effect == "OHKO_EFFECT" {
+        return 0;
+    }
+    let power = if data.effect == "SPECIAL_DAMAGE_EFFECT" {
+        40
+    } else {
+        u32::from(data.power)
+    };
+    let stab = if attacker.contains(&data.kind) {
+        15
+    } else {
+        10
+    };
+    power * u32::from(data.accuracy) * stab * effectiveness(data.kind, defender) / 100
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -259,6 +331,28 @@ mod tests {
             Some(false)
         );
         assert_eq!(gen1_stats_consistent(0x1f, 5, &dvs, [0; 5], stored), None);
+    }
+
+    #[test]
+    fn move_scores_follow_type_matchups_and_skip_unhelpful_moves() {
+        const THUNDERSHOCK: u8 = 84;
+        const TACKLE: u8 = 33;
+        const GROWL: u8 = 45;
+        let pikachu = species_types(0x54).unwrap();
+        let eevee = species_types(0x66).unwrap();
+        let geodude = species_types(0xa9).unwrap();
+        let pidgey = species_types(0x24).unwrap();
+        assert_eq!(move_data(THUNDERSHOCK).unwrap().name, "THUNDERSHOCK");
+        assert_eq!(
+            effectiveness(move_data(THUNDERSHOCK).unwrap().kind, eevee),
+            10
+        );
+        // Electric has no effect on Ground; Geodude is Rock and Ground.
+        assert_eq!(move_score(THUNDERSHOCK, pikachu, geodude), 0);
+        // Electric is super effective on Flying Pidgey, with same-type bonus.
+        assert!(move_score(THUNDERSHOCK, pikachu, pidgey) > move_score(TACKLE, pikachu, pidgey));
+        assert_eq!(move_score(GROWL, pikachu, eevee), 0);
+        assert!(move_score(TACKLE, pikachu, geodude) > 0);
     }
 
     #[test]
