@@ -15,6 +15,7 @@ use std::{
 };
 
 pub struct Client {
+    session: std::path::PathBuf,
     child: Arc<Mutex<Child>>,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
@@ -92,6 +93,7 @@ impl Client {
             })
         };
         Ok(Self {
+            session: session.to_owned(),
             child,
             input,
             output,
@@ -99,6 +101,11 @@ impl Client {
             running,
             watchdog: Some(watchdog),
         })
+    }
+
+    /// The session directory this worker owns.
+    pub fn session(&self) -> &Path {
+        &self.session
     }
 
     pub fn request(&mut self, command: Command) -> Result<Reply> {

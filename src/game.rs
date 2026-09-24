@@ -76,15 +76,17 @@ impl Game {
 }
 
 /// Decode an observation from two consecutive memory samples of `game`.
+/// `rom` is the session's verified ROM, which Crystal needs for collision.
 pub fn observe(
     game: Game,
+    rom: Option<&[u8]>,
     previous: &observe::Snapshot,
     current: &observe::Snapshot,
     frame: u64,
 ) -> crate::observation::Observation {
     match game {
         Game::Yellow => observe::observe(previous, current, frame),
-        Game::Crystal => observe_crystal::observe(previous, current, frame),
+        Game::Crystal => observe_crystal::observe(rom, previous, current, frame),
     }
 }
 

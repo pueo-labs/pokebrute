@@ -30,6 +30,8 @@ pub struct WorkerDriver<'a> {
     pub client: &'a mut Client,
     pub epoch: u64,
     pub frames: u64,
+    /// The session's verified ROM, read once for decoders that need it.
+    rom: Option<Vec<u8>>,
 }
 
 impl<'a> WorkerDriver<'a> {
@@ -41,10 +43,15 @@ impl<'a> WorkerDriver<'a> {
         if let Some(error) = reply.header.error {
             return Err(error.into());
         }
+        // The session ROM is immutable and verified when the worker opens it.
+        let rom =
+            crate::game::read_bounded(&client.session().join("game.gb"), crate::game::MAX_ROM_SIZE)
+                .ok();
         Ok(Self {
             epoch: reply.header.epoch,
             client,
             frames: 0,
+            rom,
         })
     }
 
@@ -94,7 +101,12 @@ impl<'a> WorkerDriver<'a> {
         })
     }
 
+    /// Decode a reply without ROM-backed fields (such as the Crystal map view).
     pub fn observation(reply: &Reply) -> Result<Observation> {
+        Self::decode(reply, None)
+    }
+
+    fn decode(reply: &Reply, rom: Option<&[u8]>) -> Result<Observation> {
         if reply.memory.len() != 2 * SNAPSHOT_BYTES {
             return Err("Worker returned no memory samples".into());
         }
@@ -104,6 +116,7 @@ impl<'a> WorkerDriver<'a> {
             .ok_or("Worker reported an unsupported game")?;
         Ok(crate::game::observe(
             game,
+            rom,
             &previous,
             &current,
             reply.header.frame,
@@ -130,7 +143,7 @@ impl Driver for WorkerDriver<'_> {
             return Err(error.into());
         }
         self.frames += segments.iter().map(|s| u64::from(s.frames)).sum::<u64>();
-        Self::observation(&reply)
+        Self::decode(&reply, self.rom.as_deref())
     }
 
     fn frames(&self) -> u64 {
@@ -456,6 +469,7 @@ pub fn navigate_to(
     // Tiles the game refused although the view showed them walkable
     // (furniture, invisible walls): remembered for this navigation.
     let mut refused: Vec<(u8, i32, i32)> = Vec::new();
+    let mut last_stall: Option<(u8, u8, u8, u8)> = None;
     loop {
         if driver.frames() >= limit {
             return Err(format!(
@@ -463,6 +477,11 @@ pub fn navigate_to(
                 position(&observation)
             )
             .into());
+        }
+        // A map change ends navigation whatever the scene: entering a building
+        // can start a script at once.
+        if position(&observation).is_some_and(|(current_map, _, _)| current_map != map) {
+            return Ok(observation);
         }
         match observation.scene {
             Scene::Overworld => {}
@@ -518,9 +537,13 @@ pub fn navigate_to(
                 _ => (1, 0),
             };
             let tile = (current_map, i32::from(px) + dx, i32::from(py) + dy);
-            if !refused.contains(&tile) {
+            // The first press in a new direction can only turn the player
+            // (Crystal); refuse the tile only after a repeated attempt fails.
+            let attempt = (current_map, px, py, direction);
+            if last_stall == Some(attempt) && !refused.contains(&tile) {
                 refused.push(tile);
             }
+            last_stall = Some(attempt);
             if stalls > 8 {
                 return Err(format!(
                     "Navigation to ({x}, {y}) on map {map} is blocked at ({px}, {py}) on map {current_map}"
