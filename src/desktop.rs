@@ -34,7 +34,6 @@ slint::slint! {
         callback toggle-pause();
         callback export-save();
         callback key-input(int, bool);
-        callback pulse-input(int);
         callback release-keys();
         callback focus-game();
         callback force-close();
@@ -94,18 +93,15 @@ slint::slint! {
                     }
                 }
                 VerticalLayout {
-                    width: 256px; spacing: 8px;
+                    width: 240px; spacing: 8px;
                     Text { text: "Manual play"; color: #f4f0df; font-size: 22px; font-weight: 600; }
                     Button { text: root.failed ? "Session stopped" : root.recovering ? "Resume recovered save" : root.paused ? "Resume game" : "Pause game"; enabled: !root.failed && !root.closing; height: 40px; clicked => { root.toggle-pause(); root.focus-game(); } }
                     Button { text: "Export saved progress"; enabled: !root.failed && !root.closing && !root.recovering; height: 40px; clicked => { root.export-save(); } }
                     Button { text: root.speed-text; accessible-label: "Game speed. Faster speeds mute audio."; enabled: !root.failed && !root.closing; height: 34px; clicked => { root.cycle-speed(); root.focus-game(); } }
                     if root.close-failed: Button { text: "Close using last saved revision"; clicked => { root.force-close(); } }
                     Rectangle { height: 1px; background: #354447; }
-                    Text { text: "CONTROLLER"; color: #a7b4b5; font-size: 11px; letter-spacing: 1px; }
-                    HorizontalLayout { height: 34px; spacing: 6px; Button { text: "Left"; clicked => { root.pulse-input(32); } } Button { text: "Up"; clicked => { root.pulse-input(64); } } Button { text: "Right"; clicked => { root.pulse-input(16); } } }
-                    HorizontalLayout { height: 34px; spacing: 6px; Button { text: "A"; clicked => { root.pulse-input(1); } } Button { text: "Down"; clicked => { root.pulse-input(128); } } Button { text: "B"; clicked => { root.pulse-input(2); } } }
-                    HorizontalLayout { height: 34px; spacing: 6px; Button { text: "Select"; clicked => { root.pulse-input(4); } } Button { text: "Start"; clicked => { root.pulse-input(8); } } }
-                    Text { text: "Click the game to use the keyboard.\nArrows move. Z / X are A / B.\nEnter is Start. Space is Select.\nGamepads: east face button is A, south is B."; color: #a7b4b5; wrap: word-wrap; font-size: 12px; }
+                    Text { text: "CONTROLS"; color: #a7b4b5; font-size: 11px; letter-spacing: 1px; }
+                    Text { text: "Keyboard: arrows move, Z is A, X is B, Enter is Start, Space is Select. Click the game first.\nGamepad: d-pad or left stick; east face button is A, south is B."; color: #a7b4b5; wrap: word-wrap; font-size: 12px; }
                     Rectangle { vertical-stretch: 1; background: transparent; }
                     Text { text: "Save inside the game to keep progress. Valid saved progress is preserved automatically. Exports are separate files."; color: #b8c5c4; wrap: word-wrap; font-size: 12px; }
                 }
@@ -124,7 +120,6 @@ slint::slint! {
 struct State {
     owner: Owner,
     keys: u8,
-    pulse: (u8, u8),
     export: bool,
     closed: bool,
     finished: bool,
@@ -154,7 +149,6 @@ pub fn run(session: &Path, backend: &Path) -> Result<()> {
     let state = Arc::new(Mutex::new(State {
         owner: Owner::Manual,
         keys: 0,
-        pulse: (0, 0),
         export: false,
         closed: false,
         finished: false,
@@ -208,7 +202,6 @@ pub fn run(session: &Path, backend: &Path) -> Result<()> {
                 Owner::Paused
             };
             state.keys = 0;
-            state.pulse = (0, 0);
         });
     }
     {
@@ -227,15 +220,6 @@ pub fn run(session: &Path, backend: &Path) -> Result<()> {
     }
     {
         let state = Arc::clone(&state);
-        app.on_pulse_input(move |keys| {
-            let mut state = state.lock().unwrap();
-            if !state.failed && !state.closed && state.owner == Owner::Manual {
-                state.pulse = (keys as u8, 4);
-            }
-        });
-    }
-    {
-        let state = Arc::clone(&state);
         app.window().on_close_requested(move || {
             let mut state = state.lock().unwrap();
             if state.failed {
@@ -243,7 +227,6 @@ pub fn run(session: &Path, backend: &Path) -> Result<()> {
             }
             state.closed = true;
             state.keys = 0;
-            state.pulse = (0, 0);
             state.status = "Preserving saved progress before closing...".into();
             CloseRequestResponse::KeepWindowShown
         });
@@ -356,7 +339,6 @@ fn supervise(
         state.owner = Owner::Paused;
         state.recovering = true;
         state.keys = 0;
-        state.pulse = (0, 0);
         state.status = recovery;
     }
     let mut owner = Owner::Paused;
@@ -367,8 +349,7 @@ fn supervise(
         let (desired, mut keys, export, closed, force_close, acknowledge, speed) = {
             let mut state = state.lock().unwrap();
             state.gamepads = connected;
-            let keys = state.keys | pad_keys | if state.pulse.1 > 0 { state.pulse.0 } else { 0 };
-            state.pulse.1 = state.pulse.1.saturating_sub(1);
+            let keys = state.keys | pad_keys;
             let export = std::mem::take(&mut state.export);
             let acknowledge = std::mem::take(&mut state.acknowledge_recovery);
             (
