@@ -108,7 +108,7 @@ impl Worker {
                 return;
             }
         };
-        if pokebrute::game::inspect_yellow_save(&bytes).is_ok() {
+        if self.session.game.inspect_save(&bytes).is_ok() {
             if self.observed_save.as_ref() == Some(&bytes)
                 && let Err(reason) = self.session.persist(&bytes)
             {
@@ -230,7 +230,7 @@ impl Worker {
                     // first save, or a save still being written) holds no
                     // progress to preserve; earlier revisions stay intact.
                     // Exports still require a valid save.
-                    if !exporting && pokebrute::game::inspect_yellow_save(&bytes).is_err() {
+                    if !exporting && self.session.game.inspect_save(&bytes).is_err() {
                         return Ok(());
                     }
                     self.session.persist(&bytes)?;
@@ -274,7 +274,7 @@ pub fn run(session_path: &Path, backend: &Path, video: bool) -> Result<()> {
         if (&mut input).take(4097).read_line(&mut line)? == 0 {
             let bytes = worker.runtime.save()?;
             if worker.session.recovery().is_none()
-                && pokebrute::game::inspect_yellow_save(&bytes).is_ok()
+                && worker.session.game.inspect_save(&bytes).is_ok()
             {
                 worker.session.persist(&bytes)?;
             }

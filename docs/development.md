@@ -95,6 +95,17 @@ Slint is pinned to 1.18.1, which fixes a blank window at startup with winit and 
 
 The full toolkit decision still needs keyboard/focus edge cases, screen-reader evaluation, complete save/progress round trips, declared performance budgets, packaging, and macOS/Linux gameplay runs. mGBA's build emits upstream MSVC warnings; they remain recorded integration work rather than application warnings being silently suppressed.
 
+## Supported game builds
+
+| Game | Identity | Implemented | Not yet |
+| --- | --- | --- | --- |
+| Pokemon Yellow (English) | SHA-256 `8cbaa499...` | Sessions, saves, checkpoints, observation, starter search, local co-play, desktop | Other versions |
+| Pokemon Crystal 1.1 (USA, Europe Rev A) | SHA-256 `fdcc3c8c...` (pret `pokecrystal11.gbc`) | Sessions, save validation (check values, main checksum, party, Gen 2 shininess from DVs), checkpoints, deterministic clock, 32 KiB export, desktop manual play | Observation, routines, shiny hunting |
+
+Games are identified only by exact ROM hash (`game::Game`); unknown builds are refused. Imported MBC3 saves may carry the 48-byte clock footer that emulators append. The session keeps the exact file as `source.sav` and works with the 32 KiB cartridge SRAM; exports never include the footer. The bridge pins every cartridge clock with mGBA's `RTC_FAKE_EPOCH`, starting at 2026-01-01T12:00:00Z and advancing with emulated frames. Host time is never read, so checkpoints replay identically. The in-game clock the player sets is stored in SRAM relative to this cartridge clock.
+
+The private `native_checkpoints` Crystal test imports the Crystal save fixture (a pre-starter save with a clock footer) and keeps the exact file as the backup. It boots the game, captures a checkpoint, and replays the same schedule byte-identically in a new worker process. It exports a 32 KiB save that passes Crystal validation, and the original file is unchanged. `starter-search`, `grind`, and desktop co-play refuse non-Yellow sessions because their routines use Yellow's maps, text, and memory.
+
 ## Yellow starter search
 
 `starter-search` searches Pikachu DVs through ordinary gameplay under the memory-assisted policy. On a new-game session it drives the title, intro, and naming screens (choosing preset names), walks through Red's house and Pallet Town, lets Oak's scene play, and stops in Oak's lab facing the Poke Ball with an empty party. It publishes that point as the `before starter` checkpoint. Pass `--checkpoint ID` to reuse an existing one.
@@ -203,7 +214,7 @@ Reproduce counts with `cargo tree --target x86_64-pc-windows-msvc --features des
 - `src/search.rs`: the Yellow starter route, serial and parallel search, candidate preservation, and in-game save.
 - Session branching (`session::branch`): verified checkpoint copies into new sessions with recorded lineage (session schema 3, checkpoint receipt schema 2).
 - `src/control.rs`: owner transitions and monotonic control epochs.
-- `native/bridge.c`: ABI version 3 with owned C handles, an optional headless mode that selects mGBA's dummy renderer, memory-backed ROM/SRAM, per-frame key schedules up to 7200 frames, optional pixel conversion, side-effect-free WRAM/HRAM reads through `rawRead8`, SRAM cloning, raw engine state save/restore with the previous state and SRAM reinstated on failure, audio capture resampled by blip_buf, and the verified engine revision. It maps only explicit mGBA defaults because `mCoreLoadConfig` would read a user's installed mGBA configuration (BIOS, model, buffers) and change emulation. The Named state API is avoided because loading its embedded SRAM silently masks live save data. No C pointers cross into game-rule code.
+- `native/bridge.c`: ABI version 4 with owned C handles, 1 or 2 MiB ROMs, a cartridge clock pinned to a frame-driven epoch, SRAM returned without the clock footer, an optional headless mode that selects mGBA's dummy renderer, memory-backed ROM/SRAM, per-frame key schedules up to 7200 frames, optional pixel conversion, side-effect-free WRAM/HRAM reads through `rawRead8`, SRAM cloning, raw engine state save/restore with the previous state and SRAM reinstated on failure, audio capture resampled by blip_buf, and the verified engine revision. It maps only explicit mGBA defaults because `mCoreLoadConfig` would read a user's installed mGBA configuration (BIOS, model, buffers) and change emulation. The Named state API is avoided because loading its embedded SRAM silently masks live save data. No C pointers cross into game-rule code.
 - `src/runtime.rs`: reviewed unsafe calls with library/handle lifetime and thread ownership.
 - `src/protocol.rs`: protocol version 3, bounded typed commands/metadata, input schedules (at most 128 segments and 7200 frames), checkpoint/restore under control authority, and fixed-size frame, memory, and audio payloads.
 - `src/client.rs`: child-process ownership, a narrow OS/locale/temp environment allowlist, five-second watchdog, graceful stop, and forced termination fallback. Provider credentials are not inherited as environment variables; the process is still not a filesystem sandbox.

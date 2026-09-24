@@ -7,8 +7,82 @@ use sha2::{Digest, Sha256};
 use std::{fs::File, io::Read, path::Path};
 
 pub const YELLOW_SHA256: &str = "8cbaa499397e4f1a679c992ea9382a2dd7942ab398b48c19829c2d9529de47bf";
+/// Crystal (USA, Europe) Rev A, built as pokecrystal11.gbc by pret/pokecrystal.
+pub const CRYSTAL_SHA256: &str = "fdcc3c8c43813cf8731fc037d2a6d191bac75439c34b24ba1c27526e6acdc8a2";
 pub const SAVE_SIZE: usize = 32_768;
 pub const ROM_SIZE: usize = 1_048_576;
+pub const MAX_ROM_SIZE: usize = 2_097_152;
+/// Emulators append a 48-byte real-time clock footer to MBC3 saves.
+pub const RTC_FOOTER_SIZE: usize = 48;
+pub const MAX_IMPORTED_SAVE: usize = SAVE_SIZE + RTC_FOOTER_SIZE;
+
+/// A game build with a verified adapter. Identity is the exact ROM hash;
+/// headers and file names never select an adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Game {
+    Yellow,
+    Crystal,
+}
+
+impl Game {
+    pub const ALL: [Game; 2] = [Game::Yellow, Game::Crystal];
+
+    /// Stable identifier stored in session manifests.
+    pub fn id(self) -> &'static str {
+        match self {
+            Game::Yellow => "yellow-en-canonical",
+            Game::Crystal => "crystal-en-1.1",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Game::Yellow => "Yellow",
+            Game::Crystal => "Crystal",
+        }
+    }
+
+    pub fn rom_sha256(self) -> &'static str {
+        match self {
+            Game::Yellow => YELLOW_SHA256,
+            Game::Crystal => CRYSTAL_SHA256,
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Game> {
+        Game::ALL.into_iter().find(|game| game.id() == id)
+    }
+
+    /// Identify a ROM by its exact SHA-256.
+    pub fn identify(rom: &[u8]) -> Result<Game> {
+        let hash = sha256(rom);
+        Game::ALL
+            .into_iter()
+            .find(|game| game.rom_sha256() == hash)
+            .ok_or_else(|| {
+                "Unsupported ROM: no adapter exists for this exact build (supported: English Yellow, Crystal 1.1)"
+                    .into()
+            })
+    }
+
+    /// Validate cartridge SRAM for this game.
+    pub fn inspect_save(self, save: &[u8]) -> Result<SaveSummary> {
+        match self {
+            Game::Yellow => inspect_yellow_save(save),
+            Game::Crystal => inspect_crystal_save(save),
+        }
+    }
+}
+
+/// Cartridge SRAM from an imported save file: exactly 32 KiB, optionally
+/// followed by an emulator clock footer, which is not cartridge data.
+pub fn cartridge_sram(bytes: &[u8]) -> Result<&[u8]> {
+    match bytes.len() {
+        SAVE_SIZE => Ok(bytes),
+        MAX_IMPORTED_SAVE => Ok(&bytes[..SAVE_SIZE]),
+        _ => Err("Save must be 32768 bytes, optionally with a 48-byte clock footer".into()),
+    }
+}
 
 /// Uninitialized cartridge SRAM as a new game sees it; never a valid save.
 pub fn blank_save() -> Vec<u8> {
@@ -78,6 +152,9 @@ pub struct PartyMember {
     pub hp: u16,
     pub max_hp: u16,
     pub dvs: Dvs,
+    /// Gen 2 shininess from DVs; absent for games without shiny Pokemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shiny: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -127,12 +204,84 @@ pub fn inspect_yellow_save(save: &[u8]) -> Result<SaveSummary> {
             hp,
             max_hp,
             dvs: Dvs::from_packed([record[27], record[28]]),
+            shiny: None,
         });
     }
     Ok(SaveSummary {
         sha256: sha256(save),
         party,
         validation_scope: "main_checksum_and_party_only".into(),
+    })
+}
+
+/// Gen 2 shininess: Defense, Speed, and Special DVs of 10 and an Attack DV
+/// with bit 1 set (pret/pokecrystal engine/gfx/color.asm, CheckShininess).
+pub fn gen2_shiny(dvs: &Dvs) -> bool {
+    dvs.defense == 10 && dvs.speed == 10 && dvs.special == 10 && dvs.attack & 2 != 0
+}
+
+/// SRAM file offset of a bank 1 address (A000-BFFF).
+const fn bank1(address: usize) -> usize {
+    0x2000 + address - 0xa000
+}
+
+/// Checks Crystal 1.1's check values, main checksum, and party records, not
+/// every stored box or flag. Addresses are from pret/pokecrystal symbols
+/// (pokecrystal11.sym, symbols branch cc6fc04f19c645f5c40f64f8d88b2ab42c7bdde8).
+pub fn inspect_crystal_save(save: &[u8]) -> Result<SaveSummary> {
+    const CHECK_VALUE_1: usize = bank1(0xa008);
+    const GAME_DATA: usize = bank1(0xa009);
+    const GAME_DATA_END: usize = bank1(0xab83);
+    const CHECKSUM: usize = bank1(0xad0d);
+    const CHECK_VALUE_2: usize = bank1(0xad0f);
+    const POKEMON_DATA: usize = bank1(0xa865);
+    const PARTY_MON: usize = 48;
+    if save.len() != SAVE_SIZE {
+        return Err("Crystal SRAM must be exactly 32768 bytes".into());
+    }
+    if save[CHECK_VALUE_1] != 99 || save[CHECK_VALUE_2] != 127 {
+        return Err("Crystal save check values are missing".into());
+    }
+    let sum = save[GAME_DATA..GAME_DATA_END]
+        .iter()
+        .fold(0u16, |sum, byte| sum.wrapping_add(u16::from(*byte)));
+    if sum != u16::from_le_bytes([save[CHECKSUM], save[CHECKSUM + 1]]) {
+        return Err("Crystal main save checksum does not match".into());
+    }
+    let count = usize::from(save[POKEMON_DATA]);
+    let species = &save[POKEMON_DATA + 1..POKEMON_DATA + 8];
+    if count > 6 || species[count] != 0xff {
+        return Err("Invalid Crystal party count or terminator".into());
+    }
+    let mut party = Vec::with_capacity(count);
+    for (index, &listed) in species[..count].iter().enumerate() {
+        let offset = POKEMON_DATA + 8 + index * PARTY_MON;
+        let record = &save[offset..offset + PARTY_MON];
+        let hp = u16::from_be_bytes([record[34], record[35]]);
+        let max_hp = u16::from_be_bytes([record[36], record[37]]);
+        let level = record[31];
+        if !(1..=251).contains(&record[0])
+            || record[0] != listed
+            || !(1..=100).contains(&level)
+            || hp > max_hp
+            || max_hp == 0
+        {
+            return Err(format!("Invalid Crystal party record {}", index + 1).into());
+        }
+        let dvs = Dvs::from_packed([record[21], record[22]]);
+        party.push(PartyMember {
+            species_index: record[0],
+            level,
+            hp,
+            max_hp,
+            shiny: Some(gen2_shiny(&dvs)),
+            dvs,
+        });
+    }
+    Ok(SaveSummary {
+        sha256: sha256(save),
+        party,
+        validation_scope: "check_values_main_checksum_and_party_only".into(),
     })
 }
 
@@ -353,6 +502,53 @@ mod tests {
         assert!(move_score(THUNDERSHOCK, pikachu, pidgey) > move_score(TACKLE, pikachu, pidgey));
         assert_eq!(move_score(GROWL, pikachu, eevee), 0);
         assert!(move_score(TACKLE, pikachu, geodude) > 0);
+    }
+
+    #[test]
+    fn crystal_saves_need_check_values_checksum_and_party_structure() {
+        let mut save = vec![0u8; SAVE_SIZE];
+        let at = |address: usize| bank1(address);
+        save[at(0xa008)] = 99;
+        save[at(0xad0f)] = 127;
+        let party = at(0xa865);
+        save[party] = 1;
+        save[party + 1] = 152; // Chikorita
+        save[party + 2] = 0xff;
+        let record = party + 8;
+        save[record] = 152;
+        save[record + 21] = 0xaa; // Attack 10, Defense 10
+        save[record + 22] = 0xaa; // Speed 10, Special 10
+        save[record + 31] = 5;
+        save[record + 34..record + 36].copy_from_slice(&21u16.to_be_bytes());
+        save[record + 36..record + 38].copy_from_slice(&21u16.to_be_bytes());
+        let fix = |save: &mut Vec<u8>| {
+            let sum = save[at(0xa009)..at(0xab83)]
+                .iter()
+                .fold(0u16, |sum, byte| sum.wrapping_add(u16::from(*byte)));
+            save[at(0xad0d)..at(0xad0d) + 2].copy_from_slice(&sum.to_le_bytes());
+        };
+        fix(&mut save);
+        let summary = inspect_crystal_save(&save).unwrap();
+        assert_eq!(summary.party[0].shiny, Some(true));
+        save[record + 21] = 0x9a; // Attack 9 has bit 1 clear
+        fix(&mut save);
+        assert_eq!(
+            inspect_crystal_save(&save).unwrap().party[0].shiny,
+            Some(false)
+        );
+        save[record + 30] ^= 1; // game data changed without updating the checksum
+        assert!(inspect_crystal_save(&save).is_err());
+        fix(&mut save);
+        save[at(0xa008)] = 0;
+        assert!(inspect_crystal_save(&save).is_err());
+        assert!(Game::Yellow.inspect_save(&save).is_err());
+        assert_eq!(
+            cartridge_sram(&vec![0; MAX_IMPORTED_SAVE]).unwrap().len(),
+            SAVE_SIZE
+        );
+        assert!(cartridge_sram(&[0; 100]).is_err());
+        assert_eq!(Game::from_id("crystal-en-1.1"), Some(Game::Crystal));
+        assert!(Game::identify(&[0; 16]).is_err());
     }
 
     #[test]

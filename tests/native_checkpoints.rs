@@ -314,3 +314,103 @@ fn audio_capture_tracks_emulated_time_and_can_be_disabled() {
     assert!(run(&mut client, epoch, &[(0, 60)], false).audio.is_empty());
     client.stop().unwrap();
 }
+
+#[test]
+#[ignore = "Requires the private Crystal fixture and built native bridge; see docs/development.md"]
+fn crystal_sessions_replay_deterministically_and_export_cartridge_sram() {
+    let project = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let fixture = project.join(".local/fixtures/crystal");
+    let save_path = fixture.join("progress.sav");
+    let original = fs::read(&save_path).unwrap();
+    assert_eq!(
+        original.len(),
+        game::MAX_IMPORTED_SAVE,
+        "fixture carries a clock footer"
+    );
+    let scratch = Scratch::new();
+    let directory =
+        session::prepare(&fixture.join("crystal.gbc"), Some(&save_path), &scratch.0).unwrap();
+    // The backup is the exact imported file; the working save is SRAM only.
+    assert_eq!(fs::read(directory.join("source.sav")).unwrap(), original);
+    assert_eq!(
+        fs::read(directory.join("working.sav")).unwrap().len(),
+        game::SAVE_SIZE
+    );
+    let executable = Path::new(env!("CARGO_BIN_EXE_pokebrute"));
+    let backend = native_backend(&project);
+    let mut client = Client::spawn_headless(executable, &directory, &backend).unwrap();
+    let epoch = client
+        .request(Command::Control {
+            owner: Owner::Agent,
+        })
+        .unwrap()
+        .header
+        .epoch;
+    let headless = |client: &mut Client, epoch: u64, schedule: &[(u8, u16)]| {
+        let reply = client
+            .request(Command::Run {
+                segments: schedule
+                    .iter()
+                    .map(|&(keys, frames)| Segment { keys, frames })
+                    .collect(),
+                epoch,
+                owner: Owner::Agent,
+                video: false,
+                observe: true,
+            })
+            .unwrap();
+        assert!(reply.header.error.is_none(), "{:?}", reply.header.error);
+        reply
+    };
+    let booted = headless(&mut client, epoch, &[(0, 1200)]);
+    assert_eq!(booted.header.title_byte, b'P');
+    let id = client
+        .request(Command::Checkpoint {
+            label: "crystal title".into(),
+            epoch,
+            owner: Owner::Agent,
+        })
+        .unwrap()
+        .header
+        .checkpoint
+        .unwrap();
+    let schedule = [(8u8, 8u16), (0, 300), (1, 8), (0, 300), (1, 8), (0, 600)];
+    let first = headless(&mut client, epoch, &schedule);
+    let exported = client.request(Command::Export).unwrap();
+    let export = PathBuf::from(exported.header.export.expect("export"));
+    let bytes = fs::read(&export).unwrap();
+    assert_eq!(
+        bytes.len(),
+        game::SAVE_SIZE,
+        "exports omit the clock footer"
+    );
+    game::Game::Crystal.inspect_save(&bytes).unwrap();
+    client.stop().unwrap();
+    drop(client);
+
+    // A new process with the pinned clock replays the same memory.
+    let mut client = Client::spawn_headless(executable, &directory, &backend).unwrap();
+    let epoch = client
+        .request(Command::Control {
+            owner: Owner::Agent,
+        })
+        .unwrap()
+        .header
+        .epoch;
+    let restored = client
+        .request(Command::Restore {
+            checkpoint: id,
+            epoch,
+            owner: Owner::Agent,
+        })
+        .unwrap();
+    assert!(
+        restored.header.error.is_none(),
+        "{:?}",
+        restored.header.error
+    );
+    let again = headless(&mut client, restored.header.epoch, &schedule);
+    assert_eq!(again.memory, first.memory, "Crystal replay diverged");
+    client.stop().unwrap();
+    assert_eq!(fs::read(&save_path).unwrap(), original);
+}

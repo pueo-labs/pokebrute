@@ -36,12 +36,15 @@ fn run() -> Result<()> {
     };
     match command.as_str() {
         "inspect" => {
-            let rom = game::read_bounded(Path::new(option("--rom")?), game::ROM_SIZE)?;
-            game::verify_yellow(&rom)?;
-            let save = game::read_bounded(Path::new(option("--save")?), game::SAVE_SIZE)?;
+            let rom = game::read_bounded(Path::new(option("--rom")?), game::MAX_ROM_SIZE)?;
+            let game = game::Game::identify(&rom)?;
+            let save = game::read_bounded(Path::new(option("--save")?), game::MAX_IMPORTED_SAVE)?;
+            let summary = game.inspect_save(game::cartridge_sram(&save)?)?;
             println!(
                 "{}",
-                serde_json::to_string_pretty(&game::inspect_yellow_save(&save)?)?
+                serde_json::to_string_pretty(
+                    &serde_json::json!({ "game": game.id(), "save": summary })
+                )?
             );
         }
         "prepare" => println!(
@@ -189,6 +192,9 @@ fn smoke(directory: &Path, backend: &Path) -> Result<()> {
 /// Search Yellow starter DVs through gameplay. Without --checkpoint, a new-game
 /// session is driven to Oak's lab and a pre-starter checkpoint is created.
 fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
+    require_yellow(Path::new(
+        options.get("--session").ok_or("Missing --session")?,
+    ))?;
     use pokebrute::{client::Client, routine::WorkerDriver, search};
     let get = |key: &str| options.get(key).map(String::as_str);
     let directory = Path::new(get("--session").ok_or("Missing --session")?);
@@ -295,6 +301,9 @@ fn backend(options: &BTreeMap<String, String>) -> Result<PathBuf> {
 /// to a target level on Route 1, healing at home. Supports saves in Pallet
 /// Town, Red's house, Oak's lab, or Route 1. With --save, saves in game afterward.
 fn grind(options: &BTreeMap<String, String>) -> Result<()> {
+    require_yellow(Path::new(
+        options.get("--session").ok_or("Missing --session")?,
+    ))?;
     use pokebrute::{
         client::Client,
         grind,
@@ -332,5 +341,19 @@ fn grind(options: &BTreeMap<String, String>) -> Result<()> {
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({ "report": report, "export": export }))?
     );
+    Ok(())
+}
+
+/// Starter search and co-play routines use Yellow's maps, text, and memory.
+fn require_yellow(session: &Path) -> Result<()> {
+    let manifest: session::Manifest =
+        serde_json::from_slice(&game::read_bounded(&session.join("session.json"), 16384)?)?;
+    if manifest.game_id != game::Game::Yellow.id() {
+        return Err(format!(
+            "This command supports Yellow sessions; this session is {}",
+            manifest.game_id
+        )
+        .into());
+    }
     Ok(())
 }
