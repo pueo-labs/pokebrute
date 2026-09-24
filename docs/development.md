@@ -137,6 +137,16 @@ Throughput saturates near 8 workers on this host. The count is user-selected, an
 
 The `native_starter` rival test obtains Pikachu, walks toward the lab exit until the rival challenges, and checks the battle observation. The player side must be Pikachu with the party DVs and stats; the opponent must be Eevee at level 5 in a trainer battle. The fight routine then plays the battle to its end. With delay 1 the naive first-move strategy lost. The game restores the party after this battle, which is why outcomes are judged inside the battle. Menu and battle observation has been exercised on the screens these routes reach; wild battles, switching, items, and move-learning prompts are not yet covered.
 
+### Desktop co-play and takeover
+
+The desktop window has a "Co-play: grind one level" button. From the title screen it continues the saved game, walks to Route 1 (fighting the rival when leaving Oak's lab), and grinds the lead one level with the same local routines. The game stays live in the window with audio, paced to real time or the selected speed. A `UiDriver` in `src/desktop.rs` splits every routine schedule into chunks of the speed setting and checks ownership before each one. Pressing any key, using the gamepad, pausing, or clicking "Take control" stops the task at the next chunk. The supervisor then issues the new owner, so the worker's epoch check rejects anything the co-player had planned. The status line shows the lead's level and HP while it plays, and the task's result or the takeover afterward.
+
+Evidence on 2026-09-24 (Windows, release build, a Route 1 save produced by the CLI flow below):
+
+- UI automation measured 58.5 to 61 frames per second while the co-player played and 58.5 to 59.5 after takeover. The rendered window showed a live battle with the policy's move chosen, and the window closed with exit code 0.
+- Keyboard takeover took 39 to 210 ms from key press to the co-player's stop message, including the automation's own status polling.
+- Activating the button through UI Automation Invoke sometimes took about 2 s. That path is used by assistive technology and remains an open accessibility issue.
+
 ### Local scripted co-play
 
 `grind` continues a session's saved game and walks to Route 1 from Red's house, Oak's lab, or Pallet Town, fighting any battle on the way. It then raises the party lead to `--target-level` (`src/grind.rs`). It paces through grass visible in the map view. Each encounter is fought with a local policy: the usable move with the best expected damage, computed from power, accuracy, a same-type bonus, and type effectiveness (`game::move_score`, with moves, types, and matchups generated from pinned pret data). It declines to replace moves on level-up. When the lead falls below `--heal-below` percent HP, it walks home and talks to Mom, which heals the party in these games, then returns.
