@@ -1,6 +1,6 @@
 # Research and decisions
 
-Reviewed: 2026-09-20. This records public documentation, source inspection, and local environment observations. Subsequent Windows implementation evidence is maintained in [development](development.md). Model-performance and cartridge-transfer benchmarks remain unperformed.
+Reviewed: 2026-09-24 (see [findings from 2026-09-24](#findings-from-2026-09-24)); earlier sections reviewed 2026-09-20. This records public documentation, source inspection, and local environment observations. Subsequent Windows implementation evidence is maintained in [development](development.md). Model-performance and cartridge-transfer benchmarks remain unperformed.
 
 ## Findings that shape the design
 
@@ -12,7 +12,7 @@ Reviewed: 2026-09-20. This records public documentation, source inspection, and 
 | PokéBot Gen3 uses `libmgba` and Python bindings for the five official GBA titles. | Study working emulator/game interfaces before extending desktop automation. | [PokéBot Gen3](https://github.com/40Cakes/pokebot-gen3) |
 | mGBA supports GB/GBC/GBA, Lua scripting, local linking, and configurable controls. | One emulator family can cover several initial games; validate each feature through the selected integration. | [mGBA project](https://github.com/mgba-emu/mgba) |
 | Emulator APIs expose game data and frames. | Screen-to-JSON does not require a vision model for every field. | [mGBA API](https://mgba.io/docs/scripting.html), [PyBoy API](https://docs.pyboy.dk/) |
-| Gen1Recomp provides a native recreation with mod APIs and cartridge-save conversion code. | Evaluate it early for the co-player experience while retaining an original-ROM emulator baseline. | [Source assessment](gen1recomp.md) |
+| Gen1Recomp provides a native recreation with mod APIs and cartridge-save conversion code, but not cartridge Gen 1/2 RNG or an external control path. | Deferred to an optional presentation track; mGBA is the runtime (2026-09-24). | [Source assessment](gen1recomp.md) |
 
 The recommendation to combine game decoders, OCR, optional local vision, and Jev is an engineering inference from these capabilities. No source establishes that this exact combined system already completes the intended PokéBrute tasks.
 
@@ -22,7 +22,7 @@ Minimal dependencies does not mean that a Rust GUI has a small resolved graph au
 
 ## Jev through OpenRouter
 
-OpenRouter currently lists `typesafe/jev-1.13` with a 32K context window and a price of $0.042 per million input tokens, with no output-token charge. Its listing dates that model to September 18, 2026. [Model listing](https://openrouter.ai/typesafe/jev-1.13)
+OpenRouter lists `typesafe/jev-1.13` with a 32K context window and a price of $0.042 per million input tokens, with no output-token charge. On 2026-09-24 its public API listing showed endpoint `typesafe/jev-1.13-20260917`, while the model web page returned 404; recheck before relying on either. [Model listing](https://openrouter.ai/typesafe/jev-1.13)
 
 The official SDK implementation confirms a separate `POST https://openrouter.ai/api/alpha/decisions` route. Its request contains `model`, `state`, and a map of typed questions; a Choice supplies named criteria and instructions. Use that schema rather than assuming a chat-completions client accepts the same payload. [Transport](https://github.com/OpenRouterTeam/typescript-sdk/blob/main/src/funcs/alphaDecisionsCreate.ts), [request](https://github.com/OpenRouterTeam/typescript-sdk/blob/main/src/models/decisionsrequest.ts), [Choice](https://github.com/OpenRouterTeam/typescript-sdk/blob/main/src/models/decisionschoicequestion.ts)
 
@@ -39,6 +39,58 @@ Illustrative cost calculation at the listed input price, assuming 2,000 billable
 These are arithmetic examples, not measured usage or achievable request rates. They exclude additional attempts/retries, other models, local compute, and account charges outside the listed inference price. Larger contexts increase cost. Constant per-frame requests would also add unnecessary network work; ask for decisions when a routine finishes or relevant state changes.
 
 The Alpha endpoint and young model require contract checks, explicit request deadlines, finite retry limits, and cancellation. The official SDK has broad default retry behavior; the game integration must impose its own task-appropriate limits. An available key does not establish balance, account limits, or live endpoint success. No paid inference was performed during this research.
+
+## Findings from 2026-09-24
+
+Primary-source research for the next milestones. Local results are marked as observed; everything else is source inspection.
+
+### mGBA embedding
+
+- 0.10.5 (2025-03-09) is still the latest stable release. Master's unreleased 0.11 changes GBC WRAM/HRAM initialization when the BIOS is skipped and replaces the audio API, so results can differ across versions. [Releases](https://github.com/mgba-emu/mgba/releases)
+- Raw GB state (`stateSize`/`saveState`/`loadState`) is fixed at 0x11800 bytes with a version 3 header and excludes SRAM. `mCoreLoadStateNamed` always applies embedded SRAM, masking live save data without writing it back. PokéBrute therefore stores raw state and SRAM as a pair and restores SRAM with write-back. [serialize.c](https://github.com/mgba-emu/mgba/blob/0.10.5/src/core/serialize.c), [gb/core.c](https://github.com/mgba-emu/mgba/blob/0.10.5/src/gb/core.c)
+- `busRead8` runs IO read handlers and returns 0xFF during OAM DMA. `rawRead8` reads backing arrays without side effects and is used for observation.
+- blip_buf accepts samples only while fewer than the configured buffer are pending, so audio must be drained every frame. Observed: an undrained version lost over 80% of samples.
+- `mCoreLoadConfig` reads a user's installed mGBA configuration (BIOS, model, buffers). Observed: after mapping only explicit defaults, the master volume was 0 until set explicitly.
+- Without `setSync`, `runFrame` runs unthrottled. Creating a core without a video buffer before reset selects the dummy renderer; this is untested for search workers.
+
+### Yellow rules and memory
+
+- pret/pokeyellow targets SHA-1 `cc7d03262ebfaf2f06772c1a480c7d9d5f4a38e1`, the identified ROM. Addresses are pinned to the symbols branch at `573535d742a347c6b20ab74f962df4c9820a0bbb`, generated from master `e89ead154b9968aa50eed9328ff2b38b6c194382`. [Symbols](https://github.com/pret/pokeyellow/tree/symbols)
+- VBlank calls `Random` every frame. `Random` adds and subtracts the DIV register into `hRandomAdd`/`hRandomSub`, so frame timing and sub-frame DIV phase both matter. [random.asm](https://github.com/pret/pokeyellow/blob/e89ead154b9968aa50eed9328ff2b38b6c194382/engine/math/random.asm), [vblank.asm](https://github.com/pret/pokeyellow/blob/e89ead154b9968aa50eed9328ff2b38b6c194382/home/vblank.asm)
+- AddPartyMon takes two consecutive `Random` results for the starter's DV bytes, after the final prompt in Oak's lab. The two bytes are correlated because they are a few hundred cycles apart. [add_mon.asm](https://github.com/pret/pokeyellow/blob/e89ead154b9968aa50eed9328ff2b38b6c194382/engine/pokemon/add_mon.asm), [OaksLab.asm](https://github.com/pret/pokeyellow/blob/e89ead154b9968aa50eed9328ff2b38b6c194382/scripts/OaksLab.asm)
+- Observed: varying the delay before the dialogue by one frame per attempt produced 200 distinct DV outcomes in 200 attempts. The reachable outcome count is unmeasured.
+- Crystal's shiny rule is Defense, Speed, and Special DV 10 with Attack bit 1 set. Crystal 1.0 and 1.1 are different builds with separate symbol pins. [color.asm](https://github.com/pret/pokecrystal/blob/master/engine/gfx/color.asm)
+
+### Jev, OpenRouter, and public Pokemon agents
+
+- Jev answers typed Choice, Score, and yes/no questions over supplied state; it produces no free text. Questions in one request are answered in parallel. [API](https://docs.typesafe.ai/api), [limitations](https://docs.typesafe.ai/model-jaggedness/jev-1.13)
+- OpenRouter routes: `/api/alpha/decisions` (SDKs) and `/api/v1/systemone` (TypeSafe SDK). The Decisions request has no timeout field and there is no idempotency key. Cancelling a non-streaming request still bills it. Per-key credit limits and `GET /api/v1/key` report remaining budget; 402 and 429 responses need distinct handling. [Jev guide](https://openrouter.ai/docs/guides/community/jev), [limits](https://openrouter.ai/docs/api_reference/limits), [streaming](https://openrouter.ai/docs/api_reference/streaming)
+- Public harnesses (Gemini, Claude, and GPT Plays Pokemon; jev-plays-pokemon) converge on a few lessons:
+  - RAM-derived state plus local pathfinding outperforms raw vision.
+  - Long runs loop without harness-level loop breaking.
+  - Model-written notes propagate errors.
+  - Live HP and PP must be restated each turn.
+  - Raw-button battle choices were unreliable.
+
+  [jev-plays-pokemon](https://github.com/milanboers/jev-plays-pokemon), [Gemini harness](https://blog.jcz.dev/the-making-of-gemini-plays-pokemon), [Claude observations](https://www.lesswrong.com/posts/u6Lacc7wx4yYkBQ3r/insights-into-claude-opus-4-5-from-pokemon)
+- The PokeAgent benchmark reports milestone completion, wall-clock time, actions, tokens, and cost. It has no intervention metric, which PokéBrute adds. [PokeAgent](https://arxiv.org/abs/2603.15563)
+
+### Delivery, CI, and supply chain
+
+- `windows-2022` remains supported (the latest Windows images moved to VS 2026). `macos-26` and `ubuntu-26.04` are generally available; the pinned images stay until packaging requires newer ones.
+- cargo-deny now gates advisories, licenses, bans, and sources. Slint crates declare `GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-3.0`; the distribution route is chosen before release.
+- Artifact attestations on private repositories require GitHub Enterprise Cloud. [Docs](https://docs.github.com/en/actions/concepts/security/artifact-attestations)
+- cargo-packager is the recommended packaging evaluation (Windows installers, macOS app and DMG with notarization, Linux AppImage and deb).
+- Azure Artifact Signing costs money and has eligibility limits, so it needs agreement first. [Pricing](https://azure.microsoft.com/en-us/pricing/details/artifact-signing/)
+- Slint 1.18.1 fixes a blank window at startup with winit and software rendering. [Changelog](https://github.com/slint-ui/slint/blob/v1.18.1/CHANGELOG.md)
+
+### Runtimes, clocks, and cartridges
+
+- Gen1Recomp v0.3.7 (2026-09-24): GPLv3 with Section 7 terms plus a proprietary launcher, non-cartridge Gen 1/2 RNG, and a sandboxed mod API without external IPC. See the [assessment](gen1recomp.md).
+- SameBoy v1.0.3 (Expat) is the second-backend candidate. gambatte-core and GSE (GPL-2.0) are the speedrun community's RNG reference and are suitable only as external cross-checks. See [backend continuity](backend-continuity.md).
+- mGBA stores the MBC3 clock as a 48-byte footer after 32 KiB of SRAM and supports fixed clock overrides. Crystal's `Random` uses DIV, not the clock; the clock affects time-of-day content. Export must strip the footer and avoid leaving clock-reset flags set. [rtc.asm](https://github.com/pret/pokecrystal/blob/master/engine/rtc/rtc.asm)
+- Epilogue Playback v1.10.0 (2026-05-25) still uses a manual backup/upload workflow with no documented CLI or API. The cartridge gate remains export, backup, hash, manual upload, and read-back comparison. [Changelog](https://www.epilogue.co/changelog/playback), [transfers](https://www.epilogue.co/support/playing-games/transfer-saves)
+- Polished Crystal v3.2.3 publishes symbol files. Crystal Legacy V1.3.1 and Emerald Legacy V1.1.4 publish patches only.
 
 ## Free local screen interpretation
 
@@ -92,8 +144,8 @@ A hacked game and its save must match the destination runtime. Epilogue separate
 
 ## Experiments still required
 
-1. Extend the initial Yellow/mGBA/Slint Windows boot/control/frame evidence; compare Gen1Recomp and complete UI/runtime measurements on the remaining platforms. The working integration does not complete the full runtime-selection gate.
-2. Prove working-save export and reload before any autonomous search.
+1. Complete UI measurements (focus, accessibility, performance budgets) and runtime evidence on macOS and Linux. The runtime itself is selected.
+2. Search throughput with a dummy renderer, then parallel starter search across isolated workers.
 3. Compare game decoding, OCR, and local vision on the same labeled frames.
 4. Run a capped Jev evaluation against a scripted baseline, then a bounded game task.
 5. Measure controller takeover while a request or local inference is in flight.

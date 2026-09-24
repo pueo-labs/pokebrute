@@ -1,6 +1,17 @@
 # Gen1Recomp integration assessment
 
-Reviewed: 2026-09-20. Status: source-backed proposal, not a tested PokéBrute integration. Release inspected: [v0.2.67](https://github.com/bryanthaboi/gen1recomp/releases/tag/v0.2.67), commit `b9d2f97f4c9fc7e1ff059965f80b2282862bf93b`.
+Reviewed: 2026-09-24. Status: deferred optional presentation track, not a tested PokéBrute integration. Releases inspected: [v0.2.67](https://github.com/bryanthaboi/gen1recomp/releases/tag/v0.2.67) (commit `b9d2f97f4c9fc7e1ff059965f80b2282862bf93b`) and [v0.3.7](https://github.com/bryanthaboi/gen1recomp/releases/tag/v0.3.7) (commit `381f5bfa5d0c311446a500b5ddbbc32d271b5727`, 2026-09-24).
+
+## Decision (2026-09-24)
+
+Gen1Recomp is removed from the milestone 0 runtime gate. mGBA is the production original-ROM runtime (see the [roadmap decision](../ROADMAP.md#runtime-decision)). The reasons:
+
+- **RNG.** Gen 1/2 DVs still default to `love.math.random` on the development branch ([Stats.lua](https://github.com/bryanthaboi/gen1recomp/blob/dev/src/pokemon/Stats.lua)). Only Gen 3 has a pret-faithful RNG. Starter and shiny results would not be cartridge results.
+- **No external control.** The mod sandbox excludes `io`, `ffi`, threads, sockets, IPC, and process creation; network access is limited to declared fetches. There is no headless game mode. An external supervisor would need a patched sandbox or a GPL-covered in-engine bridge. [Mod API](https://github.com/bryanthaboi/gen1recomp/blob/dev/docs/modding.md), [architecture](https://github.com/bryanthaboi/gen1recomp/blob/v0.3.7/docs/architecture.md)
+- **License.** GPLv3 with Section 7 additional terms (required attribution on forks), plus a proprietary launcher. This needs a separate distribution decision. [License](https://github.com/bryanthaboi/gen1recomp/blob/v0.3.7/LICENSE.MD)
+- **Cadence.** Twenty tags and 152 commits between v0.2.67 (2026-09-20) and v0.3.7. v0.3.7 fixed a save-import regression (#2444).
+
+Revisit when there is a stable mod-API version, an external control or headless interface, and cartridge-faithful Gen 1/2 RNG. The assessment below remains accurate for that later evaluation.
 
 ## Source and scope
 
@@ -50,6 +61,6 @@ Original cartridges cannot represent arbitrary extra species, items, maps, or mo
 
 ## Roadmap placement
 
-Evaluate Gen1Recomp in milestone 0, then prove session ownership and save conversion in 1 before enabling decisions in 3. Starter search in 4 includes Gen 1 DVs. Retain emulator-backed integrations for original-ROM behavior, ROM hacks, and cartridge verification. Add visual mods after the base workflow passes; measure local 3D rendering and inference together before increasing workers.
+Gen1Recomp is a later optional presentation track. If the revisit conditions above are met, it would first need session ownership and validated save conversion (milestone 1 contracts) before any decision provider drives it. Original-ROM behavior, starter search, ROM hacks, and cartridge verification stay on the emulator-backed runtime. Measure local 3D rendering and inference together before combining them with workers.
 
-This makes Gen1Recomp an early product candidate without making every Pokémon game depend on its engine. Its implementation must satisfy the shared [design](../DESIGN.md) and [specification](specification.md), with progress recorded in the [roadmap](../ROADMAP.md) and [compatibility rules](compatibility.md).
+No Pokémon game depends on its engine. Its implementation must satisfy the shared [design](../DESIGN.md) and [specification](specification.md), with progress recorded in the [roadmap](../ROADMAP.md) and [compatibility rules](compatibility.md).

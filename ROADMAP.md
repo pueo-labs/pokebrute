@@ -1,16 +1,59 @@
 # PokéBrute roadmap
 
-Updated: 2026-09-20.
+Updated: 2026-09-24.
 
-This is an implementation plan. Documentation, prototype assessment, and local fixture intake are complete. Milestone 0 is in progress: Rust, a pinned mGBA bridge, and an experimental Slint viewer now boot and control Yellow on Windows. Later milestones remain incomplete, even where this integration provides initial building blocks. Priority describes intended order; dependencies identify what must actually be available. There are no calendar estimates.
+This is an implementation plan. Priority describes intended order; dependencies identify what must actually be available. There are no calendar estimates.
 
-The product must deliver three modes: watching an agent play your game with controller handoff, selecting strong starters, and shiny hunting. The planned foundation is Rust with a natively rendered desktop interface on Windows, macOS, and Linux. Keep dependencies deliberate and model services optional by capability. Slint is the first UI candidate; UI/runtime selection remains pending. Fan-game support is planned per build and capability. The [product design](DESIGN.md) defines the experience and the [specification](docs/specification.md) defines acceptance requirements.
+Implemented and tested on Windows so far:
+- The Rust core, process-isolated mGBA workers, and an experimental Slint viewer boot and control Yellow.
+- Saves are published as immutable revisions with recovery.
+- Deterministic runtime checkpoints and memory-assisted observation are in place.
+- New-game sessions are supported.
+- A headless Yellow starter search runs end to end through an in-game save and a verified export.
+
+CI checks formatting, supply-chain policy, tests, and lints on Windows, Linux, and macOS. No milestone is complete and no release exists. [Development](docs/development.md) records the evidence and limits.
+
+The product must deliver three modes: watching an agent play your game with controller handoff, selecting strong starters, and shiny hunting. The planned foundation is Rust with a natively rendered desktop interface on Windows, macOS, and Linux. Keep dependencies deliberate and model services optional by capability. The original-ROM runtime is decided (see [runtime decision](#runtime-decision)); Slint is the first UI candidate and the toolkit decision remains pending. Fan-game support is planned per build and capability. The [product design](DESIGN.md) defines the experience and the [specification](docs/specification.md) defines acceptance requirements.
+
+## Decisions recorded 2026-09-24
+
+### Runtime decision
+
+mGBA 0.10.5, embedded through the pinned native bridge in isolated worker processes, is the production runtime for original ROMs. It already boots, plays, checkpoints, observes, and saves Yellow with deterministic replay.
+
+Gen1Recomp leaves the milestone 0 gate and becomes an optional later presentation track, for these reasons:
+- Its Gen 1/2 stats use `love.math.random`, not cartridge RNG, so it cannot produce original-game DVs or shinies.
+- Its mod API is sandboxed, with no external IPC or headless mode for a supervisor to attach to.
+- Its license is GPLv3 with Section 7 additional terms, and its launcher is proprietary. Both need a separate distribution decision.
+- It releases several times a day, which makes pinning and regression checks costly.
+
+Revisit when it offers a stable mod-API version, an external control or headless interface, and cartridge-faithful Gen 1/2 RNG. See the [Gen1Recomp assessment](docs/gen1recomp.md).
+
+### Observation policy
+
+Memory-assisted observation is the default for starter search and the first agent task. It reads exact values without writing memory, RNG, or stats. Screen-only observation remains a separately evaluated policy; hidden values stay unknown or ranged under it.
+
+## Next steps
+
+Ordered by value and dependency. Each item names why it comes now.
+
+1. **Search throughput and parallel starter search.** Why: one worker currently reaches about 1,700 emulated frames per second (1.4 s per attempt) while still rendering video it never shows. Create search workers with mGBA's dummy renderer (no video buffer before reset) and publish measured frames per second. Then run attempts across several isolated workers from copies of the same pre-starter checkpoint, using the admission and isolation rules of [SCALE-01](docs/specification.md#scale-01-independent-sessions-and-honest-throughput). This is the cheapest step toward milestone 8's measured scaling.
+2. **Observation hardening.** Why: routines and future agent decisions are only as reliable as the scene and field readers. Build a labeled set of real screens (title, intro, naming, overworld, text, menus, battles, save summary, transitions) with expected observations. Add battle and menu fields (whose turn, the menu and cursor, move PP). Add a validator that recomputes stats from base stats, DVs, stat experience, and level. Keep unknown-over-guess behavior.
+3. **Milestone 3 bounded co-play design, then a capped trial.** Why: it is the product's primary mode, and the research shows what works.
+   - State comes from RAM, with pathfinding done locally. The model makes event-driven, typed decisions over macro actions such as a battle move, healing, or continuing to grind. It never chooses raw buttons.
+   - Implementation: an OpenRouter Decisions client with client-side deadlines and at most one retry before any action executes; local A* over a RAM-decoded collision map; a scripted baseline run alongside; and safety rules in code (heal floor, no 0-PP battles, stop at target).
+   - Metrics align with the PokeAgent benchmark (completion, time, actions, tokens, cost), plus interventions and fallbacks.
+   - A live trial needs a user-provided key and an agreed spending cap.
+4. **UI integration of starter search and checkpoints.** Why: the search works headlessly but is not yet visible or controllable from the application. Show progress, candidates, and stop limits. Checkpoints and branch lineage need their own view, and the user must be able to take over at any time.
+5. **Crystal adapter preparation.** Why: Crystal is the first native shiny-hunt rules family. Pin pokecrystal symbols for the exact build (1.0 and 1.1 differ) and implement the shiny DV rule (Defense, Speed, and Special 10; Attack with bit 1 set). Pin the MBC3 clock in hunt workers for reproducibility, and strip the 48-byte clock footer to export exactly 32,768 bytes.
+6. **Packaging prerequisites.** Why: every milestone must stay distributable. This needs a native backend path relative to the executable (today `--backend` is required), generated crate notices (cargo-about), and an evaluation of cargo-packager for Windows, macOS app bundles, and Linux AppImage/deb. Signing needs cost agreements first (Azure Artifact Signing, Apple Developer ID).
+7. **Second backend candidate.** Why: continuity without depending on one upstream. Evaluate SameBoy (Expat license, library build, BESS state to buffers) behind the same worker ABI once the primary workflow is stable. gambatte-core and GSE serve only as external cross-checks of Pokemon RNG timing; they are GPL and are not bundled.
 
 ## Priority and dependencies
 
 | Order | Milestone | Requires | Observable result |
 | --- | --- | --- | --- |
-| 0 | Game contract and portable integration | Identified Yellow ROM and baseline fixtures | A tested integration, native UI/runtime decision, dependency audit, and state contract |
+| 0 | Game contract and portable integration | Identified Yellow ROM and baseline fixtures | A tested integration, native UI decision, dependency audit, and state contract (runtime decided: mGBA) |
 | 1 | Playable session and save preservation | 0 | Play, pause, resume, and reopen an exported working save |
 | 2 | Trustworthy local observation | 1 | Game state becomes validated JSON; uncertain fields remain unknown |
 | 3 | Jev co-player for a bounded task | 2 | Watch it grind, interrupt it, and hand the controller back |
@@ -27,11 +70,19 @@ Milestones 3 and 4 can proceed independently after 2. Yellow starter search is u
 
 Requirements: [PLAT-01](docs/specification.md#plat-01-native-desktop-application), [DEP-01](docs/specification.md#dep-01-deliberate-dependencies), [GAME-01](docs/specification.md#game-01-exact-game-identity-and-capabilities), [REL-01](docs/specification.md#rel-01-reproducible-native-releases).
 
-**Current evidence:** the Windows Rust build identifies the exact Yellow ROM, creates isolated sessions, boots mGBA 0.10.5 in a child process, reads a known ROM byte, transports real frames to Slint, rejects stale/paused actions, and exports SRAM that passes checksum/party checks. The native view and on-screen controls have been exercised. The dependency graph is recorded. See [development](docs/development.md) for reproducible commands and limits. Gen1Recomp integration, full save/progress equivalence, audio, gamepad/focus coverage, performance budgets, packaging, and macOS/Linux runtime evidence remain open.
+**Current evidence:**
+- The Windows Rust build identifies the exact Yellow ROM, creates isolated sessions, and boots mGBA 0.10.5 in a child process.
+- Native bridge ABI 2 provides input schedules, side-effect-free memory reads, raw state checkpoints, and audio capture. It maps only explicit mGBA defaults, so a user's installed mGBA configuration cannot change emulation.
+- Worker protocol 3 carries schedules, checkpoints, and memory and audio payloads.
+- Real frames reach Slint, stale and paused actions are rejected, and exported SRAM passes checksum and party checks.
+- The dependency graph is recorded, and CI enforces cargo-deny.
+- The runtime is decided (see [runtime decision](#runtime-decision)).
+
+Still open: the UI toolkit decision, keyboard/gamepad focus and accessibility checks, declared performance budgets, packaging, and macOS/Linux runtime evidence. See [development](docs/development.md).
 
 - Use the identified Yellow ROM and isolated save fixtures described in the local input status below. Keep their original files unchanged.
-- Evaluate a pinned Gen1Recomp mod/bridge for the co-player experience alongside an original-ROM emulator baseline. Verify structured observations, bounded inputs, takeover, and save conversion before selecting the first production runtime. Keep optional 3D presentation outside this integration gate.
-- Use the [Rust core and dependency policy](docs/stack-decision.md) for the implementation design. Compare a narrow native `libmgba` interface in a Rust worker with an mGBA Lua bridge. PyBoy remains research material; the application must not require Python.
+- The production original-ROM runtime is the pinned native `libmgba` bridge in a Rust worker. Gen1Recomp is a later optional presentation track, not a milestone 0 gate. PyBoy remains research material; the application must not require Python.
+- Use the [Rust core and dependency policy](docs/stack-decision.md) for the implementation design.
 - Evaluate Slint with Rust as the native UI candidate using an actual game-view and takeover test; Qt/CXX-Qt and Iced are alternatives if required capabilities fail. Check Windows, macOS, and Linux installation, frame/audio behavior, keyboard/gamepad focus, accessibility, save export, and cancellation before selecting the toolkit.
 - Audit the actual per-target dependency/feature graph, native build/runtime requirements, licenses, package size, and startup behavior. Select one UI toolkit and justified renderer configuration. Start with standard threads/channels; add service or async infrastructure only for demonstrated requirements. Preserve accessibility and targeted Linux display support when trimming features.
 - Define interfaces for the emulator, game adapter, observation provider, decision provider, and controller ownership.
@@ -40,13 +91,20 @@ Requirements: [PLAT-01](docs/specification.md#plat-01-native-desktop-application
 - Establish repository structure, reproducible dependencies, private runtime-data locations, and the license obligations of anything actually reused.
 - Keep backend continuity explicit: retain pinned sources, verify offline rebuilds before release, and evaluate an independent GB/GBC engine after the primary workflow works. See [backend continuity](docs/backend-continuity.md); no alternate engine is currently integrated.
 
-**Done when:** the chosen integration can boot the selected game, send a bounded input, capture its frame in a native viewer, and read a known value. Record the UI/runtime choice, dependency audit, measurement budgets/results, and any fallback. Publish the tested platform matrix, including untested entries; release support requires the checks for that target. If Gen1Recomp is selected, record its release/commit, ruleset, mod set, and converter version separately from the imported ROM. Use the existing prototype only as a reference until its behavior is reimplemented and verified.
+**Done when:** the chosen integration can boot the selected game, send a bounded input, capture its frame in a native viewer, and read a known value (met on Windows). Record the UI choice, dependency audit, measurement budgets/results, and any fallback. Publish the tested platform matrix, including untested entries; release support requires the checks for that target. Use the existing prototype only as a reference until its behavior is reimplemented and verified.
 
 ## 1. Deliver a playable session with recoverable saves
 
 Requirements: [VIEW-01](docs/specification.md#view-01-live-game-and-understandable-controls), [CTRL-01](docs/specification.md#ctrl-01-single-controller-owner), [SAVE-01](docs/specification.md#save-01-source-protection-and-recovery), [SAVE-02](docs/specification.md#save-02-verified-export-and-cartridge-route).
 
-**Current evidence:** immutable SRAM revisions, checked directory publication, latest-valid reopen, explicit recovery acknowledgment, and graceful worker shutdown are implemented. Rust tests exercise write failure, abrupt worker termination, and corrupt-latest recovery with private Yellow inputs on Windows. Native UI checks cover pause/resume, export, and graceful close. See [save preservation](docs/save-safety.md). Complete unsaved checkpoints, protected discoveries, audio, gamepads, full progress equivalence, and physical restore remain open.
+**Current evidence:**
+- Implemented: immutable SRAM revisions, checked directory publication, latest-valid reopen, explicit recovery acknowledgment, and graceful worker shutdown.
+- New-game sessions start from blank SRAM, which is never published.
+- Runtime checkpoints pair the engine state with SRAM, are bound to the session, ROM, and engine build, and replay byte-identically after a restore in a new worker. A restore advances the control epoch.
+- Rust tests exercise write failure, abrupt worker termination, and corrupt-latest recovery with private Yellow inputs on Windows. Native UI checks cover pause/resume, export, and graceful close.
+- A starter search result survives an in-game save, export, and a fresh boot.
+
+See [save preservation](docs/save-safety.md). Still open: checkpoint lineage and UI, protected discoveries, full progress equivalence, and a physical restore. Desktop audio, gamepads, and speed control are tracked in [development](docs/development.md).
 
 - Provide a live game window, audio, keyboard/controller input, pause, and speed control.
 - Establish explicit manual, agent, paused, and stopped states; use a scripted controller to test ownership before live Jev integration. Manual control must work without any model service, API account, or network connection.
@@ -55,7 +113,6 @@ Requirements: [VIEW-01](docs/specification.md#view-01-live-game-and-understandab
 - Preserve append-only validated save revisions and explicit recovery evidence. Never automatically prune protected discoveries or their checkpoints; halt destructive hunt actions until preservation succeeds, including after worker restart.
 - Save through supported game/emulator behavior, flush storage, and reopen the exported result to verify progress.
 - Document the GB Operator import/export workflow and destination compatibility checks.
-- For Gen1Recomp, keep native saves and converted cartridge saves separate. Test both a new game and an imported cartridge save; verify exported DVs, party, boxes, event flags, and continued play in the matching original-ROM emulator.
 
 **Done when:** gameplay survives stop/restart; a newly exported save reopens with the expected party and progress; an interrupted export preserves the last good copy; invalid save/game combinations are rejected. A real cartridge restore and boot is a separate gate before labeling that transfer combination verified. Emulator development can continue while hardware verification is pending.
 
@@ -63,7 +120,14 @@ Requirements: [VIEW-01](docs/specification.md#view-01-live-game-and-understandab
 
 Requirements: [OBS-01](docs/specification.md#obs-01-trustworthy-local-state), [DEP-01](docs/specification.md#dep-01-deliberate-dependencies).
 
-- Read location, menu state, party, battle, and text using the selected game's decoder or native engine snapshots. Verify separately whether a native API exposes the hidden stats required by starter search.
+**Current evidence:**
+- Observation schema 1 decodes Yellow location, player, party (including exact DVs), battle participants, scene, and screen text from two agreeing side-effect-free WRAM/HRAM samples. It reports disagreeing, malformed, and stale fields as unknown.
+- Title, intro, naming, and save-summary screens are classified as outside the map. A weaker heuristic had misreported the save summary as the overworld.
+- The starter route exercises these readers on real screens.
+
+Still open: a labeled evaluation set, battle and menu state fields, a stat recomputation validator, and the screen-only policy. The default policy is memory-assisted (see [observation policy](#observation-policy)).
+
+- Read location, menu state, party, battle, and text using the selected game's decoder.
 - Introduce the normalized observation schema, field evidence, unknown values, state revision, and observation policy.
 - Implement a screen-reading baseline with font/tile decoding or templates for selected screens. Evaluate OCR or a small local vision model through Ollama when simpler extraction leaves a meaningful gap. These are optional readers, not base-install requirements.
 - Build a labeled evaluation set containing normal play, text transitions, menus, battles, low health, and known positive/negative shiny cases. Use recorded fixtures for rare events.
@@ -75,7 +139,10 @@ Requirements: [OBS-01](docs/specification.md#obs-01-trustworthy-local-state), [D
 
 Requirements: [AI-01](docs/specification.md#ai-01-bounded-provider-decisions), [TASK-01](docs/specification.md#task-01-persistent-objectives-and-measured-coverage), [CTRL-01](docs/specification.md#ctrl-01-single-controller-owner), [VIEW-01](docs/specification.md#view-01-live-game-and-understandable-controls).
 
-- Add the OpenRouter Decisions integration with a pinned model ID, finite deadlines, cancellation, retry limits, and a shared spending limit.
+- Add the OpenRouter Decisions integration with a pinned model ID (`typesafe/jev-1.13`), client-side deadlines (the request has no timeout field), cancellation, at most one retry before any action executes, and a shared spending limit. There is no idempotency key; never replay a completed action.
+- Offer Jev one typed Choice per decision point over currently legal macro actions (for example a battle move, going to heal, or continuing to grind), each described with locally computed consequences. Menu cursors and buttons stay in deterministic routines; do not offer raw buttons.
+- Plan movement with local A* over a RAM-decoded collision map and live warps. Enforce safety rules in code regardless of the choice. Detect loops locally (no progress, repeated position, repeated failure) and pause.
+- Run a scripted baseline in every evaluation. Report completion, wall-clock time, actions, tokens, and cost (aligned with the PokeAgent benchmark), plus interventions, fallbacks, low-confidence and stale discards, and latency percentiles.
 - Supply only the current objective, relevant observations, recent outcomes, and allowed actions.
 - Start with one task such as training in a specified area to a target level, including healing and a clear stopping condition.
 - Execute choices through local navigation and battle routines. Validate outcomes and detect loops.
@@ -105,7 +172,8 @@ Requirements: [START-01](docs/specification.md#start-01-correct-starter-search),
 Requirements: [GAME-01](docs/specification.md#game-01-exact-game-identity-and-capabilities), [OBS-01](docs/specification.md#obs-01-trustworthy-local-state), [SAVE-02](docs/specification.md#save-02-verified-export-and-cartridge-route).
 
 - Target Crystal after Yellow as the second official rules family. Establish its stat and shiny rule fixtures for milestone 6. Emerald or LeafGreen are subsequent Gen 3 candidates.
-- If the first runtime was Gen1Recomp, establish the emulator-backed adapter needed for original-ROM and ROM-hack coverage. A native remake mod is a separate target from a patched Game Boy ROM.
+- Crystal needs pinned pokecrystal symbols for the exact revision (1.0 and 1.1 differ), the shiny DV rule, and explicit MBC3 clock handling: pin the clock in workers and strip the 48-byte clock footer so the export is exactly 32,768 bytes.
+- Polished Crystal publishes symbol files with releases. Crystal Legacy and Emerald Legacy publish patches only; rebuild from the tagged source and confirm the output matches the released patch before trusting symbols.
 - Select one fan game with accessible source and a reproducible build, such as Crystal Legacy or Emerald Legacy.
 - Pin the exact build, rules, symbols/addresses, patch inputs where applicable, and save schema.
 - Reuse shared session and controller code while replacing game-specific maps, rules, text, and structures.
@@ -139,7 +207,7 @@ Requirements: [TASK-01](docs/specification.md#task-01-persistent-objectives-and-
 
 ## 8. Scale verified hunts
 
-**Foundation evidence:** a private Rust integration test starts sixteen native Yellow workers, advances them concurrently, terminates one, and verifies continued control/save isolation in the other fifteen. Sustained resource budgets, RNG diversity, the scheduler, and actual hunting remain unimplemented.
+**Foundation evidence:** a private Rust integration test starts sixteen native Yellow workers, advances them concurrently, terminates one, and verifies continued control/save isolation in the other fifteen. Starter search shows that distinct input schedules produce distinct outcomes (200 of 200 in one run) in a single worker. Sustained resource budgets, the scheduler, parallel search, and actual hunting remain unimplemented.
 
 Requirements: [SCALE-01](docs/specification.md#scale-01-independent-sessions-and-honest-throughput), [CTRL-01](docs/specification.md#ctrl-01-single-controller-owner), [SAVE-01](docs/specification.md#save-01-source-protection-and-recovery).
 
@@ -174,15 +242,17 @@ The private intake manifest and isolated ROM/save fixtures live under ignored `.
 
 The broader library also contains Red, Blue, Crystal, Emerald, and LeafGreen inputs for later evaluation. Local paths and save hashes stay in the private manifest. Intake itself did not boot or modify a game. Subsequent Windows integration runs provide the boot/control/frame evidence listed above; native conversion and physical uploads remain untested.
 
+Decided on 2026-09-24: mGBA is the runtime, and memory-assisted observation is the default policy.
+
 Remaining choices for implementation:
 
-1. The desired initial observation policy. Memory-assisted is recommended for exact state and starter evaluation; screen-only must retain unknown/ranged hidden stats.
-2. One initial task or target. The existing Yellow progress fixture supports evaluating a bounded co-player task; starter search uses a separate fresh-game branch.
-3. Any desired Gen1Recomp presentation mod, after the base runtime checks pass.
+1. The first bounded co-player task and its target (for example grinding in a named area to a target level). The Yellow progress fixture supports evaluating it.
+2. Whether and when to take the Dependabot Rust toolchain update. The pinned 1.97.1 is unaffected by the regression that 1.98.1 fixes; upgrades require evidence.
 
 Needed when the relevant milestone begins:
 
 - A working local Ollama endpoint and a model to benchmark, if using visual inference. This does not block direct state-reader work.
 - An OpenRouter key configured locally and an agreed spending cap before live Jev evaluation. Do not put the key in documentation, logs, or source control.
+- Agreement on signing costs (Azure Artifact Signing, Apple Developer ID) before signed packages.
 - A specific fan game and release for the first fan adapter, plus the physical destination if cartridge play is wanted.
 - Access to macOS/Linux and additional GPU configurations before marking them verified. Core portability work does not wait for all test hardware.
