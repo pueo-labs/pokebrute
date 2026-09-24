@@ -293,6 +293,51 @@ pub fn position(observation: &Observation) -> Option<(u8, u8, u8)> {
         .map(|location| (location.map_id, location.x, location.y))
 }
 
+/// How a battle ended, judged from the last observation inside it. The party
+/// afterward is not evidence: some scripted battles restore it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BattleOutcome {
+    /// The opponent's active Pokemon had no HP left.
+    Won,
+    /// The player's active Pokemon had no HP left.
+    Lost,
+    /// Neither side was observed at 0 HP (for example, running away).
+    Ended,
+}
+
+/// Fight the current battle by choosing FIGHT and then the move under the
+/// cursor (the first move until another is used), advancing all text with A.
+/// Returns once the battle has ended and the state settles.
+pub fn fight(driver: &mut impl Driver, budget: u64) -> Result<(Observation, BattleOutcome)> {
+    let limit = driver.frames() + budget;
+    let mut observation = driver.run(&[Segment { keys: 0, frames: 2 }])?;
+    let mut last = None;
+    let mut left_battle = 0;
+    loop {
+        if let Some(battle) = &observation.battle {
+            last = Some((battle.player.hp, battle.opponent.hp));
+        }
+        if observation.scene == Scene::Battle || observation.scene == Scene::Unknown {
+            left_battle = 0;
+        } else {
+            left_battle += 1;
+            // The battle byte clears before its closing text finishes.
+            if left_battle >= 3 {
+                let outcome = match last {
+                    Some((_, 0)) => BattleOutcome::Won,
+                    Some((0, _)) => BattleOutcome::Lost,
+                    _ => BattleOutcome::Ended,
+                };
+                return Ok((settle(driver, budget)?, outcome));
+            }
+        }
+        if driver.frames() >= limit {
+            return Err(format!("Battle did not end within {budget} frames").into());
+        }
+        observation = driver.run(&press(A, 4, 12))?;
+    }
+}
+
 /// Walk one tile at a time toward (x, y) on `map`. Blocked moves try the other
 /// axis, then a sidestep. Stops when the map changes or the target is reached.
 pub fn walk_to(
@@ -318,6 +363,8 @@ pub fn walk_to(
         }
         match observation.scene {
             Scene::Overworld => {}
+            // A battle interrupts the walk; the caller decides how to fight it.
+            Scene::Battle => return Ok(observation),
             // Dismiss text that interrupts the walk; wait out scripted movement.
             Scene::TextOrMenu => {
                 observation = driver.run(&press(A, 4, 12))?;

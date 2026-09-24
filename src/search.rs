@@ -423,13 +423,11 @@ pub fn search_parallel(
     report(base, target, u32::try_from(workers)?, tallies, started)
 }
 
-fn cursor_line(observation: &Observation) -> Option<String> {
+fn cursor_line(observation: &Observation) -> Option<&str> {
     observation
-        .screen_text
-        .as_ref()?
-        .iter()
-        .find(|line| line.contains('▶'))
-        .cloned()
+        .menu
+        .as_ref()
+        .map(|menu| menu.cursor_line.as_str())
 }
 
 /// Save through the start menu, as a player would.

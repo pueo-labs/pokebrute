@@ -64,3 +64,35 @@ fn sixteen_sessions_have_independent_files_and_exclusive_writers() {
     assert_eq!(resolved.file_name(), scratch.file_name());
     fs::remove_dir_all(resolved).unwrap();
 }
+
+#[test]
+#[ignore = "Requires the private Yellow fixtures under .local/fixtures/yellow"]
+fn real_party_stats_fit_the_gen1_formula() {
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".local/fixtures/yellow");
+    let mut checked = 0;
+    for name in ["progress.sav", "early.sav"] {
+        let save = fs::read(fixtures.join(name)).unwrap();
+        let summary = game::inspect_yellow_save(&save).unwrap();
+        for (index, member) in summary.party.iter().enumerate() {
+            let record = &save[0x2f34 + index * 44..0x2f34 + (index + 1) * 44];
+            let (stat_exp, stored) = game::gen1_party_stats(record);
+            assert_eq!(
+                game::gen1_stats_consistent(
+                    member.species_index,
+                    member.level,
+                    &member.dvs,
+                    stat_exp,
+                    stored
+                ),
+                Some(true),
+                "{name} slot {} species {} level {} stat exp {stat_exp:?} stats {stored:?}",
+                index + 1,
+                member.species_index,
+                member.level
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked >= 2);
+    println!("checked {checked} real party members");
+}

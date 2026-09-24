@@ -1,6 +1,7 @@
 use pokebrute::{
     client::Client,
     game,
+    observation::Scene,
     routine::{self, WorkerDriver},
     search, session,
 };
@@ -202,4 +203,50 @@ fn parallel_search_branches_sessions_and_matches_serial_outcomes() {
             .unwrap();
     assert!(stopped.target_met);
     assert!(stopped.attempts.len() < 10, "{}", stopped.attempts.len());
+}
+
+#[test]
+#[ignore = "Requires the private Yellow ROM and built native bridge; see docs/development.md"]
+fn rival_battle_observation_matches_the_party_and_the_battle_ends() {
+    let project = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let rom = project.join(".local/fixtures/yellow/yellow.gb");
+    let scratch = Scratch::new();
+    let directory = session::prepare(&rom, None, &scratch.0).unwrap();
+    let executable = Path::new(env!("CARGO_BIN_EXE_pokebrute"));
+    let mut client =
+        Client::spawn_headless(executable, &directory, &native_backend(&project)).unwrap();
+    let mut driver = WorkerDriver::start(&mut client).unwrap();
+    search::route_to_starter(&mut driver).unwrap();
+    let base = driver.checkpoint(search::BASE_LABEL).unwrap();
+    let dvs = search::search_one(&mut driver, &base, 1).unwrap();
+    let free = routine::advance_until(&mut driver, 6000, |o| o.scene == Scene::Overworld).unwrap();
+    let party = free.party.clone().unwrap();
+    assert_eq!(party[0].dvs, dvs);
+    // Leaving the lab makes the rival challenge the player.
+    let challenged = routine::walk_to(&mut driver, routine::OAKS_LAB, 5, 11, 6000).unwrap();
+    let in_battle = routine::advance_until(&mut driver, 6000, |o| o.battle.is_some()).unwrap();
+    println!(
+        "challenged at {:?}; battle {:?}",
+        routine::position(&challenged),
+        in_battle.battle
+    );
+    let battle = in_battle.battle.clone().unwrap();
+    assert_eq!(battle.kind, pokebrute::observation::BattleKind::Trainer);
+    assert_eq!(battle.player.species.as_deref(), Some("Pikachu"));
+    assert_eq!(battle.player.dvs, dvs);
+    assert_eq!(battle.player.stats, party[0].stats);
+    assert_eq!(battle.opponent.species.as_deref(), Some("Eevee"));
+    assert_eq!(battle.opponent.level, 5);
+    let (after, outcome) = routine::fight(&mut driver, 30_000).unwrap();
+    println!(
+        "outcome {outcome:?}; party {:?}; scene {:?}",
+        after.party, after.scene
+    );
+    assert!(after.battle.is_none());
+    assert_ne!(outcome, routine::BattleOutcome::Ended);
+    if outcome == routine::BattleOutcome::Won {
+        assert!(after.party.as_ref().unwrap()[0].experience > party[0].experience);
+    }
+    assert_eq!(after.party.unwrap()[0].dvs, dvs);
+    client.stop().unwrap();
 }

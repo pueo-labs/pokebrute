@@ -5,7 +5,8 @@ use crate::game::Dvs;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const SCHEMA_VERSION: u32 = 1;
+/// Schema 2 adds stored stats and the visible menu cursor.
+pub const SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -64,8 +65,28 @@ pub struct Pokemon {
     pub status: u8,
     pub dvs: Dvs,
     pub moves: Moves,
+    /// Stored Attack, Defense, Speed, and Special. In battle these are the
+    /// active values, which can include badge boosts.
+    pub stats: Stats,
     /// Party members only; battle structures do not carry experience.
     pub experience: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stats {
+    pub attack: u16,
+    pub defense: u16,
+    pub speed: u16,
+    pub special: u16,
+}
+
+/// A menu with a visible cursor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Menu {
+    /// The screen text row holding the cursor, trimmed.
+    pub cursor_line: String,
+    pub current_item: u8,
+    pub max_item: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,6 +119,8 @@ pub struct Observation {
     pub battle: Option<Battle>,
     /// Decoded tile-map text rows on text, menu, battle, and outside-map screens.
     pub screen_text: Option<Vec<String>>,
+    /// Present when a menu cursor is visible in the screen text.
+    pub menu: Option<Menu>,
     /// Field path to the reason it could not be established.
     pub unknown: BTreeMap<String, String>,
 }
