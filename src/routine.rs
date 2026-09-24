@@ -5,7 +5,7 @@ use crate::{
     Result,
     client::Client,
     control::Owner,
-    game::observe::{SNAPSHOT_BYTES, Snapshot, observe},
+    game::observe::{SNAPSHOT_BYTES, Snapshot},
     observation::{Observation, Scene},
     protocol::{Command, Reply, Segment},
 };
@@ -100,7 +100,14 @@ impl<'a> WorkerDriver<'a> {
         }
         let previous = Snapshot::new(reply.memory[..SNAPSHOT_BYTES].to_vec())?;
         let current = Snapshot::new(reply.memory[SNAPSHOT_BYTES..].to_vec())?;
-        Ok(observe(&previous, &current, reply.header.frame))
+        let game = crate::game::Game::from_id(&reply.header.game_id)
+            .ok_or("Worker reported an unsupported game")?;
+        Ok(crate::game::observe(
+            game,
+            &previous,
+            &current,
+            reply.header.frame,
+        ))
     }
 }
 

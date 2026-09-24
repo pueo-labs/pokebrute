@@ -187,12 +187,15 @@ PB_API size_t pb_audio_read(struct pb_runtime* runtime, int16_t* samples, size_t
     return count;
 }
 
-/* Copy current-bank WRAM (C000-DFFF) then HRAM (FF80-FFFE) without bus side
- * effects. rawRead8 reads backing arrays rather than IO handlers. */
+/* Copy WRAM bank 0 (C000-CFFF), WRAM bank 1 (D000-DFFF), then HRAM
+ * (FF80-FFFE) without bus side effects. rawRead8 reads backing arrays rather
+ * than IO handlers. Bank 1 is read explicitly so a Game Boy Color game that
+ * switches WRAMX banks still yields the same, symbol-addressed layout. */
 PB_API int pb_read_memory(struct pb_runtime* runtime, unsigned char* out, size_t length) {
     if (!runtime || !out || length != PB_WRAM_BYTES + PB_HRAM_BYTES) return 0;
     for (unsigned offset = 0; offset < PB_WRAM_BYTES; ++offset) {
-        out[offset] = (unsigned char)runtime->core->rawRead8(runtime->core, 0xC000 + offset, -1);
+        int segment = offset < 0x1000 ? -1 : 1;
+        out[offset] = (unsigned char)runtime->core->rawRead8(runtime->core, 0xC000 + offset, segment);
     }
     for (unsigned offset = 0; offset < PB_HRAM_BYTES; ++offset) {
         out[PB_WRAM_BYTES + offset] =

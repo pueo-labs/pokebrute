@@ -293,6 +293,7 @@ pub fn run(session_path: &Path, backend: &Path, video: bool) -> Result<()> {
         };
         let header = Header {
             protocol: VERSION,
+            game_id: worker.session.game.id().into(),
             frame: worker.frame,
             epoch: worker.control.epoch(),
             owner: worker.control.owner(),

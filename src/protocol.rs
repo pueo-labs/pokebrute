@@ -2,7 +2,7 @@ use crate::{Result, control::Owner, game::observe::SNAPSHOT_BYTES};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 pub const FRAME_BYTES: usize = 160 * 144 * 4;
 /// Two snapshots from consecutive frames, so readers can reject torn state.
 pub const MEMORY_BYTES: usize = 2 * SNAPSHOT_BYTES;
@@ -87,6 +87,8 @@ impl Command {
 #[serde(deny_unknown_fields)]
 pub struct Header {
     pub protocol: u32,
+    /// The session's game, which decides how memory payloads are decoded.
+    pub game_id: String,
     pub frame: u64,
     pub epoch: u64,
     pub owner: Owner,
@@ -181,6 +183,7 @@ mod tests {
     fn header() -> Header {
         Header {
             protocol: VERSION,
+            game_id: "yellow-en-canonical".into(),
             frame: 7,
             epoch: 1,
             owner: Owner::Agent,
