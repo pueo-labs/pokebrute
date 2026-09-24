@@ -104,7 +104,7 @@ pub fn decode_text(bytes: &[u8]) -> Option<String> {
     None
 }
 
-fn glyph(byte: u8) -> Option<&'static str> {
+pub(super) fn glyph(byte: u8) -> Option<&'static str> {
     const UPPER: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ():;[]";
     const LOWER: &str = "abcdefghijklmnopqrstuvwxyzé";
     const DIGITS: &str = "0123456789";
@@ -142,8 +142,12 @@ fn glyph(byte: u8) -> Option<&'static str> {
 }
 
 fn screen_text(memory: &Snapshot) -> Vec<String> {
-    memory
-        .slice(TILE_MAP, 20 * 18)
+    screen_rows(memory.slice(TILE_MAP, 20 * 18))
+}
+
+/// Decode a 20 by 18 tile map into text rows.
+pub(super) fn screen_rows(tiles: &[u8]) -> Vec<String> {
+    tiles
         .as_chunks::<20>()
         .0
         .iter()
@@ -279,6 +283,12 @@ fn stats(record: &[u8], offset: usize) -> Stats {
     }
 }
 
+pub(super) fn cursor_line(text: &[String]) -> Option<String> {
+    text.iter()
+        .find(|line| line.contains('▶'))
+        .map(|line| line.trim().to_owned())
+}
+
 fn menu(memory: &Snapshot, text: &[String]) -> Option<Menu> {
     let line = text.iter().find(|line| line.contains('▶'))?;
     Some(Menu {
@@ -323,6 +333,7 @@ fn party(memory: &Snapshot) -> Result<Vec<Pokemon>> {
             moves: moves(record, 8, 29),
             stats: stats(record, 36),
             experience: Some(u32::from_be_bytes([0, record[14], record[15], record[16]])),
+            shiny: None,
         })?;
         // A torn or misread record rarely fits the stat formula.
         let (stat_exp, stored) = super::gen1_party_stats(record);
@@ -361,6 +372,7 @@ fn battle_mon(memory: &Snapshot, address: u16, nick: u16) -> Result<Pokemon> {
         moves: moves(record, 8, 25),
         stats: stats(record, 17),
         experience: None,
+        shiny: None,
     })
 }
 
@@ -381,6 +393,7 @@ fn battle(memory: &Snapshot) -> Result<Option<Battle>> {
 fn location(memory: &Snapshot) -> Location {
     let map_id = memory.byte(CUR_MAP);
     Location {
+        map_group: None,
         map_id,
         map: tables::MAPS[usize::from(map_id)].map(str::to_owned),
         x: memory.byte(X_COORD),
@@ -389,7 +402,7 @@ fn location(memory: &Snapshot) -> Location {
 }
 
 /// Decode a field from two consecutive samples, recording why it is unknown.
-fn stable<T: PartialEq>(
+pub(super) fn stable<T: PartialEq>(
     unknown: &mut BTreeMap<String, String>,
     name: &str,
     first: Result<T>,

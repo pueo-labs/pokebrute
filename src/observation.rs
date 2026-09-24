@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Schema 2 adds stored stats and the visible menu cursor; schema 3 adds
-/// the walkable map view.
-pub const SCHEMA_VERSION: u32 = 3;
+/// the walkable map view; schema 4 adds map groups and shininess.
+pub const SCHEMA_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -35,6 +35,9 @@ pub enum Scene {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Location {
+    /// Map group in games that group maps (Gen 2); None otherwise.
+    #[serde(default)]
+    pub map_group: Option<u8>,
     pub map_id: u8,
     pub map: Option<String>,
     pub x: u8,
@@ -71,6 +74,9 @@ pub struct Pokemon {
     pub stats: Stats,
     /// Party members only; battle structures do not carry experience.
     pub experience: Option<u32>,
+    /// Shininess in games that have it, decided from DVs.
+    #[serde(default)]
+    pub shiny: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

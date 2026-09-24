@@ -411,6 +411,16 @@ fn crystal_sessions_replay_deterministically_and_export_cartridge_sram() {
     );
     let again = headless(&mut client, restored.header.epoch, &schedule);
     assert_eq!(again.memory, first.memory, "Crystal replay diverged");
+
+    // Continuing the pre-starter save reaches New Bark Town with no party.
+    let mut driver = WorkerDriver::start(&mut client).unwrap();
+    let observed = routine::continue_saved_game(&mut driver, 8000).unwrap();
+    assert_eq!(observed.game_id, "crystal-en-1.1");
+    let location = observed.location.as_ref().unwrap();
+    assert_eq!(location.map.as_deref(), Some("NEW_BARK_TOWN"));
+    assert_eq!(location.map_group, Some(24));
+    assert_eq!(observed.party, Some(vec![]));
+    assert!(!observed.player.as_ref().unwrap().name.is_empty());
     client.stop().unwrap();
     assert_eq!(fs::read(&save_path).unwrap(), original);
 }

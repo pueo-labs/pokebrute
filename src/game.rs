@@ -1,6 +1,7 @@
 use crate::Result;
 
 pub mod observe;
+pub mod observe_crystal;
 mod tables;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -71,6 +72,19 @@ impl Game {
             Game::Yellow => inspect_yellow_save(save),
             Game::Crystal => inspect_crystal_save(save),
         }
+    }
+}
+
+/// Decode an observation from two consecutive memory samples of `game`.
+pub fn observe(
+    game: Game,
+    previous: &observe::Snapshot,
+    current: &observe::Snapshot,
+    frame: u64,
+) -> crate::observation::Observation {
+    match game {
+        Game::Yellow => observe::observe(previous, current, frame),
+        Game::Crystal => observe_crystal::observe(previous, current, frame),
     }
 }
 
