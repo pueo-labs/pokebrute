@@ -104,7 +104,7 @@ Requirements: [VIEW-01](docs/specification.md#view-01-live-game-and-understandab
 - Rust tests exercise write failure, abrupt worker termination, and corrupt-latest recovery with private Yellow inputs on Windows. Native UI checks cover pause/resume, export, and graceful close.
 - A starter search result survives an in-game save, export, and a fresh boot.
 
-See [save preservation](docs/save-safety.md). Still open: checkpoint lineage and UI, protected discoveries, full progress equivalence, and a physical restore. Desktop audio, gamepads, and speed control are tracked in [development](docs/development.md).
+See [save preservation](docs/save-safety.md). The desktop plays game audio at the device rate, accepts gamepads, and offers 1x/2x/4x speed. UI automation measured the expected frame rates, and a native test confirmed audio sample timing. Still open: checkpoint lineage and UI, protected discoveries, full progress equivalence, a physical gamepad check, and a physical restore.
 
 - Provide a live game window, audio, keyboard/controller input, pause, and speed control.
 - Establish explicit manual, agent, paused, and stopped states; use a scripted controller to test ownership before live Jev integration. Manual control must work without any model service, API account, or network connection.
