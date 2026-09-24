@@ -26,7 +26,7 @@ Starter optimization includes Red, Blue, and Yellow. They use hidden DVs for Att
 4. Hand control to the agent and take it back at any point.
 5. Preserve the result and export a compatible save for the intended cartridge or game.
 
-The proposed foundation combines a game runtime, game-specific state readers, local screen interpretation, and Jev for selected decisions. Runtimes can include an emulator or a native game recreation such as Gen1Recomp. Jev accepts structured text, so PokéBrute must prepare the state before asking it to choose an action. Exact stat calculations and shiny checks belong in game-specific code. [Jev capabilities](https://docs.typesafe.ai/concepts/system-one)
+The proposed foundation combines a game runtime, game-specific state readers, local screen interpretation, and Jev for selected decisions. The runtime for original games is mGBA in isolated worker processes. Jev accepts structured text, so PokéBrute must prepare the state before asking it to choose an action. Exact stat calculations and shiny checks belong in game-specific code. [Jev capabilities](https://docs.typesafe.ai/concepts/system-one)
 
 Local state extraction comes first: use tested game readers and text decoding, then compare OCR and small vision models where they add useful information. Ollama is an optional inference runtime. Manual play and deterministic starter/hunt routines must work without a model service or API account; Jev co-play requires a configured provider and spending cap. See the [architecture](docs/architecture.md) and [research](docs/research.md) for the proposed evaluation.
 
@@ -34,13 +34,13 @@ Local state extraction comes first: use tested game readers and text decoding, t
 
 The application targets native desktop operation on Windows, macOS, and Linux, with a natively rendered interface and no embedded browser. CPU execution is the baseline for the core and original-game workflow; NVIDIA, AMD, and Apple inference acceleration are optional. Native games and 3D mods retain their own graphics requirements. Targeted support must be distinguished from configurations actually tested.
 
-The implementation uses a Rust core and workers, with a small Lua integration planned if Gen1Recomp is selected. The experimental Slint interface uses a native winit backend and software rendering; final toolkit selection still requires the remaining platform and interaction checks. Keep dependencies deliberate, with optional model services and game backends. The base application requires no Python, Node, Docker, or database server. Initial Windows dependency counts are recorded in the [development guide](docs/development.md#dependency-baseline) and [stack policy](docs/stack-decision.md).
+The implementation uses a Rust core and workers with a narrow native bridge to a pinned mGBA. The experimental Slint interface uses a native winit backend and software rendering; final toolkit selection still requires the remaining platform and interaction checks. Keep dependencies deliberate, with optional model services and game backends. The base application requires no Python, Node, Docker, or database server. Initial Windows dependency counts are recorded in the [development guide](docs/development.md#dependency-baseline) and [stack policy](docs/stack-decision.md).
 
-Yellow is the first target: its local ROM matches the canonical input hash, and early-game and later-progress save copies are available for testing. Evaluate Gen1Recomp for the native co-player experience and an emulator for original-game behavior and save verification. Crystal and additional games then introduce native shiny hunting and further rules families. Fixture inspection does not establish runtime compatibility. See the [local intake status](ROADMAP.md#local-input-status).
+Yellow is the first target: its local ROM matches the canonical input hash, and early-game and later-progress save copies are available for testing. The original game runs on mGBA, which provides cartridge-faithful behavior, deterministic checkpoints, and save verification. Crystal and additional games then introduce native shiny hunting and further rules families. Fixture inspection does not establish runtime compatibility. See the [local intake status](ROADMAP.md#local-input-status).
 
 Fan-made games are included in the roadmap:
 
-- Gen1Recomp is an early integration candidate for a native recreation and optional presentation mods. Its engine, enabled mods, and cartridge-save conversion need their own checks. See the [Gen1Recomp assessment](docs/gen1recomp.md).
+- Gen1Recomp, a native recreation with presentation mods, is deferred to an optional later track. Its Gen 1/2 RNG is not the cartridge's, and it has no external control interface. See the [Gen1Recomp assessment](docs/gen1recomp.md).
 - ROM hacks such as Crystal Legacy, Emerald Legacy, Polished Crystal, Emerald Seaglass, Radical Red, and Unbound need adapters for the exact build and rules.
 - Standalone games such as Infinite Fusion need a separate game-control and observation integration.
 - Running a game, automating it, detecting shinies, and exporting its save are separate compatibility claims.
@@ -55,7 +55,7 @@ A cartridge save and an emulator save state serve different purposes. Fan-game s
 
 ## Development order
 
-The [roadmap](ROADMAP.md) is ordered by dependencies and observable completion criteria, without calendar estimates. The first Windows integration has boot/control/frame evidence. Milestone 0 remains in progress while runtime comparison, performance budgets, and platform checks are completed. Reliable saves and controller behavior precede autonomous actions.
+The [roadmap](ROADMAP.md) is ordered by dependencies and observable completion criteria, without calendar estimates. The first Windows integration has boot/control/frame evidence. The runtime is decided (mGBA); milestone 0 remains open for the UI toolkit decision, performance budgets, and platform checks. The roadmap's [next steps](ROADMAP.md#next-steps) list the current priorities. Reliable saves and controller behavior precede autonomous actions.
 
 | Document | Purpose |
 | --- | --- |
@@ -66,7 +66,7 @@ The [roadmap](ROADMAP.md) is ordered by dependencies and observable completion c
 | [Architecture](docs/architecture.md) | State extraction, local models, Jev, controls, and saves |
 | [Language and stack](docs/stack-decision.md) | Rust/Go tradeoffs, native UI, dependency policy, and quality gates |
 | [Compatibility](docs/compatibility.md) | Operating systems, hardware, official games, and fan games |
-| [Gen1Recomp](docs/gen1recomp.md) | Native co-player integration, visual mods, and cartridge-save limits |
+| [Gen1Recomp](docs/gen1recomp.md) | Deferred native recreation track, its limits, and revisit conditions |
 | [Research](docs/research.md) | Dated findings, primary sources, costs, and open experiments |
 | [Prototype review](docs/legacy-review.md) | What exists and why it cannot yet deliver the product |
 | [Historical files](WIP/README.md) | Earlier experiments and superseded notes |

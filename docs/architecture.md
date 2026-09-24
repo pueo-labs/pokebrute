@@ -1,8 +1,8 @@
 # Architecture proposal
 
-Updated: 2026-09-20. Status: target architecture with an initial Rust worker/session implementation. The [development guide](development.md) describes the implemented C ABI, worker protocol, and Windows experiment; remaining interfaces below are proposals.
+Updated: 2026-09-24. Status: target architecture with an implemented Rust worker, session, checkpoint, observation, and routine layer for Yellow. The [development guide](development.md) describes the implemented C ABI, worker protocol, and evidence; remaining interfaces below are proposals.
 
-The design supports a live co-player, starter selection, and shiny hunting through the same session engine. The user owns the controller; automation operates within an objective and can be interrupted. Yellow is the first game, with Gen1Recomp and an original-ROM emulator being evaluated as separate runtime paths. The [product design](../DESIGN.md) defines the experience and the [specification](specification.md) defines required behavior.
+The design supports a live co-player, starter selection, and shiny hunting through the same session engine. The user owns the controller; automation operates within an objective and can be interrupted. Yellow is the first game, running on the selected mGBA original-ROM runtime. Gen1Recomp is a deferred optional presentation track. The [product design](../DESIGN.md) defines the experience and the [specification](specification.md) defines required behavior.
 
 ## Components
 
@@ -20,7 +20,7 @@ flowchart LR
 
 | Component | Responsibility |
 | --- | --- |
-| Game runtime | Emulator core, Gen1Recomp integration, or a later standalone-game integration; frames, audio, inputs, and persistence |
+| Game runtime | Emulator core (mGBA today) or a later standalone-game integration; frames, audio, inputs, and persistence |
 | Game adapter | Identify the build, decode state, supply game rules, and expose supported capabilities |
 | Observation provider | Read memory/text or interpret captured game pixels locally |
 | Decision provider | Select from allowed actions using Jev, a deterministic policy, or a future planner |
@@ -28,15 +28,13 @@ flowchart LR
 | Session store | Preserve source saves, working saves, checkpoints, candidates, and lineage |
 | User interface | Show the game, objective, control owner, stopping controls, results, and spending |
 
-Keep these boundaries independent of OS-specific input APIs and model runtimes. Rust is the planned language for the shared core, session supervisor, and workers. Evaluate Slint with Rust for a natively rendered desktop interface and a small Lua bridge for Gen1Recomp. The application must run on Windows, macOS, and Linux without a web frontend, embedded browser, or required Python/Node runtime. The final native binding and display path remain milestone 0 decisions. See the [stack decision](stack-decision.md).
+Keep these boundaries independent of OS-specific input APIs and model runtimes. Rust is the planned language for the shared core, session supervisor, and workers. Slint with Rust is the natively rendered desktop interface candidate. The application must run on Windows, macOS, and Linux without a web frontend, embedded browser, or required Python/Node runtime. The native binding is implemented; the UI toolkit decision remains open in milestone 0. See the [stack decision](stack-decision.md).
 
 These components are logical modules, not mandatory services or dependencies. Prefer standard threads and bounded channels, one chosen UI toolkit, and only the game backend needed by the workflow. Keep local metadata in versioned files initially. Provider transport and visual inference are optional capabilities; no database server, container runtime, or model service is required for manual play or deterministic search. Audit the actual build graph and package footprint under the [dependency policy](stack-decision.md#dependency-policy).
 
 ## Game runtime boundary
 
-Gen1Recomp is an early native-runtime candidate. Evaluate its mod API for observations and ordinary gameplay actions through a small local bridge. The bridge and external JSON/control protocol are work for PokéBrute to implement, not an existing Jev integration. Keep API credentials in the Rust supervisor, outside the game bridge. See the [source assessment](gen1recomp.md).
-
-Evaluate a Rust worker with a narrow interface to pinned `libmgba`, and compare an mGBA Lua bridge where it supplies the required operations. The public mGBA scripting interface exposes memory reads, input control, screenshots, and frame advancement. PyBoy remains reference material for GB/GBC integration, rather than a planned application dependency. [mGBA API](https://mgba.io/docs/scripting.html), [PyBoy API](https://docs.pyboy.dk/)
+The implemented runtime is a Rust worker with a narrow C interface to pinned `libmgba` (ABI 2). It exposes per-frame input schedules, side-effect-free `rawRead8` memory snapshots, raw engine state paired with SRAM, and audio capture. Gen1Recomp is deferred; its sandboxed mod API has no external control path (see the [assessment](gen1recomp.md)). Keep API credentials in the Rust supervisor, outside any game bridge. PyBoy remains reference material, not an application dependency.
 
 The wrapper should expose capabilities equivalent to:
 
@@ -66,29 +64,26 @@ Use a layered reader:
 
 The adapter decides which data is available. Memory reads still need correct addresses, bank selection, decoding, and game-state preconditions. A model producing syntactically valid JSON can still describe the wrong scene.
 
-An illustrative observation, not an implemented schema:
+Observation schema 1 is implemented for Yellow (`src/observation.rs`, decoded in `src/game/observe.rs`). An abbreviated example of its shape:
 
 ```json
 {
   "schema_version": 1,
-  "session_id": "example-session",
-  "branch_id": "example-branch",
-  "state_revision": 12,
+  "game_id": "yellow-en-canonical",
+  "policy": "memory_assisted",
   "frame": 10420,
-  "game_id": "example-supported-build",
-  "observation_policy": "memory_assisted",
-  "scene": "battle_menu",
-  "lead": {"species": "Charmander", "hp": 12, "max_hp": 20},
-  "opponent": {"species": "Pidgey", "shiny": null},
-  "available_actions": ["choose_move", "open_bag", "open_party", "run", "wait"],
-  "evidence": {
-    "lead.hp": {"source": "game_decoder", "status": "verified"},
-    "opponent.shiny": {"source": "unavailable", "status": "unknown"}
-  }
+  "scene": "overworld",
+  "location": {"map_id": 40, "map": "OAKS_LAB", "x": 5, "y": 3},
+  "player": {"name": "YELLOW", "trainer_id": 21663, "money": 3000, "badges": 0},
+  "party": [{"species_index": 84, "species": "Pikachu", "level": 5, "hp": 19, "max_hp": 19,
+             "dvs": {"attack": 15, "defense": 14, "speed": 14, "special": 13, "hp": 9}}],
+  "battle": null,
+  "screen_text": null,
+  "unknown": {}
 }
 ```
 
-Use `null` or an explicit unknown state for unavailable facts. Include capture time, adapter version, model identity where relevant, and field evidence in the complete implementation. A model's self-reported confidence is not a substitute for measured extraction accuracy.
+Party entries also carry nickname, status, moves with PP, and experience. A field is reported only when two samples from consecutive frames agree and pass structural checks. Otherwise it is absent and `unknown` records the reason. Session, branch, control epoch, and a state revision are carried by the worker protocol and control layer rather than this schema. Adapter version, capture time, and per-field evidence sources are planned additions. A model's self-reported confidence is not a substitute for measured extraction accuracy.
 
 `state_revision` changes when action-relevant state changes. Frame numbers can advance during harmless animation and can move backward after a checkpoint restore. Branch identity and a monotonic control epoch prevent an old response from applying after reset or handoff.
 
@@ -128,13 +123,13 @@ If existing readers fail repeatedly, a small supervised classifier/detector beco
 
 ## Jev integration
 
-Use a decision-provider interface so the game engine can operate with a scripted baseline and with live Jev. OpenRouter's official SDK routes Decisions requests to `POST https://openrouter.ai/api/alpha/decisions`, with `model`, `state`, and typed `questions`. This is a separate endpoint from chat completions. Pin the integration contract and model version. [Endpoint implementation](https://github.com/OpenRouterTeam/typescript-sdk/blob/main/src/funcs/alphaDecisionsCreate.ts), [request schema](https://github.com/OpenRouterTeam/typescript-sdk/blob/main/src/models/decisionsrequest.ts)
+Use a decision-provider interface so the game engine can operate with a scripted baseline and with live Jev. OpenRouter exposes two routes billed to the same key: `POST https://openrouter.ai/api/alpha/decisions`, used by the OpenRouter SDKs, and `POST https://openrouter.ai/api/v1/systemone`, used by TypeSafe's SDK when pointed at OpenRouter. The Decisions request carries `model`, `state`, and typed `questions`, with optional `provider`, `sessionId`, `trace`, and `user`. There is no timeout field, so deadlines are enforced by the client. Pin `typesafe/jev-1.13` rather than the moving `~typesafe/jev-latest` alias. [OpenRouter Jev guide](https://openrouter.ai/docs/guides/community/jev), [request schema](https://github.com/OpenRouterTeam/typescript-sdk/blob/main/src/models/decisionsrequest.ts), [TypeSafe API](https://docs.typesafe.ai/api)
 
-For mutually exclusive actions, use one Choice over the currently allowed options, including wait or request takeover. Prepare short descriptions using the observed state and game rules. Supply recent outcomes and the current objective because the application owns persistent memory.
+Ask event-driven questions: when a battle menu opens, a battle ends, an HP threshold is crossed, or a routine finishes, never per frame. Batch the questions for one decision point into a single request; they are answered in parallel. For mutually exclusive actions, use one Choice over the currently legal macro actions, including wait or pause-for-user. Each option carries a description of its locally computed consequence (for example type effectiveness, PP remaining, likely knockout). Menu cursors and button sequences stay in deterministic routines (`src/routine.rs`); never offer raw buttons, which public harnesses found unreliable. Route a low confidence answer to the scripted baseline or a pause; calibrate the threshold on representative tasks. Supply recent outcomes and the current objective because the application owns persistent memory. Do not let a model write persistent notes; public long-running agents propagated errors through them.
 
 Perform damage estimates, pathfinding, stat comparisons, shiny formulas, and budget accounting in code. The model selects among meaningful options. Evaluate confidence thresholds on representative tasks; neither a high probability nor a constrained answer guarantees a correct action. [Jev limitations](https://docs.typesafe.ai/model-jaggedness/jev-1.13), [confidence](https://docs.typesafe.ai/confidence)
 
-The transport must have finite deadlines, cancellation, limited retries, and shared rate/spending limits. It should pause the affected task on uncertainty, unavailable funds, or persistent failure. It must never retry a completed game action merely because an API response was lost. Validate the current state before executing any returned choice.
+The transport must have finite deadlines (about 1.5 s is a starting point to measure against), cancellation, at most one retry and only before any action executes, and shared rate/spending limits. OpenRouter has no idempotency key, and cancelling a non-streaming request still bills it. It should pause the affected task on uncertainty, unavailable funds, or persistent failure. It must never retry a completed game action merely because an API response was lost. Validate the current state before executing any returned choice.
 
 Keep the API key in the supervisor's environment or credential store. Send only task-relevant structured state. The native viewing interface and game bridge do not need the key. Decision logs record model, action, result, and cost without credentials. Jev mode requires a configured provider and spending cap; local manual play and deterministic starter/hunt routines remain available without it.
 
@@ -142,7 +137,7 @@ Keep the API key in the supervisor's environment or credential store. Send only 
 
 Exactly one owner may issue inputs to a session: the user or the agent. Taking over cancels the current routine, releases held buttons, invalidates pending decisions, and admits manual input without waiting for inference or network completion. Measure latency against the agreed control budget. Handing back creates a fresh observation and checks whether the prior objective still makes sense.
 
-Implement routines such as navigating to a known tile, selecting a menu entry, healing, and choosing a battle action. Each routine has preconditions, a maximum frame/action budget, observable completion, and a recovery outcome. Replace fixed sleep sequences with state checks. Pause instead of endlessly repeating failed navigation.
+Initial routines are implemented for Yellow (new-game setup, dialogue, settling after warps, tile walking, continuing a saved game, and saving through the start menu); see [development](development.md#yellow-starter-search). Extend them to pathfinding over a decoded collision map, healing, and battle actions. Each routine has preconditions, a maximum frame/action budget, observable completion, and a recovery outcome. Replace fixed sleep sequences with state checks. Pause instead of endlessly repeating failed navigation.
 
 Keep local controls responsive during network calls and model inference. Show actual observed outcomes in the event timeline. Any generated narration must be based on that timeline and must not claim to expose Jev's internal reasoning.
 

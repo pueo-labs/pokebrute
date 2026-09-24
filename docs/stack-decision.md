@@ -4,7 +4,7 @@ Reviewed: 2026-09-24. Status: Rust is implemented in the initial Windows integra
 
 ## Implementation direction
 
-Use Rust for the PokéBrute core and game workers, with Slint as the leading native desktop UI candidate. Use a small Lua adapter inside Gen1Recomp, and reuse an established emulator through a narrow native boundary. Keep local inference behind a replaceable service interface.
+Use Rust for the PokéBrute core and game workers, with Slint as the leading native desktop UI candidate. Reuse an established emulator (the selected pinned mGBA) through a narrow native boundary; a Lua adapter inside Gen1Recomp applies only if that deferred track resumes. Keep local inference behind a replaceable service interface.
 
 The product requirement is an installed, natively rendered application on Windows, macOS, and Linux, with no embedded browser or web frontend. Native UI and game-view verification are part of milestone 0.
 
@@ -53,7 +53,7 @@ C++ is viable for a native desktop/game application and remains useful inside re
 | Shared core | Rust library | Game identities, rules, typed state, targets, controller ownership, and save validation |
 | Session supervisor | Rust | Worker lifecycle, budgets, checkpoints, recovery, and local API clients |
 | Emulator worker | Rust plus a narrow C interface to pinned mGBA | Native core lifetime, frames, audio, bounded input, and save extraction |
-| Gen1Recomp adapter | Small Lua mod/bridge plus Rust client | Native observations and supported ordinary gameplay actions |
+| Gen1Recomp adapter (deferred) | Small Lua mod/bridge plus Rust client, if revisited | Native observations and supported ordinary gameplay actions |
 | Desktop interface | Rust with compiled Slint UI definitions, subject to rendering tests | Native live view, controls, objectives, event history, and settings |
 | Optional local inference | Existing runner through a versioned local interface | Model execution and hardware-specific acceleration when enabled |
 

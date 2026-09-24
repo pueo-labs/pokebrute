@@ -1,6 +1,6 @@
 # PokéBrute product design
 
-Updated: 2026-09-20. Status: product design with an experimental Rust/Slint/mGBA integration on Windows. The broader task modes remain planned; the Crystal scripts are historical prototypes. See the [development evidence](docs/development.md).
+Updated: 2026-09-24. Status: product design with an experimental Rust/Slint/mGBA integration on Windows. A headless Yellow starter search works end to end; co-play and shiny hunting remain planned. The Crystal scripts are historical prototypes. See the [development evidence](docs/development.md).
 
 PokéBrute lets you hand your own Pokémon game to a co-player, watch it make progress, and take the controller back. Starter selection and shiny hunting use the same session, viewing, control, and save system.
 
@@ -13,8 +13,8 @@ PokéBrute lets you hand your own Pokémon game to a co-player, watch it make pr
 | Dependencies | Small, deliberate set of libraries and runtime requirements; optional services enabled only for capabilities that need them |
 | Interface | Slint with Rust is the first candidate; toolkit and rendering path remain subject to milestone 0 evidence |
 | First game | Yellow, using the identified ROM and isolated progress/early-save fixtures |
-| Runtime | Compare Gen1Recomp with an original-ROM emulator baseline; production runtime remains undecided |
-| State | Tested local game readers first, visual extraction where useful, explicit unknown values |
+| Runtime | mGBA through isolated native workers for original ROMs (decided 2026-09-24); Gen1Recomp is a later optional presentation track |
+| State | Memory-assisted game readers by default, with explicit unknown values; screen-only and visual extraction evaluated separately |
 | Decisions | Local routines own control and exact rules; Jev can choose bounded actions through OpenRouter |
 | Hardware | CPU baseline for the core and original-game workflow; optional inference acceleration and separately declared game graphics requirements |
 | Cartridge | Checked save export for the documented GB Operator/Playback workflow; physical compatibility verified separately |

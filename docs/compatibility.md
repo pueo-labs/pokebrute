@@ -1,6 +1,6 @@
 # Compatibility and fan-game plan
 
-Updated: 2026-09-20. Status: research candidates and admission rules, with an experimental Yellow/mGBA/Slint integration exercised on Windows x64. No complete game/platform combination is certified for a release. See [development evidence](development.md).
+Updated: 2026-09-24. Status: research candidates and admission rules, with an experimental Yellow/mGBA/Slint integration exercised on Windows x64. mGBA is the selected original-ROM runtime. No complete game/platform combination is certified for a release. See [development evidence](development.md).
 
 The [design](../DESIGN.md) defines product scope, the [specification](specification.md) defines acceptance requirements, and the [roadmap](../ROADMAP.md) orders the checks below.
 
@@ -33,8 +33,8 @@ Read-only system inspection on 2026-09-20 reported Windows, a Ryzen 7 7840U with
 
 | Family | Initial scope | Runtime candidate | Cartridge route |
 | --- | --- | --- | --- |
-| Red / Blue / Yellow | Yellow first, with identified local ROM/save fixtures; co-player and DV selection planned; original games have no native shiny presentation | mGBA through a Rust worker/bridge; separately evaluated Gen1Recomp runtime | Matching cartridge/save workflow; native runtime requires conversion |
-| Gold / Silver / Crystal | Crystal after Yellow as the second official rules family and first native shiny-hunt candidate | mGBA through a Rust worker or evaluated Lua bridge | Matching GB/GBC cartridge and checked save |
+| Red / Blue / Yellow | Yellow first, with identified local ROM/save fixtures; headless starter search is experimental on Windows, co-player planned; original games have no native shiny presentation | mGBA through the Rust worker bridge (selected); Gen1Recomp deferred | Matching cartridge/save workflow; physical restore untested |
+| Gold / Silver / Crystal | Crystal after Yellow as the second official rules family and first native shiny-hunt candidate | mGBA through the Rust worker bridge, with the MBC3 clock pinned in workers | Matching GB/GBC cartridge and checked 32,768-byte save (clock footer stripped) |
 | Ruby / Sapphire / Emerald | Later Gen 3 expansion, with Emerald available locally; add per-game rules, methods, and RTC handling | mGBA-backed integration | Matching GBA cartridge and checked save |
 | FireRed / LeafGreen | Later Gen 3 expansion, with LeafGreen available locally; each revision gets an explicit adapter | mGBA-backed integration | Matching GBA cartridge and checked save |
 | Later console families | Deferred to separate integrations | Emulator/runtime to be researched per family | Separate hardware/save tooling required |
@@ -49,7 +49,7 @@ These examples cover different engineering requirements. The priority is integra
 
 | Candidate and primary source | Kind | Implication for PokéBrute |
 | --- | --- | --- |
-| [Gen1Recomp](https://github.com/bryanthaboi/gen1recomp) | Native Lua/LÖVE recreation with its own mod system | Early co-player candidate. Evaluate native state/control hooks and cartridge-save conversion; pin engine, ruleset, and mods. See the [assessment](gen1recomp.md). |
+| [Gen1Recomp](https://github.com/bryanthaboi/gen1recomp) | Native Lua/LÖVE recreation with its own mod system | Deferred optional presentation track: non-cartridge Gen 1/2 RNG, no external control path, GPLv3 plus additional terms. See the [assessment](gen1recomp.md). |
 | [Crystal Legacy](https://github.com/cRz-Shadows/Pokemon_Crystal_Legacy) | Crystal ROM hack with public source | Candidate for the first GBC fan adapter. Build-specific symbols and rules can be investigated. |
 | [Emerald Legacy](https://github.com/cRz-Shadows/Pokemon_Emerald_Legacy) | Emerald ROM hack with public source | Candidate for the first GBA fan adapter. Verify changed data, encounters, and save structures. |
 | [Polished Crystal](https://github.com/rangi42/polishedcrystal) | Expanded Crystal ROM project | Test substantially changed mechanics and structures with a separate adapter. |
@@ -110,6 +110,6 @@ RTC metadata, flash/save hardware, ROM capacity, and real-hardware behavior requ
 
 ## Suggested expansion order
 
-Start with the identified Yellow ROM and save fixtures, evaluating Gen1Recomp alongside an emulator baseline. Target Crystal as the second official rules family, then one source-available fan hack in an already tested console family. Emerald and LeafGreen are later Gen 3 candidates. Gen1Recomp mods and ROM patches use separate admission paths. Expand to larger hacks after the first adapter passes. Add standalone PC fan games through a separate integration once the shared controller and observation contracts are proven.
+Start with the identified Yellow ROM and save fixtures on the mGBA runtime. Target Crystal as the second official rules family, then one source-available fan hack in an already tested console family. Emerald and LeafGreen are later Gen 3 candidates. Gen1Recomp mods and ROM patches use separate admission paths. Expand to larger hacks after the first adapter passes. Add standalone PC fan games through a separate integration once the shared controller and observation contracts are proven.
 
 For each new target, confirm the desired capability first. A watchable bounded task can be useful before a full-story agent or exact starter optimizer is available.
