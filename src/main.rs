@@ -64,6 +64,7 @@ fn run() -> Result<()> {
         )?,
         "smoke" => smoke(Path::new(option("--session")?), &backend(&options)?)?,
         "starter-search" => starter_search(&options)?,
+        "grind" => grind(&options)?,
         #[cfg(feature = "desktop")]
         "play" => desktop::run(Path::new(option("--session")?), &backend(&options)?)?,
         "help" | "--help" => println!(
@@ -73,6 +74,8 @@ fn run() -> Result<()> {
              smoke --session DIRECTORY [--backend LIBRARY]\n\
              starter-search --session DIRECTORY [--backend LIBRARY] [--attempts N] \
              [--target ATK,DEF,SPD,SPC] [--checkpoint ID] [--workers N] [--save best]\n\
+             grind --session DIRECTORY [--backend LIBRARY] --target-level N \
+             [--heal-below PERCENT] [--max-battles N] [--save]\n\
              play --session DIRECTORY [--backend LIBRARY] (requires the desktop feature)\n\n\
              Without --backend, the native bridge is found next to the executable or in build/native."
         ),
@@ -286,4 +289,48 @@ fn backend(options: &BTreeMap<String, String>) -> Result<PathBuf> {
         .into_iter()
         .find(|candidate| candidate.is_file())
         .ok_or_else(|| format!("Native bridge {name} not found; pass --backend LIBRARY").into())
+}
+
+/// Local scripted co-play: continue the saved game and raise the party lead
+/// to a target level on Route 1, healing at home. Supports saves in Pallet
+/// Town, Red's house, Oak's lab, or Route 1. With --save, saves in game afterward.
+fn grind(options: &BTreeMap<String, String>) -> Result<()> {
+    use pokebrute::{
+        client::Client,
+        grind,
+        routine::{self, WorkerDriver},
+        search,
+    };
+    let get = |key: &str| options.get(key).map(String::as_str);
+    let directory = Path::new(get("--session").ok_or("Missing --session")?);
+    let backend = backend(options)?;
+    let goal = grind::Goal {
+        target_level: get("--target-level")
+            .ok_or("Missing --target-level")?
+            .parse()?,
+        heal_below_percent: get("--heal-below").map_or(Ok(40), str::parse)?,
+        max_battles: get("--max-battles").map_or(Ok(100), str::parse)?,
+    };
+    let save = match get("--save") {
+        None => false,
+        Some("true") => true,
+        Some(_) => return Err("--save accepts only: true".into()),
+    };
+    let mut client = Client::spawn_headless(&std::env::current_exe()?, directory, &backend)?;
+    let mut driver = WorkerDriver::start(&mut client)?;
+    routine::continue_saved_game(&mut driver, 6000)?;
+    grind::to_route_1(&mut driver)?;
+    let report = grind::grind(&mut driver, goal, grind::heal_at_home, 3_000_000)?;
+    let export = if save {
+        search::save_in_game(&mut driver)?;
+        Some(driver.export()?)
+    } else {
+        None
+    };
+    client.stop()?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({ "report": report, "export": export }))?
+    );
+    Ok(())
 }

@@ -305,8 +305,55 @@ pub enum BattleOutcome {
     Ended,
 }
 
-/// Fight the current battle by choosing FIGHT and then the move under the
-/// cursor (the first move until another is used), advancing all text with A.
+fn text_contains(observation: &Observation, needle: &str) -> bool {
+    observation
+        .screen_text
+        .as_ref()
+        .is_some_and(|lines| lines.iter().any(|line| line.contains(needle)))
+}
+
+/// The best-scoring usable move slot for the active battler, if any has PP.
+pub fn best_move(observation: &Observation) -> Option<usize> {
+    let battle = observation.battle.as_ref()?;
+    let attacker = crate::game::species_types(battle.player.species_index)?;
+    let defender = crate::game::species_types(battle.opponent.species_index)?;
+    let moves = &battle.player.moves;
+    let usable = (0..4).filter(|&slot| moves.ids[slot] != 0 && moves.pp[slot] > 0);
+    usable.max_by_key(|&slot| {
+        (
+            crate::game::move_score(moves.ids[slot], attacker, defender),
+            std::cmp::Reverse(slot),
+        )
+    })
+}
+
+/// Input for one battle decision under the local scripted policy.
+fn battle_input(observation: &Observation) -> Vec<Segment> {
+    let cursor = observation.menu.as_ref();
+    // Keep the current moves when a new one cannot fit.
+    if text_contains(observation, "make room") && cursor.is_some() {
+        return press(B, 4, 16);
+    }
+    if cursor.is_some_and(|menu| menu.cursor_line.starts_with("▶FIGHT")) {
+        return press(A, 4, 16);
+    }
+    if text_contains(observation, "TYPE/")
+        && let (Some(menu), Some(best)) = (cursor, best_move(observation))
+    {
+        // The move list cursor is 1-based in wCurrentMenuItem.
+        let current = usize::from(menu.current_item).saturating_sub(1);
+        return match current.cmp(&best) {
+            std::cmp::Ordering::Less => press(DOWN, 4, 8),
+            std::cmp::Ordering::Greater => press(UP, 4, 8),
+            std::cmp::Ordering::Equal => press(A, 4, 16),
+        };
+    }
+    press(A, 4, 12)
+}
+
+/// Fight the current battle with the local scripted policy: FIGHT, then the
+/// usable move with the best expected damage against the opponent's types,
+/// declining to replace moves on level-up and advancing all other text.
 /// Returns once the battle has ended and the state settles.
 pub fn fight(driver: &mut impl Driver, budget: u64) -> Result<(Observation, BattleOutcome)> {
     let limit = driver.frames() + budget;
@@ -334,7 +381,12 @@ pub fn fight(driver: &mut impl Driver, budget: u64) -> Result<(Observation, Batt
         if driver.frames() >= limit {
             return Err(format!("Battle did not end within {budget} frames").into());
         }
-        observation = driver.run(&press(A, 4, 12))?;
+        let input = if observation.scene == Scene::Battle {
+            battle_input(&observation)
+        } else {
+            press(A, 4, 12)
+        };
+        observation = driver.run(&input)?;
     }
 }
 
@@ -394,6 +446,9 @@ pub fn navigate_to(
     let limit = driver.frames() + budget;
     let mut observation = settle(driver, budget)?;
     let mut stalls = 0;
+    // Tiles the game refused although the view showed them walkable
+    // (furniture, invisible walls): remembered for this navigation.
+    let mut refused: Vec<(u8, i32, i32)> = Vec::new();
     loop {
         if driver.frames() >= limit {
             return Err(format!(
@@ -427,7 +482,14 @@ pub fn navigate_to(
             4 + i32::from(x) - i32::from(px),
             4 + i32::from(y) - i32::from(py),
         );
-        let direction = plan_step(view, target).unwrap_or({
+        let mut view = view.clone();
+        for &(refused_map, rx, ry) in &refused {
+            let (vx, vy) = (4 + rx - i32::from(px), 4 + ry - i32::from(py));
+            if refused_map == current_map && (0..10).contains(&vx) && (0..9).contains(&vy) {
+                view[vy as usize].replace_range(vx as usize..vx as usize + 1, "#");
+            }
+        }
+        let direction = plan_step(&view, target).unwrap_or({
             // Nothing visible is closer: push toward the target (a door,
             // warp, or the edge of the view) along its longer axis.
             let (dx, dy) = (target.0 - 4, target.1 - 4);
@@ -442,8 +504,21 @@ pub fn navigate_to(
         let next = driver.run(&press(direction, 16, 2))?;
         if position(&next) == Some((current_map, px, py)) && next.scene == Scene::Overworld {
             stalls += 1;
+            let (dx, dy) = match direction {
+                UP => (0, -1),
+                DOWN => (0, 1),
+                LEFT => (-1, 0),
+                _ => (1, 0),
+            };
+            let tile = (current_map, i32::from(px) + dx, i32::from(py) + dy);
+            if !refused.contains(&tile) {
+                refused.push(tile);
+            }
             if stalls > 8 {
-                return Err(format!("Navigation is blocked at ({px}, {py})").into());
+                return Err(format!(
+                    "Navigation to ({x}, {y}) on map {map} is blocked at ({px}, {py}) on map {current_map}"
+                )
+                .into());
             }
         } else {
             stalls = 0;
