@@ -53,6 +53,11 @@ fn run() -> Result<()> {
         "worker" => worker::run(
             Path::new(option("--session")?),
             Path::new(option("--backend")?),
+            match options.get("--video").map(String::as_str) {
+                None | Some("on") => true,
+                Some("off") => false,
+                Some(_) => return Err("--video accepts on or off".into()),
+            },
         )?,
         "smoke" => smoke(
             Path::new(option("--session")?),
@@ -188,7 +193,7 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
         Some("best") => true,
         Some(_) => return Err("--save accepts only: best".into()),
     };
-    let mut client = Client::spawn(&std::env::current_exe()?, directory, backend)?;
+    let mut client = Client::spawn_headless(&std::env::current_exe()?, directory, backend)?;
     let mut driver = WorkerDriver::start(&mut client)?;
     let base = match get("--checkpoint") {
         Some(id) => id.to_owned(),

@@ -14,6 +14,8 @@ use std::{
 struct Worker {
     session: Session,
     runtime: Runtime,
+    /// False for headless workers, which refuse pixel requests.
+    video: bool,
     control: Control,
     frame: u64,
     observed_save: Option<Vec<u8>>,
@@ -134,7 +136,9 @@ impl Worker {
                 epoch,
                 owner,
             } => {
-                if frames == 0 || frames > 120 || !self.control.accepts(owner, epoch) {
+                if !self.video {
+                    out.error = Some("This worker runs without video".into());
+                } else if frames == 0 || frames > 120 || !self.control.accepts(owner, epoch) {
                     out.error = Some(
                         "Rejected stale authority, paused state, or excessive frame budget".into(),
                     );
@@ -153,7 +157,9 @@ impl Worker {
                 video,
                 observe,
             } => {
-                if !self.control.accepts(owner, epoch) {
+                if video && !self.video {
+                    out.error = Some("This worker runs without video".into());
+                } else if !self.control.accepts(owner, epoch) {
                     out.error = Some("Rejected stale authority or paused state".into());
                 } else if let Err(error) = Command::schedule_frames(&segments) {
                     out.error = Some(error.to_string());
@@ -239,12 +245,13 @@ impl Worker {
     }
 }
 
-pub fn run(session_path: &Path, backend: &Path) -> Result<()> {
+pub fn run(session_path: &Path, backend: &Path, video: bool) -> Result<()> {
     let session = Session::open(session_path)?;
-    let runtime = Runtime::open(backend, &session.rom, &session.save)?;
+    let runtime = Runtime::open(backend, &session.rom, &session.save, !video)?;
     let mut worker = Worker {
         session,
         runtime,
+        video,
         control: Control::default(),
         frame: 0,
         observed_save: None,

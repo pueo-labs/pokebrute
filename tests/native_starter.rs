@@ -65,7 +65,7 @@ fn yellow_starter_search_preserves_saves_and_survives_a_fresh_boot() {
     let directory = session::prepare(&rom, None, &scratch.0).unwrap();
     let executable = Path::new(env!("CARGO_BIN_EXE_pokebrute"));
     let backend = native_backend(&project);
-    let mut client = Client::spawn(executable, &directory, &backend).unwrap();
+    let mut client = Client::spawn_headless(executable, &directory, &backend).unwrap();
     let mut driver = WorkerDriver::start(&mut client).unwrap();
 
     let facing = search::route_to_starter(&mut driver).unwrap();

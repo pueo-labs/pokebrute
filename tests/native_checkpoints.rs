@@ -177,8 +177,9 @@ fn checkpoints_replay_deterministically_and_memory_matches_the_save() {
     client.stop().unwrap();
     drop(client);
 
-    // A new worker restores the same checkpoint and replays identically.
-    let mut client = Client::spawn(executable, &directory, &backend).unwrap();
+    // A new headless worker restores the video worker's checkpoint and replays
+    // identically: the dummy renderer does not change emulated state.
+    let mut client = Client::spawn_headless(executable, &directory, &backend).unwrap();
     let paused = client
         .request(Command::Control {
             owner: Owner::Agent,
@@ -196,10 +197,34 @@ fn checkpoints_replay_deterministically_and_memory_matches_the_save() {
         "{:?}",
         restored.header.error
     );
-    let again = run(&mut client, restored.header.epoch, WANDER, true);
+    let pixels = client
+        .request(Command::Step {
+            frames: 1,
+            keys: 0,
+            epoch: restored.header.epoch,
+            owner: Owner::Agent,
+        })
+        .unwrap();
+    assert!(
+        pixels.header.error.is_some(),
+        "headless worker returned video"
+    );
+    let again = client
+        .request(Command::Run {
+            segments: WANDER
+                .iter()
+                .map(|&(keys, frames)| Segment { keys, frames })
+                .collect(),
+            epoch: restored.header.epoch,
+            owner: Owner::Agent,
+            video: false,
+            observe: true,
+        })
+        .unwrap();
+    assert!(again.pixels.is_empty());
     assert_eq!(
         again.memory, first.memory,
-        "restore in a new process diverged"
+        "restore in a new headless process diverged"
     );
     client.stop().unwrap();
     assert_eq!(fs::read(save_path).unwrap(), original_save);

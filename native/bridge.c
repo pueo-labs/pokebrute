@@ -25,8 +25,13 @@
 /* Stereo frames held between reads: about 1.4 s at 48 kHz. */
 #define PB_AUDIO_FRAMES 65536
 
+/* pb_create flag: no video buffer, so mGBA selects its dummy renderer. The
+ * emulated LCD registers, VRAM, and OAM are unaffected; pixels are not drawn. */
+#define PB_HEADLESS 1u
+
 struct pb_runtime {
     struct mCore* core;
+    int headless;
     int audio_enabled;
     size_t audio_frames;
     int16_t audio[PB_AUDIO_FRAMES * 2];
@@ -40,7 +45,7 @@ static void quiet_log(struct mLogger* logger, int category, enum mLogLevel level
 }
 static struct mLogger logger = { .log = quiet_log };
 
-PB_API unsigned pb_abi_version(void) { return 2; }
+PB_API unsigned pb_abi_version(void) { return 3; }
 
 PB_API void pb_destroy(struct pb_runtime* runtime) {
     if (!runtime) return;
@@ -81,8 +86,10 @@ static void collect_audio(struct pb_runtime* runtime) {
 }
 
 PB_API struct pb_runtime* pb_create(const unsigned char* rom, size_t rom_size,
-                                    const unsigned char* save, size_t save_size) {
-    if (!rom || rom_size != PB_ROM_SIZE || !save || save_size != PB_SAVE_SIZE) return NULL;
+                                    const unsigned char* save, size_t save_size,
+                                    unsigned flags) {
+    if (!rom || rom_size != PB_ROM_SIZE || !save || save_size != PB_SAVE_SIZE ||
+        (flags & ~PB_HEADLESS)) return NULL;
     mLogSetDefaultLogger(&logger);
     struct pb_runtime* runtime = calloc(1, sizeof(*runtime));
     if (!runtime) return NULL;
@@ -97,7 +104,9 @@ PB_API struct pb_runtime* pb_create(const unsigned char* rom, size_t rom_size,
     /* Map only these explicit defaults. mCoreLoadConfig would also read a user's
      * installed mGBA configuration (BIOS, model, buffers) and change emulation. */
     mCoreLoadForeignConfig(runtime->core, &runtime->core->config);
-    runtime->core->setVideoBuffer(runtime->core, runtime->pixels, PB_WIDTH);
+    runtime->headless = (flags & PB_HEADLESS) != 0;
+    /* The renderer is chosen at reset: no buffer selects the dummy renderer. */
+    if (!runtime->headless) runtime->core->setVideoBuffer(runtime->core, runtime->pixels, PB_WIDTH);
     struct VFile* rom_file = VFileMemChunk(rom, rom_size);
     if (!rom_file || !runtime->core->loadROM(runtime->core, rom_file)) {
         if (rom_file) rom_file->close(rom_file);
@@ -123,7 +132,7 @@ PB_API struct pb_runtime* pb_create(const unsigned char* rom, size_t rom_size,
 PB_API int pb_run(struct pb_runtime* runtime, const unsigned char* keys, unsigned frames,
                   unsigned char* rgba, size_t length) {
     if (!runtime || !keys || frames == 0 || frames > PB_MAX_FRAMES) return 0;
-    if (rgba && length != PB_WIDTH * PB_HEIGHT * 4) return 0;
+    if (rgba && (runtime->headless || length != PB_WIDTH * PB_HEIGHT * 4)) return 0;
     for (unsigned frame = 0; frame < frames; ++frame) {
         runtime->core->setKeys(runtime->core, keys[frame]);
         runtime->core->runFrame(runtime->core);

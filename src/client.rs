@@ -25,6 +25,15 @@ pub struct Client {
 
 impl Client {
     pub fn spawn(executable: &Path, session: &Path, backend: &Path) -> Result<Self> {
+        Self::spawn_with(executable, session, backend, true)
+    }
+
+    /// A worker without video rendering for searches; it refuses pixel requests.
+    pub fn spawn_headless(executable: &Path, session: &Path, backend: &Path) -> Result<Self> {
+        Self::spawn_with(executable, session, backend, false)
+    }
+
+    fn spawn_with(executable: &Path, session: &Path, backend: &Path, video: bool) -> Result<Self> {
         let mut process = Process::new(executable);
         // Native helpers do not need provider keys or the supervisor's service
         // configuration. Inherit only OS/locale/temp settings, not all variables.
@@ -48,6 +57,8 @@ impl Client {
             .arg(session)
             .arg("--backend")
             .arg(backend)
+            .arg("--video")
+            .arg(if video { "on" } else { "off" })
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());

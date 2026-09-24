@@ -9,10 +9,11 @@ use std::{
 };
 
 pub use pokebrute::protocol::FRAME_BYTES as PIXELS;
-pub const ABI_VERSION: u32 = 2;
+pub const ABI_VERSION: u32 = 3;
+const HEADLESS: u32 = 1;
 pub const MAX_RUN_FRAMES: usize = pokebrute::protocol::MAX_RUN_FRAMES as usize;
 
-type Create = unsafe extern "C" fn(*const u8, usize, *const u8, usize) -> *mut c_void;
+type Create = unsafe extern "C" fn(*const u8, usize, *const u8, usize, u32) -> *mut c_void;
 type Destroy = unsafe extern "C" fn(*mut c_void);
 type Run = unsafe extern "C" fn(*mut c_void, *const u8, u32, *mut u8, usize) -> i32;
 type AudioConfigure = unsafe extern "C" fn(*mut c_void, u32) -> i32;
@@ -40,11 +41,13 @@ pub struct Runtime {
 }
 
 impl Runtime {
-    pub fn open(path: &Path, rom: &[u8], save: &[u8]) -> Result<Self> {
+    /// Open the bridge. Headless runtimes use mGBA's dummy renderer and cannot
+    /// return pixels; emulated state is identical.
+    pub fn open(path: &Path, rom: &[u8], save: &[u8], headless: bool) -> Result<Self> {
         // SAFETY: This developer-selected path must be the trusted bridge built from
         // native/CMakeLists.txt. ROMs never select executable libraries.
         let library = unsafe { Library::new(path)? };
-        // SAFETY: Each signature below matches native/bridge.c for ABI version 2,
+        // SAFETY: Each signature below matches native/bridge.c for ABI version 3,
         // which is verified first. Copied function pointers stay valid because
         // the Library is stored in the returned Runtime and dropped after the handle.
         let runtime = unsafe {
@@ -72,8 +75,15 @@ impl Runtime {
             // Create last so no fallible lookup can leak the native handle.
             // pb_create copies both live slices into native memory and returns an
             // exclusively owned handle or null.
-            let handle = NonNull::new(create(rom.as_ptr(), rom.len(), save.as_ptr(), save.len()))
-                .ok_or("The native core could not load this session")?;
+            let flags = if headless { HEADLESS } else { 0 };
+            let handle = NonNull::new(create(
+                rom.as_ptr(),
+                rom.len(),
+                save.as_ptr(),
+                save.len(),
+                flags,
+            ))
+            .ok_or("The native core could not load this session")?;
             Self {
                 handle,
                 destroy,
