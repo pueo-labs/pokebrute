@@ -152,14 +152,34 @@ fn parallel_search_branches_sessions_and_matches_serial_outcomes() {
     let parent_manifest = fs::read(parent.join("session.json")).unwrap();
 
     let workers = 4;
-    let parallel =
-        search::search_parallel(executable, &backend, &parent, &base, workers, 48, None).unwrap();
+    let options = |workers, admission, attempts, target| search::Parallel {
+        executable,
+        backend: &backend,
+        parent: &parent,
+        base: &base,
+        workers,
+        admission,
+        attempts,
+        target,
+    };
+    let fixed = search::Admission::Fixed;
+    let progress = search::Progress::default();
+    let parallel = search::search_parallel(&options(workers, fixed, 48, None), &progress).unwrap();
     println!(
         "serial 12 attempts {} ms; parallel 48 attempts on {workers} workers {} ms; best {:?}",
         serial.elapsed_ms, parallel.elapsed_ms, parallel.best
     );
     assert_eq!(parallel.workers, 4);
     assert_eq!(parallel.completed, 48, "{:?}", parallel.attempts);
+    assert_eq!(
+        progress.finished.load(std::sync::atomic::Ordering::Relaxed),
+        48
+    );
+    assert!(
+        parallel.worker_failures.is_empty(),
+        "{:?}",
+        parallel.worker_failures
+    );
     // Branch sessions replay the same checkpoint: equal delays give equal DVs.
     for (a, b) in serial.attempts.iter().zip(&parallel.attempts) {
         assert_eq!((a.delay, a.dvs), (b.delay, b.dvs));
@@ -204,11 +224,41 @@ fn parallel_search_branches_sessions_and_matches_serial_outcomes() {
         special: 0,
         shiny: false,
     };
-    let stopped =
-        search::search_parallel(executable, &backend, &parent, &base, 2, 200, Some(target))
-            .unwrap();
+    let stopped = search::search_parallel(
+        &options(2, fixed, 200, Some(target)),
+        &search::Progress::default(),
+    )
+    .unwrap();
     assert!(stopped.target_met);
+    assert_eq!(stopped.stop_reason, "target met");
     assert!(stopped.attempts.len() < 10, "{}", stopped.attempts.len());
+
+    // A cancelled search stops after the current attempts and says so.
+    let cancelled = search::Progress::default();
+    cancelled
+        .cancel
+        .store(true, std::sync::atomic::Ordering::Release);
+    let early = search::search_parallel(&options(2, fixed, 200, None), &cancelled).unwrap();
+    assert_eq!(early.stop_reason, "stopped by request");
+    assert!(early.attempts.is_empty(), "{:?}", early.attempts);
+
+    // Measured admission starts with one worker and records each step; every
+    // delay is still attempted exactly once.
+    let measured = search::search_parallel(
+        &options(3, search::Admission::Measured, 240, None),
+        &search::Progress::default(),
+    )
+    .unwrap();
+    let admission = measured.admission.clone().unwrap();
+    println!("{}", serde_json::to_string(&admission).unwrap());
+    assert!((1..=3).contains(&admission.admitted), "{admission:?}");
+    assert!(!admission.steps.is_empty(), "{admission:?}");
+    assert_eq!(admission.steps[0].workers, 1);
+    let delays: Vec<u32> = measured.attempts.iter().map(|a| a.delay).collect();
+    assert_eq!(delays, (0..240).collect::<Vec<_>>());
+    for (a, b) in serial.attempts.iter().zip(&measured.attempts) {
+        assert_eq!((a.delay, a.dvs), (b.delay, b.dvs));
+    }
 }
 
 #[test]

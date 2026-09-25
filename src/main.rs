@@ -76,7 +76,7 @@ fn run() -> Result<()> {
              prepare --rom FILE [--save FILE] --sessions DIRECTORY\n\
              smoke --session DIRECTORY [--backend LIBRARY]\n\
              starter-search --session DIRECTORY [--backend LIBRARY] [--attempts N] \
-             [--target ATK,DEF,SPD,SPC|shiny] [--starter cyndaquil|totodile|chikorita] [--checkpoint ID [--delay N]] [--workers N] [--save best]\n\
+             [--target ATK,DEF,SPD,SPC|shiny] [--starter cyndaquil|totodile|chikorita] [--checkpoint ID [--delay N]] [--workers N [--admission measured|fixed]] [--save best]\n\
              grind --session DIRECTORY [--backend LIBRARY] --target-level N \
              [--heal-below PERCENT] [--max-battles N] [--save]\n\
              play --session DIRECTORY [--backend LIBRARY] (requires the desktop feature)\n\n\
@@ -217,6 +217,11 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
         .map(search::CrystalStarter::parse)
         .transpose()?
         .unwrap_or(search::CrystalStarter::Cyndaquil);
+    let admission = match get("--admission") {
+        None | Some("measured") => search::Admission::Measured,
+        Some("fixed") => search::Admission::Fixed,
+        Some(_) => return Err("--admission accepts measured or fixed".into()),
+    };
     let delay = get("--delay").map(str::parse::<u32>).transpose()?;
     if delay.is_some()
         && (get("--checkpoint").is_none() || get("--attempts").is_some() || workers != 1)
@@ -247,15 +252,24 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
         search::search(&mut driver, &base, attempts, target)?
     } else {
         // Branch sessions only read this one; the parallel workers do the search.
-        search::search_parallel(
-            &executable,
+        let options = search::Parallel {
+            executable: &executable,
             backend,
-            directory,
-            &base,
+            parent: directory,
+            base: &base,
             workers,
+            admission,
             attempts,
             target,
-        )?
+        };
+        let progress = search::Progress::default();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| report_progress(&progress, &done, attempts));
+            let report = search::search_parallel(&options, &progress);
+            done.store(true, std::sync::atomic::Ordering::Release);
+            report
+        })?
     };
     client.stop()?;
     let export = match (&report.best, save_best) {
@@ -272,6 +286,38 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
         serde_json::to_string_pretty(&serde_json::json!({ "report": report, "export": export }))?
     );
     Ok(())
+}
+
+/// Print a progress line to stderr every five seconds until `done` is set.
+fn report_progress(
+    progress: &pokebrute::search::Progress,
+    done: &std::sync::atomic::AtomicBool,
+    attempts: u32,
+) {
+    use std::sync::atomic::Ordering;
+    let started = std::time::Instant::now();
+    let mut printed = started;
+    while !done.load(Ordering::Acquire) {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if printed.elapsed() < std::time::Duration::from_secs(5) {
+            continue;
+        }
+        printed = std::time::Instant::now();
+        let finished = progress.finished.load(Ordering::Relaxed);
+        let best = progress
+            .best()
+            .map_or("none yet".to_owned(), |(delay, dvs)| {
+                format!(
+                    "{}/{}/{}/{} at delay {delay}",
+                    dvs.attack, dvs.defense, dvs.speed, dvs.special
+                )
+            });
+        eprintln!(
+            "{finished} of {attempts} attempts, {:.1} per second, {} workers, best {best}",
+            f64::from(finished) / started.elapsed().as_secs_f64(),
+            progress.workers.load(Ordering::Relaxed)
+        );
+    }
 }
 
 /// Save the chosen candidate in game from the session that holds it, export it,

@@ -44,7 +44,7 @@ Toolchain, crates, lockfile, actions, runner images, and pinned native sources a
 pokebrute inspect --rom FILE --save FILE
 pokebrute prepare --rom FILE [--save FILE] --sessions DIRECTORY
 pokebrute smoke --session DIRECTORY [--backend LIBRARY]
-pokebrute starter-search --session DIRECTORY [--backend LIBRARY] [--attempts N] [--target ATK,DEF,SPD,SPC|shiny] [--starter cyndaquil|totodile|chikorita] [--checkpoint ID [--delay N]] [--workers N] [--save best]
+pokebrute starter-search --session DIRECTORY [--backend LIBRARY] [--attempts N] [--target ATK,DEF,SPD,SPC|shiny] [--starter cyndaquil|totodile|chikorita] [--checkpoint ID [--delay N]] [--workers N [--admission measured|fixed]] [--save best]
 pokebrute grind --session DIRECTORY [--backend LIBRARY] --target-level N [--heal-below PERCENT] [--max-battles N] [--save true]
 pokebrute play --session DIRECTORY [--backend LIBRARY]
 ```
@@ -134,7 +134,7 @@ An interleaved A/B benchmark (`bench_throughput`) measured raw emulation on 2026
 
 ### Parallel starter search
 
-`starter-search --workers N` runs attempts across `N` isolated headless workers. The command first creates or reuses the pre-starter checkpoint in the given session, then creates `N` branch sessions from it. Each branch holds a verified copy of the checkpoint, the parent session and checkpoint identity, and the starting SRAM hash. Each worker takes the next untried delay from a shared counter when it finishes an attempt, so a slow worker holds nothing up, and preserves its own best candidates in its branch. A target match or a worker failure stops the others after their current attempt. The report merges attempts by delay and names the branch session that holds the best candidate. `--save best` saves and exports from that branch. The default is one worker.
+`starter-search --workers N` runs attempts across up to `N` isolated headless workers (see [worker admission](#worker-admission)). The command first creates or reuses the pre-starter checkpoint in the given session, then creates a branch session from it for each worker it starts. Each branch holds a verified copy of the checkpoint, the parent session and checkpoint identity, and the starting SRAM hash. Each worker takes the next untried delay from a shared counter when it finishes an attempt, so a slow worker holds nothing up, and preserves its own best candidates in its branch. A target match stops the others after their current attempt. A worker whose attempts fail three times in a row, or that cannot preserve a candidate, stops alone and is listed in the report's `worker_failures`; it takes no further delays, so none is skipped. The report (schema 2) merges attempts by delay, gives the stop reason (target met, stopped by request, attempt budget exhausted, or every worker failed), and names the branch session that holds the best candidate. `--save best` saves and exports from that branch. While a parallel search runs, a progress line goes to stderr every five seconds. The default is one worker.
 
 The `native_starter` parallel test checks that four branch workers reproduce exactly the serial search's DVs for the same delays. It also checks recorded lineage, an unchanged parent manifest, refusal of a branch whose starting SRAM was altered, and early stop when a target is met.
 
@@ -148,7 +148,15 @@ Scaling on 2026-09-24 (Windows laptop, 16 logical CPUs, release build, one share
 | 8 | 26.6 s | 3.61 | 8,489 |
 | 16 | 24.5 s | 3.92 | 9,213 |
 
-Throughput saturates near 8 workers on this host. The count is user-selected, and measured admission is not implemented. These Yellow figures predate the attempt-cost changes below. Graceful stop no longer fails when SRAM holds partial writes that are not a valid save: such SRAM has no progress to preserve, and export still refuses it. Previously this made a new game unclosable before its first save.
+These Yellow figures, with a user-selected count, predate worker admission and the attempt-cost changes below; throughput saturated near 8 workers. Graceful stop no longer fails when SRAM holds partial writes that are not a valid save: such SRAM has no progress to preserve, and export still refuses it. Previously this made a new game unclosable before its first save.
+
+### Worker admission
+
+With more than one worker, admission is measured by default. The search starts one worker and, after that worker's first attempt, measures throughput for at least 3 s and 20 attempts per running worker (at most 30 s). It then admits the next worker and measures again. Admission continues while each new worker adds at least half of the average worker's throughput before it joined. A worker that adds less is retired after its current attempt, and the count before it is reported as supported for that search on that host. Admission also stops at the requested count and at one fewer worker than the host's logical CPUs, so the foreground session keeps a CPU. The report's `admission` section records the mode, requested and admitted counts, the reason, the CPU limit, and each measured step. `--admission fixed` starts exactly the requested count, for benchmarks and tests.
+
+On 2026-09-24 a measured Crystal search (8,000 attempts, up to 16 requested, CPU limit 15 on the 16-thread laptop) admitted workers at 5.7, 11.0, 15.0, 20.4, 23.1, 26.2, 28.9, 31.1, and 33.2 attempts per second for 1 to 9 workers. A tenth added 0.3 and was retired, leaving 9. Afterwards, sustained throughput fell to about 27.6 attempts per second (25.6 overall including the ramp), probably from the laptop's sustained power limits. Admission does not measure again after its ramp; periodic re-measurement is future work. All 8,000 attempts completed with no worker failures.
+
+Memory is not yet part of admission: the standard library exposes no portable memory query, and a headless worker used about 13 MB on the Windows laptop. Delays are handed out as workers finish, so retiring a worker skips none. Unit tests cover the admission decision, retirement after repeated failures without consuming delays, cursor restarts, and best-candidate ranking with a scripted stand-in emulator. The native parallel test runs measured admission with up to three Yellow workers and checks that every delay is attempted once with the serial DVs.
 
 ### Attempt cost
 
