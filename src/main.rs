@@ -76,7 +76,7 @@ fn run() -> Result<()> {
              prepare --rom FILE [--save FILE] --sessions DIRECTORY\n\
              smoke --session DIRECTORY [--backend LIBRARY]\n\
              starter-search --session DIRECTORY [--backend LIBRARY] [--attempts N] \
-             [--target ATK,DEF,SPD,SPC] [--checkpoint ID] [--workers N] [--save best]\n\
+             [--target ATK,DEF,SPD,SPC|shiny] [--starter cyndaquil|totodile|chikorita] [--checkpoint ID [--delay N]] [--workers N] [--save best]\n\
              grind --session DIRECTORY [--backend LIBRARY] --target-level N \
              [--heal-below PERCENT] [--max-battles N] [--save]\n\
              play --session DIRECTORY [--backend LIBRARY] (requires the desktop feature)\n\n\
@@ -163,7 +163,7 @@ fn smoke(directory: &Path, backend: &Path) -> Result<()> {
             .unwrap_or_else(|| "No export returned".into())
     })?;
     let bytes = game::read_bounded(Path::new(&export), game::SAVE_SIZE)?;
-    let summary = game::inspect_yellow_save(&bytes)?;
+    let summary = session_game(directory)?.inspect_save(&bytes)?;
     client.stop()?;
     drop(client);
     let reopened = session::Session::open(directory)?;
@@ -189,13 +189,15 @@ fn smoke(directory: &Path, backend: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Search Yellow starter DVs through gameplay. Without --checkpoint, a new-game
-/// session is driven to Oak's lab and a pre-starter checkpoint is created.
+/// Search starter DVs through gameplay. Without --checkpoint, the session is
+/// driven to the starter (Oak's lab in a new Yellow game, or Elm's lab from a
+/// Crystal save) and a pre-starter checkpoint is created. --delay replays one
+/// known attempt from an existing checkpoint, such as a hunt report's best.
 fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
-    require_yellow(Path::new(
+    use pokebrute::{client::Client, routine::WorkerDriver, search};
+    let game = session_game(Path::new(
         options.get("--session").ok_or("Missing --session")?,
     ))?;
-    use pokebrute::{client::Client, routine::WorkerDriver, search};
     let get = |key: &str| options.get(key).map(String::as_str);
     let directory = Path::new(get("--session").ok_or("Missing --session")?);
     let backend = &backend(options)?;
@@ -205,6 +207,22 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
         return Err("--workers must be from 1 to 64".into());
     }
     let target = get("--target").map(search::Target::parse).transpose()?;
+    if game == game::Game::Yellow && target.is_some_and(|target| target.shiny) {
+        return Err("Yellow has no shiny Pokemon; use a DV target".into());
+    }
+    if game == game::Game::Yellow && get("--starter").is_some() {
+        return Err("--starter applies to Crystal; Yellow's starter is Pikachu".into());
+    }
+    let starter = get("--starter")
+        .map(search::CrystalStarter::parse)
+        .transpose()?
+        .unwrap_or(search::CrystalStarter::Cyndaquil);
+    let delay = get("--delay").map(str::parse::<u32>).transpose()?;
+    if delay.is_some()
+        && (get("--checkpoint").is_none() || get("--attempts").is_some() || workers != 1)
+    {
+        return Err("--delay needs --checkpoint and excludes --attempts and --workers".into());
+    }
     let save_best = match get("--save") {
         None => false,
         Some("best") => true,
@@ -216,11 +234,16 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
     let base = match get("--checkpoint") {
         Some(id) => id.to_owned(),
         None => {
-            search::route_to_starter(&mut driver)?;
+            match game {
+                game::Game::Yellow => search::route_to_starter(&mut driver)?,
+                game::Game::Crystal => search::route_to_crystal_starter(&mut driver, starter)?,
+            };
             driver.checkpoint(search::BASE_LABEL)?
         }
     };
-    let report = if workers == 1 {
+    let report = if let Some(delay) = delay {
+        search::search_delays(&mut driver, &base, &[delay], target)?
+    } else if workers == 1 {
         search::search(&mut driver, &base, attempts, target)?
     } else {
         // Branch sessions only read this one; the parallel workers do the search.
@@ -265,7 +288,8 @@ fn finish_best(
     driver.restore(&best.checkpoint)?;
     search::save_in_game(&mut driver)?;
     let path = driver.export()?;
-    let saved = game::inspect_yellow_save(&game::read_bounded(Path::new(&path), game::SAVE_SIZE)?)?;
+    let saved = session_game(session)?
+        .inspect_save(&game::read_bounded(Path::new(&path), game::SAVE_SIZE)?)?;
     if saved.party.first().map(|member| member.dvs) != Some(best.dvs) {
         return Err("Exported save does not contain the selected starter".into());
     }
@@ -344,14 +368,19 @@ fn grind(options: &BTreeMap<String, String>) -> Result<()> {
     Ok(())
 }
 
-/// Starter search and co-play routines use Yellow's maps, text, and memory.
-fn require_yellow(session: &Path) -> Result<()> {
+fn session_game(session: &Path) -> Result<game::Game> {
     let manifest: session::Manifest =
         serde_json::from_slice(&game::read_bounded(&session.join("session.json"), 16384)?)?;
-    if manifest.game_id != game::Game::Yellow.id() {
+    game::Game::from_id(&manifest.game_id).ok_or_else(|| "Unsupported session game".into())
+}
+
+/// Co-play routines use Yellow's maps, text, and memory.
+fn require_yellow(session: &Path) -> Result<()> {
+    let game = session_game(session)?;
+    if game != game::Game::Yellow {
         return Err(format!(
             "This command supports Yellow sessions; this session is {}",
-            manifest.game_id
+            game.id()
         )
         .into());
     }
