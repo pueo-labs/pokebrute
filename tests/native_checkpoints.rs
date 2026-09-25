@@ -177,6 +177,54 @@ fn checkpoints_replay_deterministically_and_memory_matches_the_save() {
         assert!(reply.header.error.is_some(), "{bad} was accepted");
         assert_eq!(reply.header.epoch, epoch);
     }
+
+    // A transient mark rewinds like a checkpoint without publishing one.
+    let published = fs::read_dir(directory.join("checkpoints")).unwrap().count();
+    let agent = Owner::Agent;
+    let unmarked = client
+        .request(Command::Rewind {
+            epoch,
+            owner: agent,
+        })
+        .unwrap();
+    assert!(unmarked.header.error.is_some(), "rewound without a mark");
+    let marked = client
+        .request(Command::Mark {
+            epoch,
+            owner: agent,
+        })
+        .unwrap();
+    assert!(marked.header.error.is_none(), "{:?}", marked.header.error);
+    let ahead = run(&mut client, epoch, WANDER, true);
+    let rewound = client
+        .request(Command::Rewind {
+            epoch,
+            owner: agent,
+        })
+        .unwrap();
+    assert!(rewound.header.error.is_none(), "{:?}", rewound.header.error);
+    assert_eq!(rewound.header.frame, replay.header.frame);
+    assert!(rewound.header.epoch > epoch);
+    for stale in [
+        Command::Mark {
+            epoch,
+            owner: agent,
+        },
+        Command::Rewind {
+            epoch,
+            owner: agent,
+        },
+    ] {
+        assert!(client.request(stale).unwrap().header.error.is_some());
+    }
+    let epoch = rewound.header.epoch;
+    let again = run(&mut client, epoch, WANDER, true);
+    assert_eq!(again.memory, ahead.memory, "rewind diverged from the mark");
+    assert_eq!(again.pixels, ahead.pixels);
+    assert_eq!(
+        fs::read_dir(directory.join("checkpoints")).unwrap().count(),
+        published
+    );
     client.stop().unwrap();
     drop(client);
 

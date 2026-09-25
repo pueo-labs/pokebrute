@@ -9,19 +9,24 @@ it does not preserve the current battle or every frame of unsaved play.
 | Artifact | Meaning |
 | --- | --- |
 | `game.gb`, `source.sav`, `working.sav` | Exact imported ROM, immutable source backup, and immutable starting save. New-game sessions have no `source.sav` and start from blank SRAM, which is never published as a revision or export |
-| `session.json` | Schema 1 session identity, exact ROM fingerprint, source fingerprint and limited validation summary |
+| `session.json` | Session identity (schema 3): game, exact ROM fingerprint, source fingerprint, limited validation summary, and branch lineage |
 | `writer.lock` | OS exclusive lock held for the session owner's lifetime |
 | `revisions/revision-N/` | Published revision: `save.sav` plus `receipt.json`; N is a zero-padded 20-digit sequence |
 | `revisions/.pending-*/` | Unfinished publication, never selected for play or automatically deleted |
-| `exports/yellow-ID/` | Separate cartridge SRAM and receipt; use its `save.sav` for the intended transfer workflow |
+| `exports/GAME-ID/` | Separate cartridge SRAM and receipt, named for the game (`yellow` or `crystal`); use its `save.sav` for the intended transfer workflow |
 | `checkpoints/checkpoint-ID/` | Immutable runtime checkpoint: raw engine `state.bin`, the SRAM captured with it, and a receipt binding session, ROM, engine build, model, frame, and hashes (schema 2 adds the origin of a branched copy). Never exported as a cartridge save |
 
-A branch session (`yellow-branch-ID`, session schema 3) starts from another
+A branch session (`GAME-branch-ID`, session schema 3) starts from another
 session's checkpoint. Its manifest records the parent session, checkpoint, and
 starting SRAM hash, and it holds a verified copy of that checkpoint. The parent
 is only read. Opening a branch refuses starting SRAM that differs from the
 recorded lineage. Branches are separate collections with their own writer
 locks, revisions, and exports.
+
+A search worker's mark (protocol 5) is engine state and SRAM held only in that
+worker's memory so attempts can resume from their last delay. It is never
+written to the session, cannot be exported, and ends with the worker. A
+candidate worth keeping is published as a checkpoint before the next attempt.
 
 Revision receipts bind schema, session, ROM, sequence, parent revision, and
 SHA-256 of the entire save. Revision 0 means the starting save. Existing schema 1

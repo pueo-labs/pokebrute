@@ -7,7 +7,7 @@ use crate::{
     control::Owner,
     game::observe::{SNAPSHOT_BYTES, Snapshot},
     observation::{Observation, Scene},
-    protocol::{Command, Reply, Segment},
+    protocol::{Command, MAX_RUN_FRAMES, Reply, Segment},
 };
 
 pub const A: u8 = 1;
@@ -90,6 +90,54 @@ impl<'a> WorkerDriver<'a> {
             return Err(error.into());
         }
         self.epoch = reply.header.epoch;
+        Ok(())
+    }
+
+    /// Keep the current state in worker memory; see `Command::Mark`.
+    pub fn mark(&mut self) -> Result<()> {
+        let reply = self.client.request(Command::Mark {
+            epoch: self.epoch,
+            owner: Owner::Agent,
+        })?;
+        match reply.header.error {
+            Some(error) => Err(error.into()),
+            None => Ok(()),
+        }
+    }
+
+    /// Return to the mark and adopt the epoch the worker advanced to.
+    pub fn rewind(&mut self) -> Result<()> {
+        let reply = self.client.request(Command::Rewind {
+            epoch: self.epoch,
+            owner: Owner::Agent,
+        })?;
+        if let Some(error) = reply.header.error {
+            return Err(error.into());
+        }
+        self.epoch = reply.header.epoch;
+        Ok(())
+    }
+
+    /// Run `frames` frames without input or observation.
+    pub fn idle(&mut self, mut frames: u64) -> Result<()> {
+        while frames > 0 {
+            let step = frames.min(u64::from(MAX_RUN_FRAMES));
+            let reply = self.client.request(Command::Run {
+                segments: vec![Segment {
+                    keys: 0,
+                    frames: u16::try_from(step)?,
+                }],
+                epoch: self.epoch,
+                owner: Owner::Agent,
+                video: false,
+                observe: false,
+            })?;
+            if let Some(error) = reply.header.error.or(reply.header.save_error) {
+                return Err(error.into());
+            }
+            self.frames += step;
+            frames -= step;
+        }
         Ok(())
     }
 

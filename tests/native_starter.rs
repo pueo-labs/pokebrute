@@ -305,7 +305,7 @@ fn local_scripted_grind_raises_the_lead_on_route_1() {
 
 #[test]
 #[ignore = "Requires the private Crystal fixture and built native bridge; see docs/development.md"]
-fn crystal_starter_search_uses_ladder_checkpoints_and_saves_in_game() {
+fn crystal_starter_search_advances_from_marks_and_saves_in_game() {
     let project = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let fixture = project.join(".local/fixtures/crystal");
     let scratch = Scratch::new();
@@ -329,17 +329,23 @@ fn crystal_starter_search_uses_ladder_checkpoints_and_saves_in_game() {
     let early = search::search(&mut driver, &base, 12, None).unwrap();
     assert_eq!(early.completed, 12);
     assert!(early.distinct_outcomes > 6, "{:?}", early.attempts);
-    // Ladder rungs are reused: the same large delay gives the same DVs after
-    // another rung was built and used in between. Reports sort by delay.
-    let ladder = search::search_delays(&mut driver, &base, &[1003, 2005, 1003], None).unwrap();
-    let repeated: Vec<_> = ladder
-        .attempts
-        .iter()
-        .filter(|attempt| attempt.delay == 1003)
-        .map(|attempt| attempt.dvs.unwrap())
-        .collect();
+    // Advancing the in-memory mark gives the same DVs as starting from the
+    // base again, and as one attempt that waits the whole delay at once.
+    // Reports sort by delay.
+    let marked = search::search_delays(&mut driver, &base, &[1003, 2005, 1003], None).unwrap();
+    let dvs = |delay| {
+        marked
+            .attempts
+            .iter()
+            .filter(|attempt| attempt.delay == delay)
+            .map(|attempt| attempt.dvs.unwrap())
+            .collect::<Vec<_>>()
+    };
+    let repeated = dvs(1003);
     assert_eq!(repeated.len(), 2);
     assert_eq!(repeated[0], repeated[1]);
+    let whole = search::search_one(&mut driver, &base, 2005).unwrap();
+    assert_eq!(dvs(2005), vec![whole]);
     // Keep the best Totodile, save through the start menu, and export.
     let best = early.best.clone().unwrap();
     driver.restore(&best.checkpoint).unwrap();

@@ -106,7 +106,7 @@ Games are identified only by exact ROM hash (`game::Game`); unknown builds are r
 
 The private `native_checkpoints` Crystal test imports the Crystal save fixture (a pre-starter save with a clock footer) and keeps the exact file as the backup. It boots the game, captures a checkpoint, and replays the same schedule byte-identically in a new worker process. It exports a 32 KiB save that passes Crystal validation, and the original file is unchanged. `grind` and desktop co-play refuse non-Yellow sessions because their routes use Yellow's maps; `starter-search` supports both games (see [Crystal starter search and shiny hunt](#crystal-starter-search-and-shiny-hunt)).
 
-Crystal observation (`src/game/observe_crystal.rs`, observation schema 4) decodes the pinned `pokecrystal11.sym` addresses. The worker reply names the session's game (protocol 4), and routines decode with that game's reader. The bridge reads WRAM bank 1 explicitly for `D000`-`DFFF`, so Game Boy Color bank switching cannot change the snapshot layout. Crystal scenes separate battle, outside-map (title, menus, and the save summary, from `wMapStatus`), running scripts, and the overworld. Text boxes, menus, and scripted movement are not yet separated.
+Crystal observation (`src/game/observe_crystal.rs`, observation schema 4) decodes the pinned `pokecrystal11.sym` addresses. The worker reply names the session's game (since protocol 4), and routines decode with that game's reader. The bridge reads WRAM bank 1 explicitly for `D000`-`DFFF`, so Game Boy Color bank switching cannot change the snapshot layout. Crystal scenes separate battle, outside-map (title, menus, and the save summary, from `wMapStatus`), running scripts, and the overworld. Text boxes, menus, and scripted movement are not yet separated.
 
 The Crystal map view decodes collision the way the game does. Each visible step is a quadrant of a 4 by 4 tile block from `wOverworldMapBlocks`, which has a three-block border. The block's collision id comes from the tileset collision table in the ROM, at the bank and address held in WRAM. pret's `CollisionPermissionTable` then decides land, water, or wall, and long and tall grass are marked. Object structs mark NPCs, whose map coordinates carry an offset of 4. `WorkerDriver` reads the session's verified `game.gb` once for this; without it, the Crystal map view is reported unknown. The same `navigate_to` then walks Crystal maps. The native Crystal test walks from the save point in New Bark Town into Elm's lab, which triggers the professor's introduction.
 
@@ -130,11 +130,11 @@ Windows evidence from 2026-09-24:
 
 `starter-search` spawns its worker with `--video off`. The bridge then creates the core without a video buffer, so mGBA selects its dummy renderer. The emulated LCD registers, VRAM, and OAM still run; only pixel drawing is skipped. A headless worker refuses `Step` and any `Run` that requests video. The checkpoint test restores a checkpoint captured by a video worker in a headless worker and requires byte-identical memory after the same input schedule.
 
-An interleaved A/B benchmark (`bench_throughput`) measured raw emulation on 2026-09-24 on the Windows laptop, over three rounds of 72,000 frames each: 2,064 to 2,637 frames per second with video and 2,931 to 3,466 headless, about 25 to 50% faster. Results vary with host load and frequency scaling. Starter-search attempts have additional overhead (observation, checkpoint restore, and new-best publication), and the next throughput step is parallel attempts across isolated workers.
+An interleaved A/B benchmark (`bench_throughput`) measured raw emulation on 2026-09-24 on the Windows laptop, over three rounds of 72,000 frames each: 2,064 to 2,637 frames per second with video and 2,931 to 3,466 headless, about 25 to 50% faster. Results vary with host load and frequency scaling. Starter-search attempts add observation, restores, and new-best publication; see [attempt cost](#attempt-cost).
 
 ### Parallel starter search
 
-`starter-search --workers N` runs attempts across `N` isolated headless workers. The command first creates or reuses the pre-starter checkpoint in the given session, then creates `N` branch sessions from it. Each branch holds a verified copy of the checkpoint, the parent session and checkpoint identity, and the starting SRAM hash. Worker `i` takes delays `i`, `i + N`, `i + 2N`, and so on, and preserves its own best candidates in its branch. A target match or a worker failure stops the others after their current attempt. The report merges attempts by delay and names the branch session that holds the best candidate. `--save best` saves and exports from that branch. The default is one worker.
+`starter-search --workers N` runs attempts across `N` isolated headless workers. The command first creates or reuses the pre-starter checkpoint in the given session, then creates `N` branch sessions from it. Each branch holds a verified copy of the checkpoint, the parent session and checkpoint identity, and the starting SRAM hash. Each worker takes the next untried delay from a shared counter when it finishes an attempt, so a slow worker holds nothing up, and preserves its own best candidates in its branch. A target match or a worker failure stops the others after their current attempt. The report merges attempts by delay and names the branch session that holds the best candidate. `--save best` saves and exports from that branch. The default is one worker.
 
 The `native_starter` parallel test checks that four branch workers reproduce exactly the serial search's DVs for the same delays. It also checks recorded lineage, an unchanged parent manifest, refusal of a branch whose starting SRAM was altered, and early stop when a target is met.
 
@@ -148,7 +148,35 @@ Scaling on 2026-09-24 (Windows laptop, 16 logical CPUs, release build, one share
 | 8 | 26.6 s | 3.61 | 8,489 |
 | 16 | 24.5 s | 3.92 | 9,213 |
 
-Throughput saturates near 8 workers on this host. The count is user-selected, and measured admission is not implemented. Graceful stop no longer fails when SRAM holds partial writes that are not a valid save: such SRAM has no progress to preserve, and export still refuses it. Previously this made a new game unclosable before its first save.
+Throughput saturates near 8 workers on this host. The count is user-selected, and measured admission is not implemented. These Yellow figures predate the attempt-cost changes below. Graceful stop no longer fails when SRAM holds partial writes that are not a valid save: such SRAM has no progress to preserve, and export still refuses it. Previously this made a new game unclosable before its first save.
+
+### Attempt cost
+
+Each worker keeps a transient mark: the pre-starter state advanced to its latest delay, held in worker memory through the `Mark` and `Rewind` commands (protocol 5). A mark is not a checkpoint. It is never written to disk, and it ends with the worker. The next attempt rewinds to the mark and idles only the gap to its own delay; a smaller delay starts again from the base checkpoint. With the shared delay counter, the gap is about the worker count.
+
+After the decision press, the dialogue runs in bulk up to one press before the point where earlier attempts first saw the starter, then one observed press per request. The first attempt observes every press to learn that point. Observation points never change the inputs, so they cannot change an outcome; a unit test with a scripted driver checks that planned and learning runs send identical per-frame input.
+
+Measured on 2026-09-24 (Windows laptop, Crystal at Elm's prompt, one base checkpoint):
+
+| Run | Before | After |
+| --- | --- | --- |
+| 1 worker, 200 attempts | 4.23 attempts per second, 612 frames each | 5.68 attempts per second, 403 frames each |
+| 8 workers, 3,000 attempts | 13.16 attempts per second, 1,017 frames each | 32.2 attempts per second, 410 frames each |
+
+Crystal scaling with these changes (960 attempts per run, 953 distinct outcomes, no failures; every delay gave the same DVs in all six runs):
+
+| Workers | Elapsed | Attempts per second | Emulated frames per second |
+| --- | --- | --- | --- |
+| 1 | 172.9 s | 5.55 | 2,238 |
+| 2 | 82.5 s | 11.63 | 4,698 |
+| 4 | 43.1 s | 22.3 | 9,051 |
+| 8 | 27.4 s | 35.0 | 14,346 |
+| 12 | 22.2 s | 43.3 | 17,932 |
+| 16 | 20.8 s | 46.2 | 19,301 |
+
+Scaling is nearly linear to 4 workers. Past 12, each added worker contributes about a fifth of an average worker's share. Short runs include each worker's startup.
+
+All 3,200 delays gave the same DVs before and after. The replaced design restored delay-ladder checkpoints published every 1,000 frames, so attempts idled 500 frames on average and overshot the starter by up to 16 presses. Restoring a checkpoint costs about 0.7 ms, and a 16-frame press request about 6 ms, nearly all emulation. The starter appears about 400 frames after YES in Crystal and 1,840 frames after the Poke Ball in Yellow, which is now the floor for an attempt.
 
 ### Crystal starter search and shiny hunt
 
@@ -156,12 +184,12 @@ Throughput saturates near 8 workers on this host. The count is user-selected, an
 
 Attempts in both games press A once for the decision (the Poke Ball in Yellow, YES in Crystal) and advance all later text with B. B declines the nickname prompt; mashing A had opened the naming screen and named the hunted starter "AAAAAAAAAA". A and B close text on the same frame, and a replay with B reproduced the hunted DVs exactly.
 
-`--target shiny` stops at the first candidate that meets the Gen 2 rule: Defense, Speed, and Special DVs of 10 and an Attack DV with bit 1 set, one in 8,192 combinations. Shininess ranks first, then the DV total. Yellow refuses this target. Crystal outcomes keep changing far past Yellow's attempt range, so long searches use a delay ladder. Attempt `d` restores rung `d / 1000` and waits the remainder. Each worker creates rungs in its own session on demand, so no attempt waits more than 1,000 idle frames. Up to 200,000 attempts are accepted. `--checkpoint ID --delay N` replays one attempt, for example a hunt report's best, and `--save best` then saves and exports it. Reports name the searched game; reports made before this fix said `yellow-en-canonical` for Crystal.
+`--target shiny` stops at the first candidate that meets the Gen 2 rule: Defense, Speed, and Special DVs of 10 and an Attack DV with bit 1 set, one in 8,192 combinations. Shininess ranks first, then the DV total. Yellow refuses this target. Crystal outcomes keep changing far past Yellow's attempt range, and up to 200,000 attempts are accepted; each worker advances from its previous delay instead of waiting the whole delay (see [attempt cost](#attempt-cost)). `--checkpoint ID --delay N` replays one attempt, for example a hunt report's best, and `--save best` then saves and exports it. Reports name the searched game; reports made before this fix said `yellow-en-canonical` for Crystal.
 
 Evidence on 2026-09-24 (Windows laptop, release build):
 
 - A hunt with 8 workers found a shiny Cyndaquil at delay 16,090, with DVs 10/10/10/10. It completed 16,023 attempts with 14,115 distinct DV outcomes, 1,908 duplicates, and no failures in 1,105 s. That is 16.3 million emulated frames, about 14.5 attempts per second across the workers. A single hit after 16,023 attempts is ordinary variance for one in 8,192, not a measured rate.
-- Replaying delay 16,090 with `--delay` from the parent session's pre-starter checkpoint built 16 new rungs in a new process and reproduced the same DVs. `--save best` saved in game; the verified export holds a shiny level 5 Cyndaquil named CYNDAQUIL.
+- Replaying delay 16,090 with `--delay` from the parent session's pre-starter checkpoint reproduced the same DVs in a new process, both with the delay ladder the hunt used and with the in-memory marks that replaced it. `--save best` saved in game; the verified export holds a shiny level 5 Cyndaquil named CYNDAQUIL.
 - The `native_starter` Crystal test routes to Totodile, runs 12 attempts with more than six distinct outcomes, and repeats one ladder delay after another rung was built and used in between; both give the same DVs. It saves in game and verifies the export's DVs and shininess and the default nickname. The shiny test imports the hunted save into a fresh session, boots it, and observes the shiny Cyndaquil, with its name, in Elm's lab.
 - A one-off frame-by-frame experiment (not a kept test) found that restoring a rung replays identical memory regardless of what the worker ran before.
 

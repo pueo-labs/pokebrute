@@ -169,7 +169,7 @@ impl Runtime {
         let mut save = vec![0; pokebrute::game::SAVE_SIZE];
         // SAFETY: The bridge copies SRAM into this exactly sized output buffer.
         if unsafe { (self.save)(self.handle.as_ptr(), save.as_mut_ptr(), save.len()) } != 1 {
-            return Err("Native SRAM size is incompatible with Yellow".into());
+            return Err("Native SRAM size is incompatible with the session game".into());
         }
         Ok(save)
     }
