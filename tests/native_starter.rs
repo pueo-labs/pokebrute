@@ -159,6 +159,7 @@ fn parallel_search_branches_sessions_and_matches_serial_outcomes() {
         base: &base,
         workers,
         admission,
+        first_delay: 0,
         attempts,
         target,
     };
