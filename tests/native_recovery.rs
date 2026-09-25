@@ -3,7 +3,8 @@ use pokebrute::{
     control::Owner,
     game,
     protocol::{Command, Reply},
-    session,
+    routine::{self, WorkerDriver},
+    search, session,
 };
 use std::{
     fs,
@@ -85,6 +86,18 @@ fn play_title_sequence(client: &mut Client, epoch: u64) -> Reply {
     last.unwrap()
 }
 
+/// Continue the progress save and save inside the game as the agent. The
+/// play time advances, so this is real progress that must be published;
+/// title screens only touch Gen 1's scratch sprite buffers. Returns the
+/// agent's epoch, or the error when publishing failed.
+fn save_in_game(client: &mut Client) -> Result<u64, String> {
+    let mut driver = WorkerDriver::start(client).map_err(|error| error.to_string())?;
+    let epoch = driver.epoch;
+    routine::continue_saved_game(&mut driver, 8000).map_err(|error| error.to_string())?;
+    search::save_in_game(&mut driver).map_err(|error| error.to_string())?;
+    Ok(epoch)
+}
+
 #[test]
 #[ignore = "Requires the private Yellow fixture and built native bridge; see docs/development.md"]
 fn failed_writes_crashes_and_corrupt_revisions_preserve_recoverable_progress() {
@@ -114,9 +127,22 @@ fn failed_writes_crashes_and_corrupt_revisions_preserve_recoverable_progress() {
     let blocked = directory.join("revisions/revision-00000000000000000001");
     // A colliding file forces the same publication error on all three hosts.
     session::write_new(&blocked, b"fault injection").unwrap();
-    let failure = play_title_sequence(&mut client, control.header.epoch);
-    assert!(failure.header.save_error.is_some());
-    assert_eq!(failure.header.owner, Owner::Paused);
+    // Title screens change only scratch memory, which is never published.
+    assert!(
+        play_title_sequence(&mut client, control.header.epoch)
+            .header
+            .save_error
+            .is_none()
+    );
+    // A real in-game save must be published; the failure pauses the worker.
+    let error = save_in_game(&mut client).unwrap_err();
+    println!("publication failure: {error}");
+    let paused = client
+        .request(Command::Control {
+            owner: Owner::Paused,
+        })
+        .unwrap();
+    assert_eq!(paused.header.owner, Owner::Paused);
     assert!(client.stop().is_err());
     let stale = client
         .request(Command::Step {
@@ -127,7 +153,7 @@ fn failed_writes_crashes_and_corrupt_revisions_preserve_recoverable_progress() {
         })
         .unwrap();
     assert!(stale.header.error.is_some());
-    assert_eq!(stale.header.frame, failure.header.frame);
+    assert_eq!(stale.header.frame, paused.header.frame);
     assert_eq!(fs::read(&blocked).unwrap(), b"fault injection");
     fs::remove_file(&blocked).unwrap();
     client.stop().unwrap();
@@ -177,17 +203,7 @@ fn failed_writes_crashes_and_corrupt_revisions_preserve_recoverable_progress() {
     assert_eq!(recovered.header.owner, Owner::Paused);
     assert_eq!(recovered.header.revision, 0);
     client.request(Command::AcknowledgeRecovery).unwrap();
-    let control = client
-        .request(Command::Control {
-            owner: Owner::Manual,
-        })
-        .unwrap();
-    assert!(
-        play_title_sequence(&mut client, control.header.epoch)
-            .header
-            .save_error
-            .is_none()
-    );
+    save_in_game(&mut client).unwrap();
     client.stop().unwrap();
     drop(client);
     assert!(
@@ -290,7 +306,9 @@ fn sixteen_native_workers_keep_control_saves_and_failures_isolated() {
                     client.stop().unwrap();
                     drop(client);
                     let reopened = session::Session::open(&directory).unwrap();
-                    assert_eq!(reopened.save, exported);
+                    // Only scratch memory changed while stepping, so the
+                    // reopened save holds the exported progress.
+                    assert!(game::Game::Yellow.same_progress(&reopened.save, &exported));
                     assert!(reopened.recovery().is_none());
                 })
             })

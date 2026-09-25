@@ -28,6 +28,27 @@ pub enum Game {
 impl Game {
     pub const ALL: [Game; 2] = [Game::Yellow, Game::Crystal];
 
+    /// SRAM the game uses as scratch memory rather than saved progress. Gen 1
+    /// decompresses Pokemon pictures into three sprite buffers at the start of
+    /// bank 0 during battles (pret pokeyellow ram/sram.asm: sSpriteBuffer0-2
+    /// and padding before sHallOfFame); Crystal keeps sScratch there.
+    pub fn scratch_sram(self) -> std::ops::Range<usize> {
+        match self {
+            Game::Yellow => 0..0x598,
+            Game::Crystal => 0..0x600,
+        }
+    }
+
+    /// Whether two SRAM images hold the same saved progress: equal outside
+    /// the game's scratch memory.
+    pub fn same_progress(self, a: &[u8], b: &[u8]) -> bool {
+        let scratch = self.scratch_sram();
+        a.len() == b.len()
+            && a.len() >= scratch.end
+            && a[scratch.end..] == b[scratch.end..]
+            && a[..scratch.start] == b[..scratch.start]
+    }
+
     /// Stable identifier stored in session manifests.
     pub fn id(self) -> &'static str {
         match self {
@@ -230,6 +251,37 @@ pub fn inspect_yellow_save(save: &[u8]) -> Result<SaveSummary> {
     })
 }
 
+/// Experience needed to reach `level` on a growth curve (pret
+/// engine/pokemon/experience.asm): `a/b n^3 + c n^2 + d n - e`, with the cubic
+/// term divided first and the total never below zero.
+pub fn level_experience(growth: u8, level: u8) -> Option<u32> {
+    let (a, b, c, d, e): (i64, i64, i64, i64, i64) = match growth {
+        0 => (1, 1, 0, 0, 0),
+        1 => (3, 4, 10, 0, 30),
+        2 => (3, 4, 20, 0, 70),
+        3 => (6, 5, -15, 100, 140),
+        4 => (4, 5, 0, 0, 0),
+        5 => (5, 4, 0, 0, 0),
+        _ => return None,
+    };
+    let n = i64::from(level);
+    let total = a * n * n * n / b + c * n * n + d * n - e;
+    u32::try_from(total.max(0)).ok()
+}
+
+/// How far a Yellow Pokemon is from `level` to the next level, from 0 to 1,
+/// using its species' growth curve.
+pub fn yellow_level_progress(species_index: u8, level: u8, experience: u32) -> Option<f32> {
+    let growth = (*tables::GROWTH.get(usize::from(species_index))?)?;
+    if level >= 100 {
+        return Some(1.0);
+    }
+    let floor = level_experience(growth, level)?;
+    let next = level_experience(growth, level + 1)?;
+    let span = next.checked_sub(floor).filter(|&span| span > 0)?;
+    Some((experience.saturating_sub(floor) as f32 / span as f32).clamp(0.0, 1.0))
+}
+
 /// Gen 2 shininess: Defense, Speed, and Special DVs of 10 and an Attack DV
 /// with bit 1 set (pret/pokecrystal engine/gfx/color.asm, CheckShininess).
 pub fn gen2_shiny(dvs: &Dvs) -> bool {
@@ -422,6 +474,25 @@ pub fn move_score(id: u8, attacker: [u8; 2], defender: [u8; 2]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn experience_curves_match_the_games_tables() {
+        // Known values: medium fast 1,000 at Lv 10; medium slow 135 at Lv 5
+        // and 560 at Lv 10; fast 800 at Lv 10; slow 1,250 at Lv 10.
+        assert_eq!(level_experience(0, 10), Some(1000));
+        assert_eq!(level_experience(3, 5), Some(135));
+        assert_eq!(level_experience(3, 10), Some(560));
+        assert_eq!(level_experience(4, 10), Some(800));
+        assert_eq!(level_experience(5, 10), Some(1250));
+        assert_eq!(level_experience(3, 1), Some(0));
+        assert_eq!(level_experience(9, 10), None);
+        // Pikachu (index 0x54) grows medium fast: Lv 9 at 729, Lv 10 at 1,000.
+        assert_eq!(yellow_level_progress(0x54, 9, 729), Some(0.0));
+        let halfway = yellow_level_progress(0x54, 9, 729 + 271 / 2).unwrap();
+        assert!((halfway - 0.5).abs() < 0.01, "{halfway}");
+        assert_eq!(yellow_level_progress(0x54, 9, 5000), Some(1.0));
+        assert_eq!(yellow_level_progress(0, 9, 729), None);
+    }
 
     pub(crate) fn synthetic_save() -> Vec<u8> {
         let mut save = vec![0; SAVE_SIZE];

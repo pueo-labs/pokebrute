@@ -28,6 +28,11 @@ worker's memory so attempts can resume from their last delay. It is never
 written to the session, cannot be exported, and ends with the worker. A
 candidate worth keeping is published as a checkpoint before the next attempt.
 
+A new revision is published only when saved progress changes. SRAM the game
+uses as scratch memory (Gen 1's sprite buffers and Crystal's `sScratch` at the
+start of bank 0) is ignored for that decision, because battles rewrite it
+without saving.
+
 Revision receipts bind schema, session, ROM, sequence, parent revision, and
 SHA-256 of the entire save. Revision 0 means the starting save. Existing schema 1
 sessions need no destructive migration: the revision store begins empty and

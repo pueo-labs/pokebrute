@@ -276,7 +276,7 @@ slint::slint! {
                                 Body { text: "Choose what the co-player does next. Any key takes the controller back."; }
                                 for task[index] in root.tasks: VerticalLayout {
                                     spacing: 3px;
-                                    Button { text: task.title; enabled: task.available; clicked => { root.choose-task(index); } }
+                                    Button { text: task.title; enabled: task.available; clicked => { root.choose-task(index); root.focus-game(); } }
                                     Body { text: task.detail; font-size: 12px; color: #8fa1a2; }
                                 }
                             }
@@ -337,10 +337,10 @@ slint::slint! {
                             }
                             if root.panel == "result": VerticalLayout {
                                 spacing: 8px;
-                                Button { text: "Keep it in my game"; accessible-label: "Keep this starter: replay it and save in your game"; height: 40px; clicked => { root.keep-result(); } }
+                                Button { text: "Keep it in my game"; accessible-label: "Keep this starter: replay it and save in your game"; height: 40px; clicked => { root.keep-result(); root.focus-game(); } }
                                 HorizontalLayout {
                                     spacing: 8px;
-                                    Button { text: "Search more"; height: 36px; horizontal-stretch: 1; clicked => { root.search-more(); } }
+                                    Button { text: "Search more"; height: 36px; horizontal-stretch: 1; clicked => { root.search-more(); root.focus-game(); } }
                                     Button { text: "Discard"; height: 36px; horizontal-stretch: 1; clicked => { root.discard-result(); root.focus-game(); } }
                                 }
                             }

@@ -220,7 +220,16 @@ Evidence on 2026-09-25 (Windows, release build, Crystal pre-starter fixture; the
 - The same automation found a real bug on its first run: the window's driver decoded observations without the ROM, so the Crystal map view was unknown and navigation stalled. The supervisor now reads the verified session ROM once for window routines.
 - An ignored test (`render_panels_offscreen`) renders the play, task sheet, search form, running search, and result panels with Slint's software renderer into `.local/renders` without a display. It was used to check layout, and forcing the dark color scheme fixed light standard widgets.
 
-Still open: the co-play panel shows no live battle timeline yet (grinding reports events only at the end), the Library, Saves, and Sessions screens, screen-reader and text-scaling checks, and rendered screenshots at 200% scale with an unlocked display.
+Co-play has its own panel. `grind` now reports each event as it happens (battles with the opponent when it is known, levels, and trips home to heal), and the panel shows the goal and limits, the current sentence (walking to Route 1, grinding, walking home to heal), battles won and lost, heals, a timeline, and a progress bar to the lead's next level. The bar uses the lead's experience and its species' growth curve (a table generated from the same pinned pret commit, with the curve formulas unit-tested against known values). Every panel action returns keyboard focus to the game, so a key takes over after Hand over as well. Title screens no longer update the header or team, and grinding stays available while the team is unknown because the task checks the party itself.
+
+Evidence on 2026-09-25 (Windows, release build, a Yellow Route 1 save, screen locked):
+
+- UI Automation handed over "Grind a level on Route 1" at 4x. The first battle came after about 9 s; the panel then showed "Pikachu is 11% of the way to Lv 10", "Battles won 1, lost 0", and the timeline. Runs left alone finished at Lv 10 after 10 to 12 wins with no heals. Take control stopped the co-player in 285 ms and the window closed with exit code 0.
+- Battle events read "Won a battle" in these runs: the opponent is not yet decoded when the battle scene is first seen. Naming it needs the fight routine to report the opponent it observed.
+- With the display locked, synthetic key presses did not reliably reach the window, so keyboard takeover was checked earlier with an unlocked display (39 to 210 ms) and with the button tonight.
+- One run's window exited during co-play without any error output; three later runs of the same flow did not reproduce it. It remains an open issue.
+
+Still open: naming opponents in battle events, the Library, Saves, and Sessions screens, screen-reader and text-scaling checks, and rendered screenshots at 200% scale with an unlocked display.
 
 ### Desktop co-play and takeover
 
@@ -237,6 +246,8 @@ Evidence on 2026-09-24 (Windows, release build, a Route 1 save produced by the C
 `grind` continues a session's saved game and walks to Route 1 from Red's house, Oak's lab, or Pallet Town, fighting any battle on the way. It then raises the party lead to `--target-level` (`src/grind.rs`). It paces through grass visible in the map view. Each encounter is fought with a local policy: the usable move with the best expected damage, computed from power, accuracy, a same-type bonus, and type effectiveness (`game::move_score`, with moves, types, and matchups generated from pinned pret data). It declines to replace moves on level-up. When the lead falls below `--heal-below` percent HP, it walks home and talks to Mom, which heals the party in these games, then returns.
 
 The task stops at the target level, `--max-battles`, its frame budget, a blackout, or when no grass is visible for eight readings. Stops that need the user are counted as interventions. The JSON report lists battles won, lost, and ended, heals, levels, frames, elapsed time, and a timeline of battle, level, heal, and stop events. `--save true` saves in game and exports afterward. No model, account, or network is involved.
+
+Revisions now ignore the game's scratch memory. Gen 1 decompresses Pokemon pictures into three sprite buffers at the start of SRAM bank 0 during battles, and the main save stays checksum-valid, so autosave had published a new revision whenever battle graphics changed: one Route 1 session reached 103 revisions alternating between two scratch states, and the new window would have reported each as "Saved in game". `Game::same_progress` compares SRAM outside the scratch range (Yellow 0x000 to 0x597, Crystal `sScratch` 0x000 to 0x5FF), the store publishes only real progress, and a unit test covers it. The native recovery tests now create progress with a real in-game save (the play time advances) instead of relying on title-screen scratch writes, and a live co-play run left the revision count unchanged.
 
 A lost battle counts as a blackout only when the game moves the player to heal. Yellow's first rival battle continues in Oak's lab after a loss; treating that loss as a blackout had failed the grind test once a route timing change produced a weaker Pikachu. `start_new_game` now also stops at once if the title continued a save that already has a Pokemon.
 

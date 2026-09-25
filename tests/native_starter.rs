@@ -333,7 +333,7 @@ fn local_scripted_grind_raises_the_lead_on_route_1() {
         heal_below_percent: 40,
         max_battles: 40,
     };
-    let report = grind::grind(&mut driver, goal, grind::heal_at_home, 400_000).unwrap();
+    let report = grind::grind(&mut driver, goal, grind::heal_at_home, 400_000, |_| {}).unwrap();
     println!("{}", serde_json::to_string_pretty(&report).unwrap());
     assert_eq!(report.stop_reason, "target level reached", "{report:?}");
     assert!(report.end_level >= level + 2);
@@ -346,7 +346,7 @@ fn local_scripted_grind_raises_the_lead_on_route_1() {
         heal_below_percent: 100,
         max_battles: 40,
     };
-    let healed = grind::grind(&mut driver, eager, grind::heal_at_home, 600_000).unwrap();
+    let healed = grind::grind(&mut driver, eager, grind::heal_at_home, 600_000, |_| {}).unwrap();
     println!("{}", serde_json::to_string_pretty(&healed).unwrap());
     assert_eq!(healed.stop_reason, "target level reached", "{healed:?}");
     assert!(healed.heals >= 1, "{healed:?}");

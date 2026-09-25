@@ -221,12 +221,14 @@ pub fn to_route_1(driver: &mut impl Driver) -> Result<Observation> {
 }
 
 /// Grind until the goal is met or the task needs the user. `heal` restores
-/// the party and returns to a place with grass in view.
+/// the party and returns to a place with grass in view. `notify` sees the
+/// report after every new event, so a window can show progress as it happens.
 pub fn grind<D: Driver>(
     driver: &mut D,
     goal: Goal,
     mut heal: impl FnMut(&mut D) -> Result<()>,
     budget: u64,
+    mut notify: impl FnMut(&Report),
 ) -> Result<Report> {
     let started = Instant::now();
     let start_frames = driver.frames();
@@ -250,12 +252,13 @@ pub fn grind<D: Driver>(
         elapsed_ms: 0,
         events: Vec::new(),
     };
-    let event = |report: &mut Report, frame: u64, kind: &str, detail: String| {
+    let mut event = |report: &mut Report, frame: u64, kind: &str, detail: String| {
         report.events.push(Event {
             frame,
             kind: kind.into(),
             detail,
         });
+        notify(report);
     };
     let mut blind = 0;
     report.stop_reason = loop {
@@ -277,9 +280,23 @@ pub fn grind<D: Driver>(
         }
         match observation.scene {
             Scene::Battle => {
+                let opponent = observation.battle.as_ref().map(|battle| {
+                    let kind = match battle.kind {
+                        crate::observation::BattleKind::Wild => "wild ",
+                        crate::observation::BattleKind::Trainer => "trainer's ",
+                    };
+                    format!(
+                        " against a {kind}{} Lv {}",
+                        battle.opponent.species.as_deref().unwrap_or("Pokemon"),
+                        battle.opponent.level
+                    )
+                });
                 let (after, outcome) = routine::fight(driver, 60_000)?;
                 report.battles += 1;
-                let detail = format!("{outcome:?}");
+                let detail = match opponent {
+                    Some(opponent) => format!("{outcome:?}{opponent}"),
+                    None => format!("{outcome:?} a battle"),
+                };
                 match outcome {
                     BattleOutcome::Won => report.won += 1,
                     BattleOutcome::Lost => report.lost += 1,
@@ -305,6 +322,12 @@ pub fn grind<D: Driver>(
             Scene::Overworld
                 if u32::from(hp) * 100 < u32::from(max_hp) * u32::from(goal.heal_below_percent) =>
             {
+                event(
+                    &mut report,
+                    observation.frame,
+                    "healing",
+                    format!("HP {hp}/{max_hp}"),
+                );
                 heal(driver)?;
                 report.heals += 1;
                 observation = routine::settle(driver, 2000)?;

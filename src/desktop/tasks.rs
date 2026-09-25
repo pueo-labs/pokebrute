@@ -136,7 +136,11 @@ impl pokebrute::routine::Driver for UiDriver<'_> {
                 }
                 if let Some(current) = &current {
                     state.note(current);
-                    state.activity.text = lead_summary(self.activity, current);
+                    let phrase = state
+                        .phrase
+                        .clone()
+                        .unwrap_or_else(|| self.activity.to_owned());
+                    state.activity.text = lead_summary(&phrase, current);
                 }
             }
             observation = current.or(observation);
@@ -269,6 +273,8 @@ fn finish(state: &Arc<Mutex<State>>, title: &str, text: String) {
     let mut state = state.lock().unwrap();
     state.task_running = false;
     state.hunt = None;
+    state.phrase = None;
+    state.coplay = false;
     state.keys = 0;
     state.panel = Some("play");
     state.event(title);
@@ -322,17 +328,59 @@ pub fn co_play(
             .and_then(|party| party.first())
             .map(|lead| lead.level)
             .ok_or("Start or continue a game with a party first")?;
-        driver.state.lock().unwrap().activity.facts = vec![format!(
-            "Goal: the lead reaches Lv {} on Route 1, healing at home below 40% HP.",
+        let goal_line = format!(
+            "Goal: the lead reaches Lv {} on Route 1, healing at home below 40% HP, within 30 battles.",
             level.saturating_add(1)
-        )];
+        );
+        {
+            let mut state = driver.state.lock().unwrap();
+            state.coplay = true;
+            state.activity.facts = vec![goal_line.clone()];
+            state.phrase = Some("Walking to Route 1".into());
+        }
         pokebrute::grind::to_route_1(&mut driver)?;
+        state.lock().unwrap().phrase = Some("Grinding on Route 1".into());
         let goal = pokebrute::grind::Goal {
             target_level: level.saturating_add(1),
             heal_below_percent: 40,
             max_battles: 30,
         };
-        pokebrute::grind::grind(&mut driver, goal, pokebrute::grind::heal_at_home, 600_000)
+        let notify = |report: &pokebrute::grind::Report| {
+            let mut state = state.lock().unwrap();
+            state.activity.facts = vec![
+                goal_line.clone(),
+                format!(
+                    "Battles won {}, lost {}. Heals {}.",
+                    report.won, report.lost, report.heals
+                ),
+            ];
+            let Some(event) = report.events.last() else {
+                return;
+            };
+            match event.kind.as_str() {
+                "battle" => state.event(&event.detail),
+                "level" => {
+                    let reached = event.detail.rsplit(' ').next().unwrap_or_default();
+                    state.event(&format!("The lead reached Lv {reached}"));
+                }
+                "healing" => {
+                    state.phrase = Some("Walking home to heal".into());
+                    state.event(&format!("Heading home to heal at {}", event.detail));
+                }
+                "heal" => {
+                    state.phrase = Some("Grinding on Route 1".into());
+                    state.event("Healed at home");
+                }
+                _ => {}
+            }
+        };
+        pokebrute::grind::grind(
+            &mut driver,
+            goal,
+            pokebrute::grind::heal_at_home,
+            600_000,
+            notify,
+        )
     })();
     let epoch = driver.epoch;
     match result {
