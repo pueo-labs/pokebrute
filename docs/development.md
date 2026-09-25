@@ -1,6 +1,6 @@
 # Development and current integration
 
-Updated: 2026-09-24. This is a development build, not a packaged release. Source is hosted in the [private repository](https://github.com/blisspixel/pokebrute). The active checkout is under `C:\github\pokebrute`; the earlier OneDrive project is a retained backup.
+Updated: 2026-09-25. Version 0.1.0 is a source-only development preview: build it from this guide. There are no binary packages and no supported release. Source is hosted in the [private repository](https://github.com/blisspixel/pokebrute). The active checkout is under `C:\github\pokebrute`; the earlier OneDrive project is a retained backup.
 
 ## What works now
 
