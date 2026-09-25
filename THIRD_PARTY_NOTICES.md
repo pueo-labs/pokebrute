@@ -12,9 +12,9 @@ available from the [pinned repository](https://github.com/mgba-emu/mgba/tree/26b
 - Included blip_buf: [GNU Lesser General Public License 2.1](legal/blip-buf-LGPL.txt).
 
 The source cache retains the original copyright headers and other notices.
-The optional Slint 1.18.0 desktop toolkit offers GPLv3, royalty-free, and
+The optional Slint 1.18.1 desktop toolkit offers GPLv3, royalty-free, and
 commercial terms, with some components under other permissive licenses.
-Its [pinned license guidance](https://github.com/slint-ui/slint/blob/v1.18.0/LICENSE.md)
+Its [pinned license guidance](https://github.com/slint-ui/slint/blob/v1.18.1/LICENSE.md)
 allows original application files to use Apache-2.0, but a combined GPLv3
 distribution must follow GPLv3. The royalty-free desktop route requires its
 specified Slint disclosure; it does not make the toolkit Apache-2.0.
