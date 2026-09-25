@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     path::Path,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
     thread,
     time::Instant,
 };
@@ -28,9 +28,6 @@ pub const BASE_LABEL: &str = "before starter";
 const PIKACHU: u8 = 0x54;
 /// Frames of dialogue allowed for one attempt after its delay.
 const ATTEMPT_BUDGET: u64 = 6000;
-/// Longest idle wait in one attempt request. Ladder remainders stay below
-/// `LADDER_STEP`; the request holds the wait plus the first chunk.
-pub const MAX_DELAY: u32 = 6000;
 
 /// Minimum Attack, Defense, Speed, and Special DVs (0-15 each), and
 /// optionally Gen 2 shininess.
@@ -101,8 +98,7 @@ pub fn score(dvs: &Dvs) -> (u32, u8) {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Attempt {
     pub index: u32,
-    /// Idle frames after the base checkpoint before the first press,
-    /// counting the ladder rung the attempt restored.
+    /// Idle frames after the base checkpoint before the first press.
     pub delay: u32,
     /// None when the attempt ended without a stable, valid starter record.
     pub dvs: Option<Dvs>,
@@ -284,42 +280,44 @@ pub fn route_to_crystal_starter(
     Ok(prompt)
 }
 
-/// Wait `delay` frames, then advance dialogue in 16-press chunks until the
-/// starter is in the party. The delay shares the first request so even a
-/// one-frame delay is observed across two consecutive frames.
-fn obtain(driver: &mut impl Driver, delay: u32) -> Result<Dvs> {
-    if delay > MAX_DELAY {
-        return Err(format!("Attempt delay exceeds {MAX_DELAY} frames").into());
-    }
-    let limit = driver.frames() + u64::from(delay) + ATTEMPT_BUDGET;
-    // A makes the one decision (interacting with the ball, or YES to Elm);
-    // everything after advances text with B, which also answers NO to the
-    // nickname prompt instead of opening the naming keyboard.
-    let press = |keys| {
-        [
-            Segment { keys, frames: 4 },
-            Segment {
-                keys: 0,
-                frames: 12,
-            },
-        ]
-    };
-    let chunk: Vec<Segment> = (0..16).flat_map(|_| press(B)).collect();
-    let first: Vec<Segment> = press(A)
-        .into_iter()
-        .chain((0..15).flat_map(|_| press(B)))
-        .collect();
-    let mut next = Vec::with_capacity(chunk.len() + 1);
-    if delay > 0 {
-        next.push(Segment {
+/// One press and release: 16 frames.
+fn press(keys: u8) -> [Segment; 2] {
+    [
+        Segment { keys, frames: 4 },
+        Segment {
             keys: 0,
-            frames: u16::try_from(delay)?,
-        });
-    }
-    next.extend_from_slice(&first);
+            frames: 12,
+        },
+    ]
+}
+
+/// Presses per request when advancing dialogue in bulk (two segments each).
+const BULK_PRESSES: u32 = 60;
+
+/// Advance the dialogue from the current state until the starter is in the
+/// party. A makes the one decision (the Poke Ball in Yellow, YES to Elm);
+/// all later text advances with B, which also declines the nickname prompt
+/// instead of opening the naming keyboard.
+///
+/// `plan` is the number of B presses after which the starter has appeared in
+/// earlier attempts. Those presses run in bulk, then one press per request,
+/// so an attempt stops within one press of the starter. Without a plan every
+/// press is observed and the plan is learned. Observation points never
+/// change the inputs, so they cannot change the outcome.
+fn obtain(driver: &mut impl Driver, plan: &mut Option<u32>) -> Result<Dvs> {
+    let limit = driver.frames() + ATTEMPT_BUDGET;
+    let mut bulk = plan.map_or(0, |presses| presses.saturating_sub(1));
+    let mut next: Vec<Segment> = press(A).to_vec();
+    let mut presses = 0;
     loop {
+        let count = bulk.min(BULK_PRESSES - 1);
+        next.extend((0..count).flat_map(|_| press(B)));
+        bulk -= count;
+        presses += count;
         let observation = driver.run(&next)?;
         if let Some(dvs) = received_starter(&observation) {
+            // Learn the earliest point seen so later attempts stop sooner.
+            *plan = Some(plan.map_or(presses, |known| known.min(presses)));
             return Ok(dvs);
         }
         if observation
@@ -332,46 +330,51 @@ fn obtain(driver: &mut impl Driver, delay: u32) -> Result<Dvs> {
         if driver.frames() >= limit {
             return Err("The starter was not obtained within the attempt budget".into());
         }
-        next.clone_from(&chunk);
+        next.clear();
+        if bulk == 0 {
+            next.extend(press(B));
+            presses += 1;
+        }
     }
 }
 
 /// One attempt: restore `base`, wait `delay` frames, and obtain the starter.
 pub fn search_one(driver: &mut WorkerDriver, base: &str, delay: u32) -> Result<Dvs> {
     driver.restore(base)?;
-    obtain(driver, delay)
+    driver.idle(u64::from(delay))?;
+    obtain(driver, &mut None)
 }
 
-/// Idle frames between ladder checkpoints. An attempt with delay `d`
-/// restores rung `d / LADDER_STEP` and waits the remainder, so no attempt
-/// waits more than one step no matter how large its delay.
-pub const LADDER_STEP: u32 = 1000;
 pub const MAX_ATTEMPTS: u32 = 200_000;
 
-/// Checkpoints at the base plus multiples of `LADDER_STEP` idle frames,
-/// created on demand in the worker's own session.
-struct Ladder {
-    rungs: Vec<String>,
+/// A worker's position in delay order. The worker's in-memory mark holds the
+/// base checkpoint advanced by `at` idle frames, so an attempt only runs the
+/// gap from the previous delay instead of the whole delay. Delays below the
+/// mark start again from the base.
+struct Cursor {
+    base: String,
+    at: Option<u32>,
 }
 
-impl Ladder {
-    fn rung(&mut self, driver: &mut WorkerDriver, index: usize) -> Result<String> {
-        while self.rungs.len() <= index {
-            let previous = self.rungs.last().expect("the base rung exists").clone();
-            driver.restore(&previous)?;
-            driver.run(&[Segment {
-                keys: 0,
-                frames: u16::try_from(LADDER_STEP)?,
-            }])?;
-            let label = format!("starter ladder {}", self.rungs.len());
-            self.rungs.push(driver.checkpoint(&label)?);
+impl Cursor {
+    fn seek(&mut self, driver: &mut WorkerDriver, delay: u32) -> Result<()> {
+        let from = match self.at {
+            Some(at) if at <= delay => {
+                driver.rewind()?;
+                at
+            }
+            _ => {
+                driver.restore(&self.base)?;
+                self.at = None;
+                0
+            }
+        };
+        if self.at != Some(delay) {
+            driver.idle(u64::from(delay - from))?;
+            driver.mark()?;
+            self.at = Some(delay);
         }
-        Ok(self.rungs[index].clone())
-    }
-
-    fn attempt(&mut self, driver: &mut WorkerDriver, delay: u32) -> Result<Dvs> {
-        let rung = self.rung(driver, (delay / LADDER_STEP) as usize)?;
-        search_one(driver, &rung, delay % LADDER_STEP)
+        Ok(())
     }
 }
 
@@ -400,9 +403,11 @@ fn run_attempts(
         best: None,
         frames: 0,
     };
-    let mut ladder = Ladder {
-        rungs: vec![base.to_owned()],
+    let mut cursor = Cursor {
+        base: base.to_owned(),
+        at: None,
     };
+    let mut plan = None;
     for delay in delays {
         if stop.load(Ordering::Acquire) {
             break;
@@ -413,7 +418,10 @@ fn run_attempts(
             dvs: None,
             failure: None,
         };
-        match ladder.attempt(driver, delay) {
+        let result = cursor
+            .seek(driver, delay)
+            .and_then(|()| obtain(driver, &mut plan));
+        match result {
             Ok(dvs) => {
                 attempt.dvs = Some(dvs);
                 let better = tally.best.as_ref().is_none_or(|best| {
@@ -507,7 +515,6 @@ fn report(
 }
 
 fn check_attempts(attempts: u32) -> Result<()> {
-    // Delays run from 0 to attempts - 1; a bound on both keeps ladders short.
     if attempts > MAX_ATTEMPTS {
         return Err(format!("At most {MAX_ATTEMPTS} attempts are supported").into());
     }
@@ -526,8 +533,8 @@ pub fn search(
     search_delays(driver, base, &(0..attempts).collect::<Vec<_>>(), target)
 }
 
-/// Run attempts at exactly these delays in one worker. Delays of at least
-/// `LADDER_STEP` start from ladder checkpoints created on demand.
+/// Run attempts at exactly these delays in one worker. Increasing delays
+/// advance from the previous one; a smaller delay starts from `base` again.
 pub fn search_delays(
     driver: &mut WorkerDriver,
     base: &str,
@@ -544,9 +551,10 @@ pub fn search_delays(
 }
 
 /// Run attempts across `workers` isolated headless workers. Each worker owns a
-/// session branched from the `base` checkpoint of `parent` and takes every
-/// `workers`-th delay. Candidates stay in their branch sessions; separate
-/// branches are separate collections.
+/// session branched from the `base` checkpoint of `parent` and takes the next
+/// untried delay whenever it finishes an attempt, so every worker moves
+/// forward in delay order and a slow worker delays nothing. Candidates stay
+/// in their branch sessions; separate branches are separate collections.
 pub fn search_parallel(
     executable: &Path,
     backend: &Path,
@@ -568,17 +576,19 @@ pub fn search_parallel(
         .map(|_| session::branch(parent, base, root))
         .collect::<Result<Vec<_>>>()?;
     let stop = AtomicBool::new(false);
+    let next = AtomicU32::new(0);
     let tallies = thread::scope(|scope| {
         let handles: Vec<_> = branches
             .iter()
-            .enumerate()
-            .map(|(index, (directory, checkpoint))| {
-                let stop = &stop;
+            .map(|(directory, checkpoint)| {
+                let (stop, next) = (&stop, &next);
                 scope.spawn(move || -> Result<Tally> {
                     let mut client = Client::spawn_headless(executable, directory, backend)?;
                     let mut driver = WorkerDriver::start(&mut client)?;
-                    let first = u32::try_from(index)?;
-                    let delays = (first..attempts).step_by(workers);
+                    let delays = std::iter::from_fn(|| {
+                        let delay = next.fetch_add(1, Ordering::Relaxed);
+                        (delay < attempts).then_some(delay)
+                    });
                     let session = directory.to_string_lossy().into_owned();
                     let tally = run_attempts(
                         &mut driver,
@@ -726,6 +736,118 @@ pub fn save_in_game(driver: &mut impl Driver) -> Result<Observation> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        observation::{Moves, Pokemon, Stats},
+        protocol::Command,
+    };
+
+    /// Records every frame's keys and reports Pikachu once `ready` frames
+    /// after the A press have run.
+    struct Script {
+        keys: Vec<u8>,
+        requests: usize,
+        ready: usize,
+    }
+
+    impl Driver for Script {
+        fn run(&mut self, segments: &[Segment]) -> Result<Observation> {
+            assert!(Command::schedule_frames(segments).is_ok(), "{segments:?}");
+            for segment in segments {
+                self.keys.extend(std::iter::repeat_n(
+                    segment.keys,
+                    usize::from(segment.frames),
+                ));
+            }
+            self.requests += 1;
+            let pikachu = Pokemon {
+                species_index: PIKACHU,
+                species: None,
+                nickname: None,
+                level: 5,
+                hp: 20,
+                max_hp: 20,
+                status: 0,
+                dvs: Dvs::from_packed([0xab, 0xcd]),
+                moves: Moves {
+                    ids: [0; 4],
+                    pp: [0; 4],
+                },
+                stats: Stats {
+                    attack: 0,
+                    defense: 0,
+                    speed: 0,
+                    special: 0,
+                },
+                experience: None,
+                shiny: None,
+            };
+            let party = if self.keys.len() >= self.ready {
+                vec![pikachu]
+            } else {
+                Vec::new()
+            };
+            Ok(Observation {
+                schema_version: crate::observation::SCHEMA_VERSION,
+                game_id: crate::game::Game::Yellow.id().into(),
+                policy: crate::observation::Policy::MemoryAssisted,
+                frame: self.keys.len() as u64,
+                scene: Scene::TextOrMenu,
+                location: None,
+                player: None,
+                party: Some(party),
+                battle: None,
+                screen_text: None,
+                menu: None,
+                map_view: None,
+                unknown: BTreeMap::new(),
+            })
+        }
+
+        fn frames(&self) -> u64 {
+            self.keys.len() as u64
+        }
+    }
+
+    #[test]
+    fn press_plans_change_only_observation_points() {
+        // Yellow's dialogue takes over 100 presses, more than one request holds.
+        let ready = 16 * 114 + 5;
+        let mut learning = Script {
+            keys: Vec::new(),
+            requests: 0,
+            ready,
+        };
+        let mut plan = None;
+        let dvs = obtain(&mut learning, &mut plan).unwrap();
+        assert_eq!(dvs, Dvs::from_packed([0xab, 0xcd]));
+        // Observed after every press: 1 A press and 114 B presses.
+        assert_eq!(plan, Some(114));
+        assert_eq!(learning.requests, 115);
+
+        let mut planned = Script {
+            keys: Vec::new(),
+            requests: 0,
+            ready,
+        };
+        obtain(&mut planned, &mut plan).unwrap();
+        assert_eq!(planned.keys, learning.keys);
+        assert!(planned.requests <= 4, "{}", planned.requests);
+        assert_eq!(plan, Some(114));
+
+        // A starter that appears earlier than planned is found at the end of
+        // the first bulk request (A and 59 B presses), and the plan moves
+        // earlier.
+        let mut early = Script {
+            keys: Vec::new(),
+            requests: 0,
+            ready: 16 * 40,
+        };
+        obtain(&mut early, &mut plan).unwrap();
+        assert_eq!(early.keys[0], A);
+        assert!(early.keys[16..].iter().all(|&keys| keys == B || keys == 0));
+        assert_eq!(plan, Some(59));
+        assert_eq!(early.requests, 1);
+    }
 
     #[test]
     fn shiny_targets_rank_shininess_above_dv_totals() {

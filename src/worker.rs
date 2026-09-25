@@ -23,6 +23,8 @@ struct Worker {
     audio: bool,
     /// Memory at the end of the most recent frame, when it was sampled.
     last_memory: Option<(u64, Vec<u8>)>,
+    /// Transient engine state from `Mark`: state, SRAM, and frame.
+    mark: Option<(Vec<u8>, Vec<u8>, u64)>,
 }
 
 #[derive(Default)]
@@ -40,6 +42,16 @@ impl Worker {
     /// Authority for state-changing commands other than frame execution.
     fn authorized(&self, owner: Owner, epoch: u64) -> bool {
         self.control.owner() == owner && self.control.epoch() == epoch
+    }
+
+    /// Adopt restored engine state at `frame`: nothing observed or planned
+    /// before it applies.
+    fn restored(&mut self, frame: u64, owner: Owner) {
+        self.frame = frame;
+        self.checked_frame = frame;
+        self.observed_save = None;
+        self.last_memory = None;
+        self.control.transition(owner);
     }
 
     fn run(
@@ -199,16 +211,31 @@ impl Worker {
                     match self.session.load_checkpoint(&checkpoint, &engine) {
                         Ok(loaded) => {
                             self.runtime.load_state(&loaded.state, &loaded.save)?;
-                            self.frame = loaded.receipt.frame;
-                            self.checked_frame = self.frame;
-                            self.observed_save = None;
-                            self.last_memory = None;
-                            // Plans made before the restore no longer apply.
-                            self.control.transition(owner);
+                            self.restored(loaded.receipt.frame, owner);
                             out.checkpoint = Some(checkpoint);
                         }
                         Err(error) => out.error = Some(error.to_string()),
                     }
+                }
+            }
+            Command::Mark { epoch, owner } => {
+                if !self.authorized(owner, epoch) {
+                    out.error = Some("Rejected stale mark authority".into());
+                } else {
+                    let state = self.runtime.save_state()?;
+                    let save = self.runtime.save()?;
+                    self.mark = Some((state, save, self.frame));
+                }
+            }
+            Command::Rewind { epoch, owner } => {
+                if !self.authorized(owner, epoch) {
+                    out.error = Some("Rejected stale rewind authority".into());
+                } else if let Some((state, save, frame)) = &self.mark {
+                    self.runtime.load_state(state, save)?;
+                    let frame = *frame;
+                    self.restored(frame, owner);
+                } else {
+                    out.error = Some("No mark to rewind to".into());
                 }
             }
             Command::Audio { rate } => match self.runtime.configure_audio(rate) {
@@ -266,6 +293,7 @@ pub fn run(session_path: &Path, backend: &Path, video: bool) -> Result<()> {
         checked_frame: 0,
         audio: false,
         last_memory: None,
+        mark: None,
     };
     let mut input = BufReader::new(io::stdin().lock());
     let mut output = io::stdout().lock();

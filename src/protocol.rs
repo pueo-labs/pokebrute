@@ -2,7 +2,7 @@ use crate::{Result, control::Owner, game::observe::SNAPSHOT_BYTES};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 pub const FRAME_BYTES: usize = 160 * 144 * 4;
 /// Two snapshots from consecutive frames, so readers can reject torn state.
 pub const MEMORY_BYTES: usize = 2 * SNAPSHOT_BYTES;
@@ -50,6 +50,18 @@ pub enum Command {
     /// actions planned before the restore are rejected.
     Restore {
         checkpoint: String,
+        epoch: u64,
+        owner: Owner,
+    },
+    /// Keep the engine state and SRAM in worker memory as a transient mark,
+    /// replacing any earlier mark. A mark is never written to disk, is not a
+    /// checkpoint, and ends with the worker process.
+    Mark {
+        epoch: u64,
+        owner: Owner,
+    },
+    /// Return to the mark. Advances the control epoch like `Restore`.
+    Rewind {
         epoch: u64,
         owner: Owner,
     },
