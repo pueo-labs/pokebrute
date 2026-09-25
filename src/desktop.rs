@@ -1,131 +1,90 @@
 mod audio;
 mod gamepad;
+mod tasks;
+mod view;
 
 use crate::runtime;
 use pokebrute::{
     Result,
     client::Client,
     control::Owner,
+    game::Game,
     observation::Observation,
     protocol::{Command, Segment},
+    search,
 };
 use slint::{
-    CloseRequestResponse, ComponentHandle, Image, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode,
+    CloseRequestResponse, ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer,
+    SharedString, Timer, TimerMode, VecModel,
 };
 use std::{
+    collections::VecDeque,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::Ordering},
     thread,
     time::{Duration, Instant},
 };
+use view::{App, StatBar, TaskOption, TeamMember};
 
-slint::slint! {
-    import { Button } from "std-widgets.slint";
-    export component App inherits Window {
-        title: "PokéBrute";
-        preferred-width: 980px; preferred-height: 620px;
-        min-width: 820px; min-height: 580px;
-        background: #101719;
-        default-font-size: 14px;
-        in property <image> game-image;
-        in property <string> status-text: "Starting your session...";
-        in property <string> frame-text: "Waiting for the game";
-        in property <bool> paused: false;
-        in property <bool> failed: false;
-        in property <bool> recovering: false;
-        in property <bool> closing: false;
-        in property <bool> close-failed: false;
-        in property <string> speed-text: "Speed 1x";
-        in property <bool> task-running: false;
-        in property <string> game-name: "";
-        in property <bool> co-play-supported: false;
-        in property <string> io-text: "Audio starting";
-        callback toggle-pause();
-        callback export-save();
-        callback key-input(int, bool);
-        callback release-keys();
-        callback focus-game();
-        callback force-close();
-        callback cycle-speed();
-        callback co-play();
-        focus-game => { game-input.focus(); }
-        function key-code(text: string) -> int {
-            if text == Key.UpArrow { return 64; }
-            if text == Key.DownArrow { return 128; }
-            if text == Key.LeftArrow { return 32; }
-            if text == Key.RightArrow { return 16; }
-            if text == "z" || text == "Z" { return 1; }
-            if text == "x" || text == "X" { return 2; }
-            if text == Key.Return { return 8; }
-            if text == " " { return 4; }
-            return 0;
-        }
-        VerticalLayout {
-            padding: 20px; spacing: 16px;
-            HorizontalLayout {
-                height: 48px; spacing: 16px;
-                Rectangle { width: 7px; background: #e5c15b; border-radius: 3px; }
-                VerticalLayout {
-                    Text { text: "PokéBrute"; color: #f4f0df; font-size: 28px; font-weight: 700; }
-                    Text { text: "YOUR GAME. YOUR CONTROLLER."; color: #a7b4b5; font-size: 11px; letter-spacing: 1px; }
-                }
-                Text { text: root.game-name; color: #e5c15b; horizontal-alignment: right; vertical-alignment: center; font-weight: 700; }
-            }
-            HorizontalLayout {
-                spacing: 24px;
-                Rectangle {
-                    horizontal-stretch: 1;
-                    background: #1c2729; border-radius: 14px;
-                    border-width: 1px; border-color: #354447;
-                    VerticalLayout {
-                        padding: 16px; spacing: 8px;
-                        Text { text: root.paused ? "GAME PAUSED" : "LIVE GAME"; color: #b8c5c4; font-size: 11px; letter-spacing: 1px; }
-                        game-input := FocusScope {
-                            min-height: 280px;
-                            accessible-role: groupbox;
-                            accessible-label: "Yellow game. Arrow keys move, Z is A, X is B, Enter is Start, Space is Select.";
-                            key-pressed(event) => {
-                                if event.modifiers.control || event.modifiers.alt || event.modifiers.meta { return reject; }
-                                let code = root.key-code(event.text);
-                                if code != 0 { root.key-input(code, true); return accept; }
-                                return reject;
-                            }
-                            key-released(event) => {
-                                let code = root.key-code(event.text);
-                                if code != 0 { root.key-input(code, false); return accept; }
-                                return reject;
-                            }
-                            focus-lost => { root.release-keys(); }
-                            Rectangle { background: #090e0f; border-radius: 4px; }
-                            Image { source: root.game-image; width: parent.width; height: parent.height; image-fit: contain; image-rendering: pixelated; }
-                        }
-                        Text { text: root.frame-text; color: #9cadad; font-size: 12px; }
-                    }
-                }
-                VerticalLayout {
-                    width: 240px; spacing: 8px;
-                    Text { text: root.task-running ? "Co-player playing" : "Manual play"; color: #f4f0df; font-size: 22px; font-weight: 600; }
-                    Button { text: root.failed ? "Session stopped" : root.recovering ? "Resume recovered save" : root.paused ? "Resume game" : "Pause game"; enabled: !root.failed && !root.closing; height: 40px; clicked => { root.toggle-pause(); root.focus-game(); } }
-                    Button { text: "Export saved progress"; enabled: !root.failed && !root.closing && !root.recovering; height: 40px; clicked => { root.export-save(); } }
-                    Button { text: root.task-running ? "Take control" : "Co-play: grind one level"; accessible-label: root.task-running ? "Take control from the co-player" : "Let the local co-player grind one level on Route 1"; enabled: root.co-play-supported && !root.failed && !root.closing && !root.recovering; height: 40px; clicked => { root.co-play(); root.focus-game(); } }
-                    Button { text: root.speed-text; accessible-label: "Game speed. Faster speeds mute audio."; enabled: !root.failed && !root.closing; height: 34px; clicked => { root.cycle-speed(); root.focus-game(); } }
-                    if root.close-failed: Button { text: "Close using last saved revision"; clicked => { root.force-close(); } }
-                    Rectangle { height: 1px; background: #354447; }
-                    Text { text: "CONTROLS"; color: #a7b4b5; font-size: 11px; letter-spacing: 1px; }
-                    Text { text: "Keyboard: arrows move, Z is A, X is B, Enter is Start, Space is Select. Click the game first.\nGamepad: d-pad or left stick; east face button is A, south is B."; color: #a7b4b5; wrap: word-wrap; font-size: 12px; }
-                    Rectangle { vertical-stretch: 1; background: transparent; }
-                    Text { text: "Save inside the game to keep progress. Valid saved progress is preserved automatically. Exports are separate files."; color: #b8c5c4; wrap: word-wrap; font-size: 12px; }
-                }
-            }
-            Rectangle {
-                height: root.close-failed || root.recovering ? 108px : 60px; background: #1c2729; border-radius: 8px;
-                VerticalLayout { padding: 13px; spacing: 5px;
-                    Text { text: root.status-text; color: #e5c15b; wrap: root.close-failed || root.recovering ? word-wrap : no-wrap; overflow: elide; }
-                    Text { text: root.io-text; color: #9cadad; font-size: 12px; }
-                }
-            }
+/// What the companion panel says about the current activity.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Activity {
+    title: String,
+    text: String,
+    /// Fraction done and its caption.
+    progress: Option<(f32, String)>,
+    facts: Vec<String>,
+    /// Label, value, and maximum for each bar.
+    stats: Vec<(String, i32, i32)>,
+    stats_title: String,
+    /// Label of the running task's stop action.
+    primary: String,
+}
+
+impl Activity {
+    fn idle(title: &str, text: &str) -> Self {
+        Self {
+            title: title.into(),
+            text: text.into(),
+            ..Self::default()
         }
     }
+}
+
+/// The player's answer to a search result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Choice {
+    Keep,
+    More,
+    Discard,
+}
+
+/// What the player chose in the starter search form.
+#[derive(Debug, Clone, Copy)]
+struct HuntRequest {
+    target: Option<search::Target>,
+    starter: search::CrystalStarter,
+    attempts: u32,
+    workers: usize,
+}
+
+/// A running search's live counters for the panel.
+struct HuntView {
+    progress: Arc<search::Progress>,
+    started: Instant,
+    attempts: u32,
+    shiny: bool,
+    workers: usize,
+}
+
+/// A party member as the team card shows it.
+#[derive(Debug, Clone, PartialEq)]
+struct Member {
+    name: String,
+    level: u8,
+    hp: u16,
+    max_hp: u16,
+    shiny: bool,
 }
 
 struct State {
@@ -141,17 +100,210 @@ struct State {
     failed: bool,
     pixels: Option<Vec<u8>>,
     frame: u64,
-    revision: u64,
-    status: String,
+    revision: Option<u64>,
     frame_received: Instant,
     /// Emulated frames per displayed frame: 1, 2, or 4.
     speed: u32,
     gamepads: usize,
     audio: String,
-    /// The user asked the co-player to start.
+    /// The user asked the co-player to grind.
     task_requested: bool,
+    /// A starter search the user asked to start.
+    hunt_requested: Option<HuntRequest>,
     /// The co-player holds the controller.
     task_running: bool,
+    /// Panel to show next; the window also switches panels on its own.
+    panel: Option<&'static str>,
+    activity: Activity,
+    /// The running search's counters, while its workers run.
+    hunt: Option<HuntView>,
+    choice: Option<Choice>,
+    events: VecDeque<(Instant, String)>,
+    /// None until the game shows a party.
+    team: Option<Vec<Member>>,
+    player: Option<String>,
+    location: Option<String>,
+    /// When and where the game last saved during this window.
+    saved: Option<(Instant, Option<String>)>,
+    /// The player has pressed a game key; the controls hint can go.
+    input_seen: bool,
+}
+
+const PLAYING: &str =
+    "Use the keyboard or a gamepad. Hand over when you want the co-player to take a turn.";
+
+impl State {
+    fn new() -> Self {
+        Self {
+            owner: Owner::Manual,
+            keys: 0,
+            export: false,
+            closed: false,
+            finished: false,
+            force_close: false,
+            close_failed: false,
+            recovering: false,
+            acknowledge_recovery: false,
+            failed: false,
+            pixels: None,
+            frame: 0,
+            revision: None,
+            frame_received: Instant::now(),
+            speed: 1,
+            gamepads: 0,
+            audio: String::new(),
+            task_requested: false,
+            hunt_requested: None,
+            task_running: false,
+            panel: None,
+            activity: Activity::idle("You're playing", PLAYING),
+            hunt: None,
+            choice: None,
+            events: VecDeque::new(),
+            team: None,
+            player: None,
+            location: None,
+            saved: None,
+            input_seen: false,
+        }
+    }
+
+    /// Record an event for the timeline, keeping the most recent few.
+    fn event(&mut self, text: &str) {
+        self.events.push_front((Instant::now(), text.to_owned()));
+        self.events.truncate(5);
+    }
+
+    /// Take team, player, and place from an observation. Unknown fields keep
+    /// what was known.
+    fn note(&mut self, observation: &Observation) {
+        if let Some(party) = &observation.party {
+            self.team = Some(
+                party
+                    .iter()
+                    .map(|member| Member {
+                        name: member
+                            .species
+                            .clone()
+                            .unwrap_or_else(|| format!("#{}", member.species_index)),
+                        level: member.level,
+                        hp: member.hp,
+                        max_hp: member.max_hp,
+                        shiny: member.shiny == Some(true),
+                    })
+                    .collect(),
+            );
+        }
+        if let Some(player) = &observation.player {
+            self.player = Some(player.name.clone());
+        }
+        if let Some(map) = observation
+            .location
+            .as_ref()
+            .and_then(|location| location.map.as_deref())
+        {
+            self.location = Some(place(map));
+        }
+    }
+
+    /// A new save revision means the game saved; the first one seen is the
+    /// save the session opened with.
+    fn note_revision(&mut self, revision: u64) {
+        if let Some(known) = self.revision
+            && known != revision
+        {
+            self.saved = Some((Instant::now(), self.location.clone()));
+            let text = match &self.location {
+                Some(place) => format!("Saved in game at {place}"),
+                None => "Saved in game".to_owned(),
+            };
+            self.event(&text);
+        }
+        self.revision = Some(revision);
+    }
+}
+
+/// "NEW_BARK_TOWN" as "New Bark Town"; possessive map names keep their
+/// apostrophe.
+fn place(map: &str) -> String {
+    map.split('_')
+        .map(|word| match word {
+            "REDS" => "Red's".to_owned(),
+            "BLUES" => "Blue's".to_owned(),
+            "OAKS" => "Oak's".to_owned(),
+            "ELMS" => "Elm's".to_owned(),
+            "PLAYERS" => "Player's".to_owned(),
+            _ if word.chars().any(|c| c.is_ascii_digit()) => word.to_owned(),
+            _ => {
+                let lower = word.to_lowercase();
+                let mut letters = lower.chars();
+                letters
+                    .next()
+                    .map(|first| first.to_uppercase().collect::<String>() + letters.as_str())
+                    .unwrap_or_default()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// 16090 as "16,090".
+fn thousands(value: u64) -> String {
+    let digits = value.to_string();
+    let mut out = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+fn ago(since: Instant) -> String {
+    match since.elapsed().as_secs() {
+        0..60 => "just now".into(),
+        seconds @ 60..3600 => format!("{} min ago", seconds / 60),
+        seconds => format!("{} h ago", seconds / 3600),
+    }
+}
+
+/// Tasks the co-player can take from here, with the reason when it cannot.
+fn tasks(game: Game, team: Option<&[Member]>) -> Vec<(String, String, bool)> {
+    let has_team = team.is_some_and(|team| !team.is_empty());
+    let grind = match (game, has_team) {
+        (Game::Yellow, true) => (
+            "Walks to Route 1, battles with the best moves, heals at home, and stops one level up."
+                .to_owned(),
+            true,
+        ),
+        (Game::Yellow, false) => ("Needs a Pokemon first.".to_owned(), false),
+        (Game::Crystal, _) => (
+            "Co-play routes are written for Yellow so far.".to_owned(),
+            false,
+        ),
+    };
+    let starter = if has_team {
+        (
+            "This game already has a Pokemon. Start from a new game (Yellow) or a save before the starter (Crystal).".to_owned(),
+            false,
+        )
+    } else {
+        match game {
+            Game::Yellow => (
+                "Tries many timings for Pikachu's hidden stats in background copies, then lets you keep the best.".to_owned(),
+                true,
+            ),
+            Game::Crystal => (
+                "Tries many timings for the starter's hidden stats or a shiny in background copies, then lets you keep it.".to_owned(),
+                true,
+            ),
+        }
+    };
+    vec![
+        ("Grind a level on Route 1".into(), grind.0, grind.1),
+        ("Find a starter".into(), starter.0, starter.1),
+    ]
 }
 
 pub fn run(session: &Path, backend: &Path) -> Result<()> {
@@ -165,33 +317,11 @@ pub fn run(session: &Path, backend: &Path) -> Result<()> {
     let manifest: pokebrute::session::Manifest = serde_json::from_slice(
         &pokebrute::game::read_bounded(&session.join("session.json"), 16384)?,
     )?;
-    let game =
-        pokebrute::game::Game::from_id(&manifest.game_id).ok_or("Unsupported session game")?;
-    app.set_game_name(game.name().to_uppercase().into());
-    // Co-play routines use Yellow's maps, text, and memory.
-    app.set_co_play_supported(game == pokebrute::game::Game::Yellow);
-    let state = Arc::new(Mutex::new(State {
-        owner: Owner::Manual,
-        keys: 0,
-        export: false,
-        closed: false,
-        finished: false,
-        force_close: false,
-        close_failed: false,
-        recovering: false,
-        acknowledge_recovery: false,
-        failed: false,
-        pixels: None,
-        frame: 0,
-        revision: 0,
-        status: "Starting your session...".into(),
-        frame_received: Instant::now(),
-        speed: 1,
-        gamepads: 0,
-        audio: String::new(),
-        task_requested: false,
-        task_running: false,
-    }));
+    let game = Game::from_id(&manifest.game_id).ok_or("Unsupported session game")?;
+    // Only Crystal has shiny Pokemon and a choice of starter.
+    app.set_shiny_supported(game == Game::Crystal);
+    app.set_choose_starter(game == Game::Crystal);
+    let state = Arc::new(Mutex::new(State::new()));
     // The stream stays on this thread; the supervisor only feeds its queue.
     let (_output, sink) = match audio::Output::start() {
         Ok((output, sink)) => {
@@ -204,45 +334,99 @@ pub fn run(session: &Path, backend: &Path) -> Result<()> {
             (None, None)
         }
     };
-    {
+    connect(&app, &state, game);
+    let supervisor = {
         let state = Arc::clone(&state);
-        let co_play = Arc::clone(&state);
-        app.on_co_play(move || {
-            let mut state = co_play.lock().unwrap();
-            if state.task_running {
-                state.owner = Owner::Manual;
-            } else if !state.failed && !state.recovering {
-                state.task_requested = true;
+        let session = session.to_owned();
+        let backend = backend.to_owned();
+        thread::spawn(move || {
+            if let Err(error) = supervise(&state, &session, &backend, sink) {
+                let mut state = state.lock().unwrap();
+                state.owner = Owner::Paused;
+                state.failed = true;
+                state.task_running = false;
+                state.hunt = None;
+                state.panel = Some("play");
+                state.activity = Activity::idle(
+                    "Session stopped",
+                    &format!("{error}. Saved progress stays in its revisions."),
+                );
             }
-        });
-        app.on_cycle_speed(move || {
-            let mut state = state.lock().unwrap();
-            state.speed = match state.speed {
-                1 => 2,
-                2 => 4,
-                _ => 1,
+        })
+    };
+    let timer = Timer::default();
+    {
+        let weak = app.as_weak();
+        let state = Arc::clone(&state);
+        let mut shown = Shown::default();
+        timer.start(TimerMode::Repeated, Duration::from_millis(16), move || {
+            let Some(app) = weak.upgrade() else {
+                return;
             };
+            let mut state = state.lock().unwrap();
+            if state.finished {
+                drop(state);
+                if let Err(error) = slint::quit_event_loop() {
+                    eprintln!("Could not close window: {error}");
+                }
+                return;
+            }
+            render(&app, &mut state, game, &mut shown);
         });
     }
+    app.invoke_focus_game();
+    let result = app.run();
+    state.lock().unwrap().closed = true;
+    supervisor
+        .join()
+        .map_err(|_| "Session supervisor panicked")?;
+    result?;
+    Ok(())
+}
+
+/// Wire window callbacks to the shared state.
+fn connect(app: &App, state: &Arc<Mutex<State>>, game: Game) {
+    let shared = |f: fn(&mut State)| {
+        let state = Arc::clone(state);
+        move || f(&mut state.lock().unwrap())
+    };
+    app.on_cycle_speed(shared(|state| {
+        state.speed = match state.speed {
+            1 => 2,
+            2 => 4,
+            _ => 1,
+        };
+    }));
+    app.on_toggle_pause(shared(|state| {
+        if state.recovering {
+            state.acknowledge_recovery = true;
+        }
+        state.owner = if state.owner == Owner::Paused {
+            Owner::Manual
+        } else {
+            Owner::Paused
+        };
+        state.keys = 0;
+    }));
+    app.on_take_control(shared(|state| {
+        if state.task_running {
+            state.owner = Owner::Manual;
+        }
+    }));
+    app.on_keep_result(shared(|state| state.choice = Some(Choice::Keep)));
+    app.on_search_more(shared(|state| state.choice = Some(Choice::More)));
+    app.on_discard_result(shared(|state| state.choice = Some(Choice::Discard)));
+    app.on_force_close(shared(|state| {
+        state.force_close = true;
+        state.closed = true;
+    }));
+    app.on_release_keys(shared(|state| state.keys = 0));
+    app.on_export_save(shared(|state| state.export = true));
     {
-        let state = Arc::clone(&state);
-        app.on_toggle_pause(move || {
-            let mut state = state.lock().unwrap();
-            if state.recovering {
-                state.acknowledge_recovery = true;
-            }
-            state.owner = if state.owner == Owner::Paused {
-                Owner::Manual
-            } else {
-                Owner::Paused
-            };
-            state.keys = 0;
-        });
-    }
-    {
-        let state = Arc::clone(&state);
+        let state = Arc::clone(state);
         app.on_key_input(move |keys, down| {
             let mut state = state.lock().unwrap();
+            state.input_seen = true;
             if down && state.task_running {
                 // Any key takes the controller back immediately.
                 state.owner = Owner::Manual;
@@ -258,7 +442,67 @@ pub fn run(session: &Path, backend: &Path) -> Result<()> {
         });
     }
     {
-        let state = Arc::clone(&state);
+        let state = Arc::clone(state);
+        let weak = app.as_weak();
+        app.on_choose_task(move |index| {
+            let mut state = state.lock().unwrap();
+            let options = tasks(game, state.team.as_deref());
+            let available = usize::try_from(index)
+                .ok()
+                .and_then(|index| options.get(index))
+                .is_some_and(|option| option.2);
+            if !available || state.task_running || state.failed || state.recovering {
+                return;
+            }
+            match index {
+                0 => state.task_requested = true,
+                _ => {
+                    if let Some(app) = weak.upgrade() {
+                        app.set_panel("search-setup".into());
+                    }
+                }
+            }
+        });
+    }
+    {
+        let state = Arc::clone(state);
+        let weak = app.as_weak();
+        app.on_start_hunt(move || {
+            let Some(app) = weak.upgrade() else {
+                return;
+            };
+            const BUDGETS: [u32; 4] = [500, 5_000, 50_000, 200_000];
+            let target =
+                (game == Game::Crystal && app.get_hunt_target() == 1).then_some(search::Target {
+                    attack: 0,
+                    defense: 0,
+                    speed: 0,
+                    special: 0,
+                    shiny: true,
+                });
+            let starter = match app.get_hunt_starter() {
+                1 => search::CrystalStarter::Totodile,
+                2 => search::CrystalStarter::Chikorita,
+                _ => search::CrystalStarter::Cyndaquil,
+            };
+            let attempts = usize::try_from(app.get_hunt_budget())
+                .ok()
+                .and_then(|index| BUDGETS.get(index).copied())
+                .unwrap_or(BUDGETS[1]);
+            let workers = usize::try_from(app.get_hunt_workers().clamp(1, 16)).unwrap_or(1);
+            let mut state = state.lock().unwrap();
+            if !state.task_running && !state.failed && !state.recovering && !state.closed {
+                state.hunt_requested = Some(HuntRequest {
+                    target,
+                    starter,
+                    attempts,
+                    workers,
+                });
+            }
+        });
+    }
+    {
+        let state = Arc::clone(state);
         app.window().on_close_requested(move || {
             let mut state = state.lock().unwrap();
             if state.failed {
@@ -266,99 +510,232 @@ pub fn run(session: &Path, backend: &Path) -> Result<()> {
             }
             state.closed = true;
             state.keys = 0;
-            state.status = "Preserving saved progress before closing...".into();
+            state.activity = Activity::idle("Closing", "Preserving saved progress before closing.");
             CloseRequestResponse::KeepWindowShown
         });
     }
-    {
-        let state = Arc::clone(&state);
-        app.on_force_close(move || {
-            let mut state = state.lock().unwrap();
-            state.force_close = true;
-            state.closed = true;
-        });
-    }
-    {
-        let state = Arc::clone(&state);
-        app.on_release_keys(move || {
-            state.lock().unwrap().keys = 0;
-        });
-    }
-    {
-        let state = Arc::clone(&state);
-        app.on_export_save(move || {
-            state.lock().unwrap().export = true;
-        });
-    }
-    let supervisor = {
-        let state = Arc::clone(&state);
-        let session = session.to_owned();
-        let backend = backend.to_owned();
-        thread::spawn(move || {
-            if let Err(error) = supervise(&state, &session, &backend, sink) {
-                let mut state = state.lock().unwrap();
-                state.owner = Owner::Paused;
-                state.failed = true;
-                state.status = format!("Session stopped: {error}");
-            }
-        })
-    };
-    let timer = Timer::default();
-    {
-        let weak = app.as_weak();
-        let state = Arc::clone(&state);
-        timer.start(TimerMode::Repeated, Duration::from_millis(16), move || {
-            let Some(app) = weak.upgrade() else {
-                return;
-            };
-            let mut state = state.lock().unwrap();
-            if state.finished {
-                drop(state);
-                if let Err(error) = slint::quit_event_loop() {
-                    eprintln!("Could not close window: {error}");
-                }
-                return;
-            }
-            if let Some(pixels) = state.pixels.take() {
-                let buffer = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&pixels, 160, 144);
-                app.set_game_image(Image::from_rgba8(buffer));
-            }
-            app.set_paused(state.owner == Owner::Paused);
-            app.set_failed(state.failed);
-            app.set_closing(state.closed);
-            app.set_close_failed(state.close_failed);
-            app.set_recovering(state.recovering);
-            app.set_status_text(state.status.clone().into());
-            app.set_speed_text(format!("Speed {}x", state.speed).into());
-            app.set_task_running(state.task_running);
-            let muted = if state.speed > 1 { " (muted while fast)" } else { "" };
-            app.set_io_text(
-                format!(
-                    "{}{muted}  |  Gamepads connected: {}  |  Co-play is local and scripted; no model or network.",
-                    state.audio, state.gamepads
-                )
-                .into(),
-            );
-            app.set_frame_text(
-                format!(
-                    "Frame {}  |  Save revision {}  |  Updated {} ms ago",
-                    state.frame,
-                    state.revision,
-                    state.frame_received.elapsed().as_millis()
-                )
-                .into(),
-            );
-        });
-    }
-    app.invoke_focus_game();
-    let result = app.run();
-    state.lock().unwrap().closed = true;
-    supervisor
-        .join()
-        .map_err(|_| "Session supervisor panicked")?;
-    result?;
-    Ok(())
 }
+
+/// Models last pushed to the window, so they are rebuilt only on change.
+#[derive(Default)]
+struct Shown {
+    team: Option<Vec<Member>>,
+    activity: Option<Activity>,
+    events: Vec<String>,
+    tasks: Vec<(String, String, bool)>,
+}
+
+fn strings(items: &[String]) -> ModelRc<SharedString> {
+    ModelRc::new(VecModel::from(
+        items.iter().map(SharedString::from).collect::<Vec<_>>(),
+    ))
+}
+
+/// The panel's view of a running search.
+fn search_activity(hunt: &HuntView, title: &str) -> Activity {
+    let finished = hunt.progress.finished.load(Ordering::Relaxed);
+    let rate = f64::from(finished) / hunt.started.elapsed().as_secs_f64().max(0.001);
+    let mut facts = vec![format!(
+        "{rate:.1} attempts per second with {} background copies (up to {}).",
+        hunt.progress.workers.load(Ordering::Relaxed),
+        hunt.workers
+    )];
+    if hunt.shiny {
+        let chance = 1.0 - (1.0 - 1.0 / 8192.0f64).powf(f64::from(finished));
+        facts.push(format!(
+            "Each attempt has a 1 in 8,192 chance. A shiny would have appeared by now in {:.0}% of searches this long; it is not a countdown.",
+            100.0 * chance
+        ));
+    }
+    let (stats, stats_title) = match hunt.progress.best() {
+        Some((delay, dvs)) => (
+            tasks::stat_bars(&dvs),
+            format!(
+                "BEST SO FAR, ATTEMPT {}{}",
+                thousands(u64::from(delay)),
+                if pokebrute::game::gen2_shiny(&dvs) && hunt.shiny {
+                    ", SHINY"
+                } else {
+                    ""
+                }
+            ),
+        ),
+        None => (Vec::new(), String::new()),
+    };
+    Activity {
+        title: title.to_owned(),
+        text: "Background copies of your game are trying different timings. Any key or Stop search ends it.".into(),
+        progress: Some((
+            finished as f32 / hunt.attempts.max(1) as f32,
+            format!(
+                "{} of {} attempts",
+                thousands(u64::from(finished)),
+                thousands(u64::from(hunt.attempts))
+            ),
+        )),
+        facts,
+        stats,
+        stats_title,
+        primary: "Stop search".into(),
+    }
+}
+
+fn render(app: &App, state: &mut State, game: Game, shown: &mut Shown) {
+    if let Some(pixels) = state.pixels.take() {
+        let buffer = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&pixels, 160, 144);
+        app.set_game_image(Image::from_rgba8(buffer));
+    }
+    if let Some(panel) = state.panel.take() {
+        app.set_panel(panel.into());
+    }
+    let mut line = vec![game.name().to_owned()];
+    line.extend(state.player.clone());
+    line.extend(state.location.clone());
+    app.set_game_line(line.join("  \u{b7}  ").into());
+    let (save_line, warning) = match &state.saved {
+        Some((when, place)) => {
+            let stale = when.elapsed() > Duration::from_secs(15 * 60);
+            let place = place
+                .as_ref()
+                .map(|place| format!(" at {place}"))
+                .unwrap_or_default();
+            (
+                format!("Saved in game {}{place}", ago(*when)),
+                stale && state.owner == Owner::Manual,
+            )
+        }
+        None => (
+            "Playing from your last in-game save. Save inside the game to keep new progress."
+                .to_owned(),
+            false,
+        ),
+    };
+    app.set_save_line(save_line.into());
+    app.set_save_warning(warning);
+    let (kind, owner) = if state.failed {
+        (3, "Stopped")
+    } else {
+        match state.owner {
+            Owner::Manual => (0, "You"),
+            Owner::Agent => (1, "Co-player"),
+            Owner::Paused => (2, "Paused"),
+        }
+    };
+    app.set_owner_kind(kind);
+    app.set_owner_text(owner.into());
+    app.set_speed_text(format!("{}x", state.speed).into());
+    app.set_failed(state.failed);
+    app.set_closing(state.closed);
+    app.set_close_failed(state.close_failed);
+    app.set_recovering(state.recovering);
+    app.set_show_hint(!state.input_seen);
+
+    if shown.team.as_ref() != state.team.as_ref() || shown.team.is_none() {
+        let members: Vec<TeamMember> = state
+            .team
+            .iter()
+            .flatten()
+            .map(|member| TeamMember {
+                name: member.name.clone().into(),
+                level: i32::from(member.level),
+                hp: i32::from(member.hp),
+                max_hp: i32::from(member.max_hp),
+                note: if member.shiny { "Shiny" } else { "" }.into(),
+            })
+            .collect();
+        app.set_team(ModelRc::new(VecModel::from(members)));
+        app.set_team_note(
+            match &state.team {
+                Some(_) => "No Pokemon yet.",
+                None => "Your team appears once the game shows it.",
+            }
+            .into(),
+        );
+        shown.team = Some(state.team.clone().unwrap_or_default());
+    }
+
+    let activity = match &state.hunt {
+        Some(hunt) => search_activity(hunt, &state.activity.title),
+        None => state.activity.clone(),
+    };
+    if shown.activity.as_ref() != Some(&activity) {
+        app.set_activity_title(activity.title.clone().into());
+        app.set_activity_text(activity.text.clone().into());
+        app.set_progress_visible(activity.progress.is_some());
+        if let Some((fraction, caption)) = &activity.progress {
+            app.set_progress(*fraction);
+            app.set_progress_text(caption.clone().into());
+        }
+        app.set_facts(strings(&activity.facts));
+        app.set_stats(ModelRc::new(VecModel::from(
+            activity
+                .stats
+                .iter()
+                .map(|(label, value, maximum)| StatBar {
+                    label: label.clone().into(),
+                    value: *value,
+                    maximum: *maximum,
+                })
+                .collect::<Vec<_>>(),
+        )));
+        app.set_stats_title(activity.stats_title.clone().into());
+        app.set_primary_text(
+            if activity.primary.is_empty() {
+                "Take control"
+            } else {
+                &activity.primary
+            }
+            .into(),
+        );
+        shown.activity = Some(activity);
+    }
+
+    let events: Vec<String> = state
+        .events
+        .iter()
+        .map(|(when, text)| format!("{text}, {}", ago(*when)))
+        .collect();
+    if shown.events != events {
+        app.set_events(strings(&events));
+        shown.events = events;
+    }
+    let options = tasks(game, state.team.as_deref());
+    if shown.tasks != options {
+        app.set_tasks(ModelRc::new(VecModel::from(
+            options
+                .iter()
+                .map(|(title, detail, available)| TaskOption {
+                    title: title.clone().into(),
+                    detail: detail.clone().into(),
+                    available: *available,
+                })
+                .collect::<Vec<_>>(),
+        )));
+        shown.tasks = options;
+    }
+    let muted = if state.speed > 1 {
+        " (muted while fast)"
+    } else {
+        ""
+    };
+    app.set_details_text(
+        format!(
+            "Frame {}, save revision {}, updated {} ms ago.\n{}{muted}. Gamepads connected: {}.\nCo-play is local and scripted; no model or network.",
+            state.frame,
+            state
+                .revision
+                .map_or("unknown".to_owned(), |revision| revision.to_string()),
+            state.frame_received.elapsed().as_millis(),
+            state.audio,
+            state.gamepads
+        )
+        .into(),
+    );
+}
+
+/// Frames between observations during manual play, to keep the team card
+/// and location current without decoding every frame.
+const OBSERVE_EVERY: u64 = 30;
 
 fn supervise(
     state: &Arc<Mutex<State>>,
@@ -367,28 +744,36 @@ fn supervise(
     audio: Option<(u32, audio::Sink)>,
 ) -> Result<()> {
     let mut client = Client::spawn(&std::env::current_exe()?, session, backend)?;
+    // The session ROM is immutable and verified when the worker opens it;
+    // routines need it for the Crystal map view.
+    let rom =
+        pokebrute::game::read_bounded(&session.join("game.gb"), pokebrute::game::MAX_ROM_SIZE).ok();
     let mut pads = gamepad::Pads::new();
     // Audio is captured only at normal speed; 0 disables it in the worker.
     let mut audio_rate = 0;
     let initial = client.request(Command::Control {
         owner: Owner::Paused,
     })?;
-    state.lock().unwrap().revision = initial.header.revision;
+    state.lock().unwrap().note_revision(initial.header.revision);
     if let Some(recovery) = initial.header.recovery {
         let mut state = state.lock().unwrap();
         state.owner = Owner::Paused;
         state.recovering = true;
         state.keys = 0;
-        state.status = recovery;
+        state.activity = Activity::idle("Recovered progress needs your review", &recovery);
     }
     let mut owner = Owner::Paused;
     let mut epoch = 0;
+    let mut tick: u64 = 0;
     loop {
         let started = Instant::now();
         let (pad_keys, connected) = pads.poll();
         let (desired, mut keys, export, closed, force_close, acknowledge, speed) = {
             let mut state = state.lock().unwrap();
             state.gamepads = connected;
+            if pad_keys != 0 {
+                state.input_seen = true;
+            }
             let keys = state.keys | pad_keys;
             let export = std::mem::take(&mut state.export);
             let acknowledge = std::mem::take(&mut state.acknowledge_recovery);
@@ -428,18 +813,41 @@ fn supervise(
                     state.closed = false;
                     state.close_failed = true;
                     state.owner = Owner::Paused;
-                    state.status = format!(
-                        "Close blocked: {error}. Unsaved progress is still at risk; retry saving or explicitly close using the last revision."
+                    state.activity = Activity::idle(
+                        "Close blocked",
+                        &format!(
+                            "{error}. Unsaved progress is still at risk; retry saving, or close using the last saved revision."
+                        ),
                     );
                     continue;
                 }
             }
         }
+        let hunt_request = state.lock().unwrap().hunt_requested.take();
+        if let Some(request) = hunt_request {
+            (owner, epoch) = tasks::hunt(
+                &mut client,
+                state,
+                audio.as_ref(),
+                audio_rate,
+                &tasks::SessionFiles {
+                    session,
+                    backend,
+                    rom: rom.as_deref(),
+                },
+                request,
+            )?;
+            continue;
+        }
         let requested = std::mem::take(&mut state.lock().unwrap().task_requested);
         if requested {
-            let (next_owner, next_epoch) = co_play(&mut client, state, audio.as_ref(), audio_rate)?;
-            owner = next_owner;
-            epoch = next_epoch;
+            (owner, epoch) = tasks::co_play(
+                &mut client,
+                state,
+                audio.as_ref(),
+                audio_rate,
+                rom.as_deref(),
+            )?;
             continue;
         }
         if acknowledge {
@@ -459,30 +867,38 @@ fn supervise(
             let from_task = owner == Owner::Agent;
             owner = desired;
             let mut state = state.lock().unwrap();
-            if !from_task && (!state.close_failed || owner != Owner::Paused) {
-                state.status = if owner == Owner::Paused {
-                    "Paused. Save inside the game to preserve new progress."
+            if !from_task && !state.close_failed && !state.recovering {
+                state.activity = if owner == Owner::Paused {
+                    Activity::idle(
+                        "Paused",
+                        "The game is stopped. Save inside the game to keep new progress.",
+                    )
                 } else {
-                    "You have the controller."
-                }
-                .into();
+                    Activity::idle("You're playing", PLAYING)
+                };
             }
         }
         if export {
             let reply = client.request(Command::Export)?;
             epoch = reply.header.epoch;
             owner = reply.header.owner;
-            state.lock().unwrap().revision = reply.header.revision;
+            let mut state = state.lock().unwrap();
+            state.note_revision(reply.header.revision);
             if reply.header.save_error.is_some() {
-                state.lock().unwrap().owner = Owner::Paused;
+                state.owner = Owner::Paused;
             }
-            state.lock().unwrap().status = match (
+            match (
                 reply.header.export,
                 reply.header.error.or(reply.header.save_error),
             ) {
-                (Some(path), _) => format!("Exported: {path}"),
-                (_, error) => format!("Export failed: {}", error.unwrap_or_default()),
-            };
+                (Some(path), _) => {
+                    state.event("Exported saved progress");
+                    state.activity = Activity::idle("Exported saved progress", &path);
+                }
+                (_, error) => {
+                    state.activity = Activity::idle("Export failed", &error.unwrap_or_default());
+                }
+            }
         }
         if owner != Owner::Paused {
             if keys & 48 == 48 {
@@ -491,12 +907,21 @@ fn supervise(
             if keys & 192 == 192 {
                 keys &= !192;
             }
-            let reply = client.request(Command::Step {
-                frames: speed,
-                keys,
+            // Observe on two consecutive frames now and then; at 1x each
+            // request is one frame, so the pair spans two requests.
+            let phase = tick % OBSERVE_EVERY;
+            let observe = phase == 0 || (speed == 1 && phase == 1);
+            let reply = client.request(Command::Run {
+                segments: vec![Segment {
+                    keys,
+                    frames: u16::try_from(speed)?,
+                }],
                 epoch,
                 owner,
+                video: true,
+                observe,
             })?;
+            tick += 1;
             if let Some((_, sink)) = &audio
                 && audio_rate != 0
             {
@@ -510,12 +935,22 @@ fn supervise(
             }
             epoch = reply.header.epoch;
             owner = reply.header.owner;
+            let observation = if reply.memory.is_empty() {
+                None
+            } else {
+                pokebrute::routine::WorkerDriver::observation(&reply).ok()
+            };
             let mut state = state.lock().unwrap();
-            state.revision = reply.header.revision;
+            state.note_revision(reply.header.revision);
+            if let Some(observation) = &observation {
+                state.note(observation);
+            }
             if let Some(error) = reply.header.save_error {
                 state.owner = Owner::Paused;
-                state.status =
-                    format!("Save preservation failed: {error}. Previous revisions remain intact.");
+                state.activity = Activity::idle(
+                    "Save preservation failed",
+                    &format!("{error}. Previous revisions remain intact."),
+                );
             }
             state.pixels = Some(reply.pixels);
             state.frame = reply.header.frame;
@@ -538,190 +973,224 @@ fn frame_period(audio: Option<&(u32, audio::Sink)>, audio_rate: u32) -> Duration
     Duration::from_nanos((FRAME_NANOS * (1.0 + 0.005 * error)) as u64)
 }
 
-/// Error text marking a user takeover, which ends a task without failure.
-const TAKEN_OVER: &str = "You took the controller";
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// Drives the worker for a routine while rendering each step in the window.
-/// Schedules are split into chunks of `speed` frames and paced to real time
-/// (times the chosen speed). Before every chunk it checks whether the user
-/// paused or took the controller, and stops the routine if so.
-struct UiDriver<'a> {
-    client: &'a mut Client,
-    state: &'a Arc<Mutex<State>>,
-    audio: Option<&'a (u32, audio::Sink)>,
-    audio_rate: u32,
-    epoch: u64,
-    frames: u64,
-}
-
-impl pokebrute::routine::Driver for UiDriver<'_> {
-    fn run(&mut self, segments: &[Segment]) -> Result<Observation> {
-        let mut keys: Vec<u8> = Vec::new();
-        for segment in segments {
-            keys.extend(std::iter::repeat_n(
-                segment.keys,
-                usize::from(segment.frames),
-            ));
-        }
-        let speed = self.state.lock().unwrap().speed.max(1) as usize;
-        let mut chunks: Vec<&[u8]> = keys.chunks(speed).collect();
-        // The observed final request needs at least two frames.
-        if chunks.len() >= 2 && chunks[chunks.len() - 1].len() < 2 {
-            let last = chunks.len() - 2;
-            chunks[last] = &keys[last * speed..];
-            chunks.pop();
-        }
-        let mut observation = None;
-        for (index, chunk) in chunks.iter().enumerate() {
-            let started = Instant::now();
-            {
-                let state = self.state.lock().unwrap();
-                if state.owner != Owner::Agent || state.closed {
-                    return Err(TAKEN_OVER.into());
-                }
-            }
-            let last = index + 1 == chunks.len();
-            let mut schedule: Vec<Segment> = Vec::new();
-            for &key in chunk.iter() {
-                match schedule.last_mut() {
-                    Some(segment) if segment.keys == key => segment.frames += 1,
-                    _ => schedule.push(Segment {
-                        keys: key,
-                        frames: 1,
-                    }),
-                }
-            }
-            let reply = self.client.request(Command::Run {
-                segments: schedule,
-                epoch: self.epoch,
-                owner: Owner::Agent,
-                video: true,
-                observe: last,
-            })?;
-            if let Some(error) = reply.header.error.clone() {
-                // A rejected epoch means the controller changed hands.
-                let state = self.state.lock().unwrap();
-                if state.owner != Owner::Agent {
-                    return Err(TAKEN_OVER.into());
-                }
-                return Err(error.into());
-            }
-            if let Some(error) = reply.header.save_error.clone() {
-                return Err(format!("Save preservation failed: {error}").into());
-            }
-            if let Some((_, sink)) = self.audio
-                && self.audio_rate != 0
-            {
-                sink.push(&reply.audio);
-            }
-            self.frames += chunk.len() as u64;
-            {
-                let mut state = self.state.lock().unwrap();
-                state.revision = reply.header.revision;
-                state.frame = reply.header.frame;
-                state.frame_received = Instant::now();
-                if !reply.pixels.is_empty() {
-                    state.pixels = Some(reply.pixels.clone());
-                }
-            }
-            if last {
-                let current = pokebrute::routine::WorkerDriver::observation(&reply)?;
-                let summary = current
-                    .party
-                    .as_ref()
-                    .and_then(|party| party.first())
-                    .map(|lead| {
-                        format!(
-                            "Co-player grinding: {} Lv{} HP {}/{}",
-                            lead.species.as_deref().unwrap_or("?"),
-                            lead.level,
-                            lead.hp,
-                            lead.max_hp
-                        )
-                    });
-                if let Some(summary) = summary {
-                    self.state.lock().unwrap().status = summary;
-                }
-                observation = Some(current);
-            }
-            let period = Duration::from_nanos(16_742_706 * chunk.len() as u64 / speed as u64);
-            thread::sleep(period.saturating_sub(started.elapsed()));
-        }
-        observation.ok_or_else(|| "Empty schedule".into())
+    #[test]
+    fn map_names_read_as_places() {
+        assert_eq!(place("NEW_BARK_TOWN"), "New Bark Town");
+        assert_eq!(place("REDS_HOUSE_2F"), "Red's House 2F");
+        assert_eq!(place("ELMS_LAB"), "Elm's Lab");
+        assert_eq!(place("ROUTE_1"), "Route 1");
+        assert_eq!(thousands(16090), "16,090");
+        assert_eq!(thousands(200_000), "200,000");
+        assert_eq!(thousands(7), "7");
     }
 
-    fn frames(&self) -> u64 {
-        self.frames
-    }
-}
-
-/// Run the local co-player (grind one level on Route 1) with live rendering.
-/// Returns the controller owner and epoch the supervisor continues with.
-fn co_play(
-    client: &mut Client,
-    state: &Arc<Mutex<State>>,
-    audio: Option<&(u32, audio::Sink)>,
-    audio_rate: u32,
-) -> Result<(Owner, u64)> {
-    let reply = client.request(Command::Control {
-        owner: Owner::Agent,
-    })?;
-    if let Some(error) = reply.header.error {
-        state.lock().unwrap().status = format!("Co-player unavailable: {error}");
-        return Ok((reply.header.owner, reply.header.epoch));
-    }
-    {
-        let mut state = state.lock().unwrap();
-        state.owner = Owner::Agent;
-        state.task_running = true;
-        state.keys = 0;
-        state.status = "Co-player starting. Press any key to take the controller.".into();
-    }
-    let mut driver = UiDriver {
-        client,
-        state,
-        audio,
-        audio_rate,
-        epoch: reply.header.epoch,
-        frames: 0,
-    };
-    let result = (|| -> Result<pokebrute::grind::Report> {
-        let mut start = pokebrute::routine::settle(&mut driver, 2000)?;
-        if start.scene == pokebrute::observation::Scene::OutsideMap {
-            // From the title screen, continue the saved game first.
-            start = pokebrute::routine::continue_saved_game(&mut driver, 6000)?;
-        }
-        let level = start
-            .party
-            .as_ref()
-            .and_then(|party| party.first())
-            .map(|lead| lead.level)
-            .ok_or("Start or continue a game with a party first")?;
-        pokebrute::grind::to_route_1(&mut driver)?;
-        let goal = pokebrute::grind::Goal {
-            target_level: level.saturating_add(1),
-            heal_below_percent: 40,
-            max_battles: 30,
+    #[test]
+    fn tasks_explain_why_they_are_unavailable() {
+        let pikachu = Member {
+            name: "Pikachu".into(),
+            level: 5,
+            hp: 20,
+            max_hp: 20,
+            shiny: false,
         };
-        pokebrute::grind::grind(&mut driver, goal, pokebrute::grind::heal_at_home, 600_000)
-    })();
-    let mut state = state.lock().unwrap();
-    state.task_running = false;
-    state.keys = 0;
-    state.status = match result {
-        Ok(report) => format!(
-            "Co-player finished ({}): Lv{} to Lv{}, {} battles won, {} heals. You have the controller.",
-            report.stop_reason, report.start_level, report.end_level, report.won, report.heals
-        ),
-        Err(error) if error.to_string() == TAKEN_OVER => {
-            "You took the controller. The co-player stopped; nothing it planned will run.".into()
-        }
-        Err(error) => format!("Co-player paused: {error}. You have the controller."),
-    };
-    // Hand back to the user unless they paused; the supervisor then issues
-    // the new owner, which advances the epoch and revokes the co-player.
-    if state.owner == Owner::Agent {
-        state.owner = Owner::Manual;
+        let yellow = tasks(Game::Yellow, Some(std::slice::from_ref(&pikachu)));
+        assert!(yellow[0].2 && !yellow[1].2);
+        let fresh = tasks(Game::Crystal, Some(&[]));
+        assert!(!fresh[0].2 && fresh[1].2);
+        // Before the game shows a party the starter search may start; its
+        // route refuses a game that already has a Pokemon.
+        assert!(tasks(Game::Yellow, None)[1].2);
     }
-    Ok((Owner::Agent, driver.epoch))
+
+    #[test]
+    fn saves_are_noted_only_after_the_opening_revision() {
+        let mut state = State::new();
+        state.location = Some("Route 1".into());
+        state.note_revision(4);
+        assert!(state.saved.is_none() && state.events.is_empty());
+        state.note_revision(4);
+        assert!(state.saved.is_none());
+        state.note_revision(5);
+        assert_eq!(state.saved.as_ref().unwrap().1.as_deref(), Some("Route 1"));
+        assert_eq!(state.events[0].1, "Saved in game at Route 1");
+        let dvs = pokebrute::game::Dvs::from_packed([0xaa, 0xaa]);
+        assert_eq!(tasks::stat_bars(&dvs)[0], ("ATK".into(), 10, 15));
+    }
+
+    /// Render each companion panel offscreen with the software renderer and
+    /// write PPM images to `.local/renders` for inspection. Needs no display.
+    #[test]
+    #[ignore = "Writes offscreen renders to .local/renders for visual inspection"]
+    fn render_panels_offscreen() {
+        use slint::platform::{
+            Platform, WindowAdapter,
+            software_renderer::{MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType},
+        };
+        use std::rc::Rc;
+        struct Offscreen(Rc<MinimalSoftwareWindow>);
+        impl Platform for Offscreen {
+            fn create_window_adapter(
+                &self,
+            ) -> std::result::Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+                Ok(self.0.clone())
+            }
+        }
+        let (width, height) = (1120u32, 700u32);
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        slint::platform::set_platform(Box::new(Offscreen(window.clone()))).unwrap();
+        let app = App::new().unwrap();
+        window
+            .window()
+            .set_size(slint::PhysicalSize::new(width, height));
+        app.show().unwrap();
+        let project = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let out = project.join(".local/renders");
+        std::fs::create_dir_all(&out).unwrap();
+        // A real Yellow frame when one is available, otherwise a plain one.
+        let frame = std::fs::read_dir(project.join(".local/sessions"))
+            .ok()
+            .and_then(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok())
+                    .map(|entry| entry.path().join("smoke-frame.ppm"))
+                    .find(|path| path.exists())
+            })
+            .and_then(|path| std::fs::read(path).ok())
+            .and_then(|bytes| {
+                let body = bytes.len().checked_sub(160 * 144 * 3)?;
+                Some(
+                    bytes[body..]
+                        .as_chunks::<3>()
+                        .0
+                        .iter()
+                        .flat_map(|&[red, green, blue]| [red, green, blue, 255])
+                        .collect::<Vec<u8>>(),
+                )
+            })
+            .unwrap_or_else(|| vec![200; 160 * 144 * 4]);
+        let pikachu = Member {
+            name: "Pikachu".into(),
+            level: 9,
+            hp: 21,
+            max_hp: 27,
+            shiny: false,
+        };
+        let cyndaquil = Member {
+            name: "Cyndaquil".into(),
+            level: 5,
+            hp: 18,
+            max_hp: 18,
+            shiny: true,
+        };
+        type Scenario<'a> = (&'static str, Game, Box<dyn Fn(&mut State) + 'a>);
+        let scenarios: Vec<Scenario<'_>> = vec![
+            (
+                "play-yellow",
+                Game::Yellow,
+                Box::new(|state: &mut State| {
+                    state.team = Some(vec![pikachu.clone()]);
+                    state.player = Some("ASH".into());
+                    state.location = Some("Route 1".into());
+                    state.saved = Some((Instant::now(), Some("Route 1".into())));
+                    state.event("Saved in game at Route 1");
+                    state.panel = Some("play");
+                }),
+            ),
+            (
+                "tasks-crystal",
+                Game::Crystal,
+                Box::new(|state: &mut State| {
+                    state.team = Some(Vec::new());
+                    state.player = Some("GOLD".into());
+                    state.location = Some("New Bark Town".into());
+                    state.panel = Some("tasks");
+                }),
+            ),
+            (
+                "setup-crystal",
+                Game::Crystal,
+                Box::new(|state: &mut State| {
+                    state.team = Some(Vec::new());
+                    state.player = Some("GOLD".into());
+                    state.location = Some("New Bark Town".into());
+                    state.panel = Some("search-setup");
+                }),
+            ),
+            (
+                "search-crystal",
+                Game::Crystal,
+                Box::new(|state: &mut State| {
+                    state.owner = Owner::Agent;
+                    state.task_running = true;
+                    state.team = Some(Vec::new());
+                    state.player = Some("GOLD".into());
+                    state.location = Some("Elm's Lab".into());
+                    state.panel = Some("task");
+                    state.activity.title = "Searching for Cyndaquil".into();
+                    let progress = Arc::new(search::Progress::default());
+                    progress.finished.store(4210, Ordering::Relaxed);
+                    progress.workers.store(9, Ordering::Relaxed);
+                    progress.offer(None, 2013, pokebrute::game::Dvs::from_packed([0xfe, 0xdc]));
+                    state.hunt = Some(HuntView {
+                        progress,
+                        started: Instant::now() - Duration::from_secs(131),
+                        attempts: 50_000,
+                        shiny: true,
+                        workers: 12,
+                    });
+                    state.event("Co-player: finding a starter");
+                }),
+            ),
+            (
+                "result-crystal",
+                Game::Crystal,
+                Box::new(|state: &mut State| {
+                    state.owner = Owner::Agent;
+                    state.team = Some(vec![cyndaquil.clone()]);
+                    state.player = Some("GOLD".into());
+                    state.location = Some("Elm's Lab".into());
+                    state.panel = Some("result");
+                    let dvs = pokebrute::game::Dvs::from_packed([0xaa, 0xaa]);
+                    state.activity = Activity {
+                        title: "A shiny Cyndaquil".into(),
+                        text: "Found after 16,023 attempts (timing 16,090). A shiny appears about once in 8,192 attempts.".into(),
+                        stats: tasks::stat_bars(&dvs),
+                        stats_title: "DVS, 15 IS THE MAXIMUM".into(),
+                        facts: vec![
+                            "Shiny because Defense, Speed, and Special are 10 and Attack is 2, 3, 6, 7, 10, 11, 14, or 15.".into(),
+                            "Keep replays this attempt in your game and saves in game.".into(),
+                            "Discard leaves your game just before the starter; the candidate stays in its search copy.".into(),
+                        ],
+                        ..Activity::default()
+                    };
+                }),
+            ),
+        ];
+        for (name, game, setup) in scenarios {
+            let mut state = State::new();
+            state.pixels = Some(frame.clone());
+            state.audio = "Audio 48000 Hz".into();
+            setup(&mut state);
+            app.set_shiny_supported(game == Game::Crystal);
+            app.set_choose_starter(game == Game::Crystal);
+            render(&app, &mut state, game, &mut Shown::default());
+            slint::platform::update_timers_and_animations();
+            window.request_redraw();
+            let mut buffer = vec![PremultipliedRgbaColor::default(); (width * height) as usize];
+            window.draw_if_needed(|renderer| {
+                renderer.render(&mut buffer, width as usize);
+            });
+            let mut ppm = format!("P6\n{width} {height}\n255\n").into_bytes();
+            ppm.extend(
+                buffer
+                    .iter()
+                    .flat_map(|pixel| [pixel.red, pixel.green, pixel.blue]),
+            );
+            std::fs::write(out.join(format!("{name}.ppm")), ppm).unwrap();
+        }
+    }
 }

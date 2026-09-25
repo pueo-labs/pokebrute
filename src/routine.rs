@@ -159,7 +159,8 @@ impl<'a> WorkerDriver<'a> {
         Self::decode(reply, None)
     }
 
-    fn decode(reply: &Reply, rom: Option<&[u8]>) -> Result<Observation> {
+    /// Decode a reply with the session ROM where decoders need it.
+    pub fn decode(reply: &Reply, rom: Option<&[u8]>) -> Result<Observation> {
         if reply.memory.len() != 2 * SNAPSHOT_BYTES {
             return Err("Worker returned no memory samples".into());
         }
@@ -272,6 +273,15 @@ pub fn start_new_game(driver: &mut impl Driver, budget: u64) -> Result<Observati
             && position(&observation).is_some_and(|(map, _, _)| map == REDS_HOUSE_2F);
         if in_bedroom {
             return Ok(observation);
+        }
+        // Continuing a save that has a Pokemon never reaches a new game.
+        if observation.scene == Scene::Overworld
+            && observation
+                .party
+                .as_ref()
+                .is_some_and(|party| !party.is_empty())
+        {
+            return Err("The title continued a saved game that already has a Pokemon".into());
         }
         if driver.frames() >= limit {
             return Err(

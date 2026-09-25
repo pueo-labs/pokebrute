@@ -204,7 +204,9 @@ impl Progress {
         *self.best.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn offer(&self, target: Option<Target>, delay: u32, dvs: Dvs) {
+    /// Record a finished attempt's DVs, keeping the best by the target's
+    /// ranking and then the earliest delay.
+    pub fn offer(&self, target: Option<Target>, delay: u32, dvs: Dvs) {
         let mut best = self.best.lock().unwrap_or_else(PoisonError::into_inner);
         let better = best.is_none_or(|(known, current)| {
             (Target::rank(target, &dvs), std::cmp::Reverse(delay))
@@ -216,23 +218,56 @@ impl Progress {
     }
 }
 
+/// Refuse a game that already has a Pokemon: the starter must be generated
+/// by the search.
+fn require_empty_party(observation: &Observation) -> Result<()> {
+    if observation
+        .party
+        .as_ref()
+        .is_some_and(|party| !party.is_empty())
+    {
+        return Err(
+            "This game already has a Pokemon; search from a game before the starter".into(),
+        );
+    }
+    Ok(())
+}
+
 /// Oak's lab facing the Eevee Poke Ball, the last point of free control
-/// before the starter scene, reached by map-view navigation.
+/// before the starter scene, reached by map-view navigation. From the title
+/// it starts a new game; in Red's house, Pallet Town, or Oak's lab without a
+/// Pokemon it continues from there.
 pub fn route_to_starter(driver: &mut impl Driver) -> Result<Observation> {
-    routine::start_new_game(driver, 30_000)?;
-    for (map, x, y) in [
+    let stages = [
         (routine::REDS_HOUSE_2F, 7, 1),
         // One step past the door tile leaves the house.
         (routine::REDS_HOUSE_1F, 3, 8),
         // Oak stops the player at the north exit and walks them to the lab.
         (routine::PALLET_TOWN, 10, 0),
-    ] {
-        routine::navigate_to(driver, map, x, y, 6000)?;
+    ];
+    // Resume only from free control on a map of the route; anything else
+    // (booting, the title, menus) starts a new game.
+    let here = routine::settle(driver, 2000)?;
+    let known = |map: u8| map == routine::OAKS_LAB || stages.iter().any(|stage| stage.0 == map);
+    let resumable = here.scene == Scene::Overworld
+        && routine::position(&here).is_some_and(|(map, _, _)| known(map));
+    let current = if resumable {
+        here
+    } else {
+        routine::start_new_game(driver, 30_000)?
+    };
+    require_empty_party(&current)?;
+    let map = routine::position(&current).map(|p| p.0);
+    let first = stages.iter().position(|stage| Some(stage.0) == map);
+    if let Some(first) = first {
+        for &(map, x, y) in &stages[first..] {
+            routine::navigate_to(driver, map, x, y, 6000)?;
+        }
+        routine::advance_until(driver, 20_000, |o| {
+            o.scene == Scene::Overworld
+                && routine::position(o).is_some_and(|p| p.0 == routine::OAKS_LAB)
+        })?;
     }
-    routine::advance_until(driver, 20_000, |o| {
-        o.scene == Scene::Overworld
-            && routine::position(o).is_some_and(|p| p.0 == routine::OAKS_LAB)
-    })?;
     routine::navigate_to(driver, routine::OAKS_LAB, 7, 4, 3000)?;
     let observation = driver.run(&[
         Segment {
@@ -324,16 +359,21 @@ const ELMS_LAB: u8 = 5;
 
 /// From a Crystal save in New Bark Town before the starter: enter Elm's lab,
 /// let the introduction play, step below the chosen ball, and stop at the
-/// "take this Pokemon?" YES/NO prompt, before the starter's DVs exist.
+/// "take this Pokemon?" YES/NO prompt, before the starter's DVs exist. Works
+/// from the title screen or with the player already in New Bark Town or
+/// Elm's lab.
 pub fn route_to_crystal_starter(
     driver: &mut impl Driver,
     starter: CrystalStarter,
 ) -> Result<Observation> {
-    routine::continue_saved_game(driver, 8000)?;
-    routine::navigate_to(driver, NEW_BARK_TOWN, 6, 3, 20_000)?;
-    routine::advance_until(driver, 40_000, |o| {
-        o.scene == Scene::Overworld && routine::position(o).is_some_and(|p| p.0 == ELMS_LAB)
-    })?;
+    let current = routine::continue_saved_game(driver, 8000)?;
+    require_empty_party(&current)?;
+    if routine::position(&current).map(|p| p.0) != Some(ELMS_LAB) {
+        routine::navigate_to(driver, NEW_BARK_TOWN, 6, 3, 20_000)?;
+        routine::advance_until(driver, 40_000, |o| {
+            o.scene == Scene::Overworld && routine::position(o).is_some_and(|p| p.0 == ELMS_LAB)
+        })?;
+    }
     routine::navigate_to(driver, ELMS_LAB, starter.ball_x(), 4, 6000)?;
     driver.run(&[
         Segment {
@@ -747,6 +787,9 @@ pub struct Parallel<'a> {
     /// Workers to run (fixed) or the most to admit (measured).
     pub workers: usize,
     pub admission: Admission,
+    /// Delays `first_delay` up to `first_delay + attempts` are tried, so a
+    /// later search can continue where an earlier one stopped.
+    pub first_delay: u32,
     pub attempts: u32,
     pub target: Option<Target>,
 }
@@ -812,10 +855,15 @@ pub fn search_parallel(options: &Parallel, progress: &Progress) -> Result<Report
         base,
         workers,
         admission,
+        first_delay,
         attempts,
         target,
     } = options;
     check_attempts(attempts)?;
+    let end = first_delay
+        .checked_add(attempts)
+        .filter(|&end| end <= MAX_ATTEMPTS)
+        .ok_or_else(|| format!("Delays must stay below {MAX_ATTEMPTS} frames"))?;
     if workers == 0 {
         return Err("At least one worker is required".into());
     }
@@ -827,11 +875,11 @@ pub fn search_parallel(options: &Parallel, progress: &Progress) -> Result<Report
         .map_or(1, |cpus| cpus.get())
         .saturating_sub(1)
         .max(1);
-    let next = AtomicU32::new(0);
+    let next = AtomicU32::new(first_delay);
     let slots: Vec<Slot> = (0..workers).map(|_| Slot::default()).collect();
     let over = |handles: &[Handle<'_>]| {
         progress.stopped()
-            || next.load(Ordering::Relaxed) >= attempts
+            || next.load(Ordering::Relaxed) >= end
             || handles.iter().all(|handle| handle.is_finished())
     };
     let (outcomes, admitted) = thread::scope(|scope| {
@@ -843,7 +891,7 @@ pub fn search_parallel(options: &Parallel, progress: &Progress) -> Result<Report
                 let mut driver = WorkerDriver::start(&mut client)?;
                 let delays = std::iter::from_fn(|| {
                     let delay = next.fetch_add(1, Ordering::Relaxed);
-                    (delay < attempts).then_some(delay)
+                    (delay < end).then_some(delay)
                 });
                 let session = directory.to_string_lossy().into_owned();
                 progress.workers.fetch_add(1, Ordering::Relaxed);

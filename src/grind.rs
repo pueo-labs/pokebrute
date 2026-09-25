@@ -95,11 +95,23 @@ pub fn travel(driver: &mut impl Driver, map: u8, x: u8, y: u8, budget: u64) -> R
         if observation.scene != Scene::Battle {
             return Ok(observation);
         }
+        let battled_on = routine::position(&observation).map(|p| p.0);
         let (_, outcome) = routine::fight(driver, 60_000)?;
         if outcome == BattleOutcome::Lost {
-            return Err("The party blacked out while traveling".into());
+            blacked_out(driver, battled_on)?;
         }
     }
+}
+
+/// After a lost battle, fail if the game warped the player to heal (a
+/// blackout). Some scripted battles, such as Yellow's first rival battle,
+/// continue on the same map after a loss.
+fn blacked_out(driver: &mut impl Driver, battled_on: Option<u8>) -> Result<Observation> {
+    let after = routine::settle(driver, 4000)?;
+    if routine::position(&after).map(|p| p.0) != battled_on {
+        return Err("The party blacked out while traveling".into());
+    }
+    Ok(after)
 }
 
 /// Step in `direction` until the player leaves `map` (an edge or a door),
@@ -116,9 +128,11 @@ pub fn leave_map(
             return routine::settle(driver, 2000);
         }
         if observation.scene == Scene::Battle {
+            let battled_on = routine::position(&observation).map(|p| p.0);
             let (_, outcome) = routine::fight(driver, 60_000)?;
             if outcome == BattleOutcome::Lost {
-                return Err("The party blacked out while traveling".into());
+                observation = blacked_out(driver, battled_on)?;
+                continue;
             }
             observation = routine::settle(driver, 2000)?;
             continue;

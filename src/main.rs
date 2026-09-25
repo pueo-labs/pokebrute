@@ -259,6 +259,7 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
             base: &base,
             workers,
             admission,
+            first_delay: 0,
             attempts,
             target,
         };

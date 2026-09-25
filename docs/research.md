@@ -20,6 +20,28 @@ The [design](../DESIGN.md) and [specification](specification.md) adopt a Rust co
 
 Minimal dependencies does not mean that a Rust GUI has a small resolved graph automatically. Slint exposes optional backend/rendering features; the actual feature graph and package footprint must be audited before adoption. Models, OCR frameworks, and alternative UI libraries in this research are candidates rather than a combined dependency list. Manual play and deterministic workflows must run without Jev or Ollama. [Dependency policy and source evidence](stack-decision.md#dependency-policy)
 
+## Local fast decision models (2026-09-25)
+
+"System one" models return a typed choice with a probability per option instead of generated text. The hosted original, Jev by TypeSafe, is paid (early access from 2026-09-15, $0.042 per million input tokens, no weights) and stays excluded. Video summaries describe an open "Leia" built on Qwen3.5; checked against primary sources, that conflates two free projects:
+
+| Project | What it is | Runs where | Notes |
+| --- | --- | --- | --- |
+| [Laya](https://huggingface.co/convaiinnovations/laya) ([code](https://github.com/NandhaKishorM/laya)) | Apache-2.0 encoders: 421M on ModernBERT-large (512 tokens), 322M multilingual on mmBERT-base | `pip install laya`, `laya-serve` HTTP at `POST /v1/systemone` with Jev's request shape; optional ONNX | Publisher reports 33 to 40 ms per question on a T4 GPU and 193 to 464 ms on an unstated CPU; 0.766 on its own benchmark after tuning |
+| [Kev](https://github.com/jaredpalmer/kev) | Apache-2.0 LoRA plus a scoring head on frozen Qwen3.5 0.8B, 4B, and 9B | transformers with CUDA or Apple MLX; its card calls the 9B impractical on CPU | Out-of-domain accuracy 0.697 (0.8B) to 0.852 (9B); the 0.8B card warns against tool routing |
+
+The widely shared Snake demo ([laya-mlx](https://github.com/mizorewww/laya-mlx/blob/main/docs/SNAKE_DEMO.md)) ran the 322M Laya on an M3 Max at 7.4 ms median and under 1 GB. Its input was text written by a deterministic planner (legal moves, safe-cycle progress, reachability), and a code-level shield executed only the most likely allowed move. That is the pattern that transfers: code perceives, enumerates legal options, and enforces safety; the model only ranks options.
+
+Any small local model can rank options the same way. The llama.cpp server returns token log-probabilities from `POST /completion` (`n_predict: 1`, `n_probs`, and a `grammar` or `json_schema` that restricts output to option labels). Ollama 0.12.11 and later returns `logprobs` and up to 20 `top_logprobs`. Qwen3.5 0.8B to 9B (Apache-2.0) have GGUF builds. Known pitfalls: position and label bias, overconfident raw probabilities, and multi-token labels. Use single-token labels, average over shuffled option orders, calibrate per decision type, and include a defer option. On a laptop CPU a 0.8B model is estimated at 0.3 to 1 s per 300 to 500 token decision (not measured here). For later Rust-native use, llama-cpp-2 bindings fit the existing CMake build; candle does not yet support Qwen3.5.
+
+What this means for PokéBrute:
+
+- Exact rules stay in code: damage and type math, turn order, PP and HP thresholds, catch math, pathfinding, menus, and shiny, stat, and save checks. Trying each legal battle option from an engine checkpoint in an isolated worker gives an exact, free baseline that any model must beat.
+- A local model may help with close calls the scripted policy rates as near ties (switch or stay, heal now or continue, which unexplored exit), sorting unrecognized dialog or menus into typed intents, and flagging an unusual state for a pause.
+- Contract: the background supervisor sends a localhost server the user runs a decision type, build id, state digest, a 200 to 400 token summary of relevant RAM facts, the legal options with stable ids (made only by code), the scripted choice and score, and a deadline of 1 to 2 s. It accepts probabilities over those ids, a model and weights hash, and latency. Stale digests, unknown ids, non-finite or unnormalized probabilities, and late replies are rejected. The model's choice is used only above a per-type calibrated threshold (initially about 0.8), with a margin over the scripted choice and the scripted veto passing; otherwise the scripted choice runs. Repeated failures turn the provider off.
+- Evaluation before any user-facing use: log every decision to `.local/`, run in shadow mode, and replay each disagreement from its checkpoint across several frame offsets. Compare faints, whiteouts, turns, and HP/PP spent with confidence intervals, plus calibration (Brier, ECE), order-shuffle stability, and median and 95th percentile latency on the Windows laptop. None of these models has been tested on Pokemon; real gains likely need a local fine-tune on these labels.
+
+Claims in the summaries that primary sources did not support: the name "Leia", a Qwen-based Laya, 39 ms on Apple Silicon, and Jev's simulator and drawing demos. The quoted link-building cost ($21 for 586 pages) is inconsistent with the list price.
+
 ## Jev through OpenRouter
 
 > Decision 2026-09-24: PokéBrute uses no paid services, so Jev through OpenRouter is not planned. These findings are kept as history.

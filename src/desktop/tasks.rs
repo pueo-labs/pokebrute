@@ -1,0 +1,663 @@
+//! Co-player tasks that run on the supervisor thread while the window shows
+//! them: grinding and the starter search. Each task holds the agent's
+//! controller epoch; any user input revokes it and the task stops.
+
+use super::{Activity, Choice, HuntRequest, HuntView, State, audio, thousands};
+use pokebrute::{
+    Result,
+    client::Client,
+    control::Owner,
+    game::{Dvs, Game},
+    observation::Observation,
+    protocol::{Command, MAX_RUN_FRAMES, Reply, Segment},
+    search,
+};
+use std::{
+    path::Path,
+    sync::{Arc, Mutex, atomic::Ordering},
+    thread,
+    time::{Duration, Instant},
+};
+
+/// The open session's files, which the starter search branches from.
+pub struct SessionFiles<'a> {
+    pub session: &'a Path,
+    pub backend: &'a Path,
+    /// The verified session ROM, for decoders such as the Crystal map view.
+    pub rom: Option<&'a [u8]>,
+}
+
+/// Error text marking a user takeover, which ends a task without failure.
+pub const TAKEN_OVER: &str = "You took the controller";
+
+/// Drives the worker for a routine while rendering each step in the window.
+/// Schedules are split into chunks of `speed` frames and paced to real time
+/// (times the chosen speed). Before every chunk it checks whether the user
+/// paused or took the controller, and stops the routine if so.
+pub struct UiDriver<'a> {
+    pub client: &'a mut Client,
+    pub state: &'a Arc<Mutex<State>>,
+    pub audio: Option<&'a (u32, audio::Sink)>,
+    pub audio_rate: u32,
+    pub epoch: u64,
+    pub frames: u64,
+    pub game: Game,
+    /// The session ROM, for decoders such as the Crystal map view.
+    pub rom: Option<&'a [u8]>,
+    /// The sentence shown while the routine runs; the lead's summary follows.
+    pub activity: &'static str,
+}
+
+impl UiDriver<'_> {
+    fn still_agent(&self) -> Result<()> {
+        let state = self.state.lock().unwrap();
+        if state.owner != Owner::Agent || state.closed {
+            return Err(TAKEN_OVER.into());
+        }
+        Ok(())
+    }
+
+    /// Send a state-changing request as the agent. Refuses once the user has
+    /// the controller, and reports a rejected epoch as a takeover.
+    fn agent_request(&mut self, command: Command) -> Result<Reply> {
+        self.still_agent()?;
+        let reply = self.client.request(command)?;
+        if let Some(error) = reply.header.error.clone() {
+            self.still_agent()?;
+            return Err(error.into());
+        }
+        if let Some(error) = reply.header.save_error.clone() {
+            return Err(format!("Save preservation failed: {error}").into());
+        }
+        self.epoch = reply.header.epoch;
+        self.state
+            .lock()
+            .unwrap()
+            .note_revision(reply.header.revision);
+        Ok(reply)
+    }
+}
+
+impl pokebrute::routine::Driver for UiDriver<'_> {
+    fn run(&mut self, segments: &[Segment]) -> Result<Observation> {
+        let mut keys: Vec<u8> = Vec::new();
+        for segment in segments {
+            keys.extend(std::iter::repeat_n(
+                segment.keys,
+                usize::from(segment.frames),
+            ));
+        }
+        let speed = self.state.lock().unwrap().speed.max(1) as usize;
+        let mut chunks: Vec<&[u8]> = keys.chunks(speed).collect();
+        // The observed final request needs at least two frames.
+        if chunks.len() >= 2 && chunks[chunks.len() - 1].len() < 2 {
+            let last = chunks.len() - 2;
+            chunks[last] = &keys[last * speed..];
+            chunks.pop();
+        }
+        let mut observation = None;
+        for (index, chunk) in chunks.iter().enumerate() {
+            let started = Instant::now();
+            let last = index + 1 == chunks.len();
+            let mut schedule: Vec<Segment> = Vec::new();
+            for &key in chunk.iter() {
+                match schedule.last_mut() {
+                    Some(segment) if segment.keys == key => segment.frames += 1,
+                    _ => schedule.push(Segment {
+                        keys: key,
+                        frames: 1,
+                    }),
+                }
+            }
+            let reply = self.agent_request(Command::Run {
+                segments: schedule,
+                epoch: self.epoch,
+                owner: Owner::Agent,
+                video: true,
+                observe: last,
+            })?;
+            if let Some((_, sink)) = self.audio
+                && self.audio_rate != 0
+            {
+                sink.push(&reply.audio);
+            }
+            self.frames += chunk.len() as u64;
+            let current = if last {
+                Some(pokebrute::routine::WorkerDriver::decode(&reply, self.rom)?)
+            } else {
+                None
+            };
+            {
+                let mut state = self.state.lock().unwrap();
+                state.frame = reply.header.frame;
+                state.frame_received = Instant::now();
+                if !reply.pixels.is_empty() {
+                    state.pixels = Some(reply.pixels);
+                }
+                if let Some(current) = &current {
+                    state.note(current);
+                    state.activity.text = lead_summary(self.activity, current);
+                }
+            }
+            observation = current.or(observation);
+            let period = Duration::from_nanos(16_742_706 * chunk.len() as u64 / speed as u64);
+            thread::sleep(period.saturating_sub(started.elapsed()));
+        }
+        observation.ok_or_else(|| "Empty schedule".into())
+    }
+
+    fn frames(&self) -> u64 {
+        self.frames
+    }
+}
+
+impl search::SearchDriver for UiDriver<'_> {
+    fn game(&self) -> Game {
+        self.game
+    }
+
+    fn restore(&mut self, checkpoint: &str) -> Result<()> {
+        let command = Command::Restore {
+            checkpoint: checkpoint.into(),
+            epoch: self.epoch,
+            owner: Owner::Agent,
+        };
+        self.agent_request(command).map(drop)
+    }
+
+    fn mark(&mut self) -> Result<()> {
+        let command = Command::Mark {
+            epoch: self.epoch,
+            owner: Owner::Agent,
+        };
+        self.agent_request(command).map(drop)
+    }
+
+    fn rewind(&mut self) -> Result<()> {
+        let command = Command::Rewind {
+            epoch: self.epoch,
+            owner: Owner::Agent,
+        };
+        self.agent_request(command).map(drop)
+    }
+
+    /// Idle frames run as fast as the worker allows, without video.
+    fn idle(&mut self, mut frames: u64) -> Result<()> {
+        while frames > 0 {
+            let step = frames.min(u64::from(MAX_RUN_FRAMES));
+            let command = Command::Run {
+                segments: vec![Segment {
+                    keys: 0,
+                    frames: u16::try_from(step)?,
+                }],
+                epoch: self.epoch,
+                owner: Owner::Agent,
+                video: false,
+                observe: false,
+            };
+            let reply = self.agent_request(command)?;
+            self.frames += step;
+            frames -= step;
+            self.state.lock().unwrap().frame = reply.header.frame;
+        }
+        Ok(())
+    }
+
+    fn checkpoint(&mut self, label: &str) -> Result<String> {
+        let command = Command::Checkpoint {
+            label: label.into(),
+            epoch: self.epoch,
+            owner: Owner::Agent,
+        };
+        self.agent_request(command)?
+            .header
+            .checkpoint
+            .ok_or_else(|| "Checkpoint was not created".into())
+    }
+}
+
+fn lead_summary(activity: &str, observation: &Observation) -> String {
+    match observation.party.as_ref().and_then(|party| party.first()) {
+        Some(lead) => format!(
+            "{activity}. {} Lv {}, HP {}/{}.",
+            lead.species.as_deref().unwrap_or("Lead"),
+            lead.level,
+            lead.hp,
+            lead.max_hp
+        ),
+        None => format!("{activity}."),
+    }
+}
+
+/// Take the agent controller and mark a task as running. Returns the reply
+/// epoch and game, or None when the worker refused (for example during
+/// recovery), with the reason shown.
+fn begin(
+    client: &mut Client,
+    state: &Arc<Mutex<State>>,
+    title: &str,
+    text: &str,
+) -> Result<Option<(u64, Game)>> {
+    let reply = client.request(Command::Control {
+        owner: Owner::Agent,
+    })?;
+    if let Some(error) = reply.header.error {
+        let mut state = state.lock().unwrap();
+        state.activity = Activity::idle("The co-player could not start", &error);
+        return Ok(None);
+    }
+    let game = Game::from_id(&reply.header.game_id).ok_or("Worker reported an unsupported game")?;
+    let mut state = state.lock().unwrap();
+    state.owner = Owner::Agent;
+    state.task_running = true;
+    state.keys = 0;
+    state.panel = Some("task");
+    state.activity = Activity {
+        title: title.into(),
+        text: text.into(),
+        primary: "Take control".into(),
+        ..Activity::default()
+    };
+    state.event(title);
+    Ok(Some((reply.header.epoch, game)))
+}
+
+/// End a task: hand the controller back unless the user paused, and show
+/// the outcome. The supervisor then issues the new owner, which advances the
+/// epoch and revokes anything the task planned.
+fn finish(state: &Arc<Mutex<State>>, title: &str, text: String) {
+    let mut state = state.lock().unwrap();
+    state.task_running = false;
+    state.hunt = None;
+    state.keys = 0;
+    state.panel = Some("play");
+    state.event(title);
+    state.activity = Activity::idle(title, &text);
+    if state.owner == Owner::Agent {
+        state.owner = Owner::Manual;
+    }
+}
+
+/// Run the local co-player (grind one level on Route 1) with live rendering.
+/// Returns the controller owner and epoch the supervisor continues with.
+pub fn co_play(
+    client: &mut Client,
+    state: &Arc<Mutex<State>>,
+    audio: Option<&(u32, audio::Sink)>,
+    audio_rate: u32,
+    rom: Option<&[u8]>,
+) -> Result<(Owner, u64)> {
+    let Some((epoch, game)) = begin(
+        client,
+        state,
+        "Co-player: grinding a level",
+        "Starting. Press any key to take the controller.",
+    )?
+    else {
+        let reply = client.request(Command::Control {
+            owner: Owner::Manual,
+        })?;
+        return Ok((reply.header.owner, reply.header.epoch));
+    };
+    let mut driver = UiDriver {
+        client,
+        state,
+        audio,
+        audio_rate,
+        epoch,
+        frames: 0,
+        game,
+        rom,
+        activity: "Grinding on Route 1",
+    };
+    let result = (|| -> Result<pokebrute::grind::Report> {
+        let mut start = pokebrute::routine::settle(&mut driver, 2000)?;
+        if start.scene == pokebrute::observation::Scene::OutsideMap {
+            // From the title screen, continue the saved game first.
+            start = pokebrute::routine::continue_saved_game(&mut driver, 6000)?;
+        }
+        let level = start
+            .party
+            .as_ref()
+            .and_then(|party| party.first())
+            .map(|lead| lead.level)
+            .ok_or("Start or continue a game with a party first")?;
+        driver.state.lock().unwrap().activity.facts = vec![format!(
+            "Goal: the lead reaches Lv {} on Route 1, healing at home below 40% HP.",
+            level.saturating_add(1)
+        )];
+        pokebrute::grind::to_route_1(&mut driver)?;
+        let goal = pokebrute::grind::Goal {
+            target_level: level.saturating_add(1),
+            heal_below_percent: 40,
+            max_battles: 30,
+        };
+        pokebrute::grind::grind(&mut driver, goal, pokebrute::grind::heal_at_home, 600_000)
+    })();
+    let epoch = driver.epoch;
+    match result {
+        Ok(report) => finish(
+            state,
+            "Co-player finished",
+            format!(
+                "{}: Lv {} to Lv {}, {} battles won, {} heals. You have the controller.",
+                report.stop_reason, report.start_level, report.end_level, report.won, report.heals
+            ),
+        ),
+        Err(error) if error.to_string() == TAKEN_OVER => finish(
+            state,
+            "You took the controller",
+            "The co-player stopped; nothing it planned will run.".into(),
+        ),
+        Err(error) => finish(
+            state,
+            "Co-player paused",
+            format!("{error}. You have the controller."),
+        ),
+    }
+    Ok((Owner::Agent, epoch))
+}
+
+/// The four stored DVs and derived HP as stat bars.
+pub fn stat_bars(dvs: &Dvs) -> Vec<(String, i32, i32)> {
+    [
+        ("ATK", dvs.attack),
+        ("DEF", dvs.defense),
+        ("SPD", dvs.speed),
+        ("SPC", dvs.special),
+        ("HP", dvs.hp),
+    ]
+    .into_iter()
+    .map(|(label, value)| (label.to_owned(), i32::from(value), 15))
+    .collect()
+}
+
+fn describe(dvs: &Dvs, game: Game) -> String {
+    let shiny = if game == Game::Crystal && pokebrute::game::gen2_shiny(dvs) {
+        "shiny, "
+    } else {
+        ""
+    };
+    format!(
+        "{shiny}DVs {}/{}/{}/{}",
+        dvs.attack, dvs.defense, dvs.speed, dvs.special
+    )
+}
+
+fn species(game: Game, request: &HuntRequest) -> &'static str {
+    match game {
+        Game::Yellow => "Pikachu",
+        Game::Crystal => match request.starter {
+            search::CrystalStarter::Cyndaquil => "Cyndaquil",
+            search::CrystalStarter::Totodile => "Totodile",
+            search::CrystalStarter::Chikorita => "Chikorita",
+        },
+    }
+}
+
+/// Search for a starter from this session: walk to it live, search in
+/// admitted background workers branched from that point, then let the player
+/// keep, extend, or discard the best result. Keeping replays the attempt here
+/// and saves it in the game. Any key, pausing, or closing stops the search.
+/// Returns the controller owner and epoch the supervisor continues with.
+pub fn hunt(
+    client: &mut Client,
+    state: &Arc<Mutex<State>>,
+    audio: Option<&(u32, audio::Sink)>,
+    audio_rate: u32,
+    files: &SessionFiles,
+    request: HuntRequest,
+) -> Result<(Owner, u64)> {
+    let Some((epoch, game)) = begin(
+        client,
+        state,
+        "Co-player: finding a starter",
+        "Walking to the starter. Press any key to take the controller.",
+    )?
+    else {
+        let reply = client.request(Command::Control {
+            owner: Owner::Manual,
+        })?;
+        return Ok((reply.header.owner, reply.header.epoch));
+    };
+    let mut driver = UiDriver {
+        client,
+        state,
+        audio,
+        audio_rate,
+        epoch,
+        frames: 0,
+        game,
+        rom: files.rom,
+        activity: "Walking to the starter",
+    };
+    let result = run_hunt(&mut driver, files, request);
+    let epoch = driver.epoch;
+    match result {
+        Ok((title, text)) => finish(state, &title, text),
+        Err(error) if error.to_string() == TAKEN_OVER => finish(
+            state,
+            "You took the controller",
+            "The search stopped; nothing it planned will run.".into(),
+        ),
+        Err(error) => finish(
+            state,
+            "Starter search stopped",
+            format!("{error}. You have the controller."),
+        ),
+    }
+    Ok((Owner::Agent, epoch))
+}
+
+/// Wait for Keep, Search more, or Discard. Input from the player, pausing, or
+/// closing counts as Discard, and the controller goes back to them.
+fn choose(state: &Arc<Mutex<State>>) -> Choice {
+    loop {
+        {
+            let mut state = state.lock().unwrap();
+            if let Some(choice) = state.choice.take() {
+                return choice;
+            }
+            if state.owner != Owner::Agent || state.closed {
+                return Choice::Discard;
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn run_hunt(
+    driver: &mut UiDriver,
+    files: &SessionFiles,
+    request: HuntRequest,
+) -> Result<(String, String)> {
+    use search::SearchDriver;
+    let game = driver.game;
+    let name = species(game, &request);
+    match game {
+        Game::Yellow => search::route_to_starter(driver)?,
+        Game::Crystal => search::route_to_crystal_starter(driver, request.starter)?,
+    };
+    let base = driver.checkpoint(search::BASE_LABEL)?;
+    let executable = std::env::current_exe()?;
+    let state = driver.state;
+    let mut first_delay = 0;
+    let mut searched = 0;
+    let mut kept: Option<search::Candidate> = None;
+    let mut scores: Vec<(u32, u8)> = Vec::new();
+    loop {
+        let progress = Arc::new(search::Progress::default());
+        {
+            let mut state = state.lock().unwrap();
+            state.activity.title = format!("Searching for {name}");
+            state.hunt = Some(HuntView {
+                progress: Arc::clone(&progress),
+                started: Instant::now(),
+                attempts: request.attempts,
+                shiny: request.target.is_some_and(|target| target.shiny),
+                workers: request.workers,
+            });
+        }
+        let options = search::Parallel {
+            executable: &executable,
+            backend: files.backend,
+            parent: files.session,
+            base: &base,
+            workers: request.workers,
+            admission: search::Admission::Measured,
+            first_delay,
+            attempts: request.attempts.min(search::MAX_ATTEMPTS - first_delay),
+            target: request.target,
+        };
+        let report = thread::scope(|scope| {
+            let search = scope.spawn(|| search::search_parallel(&options, &progress));
+            while !search.is_finished() {
+                let stop = {
+                    let state = state.lock().unwrap();
+                    state.owner != Owner::Agent || state.closed
+                };
+                if stop {
+                    progress.cancel.store(true, Ordering::Release);
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            search
+                .join()
+                .unwrap_or_else(|_| Err("the search thread panicked".into()))
+        });
+        state.lock().unwrap().hunt = None;
+        let report = report?;
+        searched += report.attempts.len();
+        first_delay += options.attempts;
+        scores.extend(
+            report
+                .attempts
+                .iter()
+                .filter_map(|attempt| attempt.dvs.as_ref().map(search::score)),
+        );
+        if let Some(best) = report.best.clone() {
+            let rank = |dvs: &Dvs| {
+                (
+                    request.target.is_some_and(|target| target.shiny)
+                        && pokebrute::game::gen2_shiny(dvs),
+                    search::score(dvs),
+                )
+            };
+            if kept
+                .as_ref()
+                .is_none_or(|known| rank(&best.dvs) > rank(&known.dvs))
+            {
+                kept = Some(best);
+            }
+        }
+        if progress.cancel.load(Ordering::Acquire) {
+            return Err(TAKEN_OVER.into());
+        }
+        let Some(best) = kept.clone() else {
+            return Err(format!("no attempt produced a starter ({})", report.stop_reason).into());
+        };
+        let beaten = scores
+            .iter()
+            .filter(|&&score| score < search::score(&best.dvs))
+            .count();
+        let shiny = game == Game::Crystal && pokebrute::game::gen2_shiny(&best.dvs);
+        let wanted = request.target.is_none_or(|target| target.met(&best.dvs));
+        {
+            let mut state = state.lock().unwrap();
+            state.panel = Some("result");
+            state.event(&format!("Search found {}", describe(&best.dvs, game)));
+            state.activity = Activity {
+                title: if shiny {
+                    format!("A shiny {name}")
+                } else if wanted {
+                    format!("Best {name} found")
+                } else {
+                    format!("No shiny {name} yet")
+                },
+                text: if shiny {
+                    format!(
+                        "Found after {} attempts (timing {}). A shiny appears about once in 8,192 attempts.",
+                        thousands(searched as u64),
+                        thousands(u64::from(best.delay))
+                    )
+                } else {
+                    format!(
+                        "Found after {} attempts (timing {}). Better than {:.1}% of them.",
+                        thousands(searched as u64),
+                        thousands(u64::from(best.delay)),
+                        // Round down so the best of all never reads as 100%.
+                        (1000.0 * beaten as f64 / scores.len().max(1) as f64).floor() / 10.0
+                    )
+                },
+                stats: stat_bars(&best.dvs),
+                stats_title: "DVS, 15 IS THE MAXIMUM".into(),
+                facts: [
+                    shiny.then(|| "Shiny because Defense, Speed, and Special are 10 and Attack is 2, 3, 6, 7, 10, 11, 14, or 15.".to_owned()),
+                    Some("Keep replays this attempt in your game and saves in game.".to_owned()),
+                    Some("Discard leaves your game just before the starter; the candidate stays in its search copy.".to_owned()),
+                ]
+                .into_iter()
+                .flatten()
+                .collect(),
+                ..Activity::default()
+            };
+        }
+        match choose(state) {
+            Choice::More => {
+                if first_delay >= search::MAX_ATTEMPTS {
+                    return Ok((
+                        "Search limit reached".into(),
+                        format!("All {} timings were searched.", search::MAX_ATTEMPTS),
+                    ));
+                }
+                state.lock().unwrap().panel = Some("task");
+                continue;
+            }
+            Choice::Discard => {
+                return Ok((
+                    "Result discarded".into(),
+                    format!(
+                        "Your game waits just before the starter. The best, {}, stays in {}. You have the controller.",
+                        describe(&best.dvs, game),
+                        best.session.as_deref().unwrap_or("its search copy")
+                    ),
+                ));
+            }
+            Choice::Keep => {
+                {
+                    let mut state = state.lock().unwrap();
+                    state.panel = Some("task");
+                    state.activity = Activity {
+                        title: format!("Receiving {name}"),
+                        text: format!("Replaying attempt {} in your game.", best.delay),
+                        primary: "Take control".into(),
+                        ..Activity::default()
+                    };
+                }
+                // The branch worker's result is reproduced here through
+                // ordinary play: the same delay from the same checkpoint gives
+                // the same DVs.
+                driver.activity = "Receiving the starter";
+                let dvs = search::search_one(driver, &base, best.delay)?;
+                if dvs != best.dvs {
+                    return Err(format!(
+                        "replaying attempt {} gave {} instead; the found starter stays in {}",
+                        best.delay,
+                        describe(&dvs, game),
+                        best.session.as_deref().unwrap_or("its search copy")
+                    )
+                    .into());
+                }
+                driver.activity = "Saving in the game";
+                search::save_in_game(driver)?;
+                return Ok((
+                    format!("{name} is yours"),
+                    format!(
+                        "Kept {} and saved it in the game. You have the controller.",
+                        describe(&best.dvs, game)
+                    ),
+                ));
+            }
+        }
+    }
+}
