@@ -12,7 +12,7 @@ Each session has an OS-level exclusive writer lock. The controller rejects stale
 
 Save inspection covers the main checksum and party records, including exact DVs and derived HP. It does not validate all box records, flags, or game progress. The store publishes immutable revisions and separate export directories after flushing and reading back their contents. Reopen selects the latest valid revision. Recovery from damaged or unfinished newer publications starts paused and requires acknowledgment. Graceful close flushes current SRAM; failed preservation keeps the window open. Save inside the game first. See [save preservation](save-safety.md) for the storage contract and limits.
 
-Yellow starter search works headlessly (see below). Full progress equivalence, co-play decision making (scripted or local model), local inference, shiny hunting, and the parallel scheduler are not implemented. Gamepad input has not been exercised with a physical controller, including input while the window is unfocused. The current UI owns one session. The planned hunt interface targets 1-16 simultaneous sessions, with higher counts subject to measured resource limits.
+Starter search works headlessly for Yellow and Crystal, in parallel across isolated workers, and a Crystal shiny starter hunt has produced a verified shiny (see below). A local scripted co-player grinds in Yellow. Full progress equivalence, local-model decisions, wild and egg hunts, measured worker admission, and the hunt scheduler are not implemented. Gamepad input has not been exercised with a physical controller, including input while the window is unfocused. The current UI owns one session. The planned hunt interface targets 1-16 simultaneous sessions, with higher counts subject to measured resource limits.
 
 ## Build on Windows, macOS, and Linux
 
@@ -44,7 +44,7 @@ Toolchain, crates, lockfile, actions, runner images, and pinned native sources a
 pokebrute inspect --rom FILE --save FILE
 pokebrute prepare --rom FILE [--save FILE] --sessions DIRECTORY
 pokebrute smoke --session DIRECTORY [--backend LIBRARY]
-pokebrute starter-search --session DIRECTORY [--backend LIBRARY] [--attempts N] [--target ATK,DEF,SPD,SPC] [--checkpoint ID] [--workers N] [--save best]
+pokebrute starter-search --session DIRECTORY [--backend LIBRARY] [--attempts N] [--target ATK,DEF,SPD,SPC|shiny] [--starter cyndaquil|totodile|chikorita] [--checkpoint ID [--delay N]] [--workers N] [--save best]
 pokebrute grind --session DIRECTORY [--backend LIBRARY] --target-level N [--heal-below PERCENT] [--max-battles N] [--save true]
 pokebrute play --session DIRECTORY [--backend LIBRARY]
 ```
@@ -100,11 +100,11 @@ The full toolkit decision still needs keyboard/focus edge cases, screen-reader e
 | Game | Identity | Implemented | Not yet |
 | --- | --- | --- | --- |
 | Pokemon Yellow (English) | SHA-256 `8cbaa499...` | Sessions, saves, checkpoints, observation, starter search, local co-play, desktop | Other versions |
-| Pokemon Crystal 1.1 (USA, Europe Rev A) | SHA-256 `fdcc3c8c...` (pret `pokecrystal11.gbc`) | Sessions, save validation (check values, main checksum, party, Gen 2 shininess from DVs), checkpoints, deterministic clock, 32 KiB export, desktop manual play, memory-assisted observation (scene, map group and name, player, party with shininess, both battle sides, screen text), ROM-backed map view and navigation | Crystal-specific routines, shiny hunting |
+| Pokemon Crystal 1.1 (USA, Europe Rev A) | SHA-256 `fdcc3c8c...` (pret `pokecrystal11.gbc`) | Sessions, save validation (check values, main checksum, party, Gen 2 shininess from DVs), checkpoints, deterministic clock, 32 KiB export, desktop manual play, memory-assisted observation (scene, map group and name, player, party with shininess, both battle sides, screen text), ROM-backed map view and navigation, starter search and a shiny starter hunt in Elm's lab | Wild and egg hunts, co-play routes |
 
 Games are identified only by exact ROM hash (`game::Game`); unknown builds are refused. Imported MBC3 saves may carry the 48-byte clock footer that emulators append. The session keeps the exact file as `source.sav` and works with the 32 KiB cartridge SRAM; exports never include the footer. The bridge pins every cartridge clock with mGBA's `RTC_FAKE_EPOCH`, starting at 2026-01-01T12:00:00Z and advancing with emulated frames. Host time is never read, so checkpoints replay identically. The in-game clock the player sets is stored in SRAM relative to this cartridge clock.
 
-The private `native_checkpoints` Crystal test imports the Crystal save fixture (a pre-starter save with a clock footer) and keeps the exact file as the backup. It boots the game, captures a checkpoint, and replays the same schedule byte-identically in a new worker process. It exports a 32 KiB save that passes Crystal validation, and the original file is unchanged. `starter-search`, `grind`, and desktop co-play refuse non-Yellow sessions because their routines use Yellow's maps, text, and memory.
+The private `native_checkpoints` Crystal test imports the Crystal save fixture (a pre-starter save with a clock footer) and keeps the exact file as the backup. It boots the game, captures a checkpoint, and replays the same schedule byte-identically in a new worker process. It exports a 32 KiB save that passes Crystal validation, and the original file is unchanged. `grind` and desktop co-play refuse non-Yellow sessions because their routes use Yellow's maps; `starter-search` supports both games (see [Crystal starter search and shiny hunt](#crystal-starter-search-and-shiny-hunt)).
 
 Crystal observation (`src/game/observe_crystal.rs`, observation schema 4) decodes the pinned `pokecrystal11.sym` addresses. The worker reply names the session's game (protocol 4), and routines decode with that game's reader. The bridge reads WRAM bank 1 explicitly for `D000`-`DFFF`, so Game Boy Color bank switching cannot change the snapshot layout. Crystal scenes separate battle, outside-map (title, menus, and the save summary, from `wMapStatus`), running scripts, and the overworld. Text boxes, menus, and scripted movement are not yet separated.
 
@@ -149,6 +149,23 @@ Scaling on 2026-09-24 (Windows laptop, 16 logical CPUs, release build, one share
 | 16 | 24.5 s | 3.92 | 9,213 |
 
 Throughput saturates near 8 workers on this host. The count is user-selected, and measured admission is not implemented. Graceful stop no longer fails when SRAM holds partial writes that are not a valid save: such SRAM has no progress to preserve, and export still refuses it. Previously this made a new game unclosable before its first save.
+
+### Crystal starter search and shiny hunt
+
+`starter-search` also accepts Crystal 1.1 sessions. From a save in New Bark Town before the starter, it continues the game, walks into Elm's lab, and lets the introduction play. It then steps below the chosen Poke Ball (`--starter cyndaquil|totodile|chikorita`, default Cyndaquil) and stops at the "take this Pokemon?" YES/NO prompt with an empty party. That point is the `before starter` checkpoint. The route uses the shared routines and the ROM-backed Crystal map view.
+
+Attempts in both games press A once for the decision (the Poke Ball in Yellow, YES in Crystal) and advance all later text with B. B declines the nickname prompt; mashing A had opened the naming screen and named the hunted starter "AAAAAAAAAA". A and B close text on the same frame, and a replay with B reproduced the hunted DVs exactly.
+
+`--target shiny` stops at the first candidate that meets the Gen 2 rule: Defense, Speed, and Special DVs of 10 and an Attack DV with bit 1 set, one in 8,192 combinations. Shininess ranks first, then the DV total. Yellow refuses this target. Crystal outcomes keep changing far past Yellow's attempt range, so long searches use a delay ladder. Attempt `d` restores rung `d / 1000` and waits the remainder. Each worker creates rungs in its own session on demand, so no attempt waits more than 1,000 idle frames. Up to 200,000 attempts are accepted. `--checkpoint ID --delay N` replays one attempt, for example a hunt report's best, and `--save best` then saves and exports it. Reports name the searched game; reports made before this fix said `yellow-en-canonical` for Crystal.
+
+Evidence on 2026-09-24 (Windows laptop, release build):
+
+- A hunt with 8 workers found a shiny Cyndaquil at delay 16,090, with DVs 10/10/10/10. It completed 16,023 attempts with 14,115 distinct DV outcomes, 1,908 duplicates, and no failures in 1,105 s. That is 16.3 million emulated frames, about 14.5 attempts per second across the workers. A single hit after 16,023 attempts is ordinary variance for one in 8,192, not a measured rate.
+- Replaying delay 16,090 with `--delay` from the parent session's pre-starter checkpoint built 16 new rungs in a new process and reproduced the same DVs. `--save best` saved in game; the verified export holds a shiny level 5 Cyndaquil named CYNDAQUIL.
+- The `native_starter` Crystal test routes to Totodile, runs 12 attempts with more than six distinct outcomes, and repeats one ladder delay after another rung was built and used in between; both give the same DVs. It saves in game and verifies the export's DVs and shininess and the default nickname. The shiny test imports the hunted save into a fresh session, boots it, and observes the shiny Cyndaquil, with its name, in Elm's lab.
+- A one-off frame-by-frame experiment (not a kept test) found that restoring a rung replays identical memory regardless of what the worker ran before.
+
+This is one method: a gift starter with a checkpoint before generation. Wild encounters, flee and knockout protection, failed captures, full storage, and eggs are not implemented. The pre-starter save is a private fixture.
 
 ### Battle observation
 

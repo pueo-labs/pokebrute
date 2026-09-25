@@ -107,7 +107,9 @@ fn yellow_starter_search_preserves_saves_and_survives_a_fresh_boot() {
 
     // Continue from the preserved candidate, save in game, and export.
     driver.restore(&best.checkpoint).unwrap();
-    search::save_in_game(&mut driver).unwrap();
+    let saved_view = search::save_in_game(&mut driver).unwrap();
+    let member = &saved_view.party.as_ref().unwrap()[0];
+    assert_eq!(member.nickname.as_deref(), Some("PIKACHU"));
     let export = driver.export().unwrap();
     let saved = game::inspect_yellow_save(&fs::read(&export).unwrap()).unwrap();
     assert_eq!(saved.party.len(), 1);
@@ -200,6 +202,7 @@ fn parallel_search_branches_sessions_and_matches_serial_outcomes() {
         defense: 0,
         speed: 0,
         special: 0,
+        shiny: false,
     };
     let stopped =
         search::search_parallel(executable, &backend, &parent, &base, 2, 200, Some(target))
@@ -298,4 +301,93 @@ fn local_scripted_grind_raises_the_lead_on_route_1() {
     assert!(healed.heals >= 1, "{healed:?}");
     assert_eq!(healed.interventions_needed, 0);
     client.stop().unwrap();
+}
+
+#[test]
+#[ignore = "Requires the private Crystal fixture and built native bridge; see docs/development.md"]
+fn crystal_starter_search_uses_ladder_checkpoints_and_saves_in_game() {
+    let project = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let fixture = project.join(".local/fixtures/crystal");
+    let scratch = Scratch::new();
+    let directory = session::prepare(
+        &fixture.join("crystal.gbc"),
+        Some(&fixture.join("progress.sav")),
+        &scratch.0,
+    )
+    .unwrap();
+    let executable = Path::new(env!("CARGO_BIN_EXE_pokebrute"));
+    let mut client =
+        Client::spawn_headless(executable, &directory, &native_backend(&project)).unwrap();
+    let mut driver = WorkerDriver::start(&mut client).unwrap();
+    let prompt =
+        search::route_to_crystal_starter(&mut driver, search::CrystalStarter::Totodile).unwrap();
+    assert_eq!(
+        prompt.location.as_ref().unwrap().map.as_deref(),
+        Some("ELMS_LAB")
+    );
+    let base = driver.checkpoint(search::BASE_LABEL).unwrap();
+    let early = search::search(&mut driver, &base, 12, None).unwrap();
+    assert_eq!(early.completed, 12);
+    assert!(early.distinct_outcomes > 6, "{:?}", early.attempts);
+    // Ladder rungs are reused: the same large delay gives the same DVs after
+    // another rung was built and used in between. Reports sort by delay.
+    let ladder = search::search_delays(&mut driver, &base, &[1003, 2005, 1003], None).unwrap();
+    let repeated: Vec<_> = ladder
+        .attempts
+        .iter()
+        .filter(|attempt| attempt.delay == 1003)
+        .map(|attempt| attempt.dvs.unwrap())
+        .collect();
+    assert_eq!(repeated.len(), 2);
+    assert_eq!(repeated[0], repeated[1]);
+    // Keep the best Totodile, save through the start menu, and export.
+    let best = early.best.clone().unwrap();
+    driver.restore(&best.checkpoint).unwrap();
+    let saved_view = search::save_in_game(&mut driver).unwrap();
+    let member = &saved_view.party.as_ref().unwrap()[0];
+    assert_eq!(member.nickname.as_deref(), Some("TOTODILE"));
+    let export = driver.export().unwrap();
+    let saved = game::Game::Crystal
+        .inspect_save(&fs::read(&export).unwrap())
+        .unwrap();
+    assert_eq!(saved.party.len(), 1);
+    assert_eq!(saved.party[0].species_index, 158);
+    assert_eq!(saved.party[0].dvs, best.dvs);
+    assert_eq!(
+        saved.party[0].shiny,
+        Some(pokebrute::game::gen2_shiny(&best.dvs))
+    );
+    client.stop().unwrap();
+}
+
+#[test]
+#[ignore = "Requires the private shiny Crystal result under .local/fixtures/crystal-shiny"]
+fn hunted_shiny_starter_survives_a_fresh_boot() {
+    let project = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let rom = project.join(".local/fixtures/crystal/crystal.gbc");
+    let save = project.join(".local/fixtures/crystal-shiny/shiny-cyndaquil.sav");
+    let original = fs::read(&save).unwrap();
+    let summary = game::Game::Crystal.inspect_save(&original).unwrap();
+    assert_eq!(summary.party[0].shiny, Some(true));
+    let scratch = Scratch::new();
+    let directory = session::prepare(&rom, Some(&save), &scratch.0).unwrap();
+    let executable = Path::new(env!("CARGO_BIN_EXE_pokebrute"));
+    let mut client =
+        Client::spawn_headless(executable, &directory, &native_backend(&project)).unwrap();
+    let mut driver = WorkerDriver::start(&mut client).unwrap();
+    let booted = routine::continue_saved_game(&mut driver, 8000).unwrap();
+    let party = booted.party.clone().unwrap();
+    println!("{:?} {:?}", booted.location, party);
+    assert_eq!(
+        booted.location.as_ref().unwrap().map.as_deref(),
+        Some("ELMS_LAB")
+    );
+    assert_eq!(party.len(), 1);
+    assert_eq!(party[0].species.as_deref(), Some("Cyndaquil"));
+    // B declines the nickname prompt; the hunt must not type a name.
+    assert_eq!(party[0].nickname.as_deref(), Some("CYNDAQUIL"));
+    assert_eq!(party[0].shiny, Some(true));
+    assert_eq!(party[0].dvs, summary.party[0].dvs);
+    client.stop().unwrap();
+    assert_eq!(fs::read(&save).unwrap(), original);
 }

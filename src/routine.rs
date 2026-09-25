@@ -30,6 +30,8 @@ pub struct WorkerDriver<'a> {
     pub client: &'a mut Client,
     pub epoch: u64,
     pub frames: u64,
+    /// The game the worker reported when control was taken.
+    pub game: crate::game::Game,
     /// The session's verified ROM, read once for decoders that need it.
     rom: Option<Vec<u8>>,
 }
@@ -43,6 +45,8 @@ impl<'a> WorkerDriver<'a> {
         if let Some(error) = reply.header.error {
             return Err(error.into());
         }
+        let game = crate::game::Game::from_id(&reply.header.game_id)
+            .ok_or("Worker reported an unsupported game")?;
         // The session ROM is immutable and verified when the worker opens it.
         let rom =
             crate::game::read_bounded(&client.session().join("game.gb"), crate::game::MAX_ROM_SIZE)
@@ -51,6 +55,7 @@ impl<'a> WorkerDriver<'a> {
             epoch: reply.header.epoch,
             client,
             frames: 0,
+            game,
             rom,
         })
     }

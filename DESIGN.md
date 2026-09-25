@@ -1,6 +1,6 @@
 # PokéBrute product design
 
-Updated: 2026-09-24. Status: product design with an experimental Rust/Slint/mGBA integration on Windows. A headless Yellow starter search works end to end; co-play and shiny hunting remain planned. The Crystal scripts are historical prototypes. See the [development evidence](docs/development.md).
+Updated: 2026-09-24. Status: product design with an experimental Rust/Slint/mGBA integration on Windows. Headless starter search (Yellow and Crystal), a Crystal shiny starter hunt, and a local scripted Yellow co-player work end to end; broader co-play and encounter hunts remain planned. The Crystal scripts are historical prototypes. See the [development evidence](docs/development.md).
 
 PokéBrute lets you hand your own Pokémon game to a co-player, watch it make progress, and take the controller back. Starter selection and shiny hunting use the same session, viewing, control, and save system.
 
