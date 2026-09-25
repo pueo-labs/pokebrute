@@ -127,6 +127,14 @@ struct State {
     saved: Option<(Instant, Option<String>)>,
     /// The player has pressed a game key; the controls hint can go.
     input_seen: bool,
+    /// The session's game, for game-specific readings such as growth curves.
+    game: Option<Game>,
+    /// What the running task is doing now, when it differs from its default.
+    phrase: Option<String>,
+    /// The lead's progress to its next level, when its growth curve is known.
+    level_progress: Option<(f32, String)>,
+    /// Co-play is running; its panel shows the lead's level progress.
+    coplay: bool,
 }
 
 const PLAYING: &str =
@@ -165,6 +173,10 @@ impl State {
             location: None,
             saved: None,
             input_seen: false,
+            game: None,
+            phrase: None,
+            level_progress: None,
+            coplay: false,
         }
     }
 
@@ -177,6 +189,26 @@ impl State {
     /// Take team, player, and place from an observation. Unknown fields keep
     /// what was known.
     fn note(&mut self, observation: &Observation) {
+        // Title screens and menus leave stale or default values in memory.
+        if observation.scene == pokebrute::observation::Scene::OutsideMap {
+            return;
+        }
+        if let Some(lead) = observation.party.as_ref().and_then(|party| party.first())
+            && self.game == Some(Game::Yellow)
+            && let Some(experience) = lead.experience
+            && let Some(fraction) =
+                pokebrute::game::yellow_level_progress(lead.species_index, lead.level, experience)
+        {
+            self.level_progress = Some((
+                fraction,
+                format!(
+                    "{} is {:.0}% of the way to Lv {}",
+                    lead.species.as_deref().unwrap_or("The lead"),
+                    (fraction * 100.0).floor(),
+                    lead.level.saturating_add(1).min(100)
+                ),
+            ));
+        }
         if let Some(party) = &observation.party {
             self.team = Some(
                 party
@@ -271,13 +303,16 @@ fn ago(since: Instant) -> String {
 /// Tasks the co-player can take from here, with the reason when it cannot.
 fn tasks(game: Game, team: Option<&[Member]>) -> Vec<(String, String, bool)> {
     let has_team = team.is_some_and(|team| !team.is_empty());
-    let grind = match (game, has_team) {
-        (Game::Yellow, true) => (
+    // An unknown team (the title screen) allows grinding: the task continues
+    // the save and checks the party itself.
+    let no_team = team.is_some_and(<[Member]>::is_empty);
+    let grind = match (game, no_team) {
+        (Game::Yellow, false) => (
             "Walks to Route 1, battles with the best moves, heals at home, and stops one level up."
                 .to_owned(),
             true,
         ),
-        (Game::Yellow, false) => ("Needs a Pokemon first.".to_owned(), false),
+        (Game::Yellow, true) => ("Needs a Pokemon first.".to_owned(), false),
         (Game::Crystal, _) => (
             "Co-play routes are written for Yellow so far.".to_owned(),
             false,
@@ -322,6 +357,7 @@ pub fn run(session: &Path, backend: &Path) -> Result<()> {
     app.set_shiny_supported(game == Game::Crystal);
     app.set_choose_starter(game == Game::Crystal);
     let state = Arc::new(Mutex::new(State::new()));
+    state.lock().unwrap().game = Some(game);
     // The stream stays on this thread; the supervisor only feeds its queue.
     let (_output, sink) = match audio::Output::start() {
         Ok((output, sink)) => {
@@ -656,6 +692,10 @@ fn render(app: &App, state: &mut State, game: Game, shown: &mut Shown) {
 
     let activity = match &state.hunt {
         Some(hunt) => search_activity(hunt, &state.activity.title),
+        None if state.coplay => Activity {
+            progress: state.level_progress.clone(),
+            ..state.activity.clone()
+        },
         None => state.activity.clone(),
     };
     if shown.activity.as_ref() != Some(&activity) {
@@ -1001,9 +1041,10 @@ mod tests {
         assert!(yellow[0].2 && !yellow[1].2);
         let fresh = tasks(Game::Crystal, Some(&[]));
         assert!(!fresh[0].2 && fresh[1].2);
-        // Before the game shows a party the starter search may start; its
-        // route refuses a game that already has a Pokemon.
-        assert!(tasks(Game::Yellow, None)[1].2);
+        // Before the game shows a party both may start; each task checks
+        // the party itself.
+        assert!(tasks(Game::Yellow, None)[0].2 && tasks(Game::Yellow, None)[1].2);
+        assert!(!tasks(Game::Yellow, Some(&[]))[0].2);
     }
 
     #[test]
@@ -1098,6 +1139,34 @@ mod tests {
                     state.saved = Some((Instant::now(), Some("Route 1".into())));
                     state.event("Saved in game at Route 1");
                     state.panel = Some("play");
+                }),
+            ),
+            (
+                "coplay-yellow",
+                Game::Yellow,
+                Box::new(|state: &mut State| {
+                    state.owner = Owner::Agent;
+                    state.task_running = true;
+                    state.coplay = true;
+                    state.team = Some(vec![pikachu.clone()]);
+                    state.player = Some("ASH".into());
+                    state.location = Some("Route 1".into());
+                    state.panel = Some("task");
+                    state.level_progress =
+                        Some((0.62, "Pikachu is 62% of the way to Lv 10".into()));
+                    state.activity = Activity {
+                        title: "Co-player: grinding a level".into(),
+                        text: "Grinding on Route 1. Pikachu Lv 9, HP 21/27.".into(),
+                        facts: vec![
+                            "Goal: the lead reaches Lv 10 on Route 1, healing at home below 40% HP, within 30 battles.".into(),
+                            "Battles won 3, lost 0. Heals 1.".into(),
+                        ],
+                        primary: "Take control".into(),
+                        ..Activity::default()
+                    };
+                    state.event("Healed at home");
+                    state.event("Won against a wild Pidgey Lv 3");
+                    state.event("Won against a wild Rattata Lv 2");
                 }),
             ),
             (

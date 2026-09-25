@@ -400,7 +400,17 @@ fn grind(options: &BTreeMap<String, String>) -> Result<()> {
     let mut driver = WorkerDriver::start(&mut client)?;
     routine::continue_saved_game(&mut driver, 6000)?;
     grind::to_route_1(&mut driver)?;
-    let report = grind::grind(&mut driver, goal, grind::heal_at_home, 3_000_000)?;
+    let report = grind::grind(
+        &mut driver,
+        goal,
+        grind::heal_at_home,
+        3_000_000,
+        |report| {
+            if let Some(event) = report.events.last() {
+                eprintln!("{}: {}", event.kind, event.detail);
+            }
+        },
+    )?;
     let export = if save {
         search::save_in_game(&mut driver)?;
         Some(driver.export()?)

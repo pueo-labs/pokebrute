@@ -116,8 +116,10 @@ impl Store {
         if self.recovery.is_some() {
             return Err("Acknowledge recovered progress before writing a new revision".into());
         }
-        // Unchanged data, including a new game's untouched SRAM, needs no revision.
-        if bytes == self.save {
+        // Unchanged progress needs no revision: that includes a new game's
+        // untouched SRAM and changes only in the game's scratch memory, which
+        // Gen 1 rewrites whenever a battle decompresses Pokemon pictures.
+        if self.game.same_progress(bytes, &self.save) {
             return Ok(self.sequence());
         }
         let summary = self.game.inspect_save(bytes)?;
@@ -252,6 +254,10 @@ mod tests {
             fs::remove_dir_all(&self.0).unwrap();
         }
     }
+    /// A Hall of Fame byte: saved progress outside the main checksum and
+    /// outside Gen 1's scratch sprite buffers.
+    const PROGRESS: usize = 0x600;
+
     fn baseline() -> Vec<u8> {
         // Synthetic SRAM only, not commercial game data.
         let mut bytes = vec![0; game::SAVE_SIZE];
@@ -268,13 +274,31 @@ mod tests {
     }
 
     #[test]
+    fn scratch_memory_changes_publish_no_revision() {
+        let scratch = Scratch::new();
+        let original = baseline();
+        let mut store =
+            Store::open(scratch.0.clone(), "test", Game::Yellow, original.clone()).unwrap();
+        // A battle rewrites the sprite buffers at the start of bank 0.
+        let mut pictures = original.clone();
+        pictures[0x10..0x498].fill(0x5a);
+        assert_eq!(store.persist(&pictures).unwrap(), 0);
+        assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 0);
+        let mut progress = pictures.clone();
+        progress[PROGRESS] = 7;
+        assert_eq!(store.persist(&progress).unwrap(), 1);
+        assert!(!Game::Yellow.same_progress(&original, &progress));
+        assert!(Game::Crystal.same_progress(&original, &pictures));
+    }
+
+    #[test]
     fn reopen_preserves_latest_revision_and_rejects_invalid_updates() {
         let scratch = Scratch::new();
         let original = baseline();
         let mut store =
             Store::open(scratch.0.clone(), "test", Game::Yellow, original.clone()).unwrap();
         let mut changed = original.clone();
-        changed[0] = 42;
+        changed[PROGRESS] = 42;
         assert_eq!(store.persist(&changed).unwrap(), 1);
         assert_eq!(store.persist(&changed).unwrap(), 1);
         let mut broken = changed.clone();
@@ -294,10 +318,10 @@ mod tests {
         let mut store =
             Store::open(scratch.0.clone(), "test", Game::Yellow, original.clone()).unwrap();
         let mut first = original.clone();
-        first[0] = 1;
+        first[PROGRESS] = 1;
         store.persist(&first).unwrap();
         let mut second = first.clone();
-        second[0] = 2;
+        second[PROGRESS] = 2;
         store.persist(&second).unwrap();
         drop(store);
         let latest = scratch.0.join("revision-00000000000000000002/save.sav");
@@ -312,7 +336,7 @@ mod tests {
         assert!(recovered.recovery().is_some());
         assert!(recovered.persist(&first).is_err());
         recovered.acknowledge_recovery();
-        first[0] = 3;
+        first[PROGRESS] = 3;
         assert_eq!(recovered.persist(&first).unwrap(), 3);
         assert_eq!(fs::read(latest).unwrap(), second);
         assert_eq!(fs::read(unfinished.join("save.sav")).unwrap(), b"partial");
@@ -325,7 +349,7 @@ mod tests {
         let mut store =
             Store::open(scratch.0.clone(), "first", Game::Yellow, original.clone()).unwrap();
         let mut changed = original.clone();
-        changed[0] = 1;
+        changed[PROGRESS] = 1;
         store.persist(&changed).unwrap();
         let foreign =
             Store::open(scratch.0.clone(), "second", Game::Yellow, original.clone()).unwrap();
