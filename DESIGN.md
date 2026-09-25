@@ -25,6 +25,58 @@ The [specification](docs/specification.md) defines acceptance requirements. The 
 
 The live game is the primary view. Keep the current objective, control owner, pause/takeover controls, progress, and stopping limits visible beside it. An event timeline records observed actions and results. Detailed diagnostics belong in an inspection view, while the main view explains what the game is doing and why it paused.
 
+## What is on screen
+
+At any moment a player wants answers to a few questions. Every screen is judged by how directly it answers them, in the game's own terms rather than the engine's:
+
+| Question | Answered by |
+| --- | --- |
+| What is happening right now? | One plain sentence: "Walking to tall grass on Route 1", "Battling a wild Pidgey", "Searching: attempt 4,210" |
+| Who has the controller, and how do I take it? | An always-visible owner badge (You, Co-player, Paused) and one Take control action; any key or button also takes over |
+| Is my progress safe? | In-game save status: "Saved in game 3 min ago on Route 1", or a warning that recent progress is unsaved |
+| How far along is it, and when will it stop? | Progress against the objective and its limits, with measured rates; no invented time estimates for random events |
+| Is the result any good? | Values in context: stat bars against the maximum, rank among attempts, shininess with its rule |
+| What happened while I looked away? | An event timeline of battles, level ups, heals, candidates, and stops |
+| What went wrong, and what now? | A plain explanation with the next step, never a raw error code |
+
+### Layout
+
+- **Header strip** (one line): game and player name, location, the owner badge, save status, and speed. The product logo and tagline do not take space from the game.
+- **Game view**: the largest element, at the game's own aspect ratio, pixel-exact where the window allows integer scaling. It always shows the session that owns the controller.
+- **Companion panel** beside the game: its content follows the current activity (below) and it has one primary action at a time instead of a stack of equal buttons.
+- **Details drawer**, closed by default: frame counter, save revision numbers, audio device and underruns, gamepads, worker health, and admission measurements. These are for diagnosis, not play.
+- **Help overlay** on first run and on request: keyboard and gamepad mappings. Controls help is not permanent screen text.
+- **Menus** for rarer actions: export, saves, sessions, and details.
+
+At narrow widths the companion panel moves below the game or into a drawer; the game view never shrinks below 2x scale while the window allows it.
+
+### Companion panel by activity
+
+| Activity | What the player cares about | Shown |
+| --- | --- | --- |
+| Playing yourself | Your team and where you are; what the co-player could do from here | Team cards (species, level, HP bar, status); location; Hand over, which opens the task sheet |
+| Choosing a task | What each task will do to this game, what it needs, what it costs | Task sheet listing only tasks this game and moment support, with the reason others are unavailable; a short setup (goal, limits) with defaults; the plan in one sentence and the resources it uses |
+| Co-play | Progress toward the goal; what it is doing and why; when it will stop | Objective with a progress bar (for example Lv 9 to 12, experience to next level); the current sentence; battles won and lost, heals, elapsed time; limits; recent timeline; Take control |
+| Starter search | How good the best is; how much has been searched; whether to keep going | Goal and budget; attempts, rate, and admitted workers; the best candidate with stat bars and its rank among attempts; for shiny goals, the odds per attempt and the chance a shiny would have appeared by now (not a countdown); Stop |
+| Result | What was found, and what happens if I keep it | Result card: species, DVs as bars with the maximum, shininess, attempt and rank; actions Keep it in my game (replay and save in game), Keep searching, and Discard. Nothing changes the player's save until they keep a result, and the candidate stays preserved either way |
+| Shiny hunt (encounters) | Encounter count, rate, odds, sessions running; the moment of discovery | Counter per session and total, encounters per hour, cumulative chance, session tiles; on discovery a banner and sound, the view switches to that session, protection is shown active (no running, knockout, or release), then catching and saving |
+| Paused or failed | Why it stopped, whether anything was lost, what to do | The reason in a sentence, the last in-game save, and the next step (resume, take over, recover) |
+
+### Other screens
+
+- **Library** (start screen): recent sessions as cards with game, player, location, team, and last played; Add a game identifies the build and lists what it supports (play, co-play, starter search, shiny hunt, export), with reasons for anything unavailable.
+- **Saves**: in-game save history with time, location, and team; which save is current; export to a file or a cartridge with its destination identity and backup; recovery notices.
+- **Sessions** (hunting 1 to 16+): a grid of session tiles with state (running, paused, found, failed), counts, and rate. Background search workers without video show status only; selecting a tile makes it the main view without moving the controller.
+
+### Principles
+
+- One primary action per activity, placed consistently; Take control is always reachable.
+- Plain language and the game's own terms; show what a number means (a DV of 15 is the maximum).
+- Honest numbers: measured rates, attempt counts, and probabilities rather than promises. Unknown values say they are unknown.
+- The player's save changes only through an in-game save the player chose, or a task the player started that says it will save.
+- Diagnostics are available but out of the way; nothing developer-facing is permanent screen text.
+- Keyboard and screen-reader access for every action; text scales without clipping.
+
 You can start by playing manually. An agent task asks for an objective and applicable limits, then shows whether the selected game and observation policy support it. Taking control must release agent-held buttons and accept manual input without waiting for a model response. Giving control back refreshes the observation and reconciles the objective with whatever changed during manual play.
 
 The initial watch experience is a local live game view with audio. Public broadcasting, chat integration, and a generated narrator are not prerequisites. Later highlights or narration must follow recorded game events. Never present generated commentary as the model's private reasoning.

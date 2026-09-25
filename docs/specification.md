@@ -28,7 +28,7 @@ Manual launch, observation, each task, starter search, each hunt method, save ex
 
 ### VIEW-01 Live game and understandable controls
 
-The native interface must show the actual game, audio, objective, control owner, progress, limits, and pause/takeover controls. Manual play must work without a decision provider. Observed events and suggested actions must remain distinguishable. Later narration/highlights must derive from recorded events.
+The native interface must show the actual game, audio, objective, control owner, progress, limits, and pause/takeover controls. It must state the current activity in plain language and the in-game save status (time and place of the last in-game save, or unsaved progress). Search and hunt results must show values in context (range maxima, rank among attempts, the rule behind shininess), and the player's save must not change until the player keeps a result or starts a task that says it will save. Diagnostics (frame counters, revision numbers, device rates, worker health) belong in a separate inspection view. Manual play must work without a decision provider. Observed events and suggested actions must remain distinguishable. Later narration/highlights must derive from recorded events.
 
 Verify keyboard/gamepad focus, text scaling, screen-reader access, frame age, audio underruns, and responsiveness while background work runs. Establish numerical budgets before measuring; report results under stated hardware conditions rather than promising zero latency.
 
