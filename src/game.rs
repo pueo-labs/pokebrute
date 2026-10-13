@@ -136,15 +136,39 @@ pub fn sha256(bytes: &[u8]) -> String {
     result
 }
 
-pub fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
+/// Read `path` up to `limit` bytes. Failures name the caller's role and path:
+/// `Cannot read ROM /tmp/missing.gb: No such file or directory`.
+pub fn read_bounded(path: &Path, limit: usize, role: &str) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    File::open(path)?
-        .take(limit as u64 + 1)
-        .read_to_end(&mut bytes)?;
+    let file = File::open(path).map_err(|error| cannot_read(role, path, &error))?;
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| cannot_read(role, path, &error))?;
     if bytes.len() > limit {
-        return Err(format!("File exceeds the {limit}-byte limit").into());
+        return Err(format!(
+            "Cannot read {role} {}: file exceeds the {limit}-byte limit",
+            path.display()
+        )
+        .into());
     }
     Ok(bytes)
+}
+
+fn cannot_read(
+    role: &str,
+    path: &Path,
+    error: &std::io::Error,
+) -> Box<dyn std::error::Error + Send + Sync> {
+    format!("Cannot read {role} {}: {}", path.display(), io_text(error)).into()
+}
+
+/// OS text without the numeric suffix, so messages stay stable across libcs.
+pub fn io_text(error: &std::io::Error) -> String {
+    let full = error.to_string();
+    match full.rfind(" (os error ") {
+        Some(index) if full.ends_with(')') => full[..index].to_string(),
+        _ => full,
+    }
 }
 
 pub fn verify_yellow(rom: &[u8]) -> Result<()> {

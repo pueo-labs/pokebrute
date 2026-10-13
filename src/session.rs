@@ -62,13 +62,13 @@ pub fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
 
 /// Create an isolated session. Without a save, the game starts from blank SRAM.
 pub fn prepare(rom_path: &Path, save_path: Option<&Path>, root: &Path) -> Result<PathBuf> {
-    let rom = game::read_bounded(rom_path, game::MAX_ROM_SIZE)?;
+    let rom = game::read_bounded(rom_path, game::MAX_ROM_SIZE, "ROM")?;
     let game = Game::identify(&rom)?;
     // The source keeps the exact imported file, including any clock footer;
     // the working save is the cartridge SRAM alone.
     let (source, save, summary) = match save_path {
         Some(path) => {
-            let source = game::read_bounded(path, game::MAX_IMPORTED_SAVE)?;
+            let source = game::read_bounded(path, game::MAX_IMPORTED_SAVE, "save")?;
             let sram = game::cartridge_sram(&source)?.to_vec();
             let summary = game.inspect_save(&sram)?;
             (Some(source), sram, Some(summary))
@@ -107,13 +107,16 @@ pub fn prepare(rom_path: &Path, save_path: Option<&Path>, root: &Path) -> Result
 /// Returns the new session directory and its copy of the checkpoint.
 pub fn branch(parent: &Path, checkpoint_id: &str, root: &Path) -> Result<(PathBuf, String)> {
     let parent = fs::canonicalize(parent)?;
-    let parent_manifest: Manifest =
-        serde_json::from_slice(&game::read_bounded(&parent.join("session.json"), 16384)?)?;
+    let parent_manifest: Manifest = serde_json::from_slice(&game::read_bounded(
+        &parent.join("session.json"),
+        16384,
+        "session manifest",
+    )?)?;
     if !(1..=SCHEMA_VERSION).contains(&parent_manifest.schema_version) {
         return Err("Unsupported parent session schema".into());
     }
     let game = manifest_game(&parent_manifest)?;
-    let rom = game::read_bounded(&parent.join("game.gb"), game::MAX_ROM_SIZE)?;
+    let rom = game::read_bounded(&parent.join("game.gb"), game::MAX_ROM_SIZE, "ROM")?;
     if Game::identify(&rom)? != game {
         return Err("Parent session ROM differs from its manifest".into());
     }
@@ -178,9 +181,45 @@ pub struct Session {
     _lock: File,
 }
 
+/// A directory is a session only when `session.json` is already there.
+/// This reads nothing else and creates no files, so a typo cannot leave
+/// `writer.lock` in an ordinary directory.
+pub fn require_session(directory: &Path) -> Result<PathBuf> {
+    if !directory.join("session.json").is_file() {
+        return Err(format!(
+            "not a PokeBrute session directory: {}; create one with `pokebrute prepare`",
+            directory.display()
+        )
+        .into());
+    }
+    fs::canonicalize(directory).map_err(|error| {
+        format!(
+            "Cannot read session manifest {}: {}",
+            directory.join("session.json").display(),
+            game::io_text(&error)
+        )
+        .into()
+    })
+}
+
 impl Session {
     pub fn open(directory: &Path) -> Result<Self> {
-        let directory = fs::canonicalize(directory)?;
+        let directory = require_session(directory)?;
+        let manifest: Manifest = serde_json::from_slice(&game::read_bounded(
+            &directory.join("session.json"),
+            16384,
+            "session manifest",
+        )?)?;
+        // Schema 1 predates new-game sessions and always recorded an import.
+        if !(1..=SCHEMA_VERSION).contains(&manifest.schema_version)
+            || (manifest.schema_version == 1 && manifest.source_save.is_none())
+            || (manifest.schema_version < 3 && manifest.parent.is_some())
+            || (manifest.parent.is_some() && manifest.source_save.is_some())
+        {
+            return Err("Unsupported session schema".into());
+        }
+        let game = manifest_game(&manifest)?;
+        // The manifest is valid. Only then take the writer lock.
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
@@ -194,22 +233,11 @@ impl Session {
             }
             Err(TryLockError::Error(error)) => return Err(error.into()),
         }
-        let manifest: Manifest =
-            serde_json::from_slice(&game::read_bounded(&directory.join("session.json"), 16384)?)?;
-        // Schema 1 predates new-game sessions and always recorded an import.
-        if !(1..=SCHEMA_VERSION).contains(&manifest.schema_version)
-            || (manifest.schema_version == 1 && manifest.source_save.is_none())
-            || (manifest.schema_version < 3 && manifest.parent.is_some())
-            || (manifest.parent.is_some() && manifest.source_save.is_some())
-        {
-            return Err("Unsupported session schema".into());
-        }
-        let game = manifest_game(&manifest)?;
-        let rom = game::read_bounded(&directory.join("game.gb"), game::MAX_ROM_SIZE)?;
+        let rom = game::read_bounded(&directory.join("game.gb"), game::MAX_ROM_SIZE, "ROM")?;
         if Game::identify(&rom)? != game {
             return Err("Session ROM differs from its manifest".into());
         }
-        let save = game::read_bounded(&directory.join("working.sav"), game::SAVE_SIZE)?;
+        let save = game::read_bounded(&directory.join("working.sav"), game::SAVE_SIZE, "save")?;
         match (&manifest.source_save, &manifest.parent) {
             (_, Some(parent)) => {
                 if directory.join("source.sav").exists()
@@ -219,8 +247,11 @@ impl Session {
                 }
             }
             (Some(summary), None) => {
-                let source =
-                    game::read_bounded(&directory.join("source.sav"), game::MAX_IMPORTED_SAVE)?;
+                let source = game::read_bounded(
+                    &directory.join("source.sav"),
+                    game::MAX_IMPORTED_SAVE,
+                    "save",
+                )?;
                 if &game.inspect_save(game::cartridge_sram(&source)?)? != summary {
                     return Err("Session source backup differs from its manifest".into());
                 }
@@ -348,5 +379,36 @@ mod tests {
         assert!(write_new(&path, b"replacement").is_err());
         assert_eq!(fs::read(&path).unwrap(), b"preserved");
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn open_does_not_create_a_lock_outside_a_session() {
+        let directory = std::env::temp_dir().join(format!(
+            "pokebrute-nosession-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        let missing = directory.join("missing");
+        let error = match Session::open(&missing) {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("opened a missing directory"),
+        };
+        assert!(error.contains("not a PokeBrute session directory"));
+        assert!(error.contains("pokebrute prepare"));
+        assert!(!missing.join("writer.lock").exists());
+        let error = match Session::open(&directory) {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("opened an empty directory"),
+        };
+        assert!(error.contains(&directory.display().to_string()));
+        assert!(!directory.join("writer.lock").exists());
+        fs::write(directory.join("session.json"), b"[]").unwrap();
+        assert!(Session::open(&directory).is_err());
+        assert!(!directory.join("writer.lock").exists());
+        fs::remove_dir_all(&directory).unwrap();
     }
 }

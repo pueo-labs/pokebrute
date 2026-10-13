@@ -2,6 +2,7 @@
 //! Nintendo layout: the east face button is A and the south face button is B.
 
 use gilrs::{Axis, Button, Gilrs};
+use pokebrute::Result;
 
 const A: u8 = 1;
 const B: u8 = 2;
@@ -15,6 +16,16 @@ const STICK_THRESHOLD: f32 = 0.5;
 
 pub struct Pads {
     gilrs: Option<Gilrs>,
+}
+
+/// Initialise gilrs and return the connected gamepad names.
+pub fn list_names() -> Result<Vec<String>> {
+    let mut gilrs = Gilrs::new().map_err(|error| format!("Gamepad backend: {error}"))?;
+    while gilrs.next_event().is_some() {}
+    Ok(gilrs
+        .gamepads()
+        .map(|(_, pad)| pad.name().to_owned())
+        .collect())
 }
 
 impl Pads {

@@ -48,9 +48,12 @@ impl<'a> WorkerDriver<'a> {
         let game = crate::game::Game::from_id(&reply.header.game_id)
             .ok_or("Worker reported an unsupported game")?;
         // The session ROM is immutable and verified when the worker opens it.
-        let rom =
-            crate::game::read_bounded(&client.session().join("game.gb"), crate::game::MAX_ROM_SIZE)
-                .ok();
+        let rom = crate::game::read_bounded(
+            &client.session().join("game.gb"),
+            crate::game::MAX_ROM_SIZE,
+            "ROM",
+        )
+        .ok();
         Ok(Self {
             epoch: reply.header.epoch,
             client,

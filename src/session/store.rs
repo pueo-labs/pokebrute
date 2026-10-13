@@ -164,8 +164,11 @@ fn read_revision(
             return Err("Revision files must be regular files".into());
         }
     }
-    let revision: Revision =
-        serde_json::from_slice(&game::read_bounded(&path.join("receipt.json"), 16384)?)?;
+    let revision: Revision = serde_json::from_slice(&game::read_bounded(
+        &path.join("receipt.json"),
+        16384,
+        "revision receipt",
+    )?)?;
     if revision.schema_version != 1
         || revision.session_id != session_id
         || revision.rom_sha256 != game.rom_sha256()
@@ -176,7 +179,7 @@ fn read_revision(
     {
         return Err("Revision identity or schema differs from its session".into());
     }
-    let bytes = game::read_bounded(&path.join("save.sav"), game::SAVE_SIZE)?;
+    let bytes = game::read_bounded(&path.join("save.sav"), game::SAVE_SIZE, "revision save")?;
     if game.inspect_save(&bytes)?.sha256 != revision.save_sha256 {
         return Err("Revision fingerprint does not match its receipt".into());
     }
@@ -210,7 +213,7 @@ pub(super) fn publish(root: &Path, name: &str, files: &[(&str, &[u8])]) -> Resul
         write_new(&pending.join(file), bytes)?;
     }
     for (file, bytes) in files {
-        if game::read_bounded(&pending.join(file), bytes.len())? != *bytes {
+        if game::read_bounded(&pending.join(file), bytes.len(), "published file")? != *bytes {
             return Err("Save publication readback differs from its input".into());
         }
     }

@@ -68,14 +68,14 @@ jobs:
           # The image version covers compiler changes; CMake still verifies
           # the cached mGBA checkout is clean and at the pinned commit.
           key: native-${{ steps.image.outputs.version }}-${{ hashFiles('native/**') }}
-      - name: Test portable core and IPC
-        run: cargo test --locked --all-targets --no-default-features
-      - name: Check portable core warnings
-        run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
       - name: Configure native bridge
         run: cmake -S native -B build/native -DCMAKE_BUILD_TYPE=Release
       - name: Build native bridge
         run: cmake --build build/native --config Release --parallel
+      - name: Test portable core and IPC
+        run: cargo test --locked --all-targets --no-default-features
+      - name: Check portable core warnings
+        run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
       - name: Linux desktop prerequisites
         if: runner.os == 'Linux'
         run: |

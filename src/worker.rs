@@ -2,12 +2,18 @@ use crate::runtime::Runtime;
 use pokebrute::{
     Result,
     control::{Control, Owner},
+    game::{self, observe::SNAPSHOT_BYTES},
+    probe,
     protocol::{Command, Header, MAX_AUDIO_FRAMES, Reply, Segment, VERSION, write_reply},
-    session::Session,
+    session::{
+        Session,
+        checkpoint::{self, Capture},
+    },
 };
 use std::{
+    fs,
     io::{self, BufRead, BufReader, Read},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 /// Worker-owned execution state for one session and one native core.
@@ -348,4 +354,266 @@ pub fn run(session_path: &Path, backend: &Path, video: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+struct ProbeCleanup(PathBuf);
+
+impl Drop for ProbeCleanup {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Boot the generated probe ROM in this process and speak the worker protocol.
+/// Checkpoints land in a temporary directory that is removed on exit.
+pub fn run_probe(backend: &Path, video: bool) -> Result<()> {
+    let rom = probe::rom();
+    let save = game::blank_save();
+    let runtime = Runtime::open(backend, rom, &save, !video)?;
+    let root = std::env::temp_dir().join(format!(
+        "pokebrute-probe-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    fs::create_dir_all(&root)?;
+    let _cleanup = ProbeCleanup(root.clone());
+    let mut probe_worker = ProbeWorker {
+        runtime,
+        video,
+        control: Control::default(),
+        frame: 0,
+        mark: None,
+        checkpoints: root.join("checkpoints"),
+        rom_sha256: game::sha256(rom),
+    };
+    let mut input = BufReader::new(io::stdin().lock());
+    let mut output = io::stdout().lock();
+    loop {
+        let mut line = String::new();
+        if (&mut input).take(4097).read_line(&mut line)? == 0 {
+            break;
+        }
+        if line.len() > 4096 || !line.ends_with('\n') {
+            return Err("Worker command is truncated or too large".into());
+        }
+        let command: Command = serde_json::from_str(&line)?;
+        let mut out = Outcome::default();
+        probe_worker.handle(command, &mut out)?;
+        let header = Header {
+            protocol: VERSION,
+            game_id: "probe".into(),
+            frame: probe_worker.frame,
+            epoch: probe_worker.control.epoch(),
+            owner: probe_worker.control.owner(),
+            title_byte: probe_worker.runtime.read_rom8(0x134),
+            pixel_bytes: out.pixels.len(),
+            memory_bytes: out.memory.len(),
+            audio_frames: 0,
+            export: None,
+            checkpoint: out.checkpoint,
+            revision: 0,
+            recovery: None,
+            save_error: out.save_error,
+            error: out.error,
+        };
+        let reply = Reply {
+            header,
+            pixels: out.pixels,
+            memory: out.memory,
+            audio: Vec::new(),
+        };
+        write_reply(&mut output, &reply)?;
+        if out.stopping {
+            break;
+        }
+    }
+    Ok(())
+}
+
+struct ProbeWorker {
+    runtime: Runtime,
+    video: bool,
+    control: Control,
+    frame: u64,
+    mark: Option<(Vec<u8>, Vec<u8>, u64)>,
+    checkpoints: PathBuf,
+    rom_sha256: String,
+}
+
+impl ProbeWorker {
+    fn authorized(&self, owner: Owner, epoch: u64) -> bool {
+        self.control.owner() == owner && self.control.epoch() == epoch
+    }
+
+    fn run_frames(
+        &mut self,
+        frames: usize,
+        keys: u8,
+        video: bool,
+        observe: bool,
+        out: &mut Outcome,
+    ) -> Result<()> {
+        let keys = vec![keys; frames];
+        let previous = if observe && frames >= 2 {
+            self.runtime.run(&keys[..frames - 1], false)?;
+            let memory = self.runtime.read_memory()?;
+            if let Some(pixels) = self.runtime.run(&keys[frames - 1..], video)? {
+                out.pixels = pixels;
+            }
+            Some(memory)
+        } else {
+            if let Some(pixels) = self.runtime.run(&keys, video)? {
+                out.pixels = pixels;
+            }
+            None
+        };
+        self.frame += frames as u64;
+        if observe {
+            let current = self.runtime.read_memory()?;
+            if let Some(mut previous) = previous {
+                previous.extend_from_slice(&current);
+                if previous.len() == 2 * SNAPSHOT_BYTES {
+                    out.memory = previous;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn handle(&mut self, command: Command, out: &mut Outcome) -> Result<()> {
+        match command {
+            Command::Control { owner } => {
+                self.control.transition(owner);
+            }
+            Command::Step {
+                frames,
+                keys,
+                epoch,
+                owner,
+            } => {
+                if !self.video {
+                    out.error = Some("This worker runs without video".into());
+                } else if frames == 0 || frames > 120 || !self.control.accepts(owner, epoch) {
+                    out.error = Some(
+                        "Rejected stale authority, paused state, or excessive frame budget".into(),
+                    );
+                } else {
+                    self.run_frames(frames as usize, keys, true, false, out)?;
+                }
+            }
+            Command::Run {
+                segments,
+                epoch,
+                owner,
+                video,
+                observe,
+            } => {
+                if video && !self.video {
+                    out.error = Some("This worker runs without video".into());
+                } else if !self.control.accepts(owner, epoch) {
+                    out.error = Some("Rejected stale authority or paused state".into());
+                } else if let Err(error) = Command::schedule_frames(&segments) {
+                    out.error = Some(error.to_string());
+                } else if segments.len() != 1 {
+                    out.error = Some("The probe worker accepts one input segment".into());
+                } else {
+                    let segment = segments[0];
+                    self.run_frames(
+                        usize::from(segment.frames),
+                        segment.keys,
+                        video,
+                        observe,
+                        out,
+                    )?;
+                }
+            }
+            Command::Checkpoint {
+                label,
+                epoch,
+                owner,
+            } => {
+                if !self.authorized(owner, epoch) {
+                    out.error = Some("Rejected stale checkpoint authority".into());
+                } else {
+                    let state = self.runtime.save_state()?;
+                    let save = self.runtime.save()?;
+                    let engine = self.runtime.engine().to_owned();
+                    match checkpoint::create(
+                        &self.checkpoints,
+                        Capture {
+                            session_id: "probe",
+                            rom_sha256: &self.rom_sha256,
+                            engine: &engine,
+                            frame: self.frame,
+                            label: &label,
+                            save_revision: 0,
+                            state: &state,
+                            save: &save,
+                            origin: None,
+                        },
+                    ) {
+                        Ok(id) => out.checkpoint = Some(id),
+                        Err(error) => out.error = Some(error.to_string()),
+                    }
+                }
+            }
+            Command::Restore {
+                checkpoint,
+                epoch,
+                owner,
+            } => {
+                if !self.authorized(owner, epoch) {
+                    out.error = Some("Rejected stale restore authority".into());
+                } else {
+                    let engine = self.runtime.engine().to_owned();
+                    match checkpoint::load(
+                        &self.checkpoints,
+                        &checkpoint,
+                        "probe",
+                        &self.rom_sha256,
+                        &engine,
+                    ) {
+                        Ok(loaded) => {
+                            self.runtime.load_state(&loaded.state, &loaded.save)?;
+                            self.frame = loaded.receipt.frame;
+                            self.mark = None;
+                            self.control.transition(owner);
+                            out.checkpoint = Some(checkpoint);
+                        }
+                        Err(error) => out.error = Some(error.to_string()),
+                    }
+                }
+            }
+            Command::Mark { epoch, owner } => {
+                if !self.authorized(owner, epoch) {
+                    out.error = Some("Rejected stale mark authority".into());
+                } else {
+                    let state = self.runtime.save_state()?;
+                    let save = self.runtime.save()?;
+                    self.mark = Some((state, save, self.frame));
+                }
+            }
+            Command::Rewind { epoch, owner } => {
+                if !self.authorized(owner, epoch) {
+                    out.error = Some("Rejected stale rewind authority".into());
+                } else if let Some((state, save, frame)) = &self.mark {
+                    self.runtime.load_state(state, save)?;
+                    self.frame = *frame;
+                    self.control.transition(owner);
+                } else {
+                    out.error = Some("No mark to rewind to".into());
+                }
+            }
+            Command::Stop => out.stopping = true,
+            Command::Audio { .. }
+            | Command::Export
+            | Command::Flush
+            | Command::AcknowledgeRecovery => {
+                out.error = Some("The probe worker does not export or play audio".into());
+            }
+        }
+        Ok(())
+    }
 }

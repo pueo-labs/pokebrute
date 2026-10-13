@@ -5,6 +5,7 @@ pub mod control;
 pub mod game;
 pub mod grind;
 pub mod observation;
+pub mod probe;
 pub mod protocol;
 pub mod routine;
 pub mod search;

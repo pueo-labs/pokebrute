@@ -341,7 +341,18 @@ fn tasks(game: Game, team: Option<&[Member]>) -> Vec<(String, String, bool)> {
     ]
 }
 
+/// Default output device name and sample rate.
+pub fn output_device() -> Result<(String, u32)> {
+    audio::probe_output()
+}
+
+/// Connected gamepad names. An initialisation failure is returned.
+pub fn gamepad_names() -> Result<Vec<String>> {
+    gamepad::list_names()
+}
+
 pub fn run(session: &Path, backend: &Path) -> Result<()> {
+    pokebrute::session::require_session(session)?;
     // Select the only renderer in this experimental build explicitly.
     slint::BackendSelector::new()
         .backend_name("winit".into())
@@ -350,7 +361,7 @@ pub fn run(session: &Path, backend: &Path) -> Result<()> {
     let app = App::new()?;
     // The game comes from the session manifest; the worker validates it again.
     let manifest: pokebrute::session::Manifest = serde_json::from_slice(
-        &pokebrute::game::read_bounded(&session.join("session.json"), 16384)?,
+        &pokebrute::game::read_bounded(&session.join("session.json"), 16384, "session manifest")?,
     )?;
     let game = Game::from_id(&manifest.game_id).ok_or("Unsupported session game")?;
     // Only Crystal has shiny Pokemon and a choice of starter.
@@ -786,8 +797,12 @@ fn supervise(
     let mut client = Client::spawn(&std::env::current_exe()?, session, backend)?;
     // The session ROM is immutable and verified when the worker opens it;
     // routines need it for the Crystal map view.
-    let rom =
-        pokebrute::game::read_bounded(&session.join("game.gb"), pokebrute::game::MAX_ROM_SIZE).ok();
+    let rom = pokebrute::game::read_bounded(
+        &session.join("game.gb"),
+        pokebrute::game::MAX_ROM_SIZE,
+        "ROM",
+    )
+    .ok();
     let mut pads = gamepad::Pads::new();
     // Audio is captured only at normal speed; 0 disables it in the worker.
     let mut audio_rate = 0;

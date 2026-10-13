@@ -1,6 +1,6 @@
 # Development and current integration
 
-Updated: 2026-09-25. Version 0.1.0 is a source-only development preview: build it from this guide. There are no binary packages and no supported release. Source is hosted in the [private repository](https://github.com/blisspixel/pokebrute). The active checkout is under `C:\github\pokebrute`; the earlier OneDrive project is a retained backup.
+Updated: 2026-10-12. Version 0.1.0 is a source-only development preview: build it from this guide. There are no binary packages and no supported release. Source is hosted in the [private repository](https://github.com/blisspixel/pokebrute). The active checkout is under `C:\github\pokebrute`; the earlier OneDrive project is a retained backup.
 
 ## What works now
 
@@ -16,7 +16,9 @@ Starter search works headlessly for Yellow and Crystal, in parallel across isola
 
 ## Build on Windows, macOS, and Linux
 
-Use Rust/Cargo and CMake for shared implementation, builds, and tests. PowerShell helpers are optional Windows conveniences. Install a C/C++ toolchain, Git, CMake, Rust, and the [Slint desktop prerequisites](https://docs.slint.dev/latest/docs/slint/guide/backends-and-renderers/backend_winit/) for the host. Linux desktop builds also need ALSA and udev development headers (for example `libasound2-dev` and `libudev-dev`) for audio and gamepads. Rust is pinned to 1.98.1 with rustfmt and Clippy. The locally verified Windows native toolchain is Visual Studio 2022 Build Tools with Windows SDK and CMake 4.3.2.
+Use Rust/Cargo and CMake for shared implementation, builds, and tests. PowerShell helpers are optional Windows conveniences. Install a C/C++ toolchain, Git, CMake, Rust, and the [Slint desktop prerequisites](https://docs.slint.dev/latest/docs/slint/guide/backends-and-renderers/backend_winit/) for the host. Debian and Ubuntu desktop builds need ALSA and udev development headers (`libasound2-dev` and `libudev-dev`) for audio and gamepads. On Arch Linux, `pacman -S cmake` is the package this tree needed; ALSA and udev headers are already present through `alsa-lib` and `systemd-libs`. Rust is pinned to 1.98.1 with rustfmt and Clippy. The locally verified Windows native toolchain is Visual Studio 2022 Build Tools with Windows SDK and CMake 4.3.2.
+
+On 2026-10-12 an Omarchy 4.0.4 laptop (Ryzen 7 7840U, Radeon 780M) configured the native bridge in 45 s, built it in 9 s, and finished `cargo build --locked --release --features desktop` in 9 min 31 s. `cargo fmt --all -- --check` was clean. Desktop tests passed with the private-fixture tests ignored, and the headless suite did the same. `pokebrute doctor` is the install check that does not need a commercial ROM. Real gameplay on Linux is unverified.
 
 From the project root, on all three platforms:
 
@@ -43,13 +45,17 @@ Toolchain, crates, lockfile, actions, runner images, and pinned native sources a
 ```text
 pokebrute inspect --rom FILE --save FILE
 pokebrute prepare --rom FILE [--save FILE] --sessions DIRECTORY
+pokebrute doctor [--json] [--backend LIBRARY]
 pokebrute smoke --session DIRECTORY [--backend LIBRARY]
 pokebrute starter-search --session DIRECTORY [--backend LIBRARY] [--attempts N] [--target ATK,DEF,SPD,SPC|shiny] [--starter cyndaquil|totodile|chikorita] [--checkpoint ID [--delay N]] [--workers N [--admission measured|fixed]] [--save best]
-pokebrute grind --session DIRECTORY [--backend LIBRARY] --target-level N [--heal-below PERCENT] [--max-battles N] [--save true]
+pokebrute grind --session DIRECTORY [--backend LIBRARY] --target-level N [--heal-below PERCENT] [--max-battles N] [--save]
 pokebrute play --session DIRECTORY [--backend LIBRARY]
+pokebrute --version
 ```
 
-Without `--backend`, the native bridge is found next to the executable, or in `build/native/Release` or `build/native` when running from `target/<profile>/`. Otherwise the command stops with a clear error. `inspect` reads files and emits JSON. `prepare` writes new session copies. `smoke` boots a child worker, exercises bounded title/menu input, verifies ROM/frame output, rejects stale/paused actions, and writes a checked export plus a PPM frame into that private session. It does not prove full gameplay or hardware compatibility. `play` requires the `desktop` Cargo feature and reopens the latest valid saved revision. `prepare` always creates a separate session; give it the private ROM/save paths you want to copy, or omit `--save` to start a new game from blank SRAM. `worker` is an internal child-process mode and is not an interactive entry point.
+Without `--backend`, the native bridge is found next to the executable, or in `build/native/Release` or `build/native` when running from `target/<profile>/`. Otherwise the command stops with the paths it searched. `inspect` reads files and emits JSON. Missing paths name the role and the file. `prepare` writes new session copies. `doctor` loads the bridge, boots a generated test ROM in a worker (no commercial game data), checks a frame hash and a WRAM byte, and reports the session directory. With the desktop feature it also names the default audio device and connected gamepads; a missing device or gamepad is a warning. `smoke` boots a child worker, exercises bounded title/menu input, verifies ROM/frame output, rejects stale/paused actions, and writes a checked export plus a PPM frame into that private session. It does not prove full gameplay or hardware compatibility. `play` requires the `desktop` Cargo feature and reopens the latest valid saved revision. `prepare` always creates a separate session; give it the private ROM/save paths you want to copy, or omit `--save` to start a new game from blank SRAM. `grind --save` is a flag. `worker` is an internal child-process mode and is not an interactive entry point. `--version` prints the crate version, the git commit compiled into the binary, and the mGBA revision the bridge reports.
+
+The default session directory is `$POKEBRUTE_SESSIONS`, or `$XDG_DATA_HOME/pokebrute/sessions` (`~/.local/share/pokebrute/sessions` when `XDG_DATA_HOME` is unset) on Unix, or `%LOCALAPPDATA%\pokebrute\sessions` on Windows. `doctor` creates that directory when it checks that the location is writable.
 
 ```sh
 cargo fmt --all -- --check
@@ -59,7 +65,7 @@ cargo test --locked --all-targets --no-default-features
 cargo clippy --locked --all-targets --no-default-features -- -D warnings
 ```
 
-The ordinary suite uses synthetic data. Both feature sets are required when shared code changes. Real-game tests are deliberately separate:
+The ordinary suite uses synthetic data, including one native worker test that boots a generated Game Boy image (`tests/native_probe.rs`). Build the native bridge before `cargo test`. Both feature sets are required when shared code changes. Real-game tests are deliberately separate:
 
 ```text
 cargo test --locked --no-default-features --test private_fixtures -- --ignored
@@ -77,7 +83,7 @@ The checkpoint test continues the progress save, compares observed party species
 
 A second native test starts sixteen owned emulator processes, advances them concurrently, terminates one, and verifies the remaining workers can continue, reject stale input, export, and reopen their own saves. This exercises process isolation on Windows. It does not establish sustained throughput, resource admission, distinct RNG attempts, or a parallel hunt scheduler.
 
-The [Verify workflow](../.github/workflows/verify.yml) first checks formatting and runs [cargo-deny](../deny.toml) for advisories, licenses, duplicate/banned crates, and sources. It then runs synthetic tests, Clippy with warnings denied, native compilation, and desktop compilation/tests on Windows, Linux, and macOS. Cargo outputs and the native bridge build are cached; the native cache key includes the runner image and bridge sources, and CMake still verifies the pinned clean mGBA checkout. Superseded pull request runs are cancelled; main pushes always complete. The read-only [Freshness workflow](../.github/workflows/freshness.yml) runs `scripts/check-freshness.sh` weekly and reports newer Rust, crate, lockfile, action, and mGBA releases as warnings. It never commits or opens pull requests; updates are made and verified as ordinary commits. Run the script locally (it needs curl, gh, and cargo) before dependency work. The workflow contains no private ROMs or paid model calls. Run `cargo deny check` locally before changing dependencies. Check its actual run result before claiming a target passed; compilation does not establish native GUI or game compatibility.
+The [Verify workflow](../.github/workflows/verify.yml) first checks formatting and runs [cargo-deny](../deny.toml) for advisories, licenses, duplicate/banned crates, and sources. It then builds the native bridge and runs synthetic tests (including the generated-ROM worker), Clippy with warnings denied, and desktop compilation/tests on Windows, Linux, and macOS. Cargo outputs and the native bridge build are cached; the native cache key includes the runner image and bridge sources, and CMake still verifies the pinned clean mGBA checkout. Superseded pull request runs are cancelled; main pushes always complete. The read-only [Freshness workflow](../.github/workflows/freshness.yml) runs `scripts/check-freshness.sh` weekly and reports newer Rust, crate, lockfile, action, and mGBA releases as warnings. It never commits or opens pull requests; updates are made and verified as ordinary commits. Run the script locally (it needs curl, gh, and cargo) before dependency work. The workflow contains no private ROMs or paid model calls. Run `cargo deny check` locally before changing dependencies. Check its actual run result before claiming a target passed; compilation does not establish native GUI or game compatibility.
 
 The [initial matrix run](https://github.com/blisspixel/pokebrute/actions/runs/35550168207) passed all three hosts at commit `9ab0141`. Subsequent changes have their own workflow results; do not treat this receipt as validation of future commits.
 
