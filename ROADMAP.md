@@ -4,7 +4,7 @@ Updated: 2026-09-24.
 
 This is an implementation plan. Priority describes intended order; dependencies identify what must actually be available. There are no calendar estimates.
 
-Implemented and tested on Windows so far:
+Implemented so far (Windows gameplay evidence, plus a Linux build and synthetic suite in October 2026):
 - The Rust core, process-isolated mGBA workers, and an experimental Slint viewer boot and control Yellow.
 - Saves are published as immutable revisions with recovery.
 - Deterministic runtime checkpoints and memory-assisted observation are in place.
@@ -12,7 +12,7 @@ Implemented and tested on Windows so far:
 - A headless Yellow starter search runs end to end through an in-game save and a verified export.
 - Crystal 1.1 is observed from memory and navigated, and a parallel shiny starter hunt found, saved, and verified a shiny Cyndaquil.
 
-CI checks formatting, supply-chain policy, tests, and lints on Windows, Linux, and macOS. No milestone is complete. Version 0.1.0 (2026-09-25) is a source-only development preview, tested on Windows; no supported release exists. [Development](docs/development.md) records the evidence and limits.
+CI checks formatting, supply-chain policy, tests, and lints on Windows, Linux, and macOS. No milestone is complete. Version 0.1.0 (2026-09-25) is a source-only development preview. On 2026-10-12 the Linux build and synthetic tests, including `pokebrute doctor`, passed on Omarchy 4.0.4 (Ryzen 7 7840U). Real gameplay on Linux is unverified. No supported release exists. [Development](docs/development.md) records the evidence and limits.
 
 The product must deliver three modes: watching an agent play your game with controller handoff, selecting strong starters, and shiny hunting. The planned foundation is Rust with a natively rendered desktop interface on Windows, macOS, and Linux. Keep dependencies deliberate and model services optional by capability. The original-ROM runtime is decided (see [runtime decision](#runtime-decision)); Slint is the first UI candidate and the toolkit decision remains pending. Fan-game support is planned per build and capability. The [product design](DESIGN.md) defines the experience and the [specification](docs/specification.md) defines acceptance requirements.
 

@@ -79,6 +79,17 @@ fn build<T: SizedSample + FromSample<f32>>(
     )?)
 }
 
+/// Open the default output and report its name and sample rate.
+pub fn probe_output() -> Result<(String, u32)> {
+    let host = cpal::default_host();
+    let device = host
+        .default_output_device()
+        .ok_or("No audio output device")?;
+    let name = device.description()?.name().to_owned();
+    let (output, _sink) = Output::start()?;
+    Ok((name, output.rate))
+}
+
 impl Output {
     /// Open the default output device. Failure leaves the game playable silently.
     pub fn start() -> Result<(Self, Sink)> {

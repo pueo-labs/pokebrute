@@ -10,6 +10,37 @@ use std::{
 
 pub use pokebrute::protocol::FRAME_BYTES as PIXELS;
 pub const ABI_VERSION: u32 = 4;
+
+/// ABI and engine string from a bridge library, without loading a ROM.
+pub struct BridgeInfo {
+    pub abi: u32,
+    pub engine: String,
+}
+
+/// Load the bridge and read its identity. Does not create an emulator core.
+pub fn describe(path: &Path) -> Result<BridgeInfo> {
+    // SAFETY: The path is the developer-built bridge. Only the version and
+    // engine symbols are called; both return plain values with no handle.
+    let library = unsafe { Library::new(path) }
+        .map_err(|error| format!("Cannot load native bridge {}: {error}", path.display()))?;
+    // SAFETY: pb_abi_version and pb_engine match native/bridge.c. The engine
+    // pointer is a static NUL-terminated string. No emulator core is created.
+    unsafe {
+        let version = library
+            .get::<unsafe extern "C" fn() -> u32>(b"pb_abi_version\0")
+            .map_err(|error| format!("Cannot load native bridge {}: {error}", path.display()))?;
+        let engine = library
+            .get::<unsafe extern "C" fn() -> *const c_char>(b"pb_engine\0")
+            .map_err(|error| format!("Cannot load native bridge {}: {error}", path.display()))?;
+        let abi = version();
+        let engine = CStr::from_ptr(engine())
+            .to_str()
+            .map_err(|error| format!("Native bridge engine string is not UTF-8: {error}"))?
+            .to_owned();
+        Ok(BridgeInfo { abi, engine })
+    }
+}
+
 const HEADLESS: u32 = 1;
 pub const MAX_RUN_FRAMES: usize = pokebrute::protocol::MAX_RUN_FRAMES as usize;
 

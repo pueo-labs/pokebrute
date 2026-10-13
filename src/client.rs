@@ -26,15 +26,25 @@ pub struct Client {
 
 impl Client {
     pub fn spawn(executable: &Path, session: &Path, backend: &Path) -> Result<Self> {
-        Self::spawn_with(executable, session, backend, true)
+        Self::spawn_with(executable, Some(session), backend, true)
     }
 
     /// A worker without video rendering for searches; it refuses pixel requests.
     pub fn spawn_headless(executable: &Path, session: &Path, backend: &Path) -> Result<Self> {
-        Self::spawn_with(executable, session, backend, false)
+        Self::spawn_with(executable, Some(session), backend, false)
     }
 
-    fn spawn_with(executable: &Path, session: &Path, backend: &Path, video: bool) -> Result<Self> {
+    /// Boot the generated probe ROM. There is no session directory.
+    pub fn spawn_probe(executable: &Path, backend: &Path, video: bool) -> Result<Self> {
+        Self::spawn_with(executable, None, backend, video)
+    }
+
+    fn spawn_with(
+        executable: &Path,
+        session: Option<&Path>,
+        backend: &Path,
+        video: bool,
+    ) -> Result<Self> {
         let mut process = Process::new(executable);
         // Native helpers do not need provider keys or the supervisor's service
         // configuration. Inherit only OS/locale/temp settings, not all variables.
@@ -52,10 +62,13 @@ impl Client {
                 process.env(name, value);
             }
         }
+        process.arg("worker");
+        if let Some(session) = session {
+            process.arg("--session").arg(session);
+        } else {
+            process.arg("--probe");
+        }
         process
-            .arg("worker")
-            .arg("--session")
-            .arg(session)
             .arg("--backend")
             .arg(backend)
             .arg("--video")
@@ -93,7 +106,7 @@ impl Client {
             })
         };
         Ok(Self {
-            session: session.to_owned(),
+            session: session.unwrap_or(Path::new("")).to_owned(),
             child,
             input,
             output,

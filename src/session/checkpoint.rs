@@ -90,7 +90,7 @@ pub struct Capture<'a> {
     pub origin: Option<Origin>,
 }
 
-pub(super) fn create(root: &Path, capture: Capture) -> Result<String> {
+pub fn create(root: &Path, capture: Capture) -> Result<String> {
     if !valid_label(capture.label) {
         return Err("Checkpoint labels use 1-64 letters, digits, spaces, or -_.".into());
     }
@@ -126,7 +126,7 @@ pub(super) fn create(root: &Path, capture: Capture) -> Result<String> {
     Ok(id)
 }
 
-pub(super) fn load(
+pub fn load(
     root: &Path,
     id: &str,
     session_id: &str,
@@ -166,8 +166,11 @@ pub(super) fn load_verified(
             return Err("Checkpoint files must be regular files".into());
         }
     }
-    let receipt: Receipt =
-        serde_json::from_slice(&game::read_bounded(&directory.join("receipt.json"), 16384)?)?;
+    let receipt: Receipt = serde_json::from_slice(&game::read_bounded(
+        &directory.join("receipt.json"),
+        16384,
+        "checkpoint receipt",
+    )?)?;
     if !(1..=SCHEMA_VERSION).contains(&receipt.schema_version)
         || (receipt.schema_version == 1 && receipt.origin.is_some())
         || receipt.id != id
@@ -176,8 +179,16 @@ pub(super) fn load_verified(
     {
         return Err("Checkpoint identity differs from this session".into());
     }
-    let state = game::read_bounded(&directory.join("state.bin"), STATE_BYTES)?;
-    let save = game::read_bounded(&directory.join("save.sav"), game::SAVE_SIZE)?;
+    let state = game::read_bounded(
+        &directory.join("state.bin"),
+        STATE_BYTES,
+        "checkpoint state",
+    )?;
+    let save = game::read_bounded(
+        &directory.join("save.sav"),
+        game::SAVE_SIZE,
+        "checkpoint save",
+    )?;
     if save.len() != game::SAVE_SIZE
         || game::sha256(&state) != receipt.state_sha256
         || game::sha256(&save) != receipt.save_sha256

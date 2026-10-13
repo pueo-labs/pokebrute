@@ -28,8 +28,10 @@ and reproducible evidence outrank stale prose. No supported release exists yet.
 The Crystal Python scripts and WIP/ are historical references, not the app.
 
 Keep the established Rust core, process-isolated game workers, and experimental
-Slint/mGBA integration. Windows is the locally exercised host; macOS/Linux are
-targets until tested. CPU/manual play must work without model services. Exact
+Slint/mGBA integration. Windows has the recorded gameplay runs. The Linux build
+and synthetic suite, including doctor and the generated test ROM, passed on
+Arch Linux in October 2026. Real gameplay on Linux is unverified. macOS remains
+a CI target without a local gameplay run. CPU/manual play must work without model services. Exact
 Yellow identity and save checks do not establish compatibility with other builds.
 
 ## Canonical implementation boundaries

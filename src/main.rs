@@ -4,8 +4,9 @@ use std::{
     path::{Path, PathBuf},
 };
 #[cfg(feature = "desktop")]
-mod desktop;
-mod runtime;
+pub(crate) mod desktop;
+mod doctor;
+pub(crate) mod runtime;
 mod worker;
 
 fn main() {
@@ -18,16 +19,7 @@ fn main() {
 fn run() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let command = args.next().unwrap_or_else(|| "help".into());
-    let mut options = BTreeMap::new();
-    while let Some(key) = args.next() {
-        if !key.starts_with("--") {
-            return Err(format!("Unexpected argument: {key}").into());
-        }
-        let value = args.next().ok_or("Every option requires a value")?;
-        if options.insert(key, value).is_some() {
-            return Err("Duplicate option".into());
-        }
-    }
+    let options = parse_options(&command, args)?;
     let option = |key: &str| -> Result<&str> {
         options
             .get(key)
@@ -36,9 +28,13 @@ fn run() -> Result<()> {
     };
     match command.as_str() {
         "inspect" => {
-            let rom = game::read_bounded(Path::new(option("--rom")?), game::MAX_ROM_SIZE)?;
+            let rom = game::read_bounded(Path::new(option("--rom")?), game::MAX_ROM_SIZE, "ROM")?;
             let game = game::Game::identify(&rom)?;
-            let save = game::read_bounded(Path::new(option("--save")?), game::MAX_IMPORTED_SAVE)?;
+            let save = game::read_bounded(
+                Path::new(option("--save")?),
+                game::MAX_IMPORTED_SAVE,
+                "save",
+            )?;
             let summary = game.inspect_save(game::cartridge_sram(&save)?)?;
             println!(
                 "{}",
@@ -56,33 +52,118 @@ fn run() -> Result<()> {
             )?
             .display()
         ),
-        "worker" => worker::run(
-            Path::new(option("--session")?),
-            &backend(&options)?,
-            match options.get("--video").map(String::as_str) {
-                None | Some("on") => true,
-                Some("off") => false,
-                Some(_) => return Err("--video accepts on or off".into()),
-            },
-        )?,
+        "worker" => {
+            let video = video_option(&options)?;
+            if options.contains_key("--probe") {
+                worker::run_probe(&backend(&options)?, video)?;
+            } else {
+                worker::run(Path::new(option("--session")?), &backend(&options)?, video)?;
+            }
+        }
         "smoke" => smoke(Path::new(option("--session")?), &backend(&options)?)?,
         "starter-search" => starter_search(&options)?,
         "grind" => grind(&options)?,
         #[cfg(feature = "desktop")]
         "play" => desktop::run(Path::new(option("--session")?), &backend(&options)?)?,
-        "help" | "--help" => println!(
-            "Pokebrute integration build\n\n\
-             inspect --rom FILE --save FILE\n\
-             prepare --rom FILE [--save FILE] --sessions DIRECTORY\n\
-             smoke --session DIRECTORY [--backend LIBRARY]\n\
-             starter-search --session DIRECTORY [--backend LIBRARY] [--attempts N] \
-             [--target ATK,DEF,SPD,SPC|shiny] [--starter cyndaquil|totodile|chikorita] [--checkpoint ID [--delay N]] [--workers N [--admission measured|fixed]] [--save best]\n\
-             grind --session DIRECTORY [--backend LIBRARY] --target-level N \
-             [--heal-below PERCENT] [--max-battles N] [--save]\n\
-             play --session DIRECTORY [--backend LIBRARY] (requires the desktop feature)\n\n\
-             Without --backend, the native bridge is found next to the executable or in build/native."
-        ),
+        "doctor" => {
+            let code = doctor::run(&options)?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+        "help" | "--help" | "-h" => println!("{HELP}"),
+        "--version" | "version" => print_version(&options)?,
         _ => return Err(format!("Unknown command: {command}").into()),
+    }
+    Ok(())
+}
+
+const HELP: &str = "\
+Pokebrute integration build
+
+inspect --rom FILE --save FILE
+prepare --rom FILE [--save FILE] --sessions DIRECTORY
+doctor [--json] [--backend LIBRARY]
+smoke --session DIRECTORY [--backend LIBRARY]
+starter-search --session DIRECTORY [--backend LIBRARY] [--attempts N] [--target ATK,DEF,SPD,SPC|shiny] [--starter cyndaquil|totodile|chikorita] [--checkpoint ID [--delay N]] [--workers N [--admission measured|fixed]] [--save best]
+grind --session DIRECTORY [--backend LIBRARY] --target-level N [--heal-below PERCENT] [--max-battles N] [--save]
+play --session DIRECTORY [--backend LIBRARY] (requires the desktop feature)
+--version
+
+Without --backend, the native bridge is found next to the executable or in build/native.
+--version prints the crate version, git commit, and the mGBA revision reported by the bridge.";
+
+/// Grind `--save`, worker `--probe`, and doctor `--json` are flags.
+/// Grind also accepts the historical `--save true`.
+fn flag_option(command: &str, key: &str) -> bool {
+    matches!(
+        (command, key),
+        ("grind", "--save") | ("worker", "--probe") | ("doctor", "--json")
+    )
+}
+
+fn parse_options(
+    command: &str,
+    args: impl Iterator<Item = String>,
+) -> Result<BTreeMap<String, String>> {
+    let args: Vec<String> = args.collect();
+    let mut options = BTreeMap::new();
+    let mut index = 0;
+    while index < args.len() {
+        let key = args[index].clone();
+        if !key.starts_with("--") {
+            return Err(format!("Unexpected argument: {key}").into());
+        }
+        index += 1;
+        let value = if flag_option(command, &key) {
+            if command == "grind"
+                && key == "--save"
+                && index < args.len()
+                && !args[index].starts_with("--")
+            {
+                let value = args[index].clone();
+                index += 1;
+                if value != "true" {
+                    return Err("--save accepts only: true".into());
+                }
+                value
+            } else {
+                "true".into()
+            }
+        } else if index >= args.len() || args[index].starts_with("--") {
+            return Err(format!("{key} requires a value").into());
+        } else {
+            let value = args[index].clone();
+            index += 1;
+            value
+        };
+        if options.insert(key, value).is_some() {
+            return Err("Duplicate option".into());
+        }
+    }
+    Ok(options)
+}
+
+fn video_option(options: &BTreeMap<String, String>) -> Result<bool> {
+    match options.get("--video").map(String::as_str) {
+        None | Some("on") => Ok(true),
+        Some("off") => Ok(false),
+        Some(_) => Err("--video accepts on or off".into()),
+    }
+}
+
+fn print_version(options: &BTreeMap<String, String>) -> Result<()> {
+    println!(
+        "pokebrute {} commit {}",
+        env!("CARGO_PKG_VERSION"),
+        env!("POKEBRUTE_COMMIT")
+    );
+    match backend(options) {
+        Ok(path) => match runtime::describe(&path) {
+            Ok(info) => println!("engine {} abi {}", info.engine, info.abi),
+            Err(error) => println!("engine unavailable: {error}"),
+        },
+        Err(error) => println!("engine unavailable: {error}"),
     }
     Ok(())
 }
@@ -90,6 +171,7 @@ fn run() -> Result<()> {
 fn smoke(directory: &Path, backend: &Path) -> Result<()> {
     use pokebrute::control::Owner;
     use pokebrute::{client::Client, protocol::Command};
+    session::require_session(directory)?;
     let started = std::time::Instant::now();
     let mut client = Client::spawn(&std::env::current_exe()?, directory, backend)?;
     let first = client.request(Command::Control {
@@ -162,7 +244,7 @@ fn smoke(directory: &Path, backend: &Path) -> Result<()> {
             .or(exported.header.save_error)
             .unwrap_or_else(|| "No export returned".into())
     })?;
-    let bytes = game::read_bounded(Path::new(&export), game::SAVE_SIZE)?;
+    let bytes = game::read_bounded(Path::new(&export), game::SAVE_SIZE, "export")?;
     let summary = session_game(directory)?.inspect_save(&bytes)?;
     client.stop()?;
     drop(client);
@@ -335,8 +417,11 @@ fn finish_best(
     driver.restore(&best.checkpoint)?;
     search::save_in_game(&mut driver)?;
     let path = driver.export()?;
-    let saved = session_game(session)?
-        .inspect_save(&game::read_bounded(Path::new(&path), game::SAVE_SIZE)?)?;
+    let saved = session_game(session)?.inspect_save(&game::read_bounded(
+        Path::new(&path),
+        game::SAVE_SIZE,
+        "export",
+    )?)?;
     if saved.party.first().map(|member| member.dvs) != Some(best.dvs) {
         return Err("Exported save does not contain the selected starter".into());
     }
@@ -362,10 +447,18 @@ fn backend(options: &BTreeMap<String, String>) -> Result<PathBuf> {
         candidates.push(project.join("build/native/Release").join(&name));
         candidates.push(project.join("build/native").join(&name));
     }
-    candidates
-        .into_iter()
-        .find(|candidate| candidate.is_file())
-        .ok_or_else(|| format!("Native bridge {name} not found; pass --backend LIBRARY").into())
+    if let Some(found) = candidates.iter().find(|candidate| candidate.is_file()) {
+        return Ok(found.clone());
+    }
+    let searched = candidates
+        .iter()
+        .map(|candidate| candidate.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(
+        format!("Native bridge {name} not found; searched {searched}; pass --backend LIBRARY")
+            .into(),
+    )
 }
 
 /// Local scripted co-play: continue the saved game and raise the party lead
@@ -391,11 +484,7 @@ fn grind(options: &BTreeMap<String, String>) -> Result<()> {
         heal_below_percent: get("--heal-below").map_or(Ok(40), str::parse)?,
         max_battles: get("--max-battles").map_or(Ok(100), str::parse)?,
     };
-    let save = match get("--save") {
-        None => false,
-        Some("true") => true,
-        Some(_) => return Err("--save accepts only: true".into()),
-    };
+    let save = options.contains_key("--save");
     let mut client = Client::spawn_headless(&std::env::current_exe()?, directory, &backend)?;
     let mut driver = WorkerDriver::start(&mut client)?;
     routine::continue_saved_game(&mut driver, 6000)?;
@@ -426,8 +515,12 @@ fn grind(options: &BTreeMap<String, String>) -> Result<()> {
 }
 
 fn session_game(session: &Path) -> Result<game::Game> {
-    let manifest: session::Manifest =
-        serde_json::from_slice(&game::read_bounded(&session.join("session.json"), 16384)?)?;
+    session::require_session(session)?;
+    let manifest: session::Manifest = serde_json::from_slice(&game::read_bounded(
+        &session.join("session.json"),
+        16384,
+        "session manifest",
+    )?)?;
     game::Game::from_id(&manifest.game_id).ok_or_else(|| "Unsupported session game".into())
 }
 
