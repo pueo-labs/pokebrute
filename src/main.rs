@@ -10,23 +10,47 @@ pub(crate) mod runtime;
 mod worker;
 
 fn main() {
-    if let Err(error) = run() {
+    let mut args = std::env::args().skip(1);
+    let command = args.next().unwrap_or_else(|| "help".into());
+    if command == "--help" || command == "help" || command == "-h" {
+        println!("{HELP}");
+        return;
+    }
+    if command == "--version" || command == "version" {
+        if let Err(error) = print_version(&BTreeMap::new()) {
+            eprintln!("Pokebrute: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    match command.as_str() {
+        "inspect" | "prepare" | "worker" | "smoke" | "starter-search" | "grind" | "doctor" => {}
+        #[cfg(feature = "desktop")]
+        "play" => {}
+        unknown => {
+            eprintln!("Unknown command '{unknown}'. Run pokebrute --help.");
+            std::process::exit(2);
+        }
+    }
+    if let Err(error) = run(&command, args) {
         eprintln!("Pokebrute: {error}");
         std::process::exit(1);
     }
 }
 
-fn run() -> Result<()> {
-    let mut args = std::env::args().skip(1);
-    let command = args.next().unwrap_or_else(|| "help".into());
-    let options = parse_options(&command, args)?;
+fn run(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
+    let options = parse_options(command, args)?;
+    if options.contains_key("--help") || options.contains_key("-h") {
+        println!("{}", command_help(command));
+        return Ok(());
+    }
     let option = |key: &str| -> Result<&str> {
         options
             .get(key)
             .map(String::as_str)
             .ok_or_else(|| format!("Missing {key}").into())
     };
-    match command.as_str() {
+    match command {
         "inspect" => {
             let rom = game::read_bounded(Path::new(option("--rom")?), game::MAX_ROM_SIZE, "ROM")?;
             let game = game::Game::identify(&rom)?;
@@ -71,34 +95,76 @@ fn run() -> Result<()> {
                 std::process::exit(code);
             }
         }
-        "help" | "--help" | "-h" => println!("{HELP}"),
-        "--version" | "version" => print_version(&options)?,
-        _ => return Err(format!("Unknown command: {command}").into()),
+        _ => unreachable!(),
     }
     Ok(())
 }
 
-const HELP: &str = "\
-Pokebrute integration build
+const HELP: &str = concat!(
+    "PokéBrute ",
+    env!("CARGO_PKG_VERSION"),
+    "\nNative Pokémon sessions, observation, and controller handoff
 
-inspect --rom FILE --save FILE
-prepare --rom FILE [--save FILE] --sessions DIRECTORY
-doctor [--json] [--backend LIBRARY]
-smoke --session DIRECTORY [--backend LIBRARY]
-starter-search --session DIRECTORY [--backend LIBRARY] [--attempts N] [--target ATK,DEF,SPD,SPC|shiny] [--starter cyndaquil|totodile|chikorita] [--checkpoint ID [--delay N]] [--workers N [--admission measured|fixed]] [--save best]
-grind --session DIRECTORY [--backend LIBRARY] --target-level N [--heal-below PERCENT] [--max-battles N] [--save]
-play --session DIRECTORY [--backend LIBRARY] (requires the desktop feature)
---version
+Start here:
+  doctor          Check native bridge, worker, and session environment
+  prepare         Create a session workspace from a ROM and optional save
+  play            Live desktop window with game view and controller handoff
 
-Without --backend, the native bridge is found next to the executable or in build/native.
---version prints the crate version, git commit, and the mGBA revision reported by the bridge.";
+Search:
+  starter-search  Search starter DVs across parallel worker sessions
+
+Co-play:
+  grind           Local scripted co-player raising the party lead on Route 1
+
+Tools:
+  inspect         Read ROM and save files, emitting JSON summary
+  smoke           Exercise basic title, menu, and save cycles in a worker
+
+Options:
+  --version       Print version, git commit, and engine revision
+  --help          Print this help summary
+
+Run 'pokebrute <command> --help' for command-specific options."
+);
+
+fn command_help(command: &str) -> &'static str {
+    match command {
+        "doctor" => {
+            "Usage: pokebrute doctor [--json] [--verbose] [--backend LIBRARY]\nCheck native bridge, worker, and session environment."
+        }
+        "prepare" => {
+            "Usage: pokebrute prepare --rom FILE [--save FILE] --sessions DIRECTORY\nCreate a new session workspace from a ROM and optional save."
+        }
+        "play" => {
+            "Usage: pokebrute play --session DIRECTORY [--backend LIBRARY]\nRun the desktop window with live game view and controller handoff."
+        }
+        "starter-search" => {
+            "Usage: pokebrute starter-search --session DIRECTORY [--backend LIBRARY]\n       [--attempts N] [--target ATK,DEF,SPD,SPC|shiny]\n       [--starter cyndaquil|totodile|chikorita] [--checkpoint ID [--delay N]]\n       [--workers N [--admission measured|fixed]] [--save best]\nSearch starter DVs across parallel worker sessions."
+        }
+        "grind" => {
+            "Usage: pokebrute grind --session DIRECTORY [--backend LIBRARY]\n       --target-level N [--heal-below PERCENT] [--max-battles N] [--save]\nLocal scripted co-player raising the party lead on Route 1."
+        }
+        "inspect" => {
+            "Usage: pokebrute inspect --rom FILE --save FILE\nRead ROM and save files, emitting JSON summary."
+        }
+        "smoke" => {
+            "Usage: pokebrute smoke --session DIRECTORY [--backend LIBRARY]\nExercise basic title, menu, and save cycles in a worker."
+        }
+        _ => HELP,
+    }
+}
 
 /// Grind `--save`, worker `--probe`, and doctor `--json` are flags.
 /// Grind also accepts the historical `--save true`.
 fn flag_option(command: &str, key: &str) -> bool {
     matches!(
         (command, key),
-        ("grind", "--save") | ("worker", "--probe") | ("doctor", "--json")
+        ("grind", "--save")
+            | ("worker", "--probe")
+            | ("doctor", "--json")
+            | ("doctor", "--verbose")
+            | (_, "--help")
+            | (_, "-h")
     )
 }
 
@@ -434,6 +500,12 @@ fn finish_best(
         return Err("Exported save does not contain the selected starter".into());
     }
     client.stop()?;
+    if let Some(session_path) = best.session.as_deref() {
+        let p = Path::new(session_path);
+        if p != session {
+            let _ = session::remove_branch(p);
+        }
+    }
     Ok(path)
 }
 

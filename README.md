@@ -71,11 +71,11 @@ The [roadmap](ROADMAP.md) is ordered by dependencies and observable completion c
 | [Prototype review](docs/legacy-review.md) | What exists and why it cannot yet deliver the product |
 | [Historical files](WIP/README.md) | Earlier experiments and superseded notes |
 
-The legacy `requirements.txt` and Python launch scripts are historical inputs. Use Cargo and the native build instructions for the current application. Development is hosted in the [private repository](https://github.com/blisspixel/pokebrute). Game files and private evidence stay outside version control. [AGENTS.md](AGENTS.md) contains the shared engineering instructions.
+The legacy `requirements.txt` and Python launch scripts are historical inputs. Use Cargo and the native build instructions for the current application. Development is hosted in the [private repository](https://github.com/pueo-labs/pokebrute). Game files and private evidence stay outside version control. [AGENTS.md](AGENTS.md) contains the shared engineering instructions.
 
 ## License and project scope
 
-PokéBrute's original code and documentation are licensed under [Apache 2.0](LICENSE). Dependencies retain their own licenses and obligations; see [third-party notices](THIRD_PARTY_NOTICES.md). The project is unofficial and is not affiliated with, endorsed by, or sponsored by Nintendo, The Pokémon Company, Game Freak, or Creatures. Pokémon and related names belong to their respective rights holders.
+PokéBrute's original code and documentation are licensed under [Apache 2.0](LICENSE) (private now, open source when published). Dependencies retain their own licenses and obligations; see [third-party notices](THIRD_PARTY_NOTICES.md). The project is unofficial and is not affiliated with, endorsed by, or sponsored by Nintendo, The Pokémon Company, Game Freak, or Creatures. Pokémon and related names belong to their respective rights holders.
 
 No commercial ROMs, firmware, game assets, or keys are included. Supply game files you are authorized to use and comply with applicable law and license terms. Owning a cartridge does not establish permission for every copying, modification, or distribution activity. The software is provided as-is under its license, without a warranty of save recovery, cartridge compatibility, or particular gameplay results. Keep independent backups before importing, experimenting, or transferring to a cartridge.
 

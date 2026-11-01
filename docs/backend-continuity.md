@@ -12,7 +12,7 @@ running session or load one engine's checkpoint into another.
 
 | Option | Current evidence | Admission work |
 | --- | --- | --- |
-| [mGBA](https://github.com/mgba-emu/mgba/releases/tag/0.10.5) | Selected. Pinned GB bridge (ABI 2) runs Yellow with deterministic checkpoints, memory reads, and audio on Windows; upstream also has GBA support | Remaining platform/save gates; current build disables GBA. Master's unreleased 0.11 changes GBC WRAM/HRAM init and the audio API, so an upgrade needs replay and RNG regression evidence |
+| [mGBA](https://github.com/mgba-emu/mgba/releases/tag/0.10.5) | Selected. Pinned GB bridge (ABI 4) <!-- current:abi --> runs Yellow with deterministic checkpoints, memory reads, and audio on Windows; upstream also has GBA support | Remaining platform/save gates; current build disables GBA. Master's unreleased 0.11 changes GBC WRAM/HRAM init and the audio API, so an upgrade needs replay and RNG regression evidence |
 | [SameBoy](https://github.com/LIJI32/SameBoy) v1.0.3 | First second-backend candidate: independent portable C GB/GBC core, `make lib`, `GB_run_frame`, battery saves and BESS states to buffers, selectable RTC mode; Expat license except iOS/HexFiend | Worker ABI implementation, check whether startup state is seeded (`Core/random.c`), deterministic replay, Yellow/Crystal round trips, notices, platform measurements |
 | [gambatte-core](https://github.com/pokemon-speedrunning/gambatte-core) / [GSE](https://github.com/CasualPokePlayer/GSE) | Speedrun-community reference for Pokemon RNG and console-verified timing; GPL-2.0 | External cross-check of RNG/timing results only; not bundled or linked |
 | [Gen1Recomp](gen1recomp.md) | Deferred native recreation; not cartridge RNG | See its revisit conditions |

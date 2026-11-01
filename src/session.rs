@@ -171,6 +171,92 @@ pub fn branch(parent: &Path, checkpoint_id: &str, root: &Path) -> Result<(PathBu
     Ok((fs::canonicalize(directory)?, copy))
 }
 
+/// Remove a branch session directory safely. Refuses to remove a non-branch session
+/// (a session without a parent lineage) to protect primary sessions.
+pub fn remove_branch(directory: &Path) -> Result<()> {
+    if !directory.is_dir() {
+        return Ok(());
+    }
+    let manifest_path = directory.join("session.json");
+    if manifest_path.is_file()
+        && let Ok(bytes) = game::read_bounded(&manifest_path, 16384, "session manifest")
+        && let Ok(manifest) = serde_json::from_slice::<Manifest>(&bytes)
+        && manifest.parent.is_none()
+    {
+        return Err("Refusing to remove a session that is not a branch".into());
+    }
+    fs::remove_dir_all(directory)?;
+    Ok(())
+}
+
+/// List active branch session directories that belong to `parent`.
+pub fn branches_for(parent: &Path) -> Result<Vec<PathBuf>> {
+    let parent_path = match fs::canonicalize(parent) {
+        Ok(p) => p,
+        Err(_) => return Ok(Vec::new()),
+    };
+    let parent_manifest_path = parent_path.join("session.json");
+    if !parent_manifest_path.is_file() {
+        return Ok(Vec::new());
+    }
+    let parent_manifest: Manifest = serde_json::from_slice(&game::read_bounded(
+        &parent_manifest_path,
+        16384,
+        "session manifest",
+    )?)?;
+    let root = match parent_path.parent() {
+        Some(r) => r,
+        None => return Ok(Vec::new()),
+    };
+    let mut branches = Vec::new();
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(_) => return Ok(Vec::new()),
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == parent_path || !path.is_dir() {
+            continue;
+        }
+        let manifest_path = path.join("session.json");
+        if !manifest_path.is_file() {
+            continue;
+        }
+        if let Ok(bytes) = game::read_bounded(&manifest_path, 16384, "manifest")
+            && let Ok(manifest) = serde_json::from_slice::<Manifest>(&bytes)
+            && manifest.parent.as_ref().map(|p| &p.session_id) == Some(&parent_manifest.session_id)
+        {
+            branches.push(path);
+        }
+    }
+    Ok(branches)
+}
+
+/// Total disk size of branch copies for `parent`.
+pub fn branches_size(parent: &Path) -> Result<u64> {
+    let branches = branches_for(parent)?;
+    let mut total = 0u64;
+    for branch in branches {
+        total += directory_size(&branch);
+    }
+    Ok(total)
+}
+
+fn directory_size(path: &Path) -> u64 {
+    let mut size = 0;
+    if let Ok(entries) = fs::read_dir(path) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                size += entry.metadata().map(|m| m.len()).unwrap_or(0);
+            } else if p.is_dir() {
+                size += directory_size(&p);
+            }
+        }
+    }
+    size
+}
+
 pub struct Session {
     pub directory: PathBuf,
     pub manifest: Manifest,
@@ -410,5 +496,74 @@ mod tests {
         assert!(Session::open(&directory).is_err());
         assert!(!directory.join("writer.lock").exists());
         fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn remove_branch_protects_parent_sessions_and_removes_branches() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("pokebrute-branch-test-{}-{id}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+
+        // 1. Parent session: parent is None
+        let parent = root.join("parent-session");
+        fs::create_dir_all(&parent).unwrap();
+        let parent_manifest = Manifest {
+            schema_version: SCHEMA_VERSION,
+            session_id: "parent-id".into(),
+            game_id: "yellow".into(),
+            rom_sha256: "sha".into(),
+            source_save: None,
+            parent: None,
+        };
+        fs::write(
+            parent.join("session.json"),
+            serde_json::to_vec_pretty(&parent_manifest).unwrap(),
+        )
+        .unwrap();
+
+        // Refuse to delete parent session
+        let err = remove_branch(&parent).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Refusing to remove a session that is not a branch")
+        );
+        assert!(parent.join("session.json").exists());
+
+        // 2. Branch session: parent is Some
+        let branch = root.join("yellow-branch-1");
+        fs::create_dir_all(&branch).unwrap();
+        let branch_manifest = Manifest {
+            schema_version: SCHEMA_VERSION,
+            session_id: "branch-1".into(),
+            game_id: "yellow".into(),
+            rom_sha256: "sha".into(),
+            source_save: None,
+            parent: Some(Parent {
+                session_id: "parent-id".into(),
+                checkpoint: "cp-1".into(),
+                save_sha256: "save-sha".into(),
+            }),
+        };
+        fs::write(
+            branch.join("session.json"),
+            serde_json::to_vec_pretty(&branch_manifest).unwrap(),
+        )
+        .unwrap();
+        fs::write(branch.join("game.gb"), vec![0u8; 1024]).unwrap();
+
+        let branches = branches_for(&parent).unwrap();
+        assert_eq!(branches, vec![fs::canonicalize(&branch).unwrap()]);
+        assert!(branches_size(&parent).unwrap() >= 1024);
+
+        // Branch session is safely removed
+        remove_branch(&branch).unwrap();
+        assert!(!branch.exists());
+        assert!(branches_for(&parent).unwrap().is_empty());
+        assert_eq!(branches_size(&parent).unwrap(), 0);
+
+        fs::remove_dir_all(&root).unwrap();
     }
 }

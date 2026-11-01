@@ -34,7 +34,7 @@ These components are logical modules, not mandatory services or dependencies. Pr
 
 ## Game runtime boundary
 
-The implemented runtime is a Rust worker with a narrow C interface to pinned `libmgba` (ABI 2). It exposes per-frame input schedules, side-effect-free `rawRead8` memory snapshots, raw engine state paired with SRAM, and audio capture. Gen1Recomp is deferred; its sandboxed mod API has no external control path (see the [assessment](gen1recomp.md)). Keep API credentials in the Rust supervisor, outside any game bridge. PyBoy remains reference material, not an application dependency.
+The implemented runtime is a Rust worker with a narrow C interface to pinned `libmgba` (ABI 4). <!-- current:abi --> It exposes per-frame input schedules, side-effect-free `rawRead8` memory snapshots, raw engine state paired with SRAM, and audio capture. Gen1Recomp is deferred; its sandboxed mod API has no external control path (see the [assessment](gen1recomp.md)). Keep API credentials in the Rust supervisor, outside any game bridge. PyBoy remains reference material, not an application dependency.
 
 The wrapper should expose capabilities equivalent to:
 
@@ -64,11 +64,11 @@ Use a layered reader:
 
 The adapter decides which data is available. Memory reads still need correct addresses, bank selection, decoding, and game-state preconditions. A model producing syntactically valid JSON can still describe the wrong scene.
 
-Observation schema 1 is implemented for Yellow (`src/observation.rs`, decoded in `src/game/observe.rs`). An abbreviated example of its shape:
+Observation schema 4 is implemented for Yellow (`src/observation.rs`, decoded in `src/game/observe.rs`). <!-- current:observation_schema --> An abbreviated example of its shape:
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 4,
   "game_id": "yellow-en-canonical",
   "policy": "memory_assisted",
   "frame": 10420,

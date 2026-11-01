@@ -691,6 +691,9 @@ fn run_hunt(
                 }
                 driver.activity = "Saving in the game";
                 search::save_in_game(driver)?;
+                if let Some(session_path) = best.session.as_deref() {
+                    let _ = pokebrute::session::remove_branch(Path::new(session_path));
+                }
                 return Ok((
                     format!("{name} is yours"),
                     format!(

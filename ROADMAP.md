@@ -1,6 +1,6 @@
 # PokéBrute roadmap
 
-Updated: 2026-09-24.
+Updated: 2026-10-30.
 
 This is an implementation plan. Priority describes intended order; dependencies identify what must actually be available. There are no calendar estimates.
 
@@ -40,7 +40,7 @@ PokéBrute incurs no paid cloud spend: no paid APIs or model providers, no code-
 
 ### Open-source distribution
 
-PokéBrute is open source, not a published store application. Distribution means building from source on each platform, with optional unsigned release archives later. Code signing, notarization, and installer-store work are out of scope. Dependencies stay current through ordinary commits informed by the read-only Freshness workflow; no bot authors commits or pull requests.
+PokéBrute is developed in a private repository and planned as open source when published, not a published store application. Distribution means building from source on each platform, with optional unsigned release archives later. Code signing, notarization, and installer-store work are out of scope. Dependencies stay current through ordinary commits informed by the read-only Freshness workflow; no bot authors commits or pull requests.
 
 ## Next steps
 
@@ -54,7 +54,7 @@ Completed on 2026-09-24: search workers run headless with mGBA's dummy renderer 
    - Starter search panel and result card: goal, budget, attempts, rate, admitted workers, best candidate with stat bars and rank, shiny odds; the player keeps, continues, or discards a result, and only keeping it replays and saves it in their game.
    - Library and saves: recent sessions and Add a game with identified capabilities; in-game save history, export, and recovery.
    - Sessions grid and discovery flow with milestone 8.
-2. **Worker admission and per-attempt overhead.** Progress 2026-09-24: attempts advance from an in-memory mark instead of restoring and idling from checkpoints, dialogue runs in bulk to a learned point, and workers take delays from a shared counter. Crystal throughput at 8 workers rose from 13.2 to 32.2 attempts per second with identical outcomes (see [attempt cost](docs/development.md#attempt-cost)). Parallel searches now admit workers one at a time while measured throughput keeps rising, keep a CPU for the foreground, and isolate failed workers (see [worker admission](docs/development.md#worker-admission)). Next: a memory budget and admission shared with the desktop session. Why: parallel starter search now works, and on the development laptop (16 logical CPUs) it saturates near 8 workers. Replace the user-chosen `--workers` count with measured admission that respects the foreground session, CPU and memory budgets, and a user maximum, as [SCALE-01](docs/specification.md#scale-01-independent-sessions-and-honest-throughput) requires. Record results per host configuration.
+2. **Worker admission and per-attempt overhead.** Progress 2026-09-24: attempts advance from an in-memory mark instead of restoring and idling from checkpoints, dialogue runs in bulk to a learned point, and workers take delays from a shared counter. Crystal throughput at 8 workers rose from 13.2 to 32.2 attempts per second with identical outcomes (see [attempt cost](docs/development.md#attempt-cost)). Parallel searches now admit workers one at a time while measured throughput keeps rising, keep a CPU for the foreground, and isolate failed workers (see [worker admission](docs/development.md#worker-admission)). Next: a memory budget and admission shared with the desktop session. Why: parallel starter search now works, and on the development laptop (16 logical CPUs) it saturates near 8 workers. Measured admission is the default (`--admission measured|fixed`); what remains is the memory budget and desktop-shared admission that respects the foreground session, CPU and memory budgets, and a user maximum, as [SCALE-01](docs/specification.md#scale-01-independent-sessions-and-honest-throughput) requires. Record results per host configuration.
 3. **Observation hardening.** Progress on 2026-09-24: observation schema 2 adds stored stats and menu cursors, party records must fit the Gen 1 stat formula, and a real rival-battle test checks both sides of the battle. Why: routines and future agent decisions are only as reliable as the scene and field readers. Build a labeled set of real screens (title, intro, naming, overworld, text, menus, battles, save summary, transitions) with expected observations. Add battle and menu fields (whose turn, the menu and cursor, move PP). Add a validator that recomputes stats from base stats, DVs, stat experience, and level. Keep unknown-over-guess behavior.
 4. **Milestone 3 local co-play: scripted baseline first, then an optional local model.** Progress 2026-09-24: map-view navigation with local planning, a type-aware battle policy, and a scripted grinding task with healing and reports work end to end on Route 1 (see milestone 3 evidence). Why: it is the product's primary mode, the research shows what works, and it must run without paid services.
    - State comes from RAM, with pathfinding done locally. Decisions are event-driven, typed choices over macro actions such as a battle move, healing, or continuing to grind. No decision provider chooses raw buttons.
@@ -88,8 +88,8 @@ Requirements: [PLAT-01](docs/specification.md#plat-01-native-desktop-application
 
 **Current evidence:**
 - The Windows Rust build identifies the exact Yellow ROM, creates isolated sessions, and boots mGBA 0.10.5 in a child process.
-- Native bridge ABI 2 provides input schedules, side-effect-free memory reads, raw state checkpoints, and audio capture. It maps only explicit mGBA defaults, so a user's installed mGBA configuration cannot change emulation.
-- Worker protocol 3 carries schedules, checkpoints, and memory and audio payloads.
+- Native bridge ABI 4 provides input schedules, side-effect-free memory reads, raw state checkpoints, and audio capture. It maps only explicit mGBA defaults, so a user's installed mGBA configuration cannot change emulation. <!-- current:abi -->
+- Worker protocol 5 carries schedules, checkpoints, and memory and audio payloads. <!-- current:protocol -->
 - Real frames reach Slint, stale and paused actions are rejected, and exported SRAM passes checksum and party checks.
 - The dependency graph is recorded, and CI enforces cargo-deny.
 - The runtime is decided (see [runtime decision](#runtime-decision)).
@@ -137,7 +137,7 @@ See [save preservation](docs/save-safety.md). The desktop plays game audio at th
 Requirements: [OBS-01](docs/specification.md#obs-01-trustworthy-local-state), [DEP-01](docs/specification.md#dep-01-deliberate-dependencies).
 
 **Current evidence:**
-- Observation schema 1 decodes Yellow location, player, party (including exact DVs), battle participants, scene, and screen text from two agreeing side-effect-free WRAM/HRAM samples. It reports disagreeing, malformed, and stale fields as unknown.
+- Observation schema 4 decodes Yellow location, player, party (including exact DVs), battle participants, scene, and screen text from two agreeing side-effect-free WRAM/HRAM samples. It reports disagreeing, malformed, and stale fields as unknown. <!-- current:observation_schema -->
 - Title, intro, naming, and save-summary screens are classified as outside the map. A weaker heuristic had misreported the save summary as the overworld.
 - The starter route exercises these readers on real screens.
 

@@ -206,7 +206,8 @@ fn parallel_search_branches_sessions_and_matches_serial_outcomes() {
                 .starts_with("yellow-branch-")
         })
         .count();
-    assert_eq!(branches, workers);
+    // Only the branch holding the best candidate is preserved; the other workers are cleaned up.
+    assert_eq!(branches, 1);
 
     // A branch whose starting SRAM no longer matches its lineage is refused.
     let reopened = session::Session::open(&branch).unwrap();

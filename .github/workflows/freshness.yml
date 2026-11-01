@@ -19,7 +19,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install pinned Rust tools
-        run: rustup show
+        run: rustup toolchain install
       - name: Report outdated inputs
         env:
           GH_TOKEN: ${{ github.token }}

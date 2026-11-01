@@ -691,6 +691,15 @@ fn report(
         });
     let target_met =
         target.is_some_and(|target| best.as_ref().is_some_and(|best| target.met(&best.dvs)));
+    let best_session = best.as_ref().and_then(|b| b.session.as_deref());
+    for tally in &tallies {
+        if let Some(candidate) = &tally.best
+            && let Some(session_str) = &candidate.session
+            && Some(session_str.as_str()) != best_session
+        {
+            let _ = session::remove_branch(Path::new(session_str));
+        }
+    }
     let distinct_outcomes = u32::try_from(outcomes.len())?;
     let Some(game) = tallies.first().map(|tally| tally.game) else {
         return Err(format!("No search worker started: {}", worker_failures.join("; ")).into());
@@ -890,8 +899,22 @@ pub fn search_parallel(options: &Parallel, progress: &Progress) -> Result<Report
             let (next, slot) = (&next, &slots[index]);
             scope.spawn(move || -> Result<Tally> {
                 let (directory, checkpoint) = session::branch(parent, base, root)?;
-                let mut client = Client::spawn_headless(executable, &directory, backend)?;
-                let mut driver = WorkerDriver::start(&mut client)?;
+                let client = Client::spawn_headless(executable, &directory, backend);
+                let mut client = match client {
+                    Ok(client) => client,
+                    Err(error) => {
+                        let _ = session::remove_branch(&directory);
+                        return Err(error);
+                    }
+                };
+                let mut driver = match WorkerDriver::start(&mut client) {
+                    Ok(driver) => driver,
+                    Err(error) => {
+                        let _ = client.stop();
+                        let _ = session::remove_branch(&directory);
+                        return Err(error);
+                    }
+                };
                 let delays = std::iter::from_fn(|| {
                     let delay = next.fetch_add(1, Ordering::Relaxed);
                     (delay < end).then_some(delay)
@@ -912,6 +935,9 @@ pub fn search_parallel(options: &Parallel, progress: &Progress) -> Result<Report
                     && tally.failure.is_none()
                 {
                     tally.failure = Some(format!("Worker did not stop cleanly: {error}"));
+                }
+                if tally.best.is_none() {
+                    let _ = session::remove_branch(&directory);
                 }
                 Ok(tally)
             })

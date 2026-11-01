@@ -3,7 +3,10 @@ name: Verify
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
+  schedule:
+    - cron: "17 7 * * 1"
   workflow_dispatch:
 
 permissions:
@@ -25,10 +28,47 @@ jobs:
     name: Format and supply chain
     runs-on: ${{ vars.CI_SELF_HOSTED_LINUX == 'true' && fromJSON('["self-hosted","Linux","X64","pueo-linux"]') || 'ubuntu-26.04' }}
     timeout-minutes: 10
+    outputs:
+      code_changed: ${{ steps.detect_changes.outputs.code_changed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Detect code changes
+        id: detect_changes
+        shell: bash
+        run: |
+          base=""
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            base="${{ github.event.pull_request.base.sha }}"
+          elif [ "${{ github.event_name }}" = "push" ] && [ -n "${{ github.event.before }}" ] && [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]; then
+            base="${{ github.event.before }}"
+          fi
+
+          code_changed="true"
+          if [ -n "$base" ]; then
+            if git fetch --no-tags --depth=1 origin "$base" 2>/dev/null; then
+              diff=$(git diff --name-only "$base" HEAD 2>/dev/null || true)
+              if [ -n "$diff" ]; then
+                non_docs=0
+                while IFS= read -r file; do
+                  [ -n "$file" ] || continue
+                  case "$file" in
+                    *.md|docs/*|LICENSE|NOTICE|legal/*|WIP/*)
+                      ;;
+                    *)
+                      non_docs=1
+                      break
+                      ;;
+                  esac
+                done <<< "$diff"
+                if [ "$non_docs" -eq 0 ]; then
+                  code_changed="false"
+                fi
+              fi
+            fi
+          fi
+          echo "code_changed=$code_changed" >> "$GITHUB_OUTPUT"
       - name: Put the self-hosted runner's rustup on PATH
         if: runner.environment == 'self-hosted' && runner.os != 'Windows'
         run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
@@ -41,9 +81,11 @@ jobs:
         if: runner.environment == 'self-hosted'
         run: rustup toolchain install --no-self-update
       - name: Install pinned Rust tools
-        run: rustup show
+        run: rustup toolchain install
       - name: Check formatting
         run: cargo fmt --all -- --check
+      - name: Check version constants and documentation agree
+        run: bash scripts/check-versions.sh
       - name: Check advisories, licenses, bans, and sources
         uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
         with:
@@ -52,6 +94,7 @@ jobs:
   portable:
     name: Rust and native bridge (${{ matrix.os }})
     needs: lint
+    if: needs.lint.outputs.code_changed != 'false'
     strategy:
       fail-fast: false
       matrix:
@@ -65,7 +108,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install pinned Rust tools
-        run: rustup show
+        run: rustup toolchain install
       - name: Cache Cargo registry and targets
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:

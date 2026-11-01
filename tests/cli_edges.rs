@@ -122,11 +122,33 @@ fn version_and_help_describe_the_build() {
     let version = bin().arg("--version").output().unwrap();
     assert!(version.status.success(), "{}", text(&version.stderr));
     let stdout = text(&version.stdout);
-    assert!(stdout.contains("pokebrute 0.1.0"), "{stdout}");
+    assert!(stdout.contains(env!("CARGO_PKG_VERSION")), "{stdout}");
     assert!(stdout.contains("commit "), "{stdout}");
+
     let help = bin().arg("--help").output().unwrap();
+    assert!(help.status.success(), "{}", text(&help.stderr));
     let stdout = text(&help.stdout);
-    assert!(stdout.contains("doctor [--json]"), "{stdout}");
-    assert!(stdout.contains("[--save]\n"), "{stdout}");
-    assert!(stdout.contains("--version"), "{stdout}");
+    assert!(stdout.contains(env!("CARGO_PKG_VERSION")), "{stdout}");
+    assert!(stdout.contains("doctor"), "{stdout}");
+    assert!(stdout.contains("starter-search"), "{stdout}");
+    for line in stdout.lines() {
+        assert!(line.len() <= 80, "line exceeds 80 columns: {line}");
+    }
+
+    let cmd_help = bin().args(["starter-search", "--help"]).output().unwrap();
+    assert!(cmd_help.status.success(), "{}", text(&cmd_help.stderr));
+    let cmd_stdout = text(&cmd_help.stdout);
+    assert!(
+        cmd_stdout.contains("Usage: pokebrute starter-search"),
+        "{cmd_stdout}"
+    );
+}
+
+#[test]
+fn unknown_command_exits_2_and_points_to_help() {
+    let output = bin().arg("bogus").output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let err = text(&output.stderr);
+    assert!(err.contains("Unknown command 'bogus'"), "{err}");
+    assert!(err.contains("Run pokebrute --help"), "{err}");
 }

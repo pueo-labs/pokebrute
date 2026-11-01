@@ -60,10 +60,17 @@ impl Check {
 pub fn run(options: &BTreeMap<String, String>) -> Result<i32> {
     let bridge = bridge_check(options);
     let bridge_ok = bridge.status == "ok";
+    let bridge_missing = !bridge_ok && bridge.detail.contains("not found");
     let bridge_detail = bridge.detail.clone();
     let mut checks = vec![bridge];
     if bridge_ok {
         checks.push(worker_check(&crate::backend(options)?));
+    } else if bridge_missing {
+        checks.push(Check {
+            name: "worker",
+            status: "skipped",
+            detail: "skipped: native bridge not built".into(),
+        });
     } else {
         checks.push(Check::fail("worker", format!("not run: {bridge_detail}")));
     }
@@ -73,17 +80,58 @@ pub fn run(options: &BTreeMap<String, String>) -> Result<i32> {
     if options.contains_key("--json") {
         println!("{}", serde_json::to_string_pretty(&Report { ok, checks })?);
     } else {
+        let color = color_enabled();
+        if ok {
+            println!("Ready\n");
+        } else if bridge_missing {
+            println!("Not ready: native bridge not built\n");
+        } else {
+            println!("Not ready: check failures detected\n");
+        }
         for check in &checks {
-            println!("{}: {} {}", check.name, check.status, check.detail);
+            let status = format_status(check.status, color);
+            println!("{}: {} {}", check.name, status, check.detail);
+        }
+        if bridge_missing {
+            println!();
+            println!("Next step: build the native bridge with cmake, or pass --backend LIBRARY:");
+            println!("  cmake -S native -B build/native -DCMAKE_BUILD_TYPE=Release");
+            println!("  cmake --build build/native --config Release --parallel");
         }
     }
     Ok(if ok { 0 } else { 1 })
 }
 
+fn color_enabled() -> bool {
+    use std::io::IsTerminal;
+    std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none()
+}
+
+fn format_status(status: &str, color: bool) -> String {
+    if !color {
+        return status.to_string();
+    }
+    match status {
+        "ok" => "\x1b[32mok\x1b[0m".to_string(),
+        "warn" => "\x1b[33mwarn\x1b[0m".to_string(),
+        "fail" => "\x1b[31mfail\x1b[0m".to_string(),
+        "skipped" => "\x1b[2mskipped\x1b[0m".to_string(),
+        other => other.to_string(),
+    }
+}
+
 fn bridge_check(options: &BTreeMap<String, String>) -> Check {
+    let verbose = options.contains_key("--verbose");
     let path = match crate::backend(options) {
         Ok(path) => path,
-        Err(error) => return Check::fail("bridge", format!("bridge not found: {error}")),
+        Err(error) => {
+            let detail = if verbose {
+                format!("bridge not found: {error}")
+            } else {
+                "native bridge not found".into()
+            };
+            return Check::fail("bridge", detail);
+        }
     };
     match runtime::describe(&path) {
         Ok(info) if info.abi == ABI_VERSION => {
@@ -96,7 +144,14 @@ fn bridge_check(options: &BTreeMap<String, String>) -> Check {
                 info.abi
             ),
         ),
-        Err(error) => Check::fail("bridge", format!("bridge not found: {error}")),
+        Err(error) => {
+            let detail = if verbose {
+                format!("bridge not found: {error}")
+            } else {
+                "native bridge not found".into()
+            };
+            Check::fail("bridge", detail)
+        }
     }
 }
 
@@ -185,6 +240,7 @@ fn peripherals() -> Vec<Check> {
 
 fn sessions_check() -> Check {
     let root = session_root();
+    let existed = root.exists();
     if let Err(error) = fs::create_dir_all(&root) {
         return Check::fail(
             "sessions",
@@ -200,10 +256,18 @@ fn sessions_check() -> Check {
     }
     let _ = fs::remove_file(&probe_file);
     let free = match free_bytes(&root) {
-        Ok(bytes) => format!("free {bytes} bytes"),
+        Ok(bytes) => {
+            let gb = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+            format!("free {:.1} GB", gb)
+        }
         Err(error) => format!("free space unavailable: {}", game::io_text(&error)),
     };
-    Check::ok("sessions", format!("{} {free} writable", root.display()))
+    let prefix = if existed {
+        format!("{}", root.display())
+    } else {
+        format!("created {}", root.display())
+    };
+    Check::ok("sessions", format!("{prefix} {free} writable"))
 }
 
 fn session_root() -> PathBuf {
@@ -309,4 +373,40 @@ unsafe extern "system" {
         total: *mut u64,
         total_free: *mut u64,
     ) -> i32;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sessions_check_handles_existing_and_missing_directories() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let base =
+            std::env::temp_dir().join(format!("pokebrute-doctor-test-{}-{id}", std::process::id()));
+
+        // 1. Missing directory: doctor reports "created"
+        let missing = base.join("missing_sessions");
+        // SAFETY: Only executed in a test context.
+        unsafe { std::env::set_var("POKEBRUTE_SESSIONS", &missing) };
+        let check = sessions_check();
+        assert_eq!(check.status, "ok");
+        assert!(check.detail.starts_with("created "), "{:?}", check.detail);
+        assert!(missing.is_dir());
+
+        // 2. Existing directory: doctor does not say "created"
+        let check_existing = sessions_check();
+        assert_eq!(check_existing.status, "ok");
+        assert!(
+            !check_existing.detail.starts_with("created "),
+            "{:?}",
+            check_existing.detail
+        );
+
+        let _ = fs::remove_dir_all(&base);
+        // SAFETY: Only executed in a test context.
+        unsafe { std::env::remove_var("POKEBRUTE_SESSIONS") };
+    }
 }

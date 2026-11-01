@@ -21,3 +21,6 @@ __pycache__/
 *.ppm
 *.dmp
 /WIP/*.zip
+
+# Disposable scratch and agent artifacts.
+.agents/
