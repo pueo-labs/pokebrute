@@ -495,9 +495,39 @@ pub fn move_score(id: u8, attacker: [u8; 2], defender: [u8; 2]) -> u32 {
     power * u32::from(data.accuracy) * stab * effectiveness(data.kind, defender) / 100
 }
 
+/// Construct a valid 32 KiB Yellow save with one party Pokemon for tests and validation.
+#[doc(hidden)]
+pub fn make_valid_yellow_save() -> Vec<u8> {
+    let mut save = vec![0u8; SAVE_SIZE];
+    save[0x2f2c] = 1;
+    save[0x2f2d] = 0x54;
+    save[0x2f2e] = 0xff;
+    let record = 0x2f34;
+    save[record] = 0x54;
+    save[record + 1] = 0;
+    save[record + 2] = 20;
+    save[record + 33] = 5;
+    save[record + 34] = 0;
+    save[record + 35] = 20;
+    let checksum = !save[0x2598..0x3523]
+        .iter()
+        .fold(0u8, |sum, byte| sum.wrapping_add(*byte));
+    save[0x3523] = checksum;
+    save
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn synthetic_valid_yellow_save_passes_inspection() {
+        let save = make_valid_yellow_save();
+        let summary = Game::Yellow.inspect_save(&save).unwrap();
+        assert_eq!(summary.party.len(), 1);
+        assert_eq!(summary.party[0].species_index, 0x54);
+        assert_eq!(summary.party[0].level, 5);
+    }
 
     #[test]
     fn experience_curves_match_the_games_tables() {

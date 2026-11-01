@@ -12,47 +12,104 @@ use pokebrute::{
 };
 use std::{
     fs,
-    io::{self, BufRead, BufReader, Read},
+    io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
 };
 
+pub(crate) trait CoreRuntime {
+    fn engine(&self) -> &str;
+    fn run(&mut self, keys: &[u8], video: bool) -> Result<Option<Vec<u8>>>;
+    fn configure_audio(&mut self, rate: u32) -> Result<()>;
+    fn read_audio(&mut self, max_frames: usize) -> Vec<i16>;
+    fn read_memory(&mut self) -> Result<Vec<u8>>;
+    fn read_rom8(&mut self, address: u16) -> u8;
+    fn save(&mut self) -> Result<Vec<u8>>;
+    fn save_state(&mut self) -> Result<Vec<u8>>;
+    fn load_state(&mut self, state: &[u8], save: &[u8]) -> Result<()>;
+}
+
+impl CoreRuntime for Runtime {
+    fn engine(&self) -> &str {
+        self.engine()
+    }
+    fn run(&mut self, keys: &[u8], video: bool) -> Result<Option<Vec<u8>>> {
+        self.run(keys, video)
+    }
+    fn configure_audio(&mut self, rate: u32) -> Result<()> {
+        self.configure_audio(rate)
+    }
+    fn read_audio(&mut self, max_frames: usize) -> Vec<i16> {
+        self.read_audio(max_frames)
+    }
+    fn read_memory(&mut self) -> Result<Vec<u8>> {
+        self.read_memory()
+    }
+    fn read_rom8(&mut self, address: u16) -> u8 {
+        self.read_rom8(address)
+    }
+    fn save(&mut self) -> Result<Vec<u8>> {
+        self.save()
+    }
+    fn save_state(&mut self) -> Result<Vec<u8>> {
+        self.save_state()
+    }
+    fn load_state(&mut self, state: &[u8], save: &[u8]) -> Result<()> {
+        self.load_state(state, save)
+    }
+}
+
 /// Worker-owned execution state for one session and one native core.
-struct Worker {
-    session: Session,
-    runtime: Runtime,
+pub(crate) struct Worker<R: CoreRuntime = Runtime> {
+    pub(crate) session: Session,
+    pub(crate) runtime: R,
     /// False for headless workers, which refuse pixel requests.
-    video: bool,
-    control: Control,
-    frame: u64,
-    observed_save: Option<Vec<u8>>,
-    checked_frame: u64,
-    audio: bool,
+    pub(crate) video: bool,
+    pub(crate) control: Control,
+    pub(crate) frame: u64,
+    pub(crate) observed_save: Option<Vec<u8>>,
+    pub(crate) checked_frame: u64,
+    pub(crate) audio: bool,
     /// Memory at the end of the most recent frame, when it was sampled.
-    last_memory: Option<(u64, Vec<u8>)>,
+    pub(crate) last_memory: Option<(u64, Vec<u8>)>,
     /// Transient engine state from `Mark`: state, SRAM, and frame.
-    mark: Option<(Vec<u8>, Vec<u8>, u64)>,
+    pub(crate) mark: Option<(Vec<u8>, Vec<u8>, u64)>,
 }
 
 #[derive(Default)]
-struct Outcome {
-    pixels: Vec<u8>,
-    memory: Vec<u8>,
-    export: Option<String>,
-    checkpoint: Option<String>,
-    error: Option<String>,
-    save_error: Option<String>,
-    stopping: bool,
+pub(crate) struct Outcome {
+    pub(crate) pixels: Vec<u8>,
+    pub(crate) memory: Vec<u8>,
+    pub(crate) export: Option<String>,
+    pub(crate) checkpoint: Option<String>,
+    pub(crate) error: Option<String>,
+    pub(crate) save_error: Option<String>,
+    pub(crate) stopping: bool,
 }
 
-impl Worker {
+impl<R: CoreRuntime> Worker<R> {
+    pub(crate) fn new(session: Session, runtime: R, video: bool) -> Self {
+        Self {
+            session,
+            runtime,
+            video,
+            control: Control::default(),
+            frame: 0,
+            observed_save: None,
+            checked_frame: 0,
+            audio: false,
+            last_memory: None,
+            mark: None,
+        }
+    }
+
     /// Authority for state-changing commands other than frame execution.
-    fn authorized(&self, owner: Owner, epoch: u64) -> bool {
+    pub(crate) fn authorized(&self, owner: Owner, epoch: u64) -> bool {
         self.control.owner() == owner && self.control.epoch() == epoch
     }
 
     /// Adopt restored engine state at `frame`: nothing observed or planned
     /// before it applies.
-    fn restored(&mut self, frame: u64, owner: Owner) {
+    pub(crate) fn restored(&mut self, frame: u64, owner: Owner) {
         self.frame = frame;
         self.checked_frame = frame;
         self.observed_save = None;
@@ -60,7 +117,7 @@ impl Worker {
         self.control.transition(owner);
     }
 
-    fn run(
+    pub(crate) fn run(
         &mut self,
         segments: &[Segment],
         video: bool,
@@ -113,7 +170,7 @@ impl Worker {
 
     /// Compare valid SRAM across at least 60 emulated frames. This avoids
     /// publishing ordinary mid-save writes as autosaves.
-    fn autosave(&mut self, out: &mut Outcome) {
+    pub(crate) fn autosave(&mut self, out: &mut Outcome) {
         if self.frame.saturating_sub(self.checked_frame) < 60 {
             return;
         }
@@ -139,7 +196,7 @@ impl Worker {
         }
     }
 
-    fn handle(&mut self, command: Command, out: &mut Outcome) -> Result<()> {
+    pub(crate) fn handle(&mut self, command: Command, out: &mut Outcome) -> Result<()> {
         match command {
             Command::Control { owner } => {
                 if owner != Owner::Paused && self.session.recovery().is_some() {
@@ -289,20 +346,16 @@ impl Worker {
 pub fn run(session_path: &Path, backend: &Path, video: bool) -> Result<()> {
     let session = Session::open(session_path)?;
     let runtime = Runtime::open(backend, &session.rom, &session.save, !video)?;
-    let mut worker = Worker {
-        session,
-        runtime,
-        video,
-        control: Control::default(),
-        frame: 0,
-        observed_save: None,
-        checked_frame: 0,
-        audio: false,
-        last_memory: None,
-        mark: None,
-    };
-    let mut input = BufReader::new(io::stdin().lock());
-    let mut output = io::stdout().lock();
+    let mut worker = Worker::new(session, runtime, video);
+    serve(&mut worker, io::stdin().lock(), io::stdout().lock())
+}
+
+pub(crate) fn serve<R: CoreRuntime, I: Read, O: Write>(
+    worker: &mut Worker<R>,
+    input: I,
+    mut output: O,
+) -> Result<()> {
+    let mut input = BufReader::new(input);
     loop {
         let mut line = String::new();
         if (&mut input).take(4097).read_line(&mut line)? == 0 {
@@ -615,5 +668,441 @@ impl ProbeWorker {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct MockRuntime {
+    pub(crate) engine: String,
+    pub(crate) memory: Vec<u8>,
+    pub(crate) save_bytes: Vec<u8>,
+    pub(crate) state_bytes: Vec<u8>,
+    pub(crate) audio_samples: Vec<i16>,
+    pub(crate) rom8: u8,
+    pub(crate) save_error: Option<String>,
+}
+
+#[cfg(test)]
+impl CoreRuntime for MockRuntime {
+    fn engine(&self) -> &str {
+        &self.engine
+    }
+    fn run(&mut self, _keys: &[u8], video: bool) -> Result<Option<Vec<u8>>> {
+        Ok(video.then(|| vec![0; pokebrute::protocol::FRAME_BYTES]))
+    }
+    fn configure_audio(&mut self, _rate: u32) -> Result<()> {
+        Ok(())
+    }
+    fn read_audio(&mut self, _max_frames: usize) -> Vec<i16> {
+        self.audio_samples.clone()
+    }
+    fn read_memory(&mut self) -> Result<Vec<u8>> {
+        Ok(self.memory.clone())
+    }
+    fn read_rom8(&mut self, _address: u16) -> u8 {
+        self.rom8
+    }
+    fn save(&mut self) -> Result<Vec<u8>> {
+        if let Some(err) = &self.save_error {
+            return Err(err.clone().into());
+        }
+        Ok(self.save_bytes.clone())
+    }
+    fn save_state(&mut self) -> Result<Vec<u8>> {
+        Ok(self.state_bytes.clone())
+    }
+    fn load_state(&mut self, state: &[u8], save: &[u8]) -> Result<()> {
+        self.state_bytes = state.to_vec();
+        self.save_bytes = save.to_vec();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn test_dir(prefix: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "pokebrute-worker-test-{prefix}-{}-{}-{id}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn new_mock_worker(video: bool) -> (Worker<MockRuntime>, PathBuf) {
+        let dir = test_dir("worker");
+        let session = Session::mock(&dir).unwrap();
+        let runtime = MockRuntime {
+            engine: "test-engine-v1".into(),
+            memory: vec![0; SNAPSHOT_BYTES],
+            save_bytes: game::make_valid_yellow_save(),
+            state_bytes: vec![0; pokebrute::session::checkpoint::STATE_BYTES],
+            audio_samples: Vec::new(),
+            rom8: b'P',
+            save_error: None,
+        };
+        let worker = Worker::new(session, runtime, video);
+        (worker, dir)
+    }
+
+    #[test]
+    fn stale_authority_rejected_for_state_changing_commands() {
+        let (mut worker, dir) = new_mock_worker(true);
+        // Establish agent control epoch 1.
+        worker.control.transition(Owner::Agent);
+        let active_epoch = worker.control.epoch();
+        let stale_epoch = active_epoch + 10;
+
+        // Step with stale epoch.
+        let mut out = Outcome::default();
+        worker
+            .handle(
+                Command::Step {
+                    frames: 10,
+                    keys: 0,
+                    epoch: stale_epoch,
+                    owner: Owner::Agent,
+                },
+                &mut out,
+            )
+            .unwrap();
+        assert!(
+            out.error
+                .as_ref()
+                .unwrap()
+                .contains("Rejected stale authority")
+        );
+
+        // Run with stale epoch.
+        out = Outcome::default();
+        worker
+            .handle(
+                Command::Run {
+                    segments: vec![Segment {
+                        keys: 0,
+                        frames: 10,
+                    }],
+                    epoch: stale_epoch,
+                    owner: Owner::Agent,
+                    video: true,
+                    observe: false,
+                },
+                &mut out,
+            )
+            .unwrap();
+        assert!(
+            out.error
+                .as_ref()
+                .unwrap()
+                .contains("Rejected stale authority")
+        );
+
+        // Checkpoint with stale epoch.
+        out = Outcome::default();
+        worker
+            .handle(
+                Command::Checkpoint {
+                    label: "chk".into(),
+                    epoch: stale_epoch,
+                    owner: Owner::Agent,
+                },
+                &mut out,
+            )
+            .unwrap();
+        assert!(
+            out.error
+                .as_ref()
+                .unwrap()
+                .contains("Rejected stale checkpoint authority")
+        );
+
+        // Restore with stale epoch.
+        out = Outcome::default();
+        worker
+            .handle(
+                Command::Restore {
+                    checkpoint: "chk-id".into(),
+                    epoch: stale_epoch,
+                    owner: Owner::Agent,
+                },
+                &mut out,
+            )
+            .unwrap();
+        assert!(
+            out.error
+                .as_ref()
+                .unwrap()
+                .contains("Rejected stale restore authority")
+        );
+
+        // Mark with stale epoch.
+        out = Outcome::default();
+        worker
+            .handle(
+                Command::Mark {
+                    epoch: stale_epoch,
+                    owner: Owner::Agent,
+                },
+                &mut out,
+            )
+            .unwrap();
+        assert!(
+            out.error
+                .as_ref()
+                .unwrap()
+                .contains("Rejected stale mark authority")
+        );
+
+        // Rewind with stale epoch.
+        out = Outcome::default();
+        worker
+            .handle(
+                Command::Rewind {
+                    epoch: stale_epoch,
+                    owner: Owner::Agent,
+                },
+                &mut out,
+            )
+            .unwrap();
+        assert!(
+            out.error
+                .as_ref()
+                .unwrap()
+                .contains("Rejected stale rewind authority")
+        );
+
+        // All also reject mismatched owner (e.g. Manual when active is Agent).
+        out = Outcome::default();
+        worker
+            .handle(
+                Command::Step {
+                    frames: 10,
+                    keys: 0,
+                    epoch: active_epoch,
+                    owner: Owner::Manual,
+                },
+                &mut out,
+            )
+            .unwrap();
+        assert!(out.error.is_some());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn frame_budget_limits_and_headless_restrictions() {
+        let (mut worker, dir) = new_mock_worker(true);
+        worker.control.transition(Owner::Agent);
+        let epoch = worker.control.epoch();
+
+        // Step with 0 frames.
+        let mut out = Outcome::default();
+        worker
+            .handle(
+                Command::Step {
+                    frames: 0,
+                    keys: 0,
+                    epoch,
+                    owner: Owner::Agent,
+                },
+                &mut out,
+            )
+            .unwrap();
+        assert!(
+            out.error
+                .as_ref()
+                .unwrap()
+                .contains("excessive frame budget")
+        );
+
+        // Step with > 120 frames.
+        out = Outcome::default();
+        worker
+            .handle(
+                Command::Step {
+                    frames: 121,
+                    keys: 0,
+                    epoch,
+                    owner: Owner::Agent,
+                },
+                &mut out,
+            )
+            .unwrap();
+        assert!(
+            out.error
+                .as_ref()
+                .unwrap()
+                .contains("excessive frame budget")
+        );
+
+        let (mut headless, hdir) = new_mock_worker(false);
+        headless.control.transition(Owner::Agent);
+        let hepoch = headless.control.epoch();
+
+        // Headless rejects Step.
+        out = Outcome::default();
+        headless
+            .handle(
+                Command::Step {
+                    frames: 60,
+                    keys: 0,
+                    epoch: hepoch,
+                    owner: Owner::Agent,
+                },
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(out.error.as_deref(), Some("This worker runs without video"));
+
+        // Headless rejects Run with video: true.
+        out = Outcome::default();
+        headless
+            .handle(
+                Command::Run {
+                    segments: vec![Segment {
+                        keys: 0,
+                        frames: 60,
+                    }],
+                    epoch: hepoch,
+                    owner: Owner::Agent,
+                    video: true,
+                    observe: false,
+                },
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(out.error.as_deref(), Some("This worker runs without video"));
+
+        let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(hdir);
+    }
+
+    #[test]
+    fn autosave_rules_changing_sram_stable_sram_and_persist_failure() {
+        let (mut worker, dir) = new_mock_worker(true);
+        let valid_save1 = game::make_valid_yellow_save();
+        let mut valid_save2 = valid_save1.clone();
+        // Modify level in party member to make valid_save2 different but valid.
+        valid_save2[0x2f34 + 33] = 6;
+        let checksum = !valid_save2[0x2598..0x3523]
+            .iter()
+            .fold(0u8, |sum, byte| sum.wrapping_add(*byte));
+        valid_save2[0x3523] = checksum;
+
+        worker.runtime.save_bytes = valid_save1.clone();
+        let mut out = Outcome::default();
+
+        // 30 frames: too soon (< 60 frames), nothing inspected.
+        worker.frame = 30;
+        worker.autosave(&mut out);
+        assert!(worker.observed_save.is_none());
+        assert_eq!(worker.session.revision(), 0);
+
+        // Frame 60: first sample of valid_save1 recorded, not yet persisted.
+        worker.frame = 60;
+        worker.autosave(&mut out);
+        assert_eq!(worker.observed_save.as_ref(), Some(&valid_save1));
+        assert_eq!(worker.session.revision(), 0);
+
+        // Changing SRAM before next sample: set to valid_save2.
+        worker.runtime.save_bytes = valid_save2.clone();
+        worker.frame = 120;
+        worker.autosave(&mut out);
+        // Observed save updated, but not persisted because save1 != save2.
+        assert_eq!(worker.observed_save.as_ref(), Some(&valid_save2));
+        assert_eq!(worker.session.revision(), 0);
+
+        // Frame 180: stable across 60 frames! Now it persists.
+        worker.frame = 180;
+        worker.autosave(&mut out);
+        assert_eq!(worker.session.revision(), 1);
+        assert!(out.save_error.is_none());
+
+        // Injected persist failure pauses the worker.
+        worker.runtime.save_error = Some("simulated flash read failure".into());
+        worker.control.transition(Owner::Agent);
+        worker.frame = 240;
+        worker.autosave(&mut out);
+        assert_eq!(worker.control.owner(), Owner::Paused);
+        assert!(
+            out.save_error
+                .as_ref()
+                .unwrap()
+                .contains("simulated flash read failure")
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn mark_and_rewind_round_trip() {
+        let (mut worker, dir) = new_mock_worker(true);
+        worker.control.transition(Owner::Agent);
+        let epoch = worker.control.epoch();
+
+        worker.frame = 15;
+        let mut out = Outcome::default();
+        worker
+            .handle(
+                Command::Mark {
+                    epoch,
+                    owner: Owner::Agent,
+                },
+                &mut out,
+            )
+            .unwrap();
+        assert!(out.error.is_none());
+        assert!(worker.mark.is_some());
+
+        // Advance frames.
+        worker.frame = 100;
+
+        // Rewind restores frame to 15.
+        out = Outcome::default();
+        worker
+            .handle(
+                Command::Rewind {
+                    epoch,
+                    owner: Owner::Agent,
+                },
+                &mut out,
+            )
+            .unwrap();
+        assert!(out.error.is_none());
+        assert_eq!(worker.frame, 15);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn serve_stream_handles_oversized_commands_and_eof_persistence() {
+        let (mut worker, dir) = new_mock_worker(true);
+        // An oversized line (> 4096 bytes).
+        let oversized = format!("{}\n", "x".repeat(5000));
+        let mut output = Vec::new();
+        let err = serve(&mut worker, oversized.as_bytes(), &mut output);
+        assert!(err.is_err());
+        assert!(
+            err.unwrap_err()
+                .to_string()
+                .contains("truncated or too large")
+        );
+
+        // Clean EOF persists valid save if unpersisted.
+        let empty_input = b"";
+        let mut out2 = Vec::new();
+        serve(&mut worker, &empty_input[..], &mut out2).unwrap();
+        assert_eq!(worker.session.revision(), 1);
+
+        let _ = fs::remove_dir_all(dir);
     }
 }

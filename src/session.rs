@@ -446,6 +446,44 @@ impl Session {
             engine,
         )
     }
+
+    /// Construct a minimal session in memory and on disk for synthetic tests.
+    #[doc(hidden)]
+    pub fn mock(directory: &Path) -> Result<Self> {
+        fs::create_dir_all(directory)?;
+        let lock_path = directory.join("writer.lock");
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        fs::create_dir_all(directory.join("revisions"))?;
+        fs::create_dir_all(directory.join("checkpoints"))?;
+        let manifest = Manifest {
+            schema_version: SCHEMA_VERSION,
+            session_id: "mock-session".into(),
+            game_id: Game::Yellow.id().into(),
+            rom_sha256: Game::Yellow.rom_sha256().into(),
+            source_save: None,
+            parent: None,
+        };
+        let store = store::Store::open(
+            directory.join("revisions"),
+            &manifest.session_id,
+            Game::Yellow,
+            vec![0; game::SAVE_SIZE],
+        )?;
+        Ok(Self {
+            directory: directory.to_path_buf(),
+            manifest,
+            game: Game::Yellow,
+            rom: vec![0; 32768],
+            save: vec![0; game::SAVE_SIZE],
+            store,
+            _lock: lock,
+        })
+    }
 }
 
 #[cfg(test)]

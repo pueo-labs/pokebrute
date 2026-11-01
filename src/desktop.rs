@@ -145,7 +145,7 @@ const PLAYING: &str =
     "Use the keyboard or a gamepad. Hand over when you want the co-player to take a turn.";
 
 impl State {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             owner: Owner::Manual,
             keys: 0,
@@ -943,6 +943,7 @@ fn supervise(
             (owner, epoch) = tasks::hunt(
                 &mut client,
                 state,
+                &mut pads,
                 audio.as_ref(),
                 audio_rate,
                 &tasks::SessionFiles {
@@ -959,6 +960,7 @@ fn supervise(
             (owner, epoch) = tasks::co_play(
                 &mut client,
                 state,
+                &mut pads,
                 audio.as_ref(),
                 audio_rate,
                 rom.as_deref(),

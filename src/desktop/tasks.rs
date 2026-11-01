@@ -2,7 +2,9 @@
 //! them: grinding and the starter search. Each task holds the agent's
 //! controller epoch; any user input revokes it and the task stops.
 
-use super::{Activity, Choice, HuntRequest, HuntView, State, audio, thousands};
+use super::{
+    Activity, Choice, HuntRequest, HuntView, State, audio, gamepad::GamepadBackend, thousands,
+};
 use pokebrute::{
     Result,
     client::Client,
@@ -35,8 +37,10 @@ pub const TAKEN_OVER: &str = "You took the controller";
 /// (times the chosen speed). Before every chunk it checks whether the user
 /// paused or took the controller, and stops the routine if so.
 pub struct UiDriver<'a> {
-    pub client: &'a mut Client,
+    pub client: Option<&'a mut Client>,
     pub state: &'a Arc<Mutex<State>>,
+    pub pads: Option<&'a mut dyn GamepadBackend>,
+    pub held_pad_mask: u8,
     pub audio: Option<&'a (u32, audio::Sink)>,
     pub audio_rate: u32,
     pub epoch: u64,
@@ -49,7 +53,23 @@ pub struct UiDriver<'a> {
 }
 
 impl UiDriver<'_> {
-    fn still_agent(&self) -> Result<()> {
+    fn poll_takeover(&mut self) {
+        if let Some(pads) = self.pads.as_mut() {
+            let (pad_keys, connected) = pads.poll();
+            self.held_pad_mask &= pad_keys;
+            let fresh = pad_keys & !self.held_pad_mask;
+            if fresh != 0 {
+                let mut state = self.state.lock().unwrap();
+                state.input_seen = true;
+                state.owner = Owner::Manual;
+                state.keys = pad_keys;
+                state.gamepads = connected;
+            }
+        }
+    }
+
+    fn still_agent(&mut self) -> Result<()> {
+        self.poll_takeover();
         let state = self.state.lock().unwrap();
         if state.owner != Owner::Agent || state.closed {
             return Err(TAKEN_OVER.into());
@@ -61,7 +81,11 @@ impl UiDriver<'_> {
     /// the controller, and reports a rejected epoch as a takeover.
     fn agent_request(&mut self, command: Command) -> Result<Reply> {
         self.still_agent()?;
-        let reply = self.client.request(command)?;
+        let client = self
+            .client
+            .as_mut()
+            .expect("Client required for agent request");
+        let reply = client.request(command)?;
         if let Some(error) = reply.header.error.clone() {
             self.still_agent()?;
             return Err(error.into());
@@ -289,10 +313,13 @@ fn finish(state: &Arc<Mutex<State>>, title: &str, text: String) {
 pub fn co_play(
     client: &mut Client,
     state: &Arc<Mutex<State>>,
+    pads: &mut dyn GamepadBackend,
     audio: Option<&(u32, audio::Sink)>,
     audio_rate: u32,
     rom: Option<&[u8]>,
 ) -> Result<(Owner, u64)> {
+    let (pad_keys, _) = pads.poll();
+    let held_pad_mask = pad_keys;
     let Some((epoch, game)) = begin(
         client,
         state,
@@ -306,8 +333,10 @@ pub fn co_play(
         return Ok((reply.header.owner, reply.header.epoch));
     };
     let mut driver = UiDriver {
-        client,
+        client: Some(client),
         state,
+        pads: Some(pads),
+        held_pad_mask,
         audio,
         audio_rate,
         epoch,
@@ -451,11 +480,14 @@ fn species(game: Game, request: &HuntRequest) -> &'static str {
 pub fn hunt(
     client: &mut Client,
     state: &Arc<Mutex<State>>,
+    pads: &mut dyn GamepadBackend,
     audio: Option<&(u32, audio::Sink)>,
     audio_rate: u32,
-    files: &SessionFiles,
+    files: &SessionFiles<'_>,
     request: HuntRequest,
 ) -> Result<(Owner, u64)> {
+    let (pad_keys, _) = pads.poll();
+    let held_pad_mask = pad_keys;
     let Some((epoch, game)) = begin(
         client,
         state,
@@ -469,8 +501,10 @@ pub fn hunt(
         return Ok((reply.header.owner, reply.header.epoch));
     };
     let mut driver = UiDriver {
-        client,
+        client: Some(client),
         state,
+        pads: Some(pads),
+        held_pad_mask,
         audio,
         audio_rate,
         epoch,
@@ -499,10 +533,11 @@ pub fn hunt(
 
 /// Wait for Keep, Search more, or Discard. Input from the player, pausing, or
 /// closing counts as Discard, and the controller goes back to them.
-fn choose(state: &Arc<Mutex<State>>) -> Choice {
+fn choose(driver: &mut UiDriver<'_>) -> Choice {
     loop {
+        driver.poll_takeover();
         {
-            let mut state = state.lock().unwrap();
+            let mut state = driver.state.lock().unwrap();
             if let Some(choice) = state.choice.take() {
                 return choice;
             }
@@ -572,6 +607,7 @@ fn run_hunt(
         let report = thread::scope(|scope| {
             let search = scope.spawn(|| search::search_parallel(&options, &progress));
             while !search.is_finished() {
+                driver.poll_takeover();
                 let stop = {
                     let state = state.lock().unwrap();
                     state.owner != Owner::Agent || state.closed
@@ -579,7 +615,7 @@ fn run_hunt(
                 if stop {
                     progress.cancel.store(true, Ordering::Release);
                 }
-                thread::sleep(Duration::from_millis(100));
+                thread::sleep(Duration::from_millis(50));
             }
             search
                 .join()
@@ -662,7 +698,7 @@ fn run_hunt(
                 ..Activity::default()
             };
         }
-        match choose(state) {
+        match choose(driver) {
             Choice::More => {
                 if first_delay >= search::MAX_ATTEMPTS {
                     let msg = if tried_delays.len() >= search::MAX_ATTEMPTS as usize {
@@ -728,5 +764,147 @@ fn run_hunt(
                 ));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desktop::gamepad::{A, B, START, TestPad};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn test_driver<'a>(
+        state: &'a Arc<Mutex<State>>,
+        pads: &'a mut TestPad,
+        held_pad_mask: u8,
+    ) -> UiDriver<'a> {
+        UiDriver {
+            client: None,
+            state,
+            pads: Some(pads),
+            held_pad_mask,
+            audio: None,
+            audio_rate: 0,
+            epoch: 1,
+            frames: 0,
+            game: Game::Yellow,
+            rom: None,
+            activity: "Testing",
+        }
+    }
+
+    #[test]
+    fn co_play_takeover_by_gamepad_press() {
+        let state = Arc::new(Mutex::new(State::new()));
+        state.lock().unwrap().owner = Owner::Agent;
+        let (mut pad, pad_keys) = TestPad::new();
+
+        let mut driver = test_driver(&state, &mut pad, 0);
+        assert!(driver.still_agent().is_ok());
+
+        // Press A button.
+        pad_keys.store(A, Ordering::Relaxed);
+        let result = driver.still_agent();
+        assert!(result.is_err());
+        assert_eq!(result.unwrap_err().to_string(), TAKEN_OVER);
+
+        let guard = state.lock().unwrap();
+        assert_eq!(guard.owner, Owner::Manual);
+        assert!(guard.input_seen);
+        assert_eq!(guard.keys, A);
+    }
+
+    #[test]
+    fn button_held_at_task_start_is_not_takeover_until_released_and_pressed_again() {
+        let state = Arc::new(Mutex::new(State::new()));
+        state.lock().unwrap().owner = Owner::Agent;
+        let (mut pad, pad_keys) = TestPad::new();
+        pad_keys.store(START, Ordering::Relaxed);
+
+        // Task starts while START button is already held.
+        let mut driver = test_driver(&state, &mut pad, START);
+        assert!(driver.still_agent().is_ok());
+        assert_eq!(state.lock().unwrap().owner, Owner::Agent);
+
+        // Still holding START: still not a takeover.
+        assert!(driver.still_agent().is_ok());
+
+        // Release START button.
+        pad_keys.store(0, Ordering::Relaxed);
+        assert!(driver.still_agent().is_ok());
+
+        // Press START button again: now it IS a takeover.
+        pad_keys.store(START, Ordering::Relaxed);
+        let result = driver.still_agent();
+        assert!(result.is_err());
+        assert_eq!(result.unwrap_err().to_string(), TAKEN_OVER);
+        assert_eq!(state.lock().unwrap().owner, Owner::Manual);
+    }
+
+    #[test]
+    fn result_choice_wait_takeover_by_gamepad_press() {
+        let state = Arc::new(Mutex::new(State::new()));
+        state.lock().unwrap().owner = Owner::Agent;
+        let (mut pad, pad_keys) = TestPad::new();
+
+        let mut driver = test_driver(&state, &mut pad, 0);
+
+        // Before pad press, choose would block. Press B button.
+        pad_keys.store(B, Ordering::Relaxed);
+        let choice = choose(&mut driver);
+        assert_eq!(choice, Choice::Discard);
+        assert_eq!(state.lock().unwrap().owner, Owner::Manual);
+    }
+
+    #[test]
+    fn result_choice_wait_takeover_by_keyboard_press() {
+        let state = Arc::new(Mutex::new(State::new()));
+        state.lock().unwrap().owner = Owner::Agent;
+        let (mut pad, _pad_keys) = TestPad::new();
+
+        let mut driver = test_driver(&state, &mut pad, 0);
+
+        // Simulate keyboard event setting owner to Manual.
+        {
+            let mut guard = state.lock().unwrap();
+            guard.owner = Owner::Manual;
+            guard.input_seen = true;
+        }
+
+        let choice = choose(&mut driver);
+        assert_eq!(choice, Choice::Discard);
+    }
+
+    #[test]
+    fn search_wait_takeover_by_gamepad_press() {
+        let state = Arc::new(Mutex::new(State::new()));
+        state.lock().unwrap().owner = Owner::Agent;
+        let (mut pad, pad_keys) = TestPad::new();
+
+        let mut driver = test_driver(&state, &mut pad, 0);
+        let cancel = AtomicBool::new(false);
+
+        // Check before press.
+        driver.poll_takeover();
+        let stop = {
+            let guard = state.lock().unwrap();
+            guard.owner != Owner::Agent || guard.closed
+        };
+        assert!(!stop);
+        assert!(!cancel.load(Ordering::Relaxed));
+
+        // Press pad button during search wait.
+        pad_keys.store(A, Ordering::Relaxed);
+        driver.poll_takeover();
+        let stop = {
+            let guard = state.lock().unwrap();
+            guard.owner != Owner::Agent || guard.closed
+        };
+        if stop {
+            cancel.store(true, Ordering::Release);
+        }
+        assert!(stop);
+        assert!(cancel.load(Ordering::Acquire));
+        assert_eq!(state.lock().unwrap().owner, Owner::Manual);
     }
 }

@@ -4,18 +4,68 @@
 use gilrs::{Axis, Button, Gilrs};
 use pokebrute::Result;
 
-const A: u8 = 1;
-const B: u8 = 2;
-const SELECT: u8 = 4;
-const START: u8 = 8;
-const RIGHT: u8 = 16;
-const LEFT: u8 = 32;
-const UP: u8 = 64;
-const DOWN: u8 = 128;
+pub const A: u8 = 1;
+pub const B: u8 = 2;
+pub const SELECT: u8 = 4;
+pub const START: u8 = 8;
+pub const RIGHT: u8 = 16;
+pub const LEFT: u8 = 32;
+pub const UP: u8 = 64;
+pub const DOWN: u8 = 128;
 const STICK_THRESHOLD: f32 = 0.5;
+
+/// Trait for gamepad polling, allowing synthetic tests to inject controller events.
+pub trait GamepadBackend: Send {
+    /// Current Game Boy key mask across connected pads and the number connected.
+    fn poll(&mut self) -> (u8, usize);
+}
 
 pub struct Pads {
     gilrs: Option<Gilrs>,
+}
+
+impl GamepadBackend for Pads {
+    fn poll(&mut self) -> (u8, usize) {
+        self.poll()
+    }
+}
+
+#[cfg(test)]
+use std::sync::{
+    Arc,
+    atomic::{AtomicU8, Ordering},
+};
+
+/// Stand-in gamepad backend for synthetic tests.
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub struct TestPad {
+    pub keys: Arc<AtomicU8>,
+    pub connected: usize,
+    pub polls: usize,
+}
+
+#[cfg(test)]
+impl TestPad {
+    pub fn new() -> (Self, Arc<AtomicU8>) {
+        let keys = Arc::new(AtomicU8::new(0));
+        (
+            Self {
+                keys: Arc::clone(&keys),
+                connected: 1,
+                polls: 0,
+            },
+            keys,
+        )
+    }
+}
+
+#[cfg(test)]
+impl GamepadBackend for TestPad {
+    fn poll(&mut self) -> (u8, usize) {
+        self.polls += 1;
+        (self.keys.load(Ordering::Relaxed), self.connected)
+    }
 }
 
 /// Initialise gilrs and return the connected gamepad names.
