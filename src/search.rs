@@ -79,11 +79,12 @@ impl Target {
             && (!self.shiny || crate::game::gen2_shiny(dvs))
     }
 
-    /// Candidate ranking: shininess first when the target asks for it, then
-    /// the DV total.
-    fn rank(target: Option<Self>, dvs: &Dvs) -> (bool, (u32, u8)) {
+    /// Candidate ranking: whether the target is met first, then shininess when the
+    /// target asks for it, then the DV total and HP score.
+    pub fn rank(target: Option<Self>, dvs: &Dvs) -> (bool, bool, (u32, u8)) {
+        let met = target.is_some_and(|target| target.met(dvs));
         let shiny = target.is_some_and(|target| target.shiny) && crate::game::gen2_shiny(dvs);
-        (shiny, score(dvs))
+        (met, shiny, score(dvs))
     }
 }
 
@@ -620,7 +621,13 @@ fn run_attempts(
                     }
                 }
                 progress.offer(target, delay, dvs);
-                if target.is_some_and(|target| target.met(&dvs)) {
+                // Success needs a preserved candidate that meets the target.
+                if let Some(target) = target
+                    && tally
+                        .best
+                        .as_ref()
+                        .is_some_and(|best| target.met(&best.dvs))
+                {
                     progress.target_met.store(true, Ordering::Release);
                 }
             }
@@ -682,12 +689,8 @@ fn report(
                 .cmp(&Target::rank(target, &b.dvs))
                 .then(b.attempt.cmp(&a.attempt))
         });
-    let target_met = target.is_some_and(|target| {
-        attempts
-            .iter()
-            .filter_map(|attempt| attempt.dvs)
-            .any(|dvs| target.met(&dvs))
-    });
+    let target_met =
+        target.is_some_and(|target| best.as_ref().is_some_and(|best| target.met(&best.dvs)));
     let distinct_outcomes = u32::try_from(outcomes.len())?;
     let Some(game) = tallies.first().map(|tally| tally.game) else {
         return Err(format!("No search worker started: {}", worker_failures.join("; ")).into());
@@ -1458,5 +1461,240 @@ mod tests {
         assert!(Target::parse("16,0,0,0").is_err());
         assert_eq!(CrystalStarter::parse("totodile").unwrap().species(), 158);
         assert!(CrystalStarter::parse("pikachu").is_err());
+    }
+
+    /// Stand-in emulator that returns scripted packed DVs by delay and can
+    /// fail checkpoints from the Nth call on.
+    #[derive(Default)]
+    struct Scripted {
+        idle: u32,
+        dialogue: u32,
+        mark: Option<(u32, u32)>,
+        frames: u64,
+        table: Vec<[u8; 2]>,
+        checkpoints: u32,
+        fail_checkpoint_from: Option<u32>,
+    }
+
+    impl Driver for Scripted {
+        fn run(&mut self, segments: &[Segment]) -> Result<Observation> {
+            let frames = Command::schedule_frames(segments)?;
+            self.frames += u64::from(frames);
+            self.dialogue += frames;
+            let ready = self.dialogue >= READY;
+            let packed = self.table[self.idle as usize % self.table.len()];
+            Ok(observed(
+                self.frames,
+                ready.then(|| Dvs::from_packed(packed)),
+            ))
+        }
+
+        fn frames(&self) -> u64 {
+            self.frames
+        }
+    }
+
+    impl SearchDriver for Scripted {
+        fn game(&self) -> crate::game::Game {
+            crate::game::Game::Yellow
+        }
+
+        fn restore(&mut self, _: &str) -> Result<()> {
+            (self.idle, self.dialogue) = (0, 0);
+            Ok(())
+        }
+
+        fn mark(&mut self) -> Result<()> {
+            self.mark = Some((self.idle, self.dialogue));
+            Ok(())
+        }
+
+        fn rewind(&mut self) -> Result<()> {
+            (self.idle, self.dialogue) = self.mark.ok_or("No mark")?;
+            Ok(())
+        }
+
+        fn idle(&mut self, frames: u64) -> Result<()> {
+            self.idle += u32::try_from(frames)?;
+            self.frames += frames;
+            Ok(())
+        }
+
+        fn checkpoint(&mut self, _: &str) -> Result<String> {
+            self.checkpoints += 1;
+            if self
+                .fail_checkpoint_from
+                .is_some_and(|call| self.checkpoints >= call)
+            {
+                return Err("disk full".into());
+            }
+            Ok(format!("checkpoint-{}", self.checkpoints))
+        }
+    }
+
+    /// 14/15/15/15: total 59, Attack below 15.
+    const NEAR_MISS: [u8; 2] = [0xef, 0xff];
+    /// 15/10/10/10: total 45, meets `15,10,10,10`.
+    const MATCH: [u8; 2] = [0xfa, 0xaa];
+    /// 15/15/15/15: total 60.
+    const PERFECT: [u8; 2] = [0xff, 0xff];
+
+    fn target() -> Target {
+        Target::parse("15,10,10,10").unwrap()
+    }
+
+    fn scripted(table: Vec<[u8; 2]>) -> Scripted {
+        Scripted {
+            table,
+            ..Scripted::default()
+        }
+    }
+
+    /// One worker's tally over the given delays, sharing `progress`.
+    fn worker(table: &[[u8; 2]], delays: &[u32], progress: &Progress, session: &str) -> Tally {
+        run_attempts(
+            &mut scripted(table.to_vec()),
+            "base",
+            delays.iter().copied(),
+            Some(target()),
+            progress,
+            &Slot::default(),
+            Some(session),
+        )
+    }
+
+    #[test]
+    fn a_target_match_outranks_a_higher_scoring_near_miss() {
+        let mut emulator = scripted(vec![NEAR_MISS, MATCH]);
+        let report = search(&mut emulator, "base", 5, Some(target())).unwrap();
+        assert!(report.target_met);
+        let best = report.best.as_ref().expect("a met target has a candidate");
+        assert!(target().met(&best.dvs), "best is {:?}", best.dvs);
+        assert_eq!(best.delay, 1);
+    }
+
+    #[test]
+    fn parallel_aggregation_prefers_the_match_in_either_tally_order() {
+        for swap in [false, true] {
+            let progress = Progress::default();
+            let a = worker(&[NEAR_MISS, MATCH], &[0], &progress, "branch-a");
+            let b = worker(&[NEAR_MISS, MATCH], &[1], &progress, "branch-b");
+            let tallies = if swap { vec![b, a] } else { vec![a, b] };
+            let report = report(
+                "base",
+                Some(target()),
+                &progress,
+                tallies,
+                Vec::new(),
+                None,
+                Instant::now(),
+            )
+            .unwrap();
+            let best = report.best.as_ref().expect("a candidate");
+            assert!(report.target_met);
+            assert!(target().met(&best.dvs), "swap {swap}: {:?}", best.dvs);
+        }
+    }
+
+    #[test]
+    fn the_chosen_candidate_does_not_depend_on_which_worker_finishes_first() {
+        let chosen = |match_first: bool| {
+            let progress = Progress::default();
+            let (a, b) = if match_first {
+                let b = worker(&[NEAR_MISS, MATCH], &[1], &progress, "branch-b");
+                let a = worker(&[NEAR_MISS, MATCH], &[0], &progress, "branch-a");
+                (a, b)
+            } else {
+                let a = worker(&[NEAR_MISS, MATCH], &[0], &progress, "branch-a");
+                let b = worker(&[NEAR_MISS, MATCH], &[1], &progress, "branch-b");
+                (a, b)
+            };
+            let report = report(
+                "base",
+                Some(target()),
+                &progress,
+                vec![a, b],
+                Vec::new(),
+                None,
+                Instant::now(),
+            )
+            .unwrap();
+            report.best.map(|best| best.dvs)
+        };
+        assert_eq!(chosen(true), chosen(false));
+    }
+
+    #[test]
+    fn a_match_that_could_not_be_preserved_is_not_reported_as_met() {
+        let mut emulator = Scripted {
+            table: vec![NEAR_MISS, PERFECT],
+            fail_checkpoint_from: Some(2),
+            ..Scripted::default()
+        };
+        let perfect = Target::parse("15,15,15,15").unwrap();
+        let report = search(&mut emulator, "base", 5, Some(perfect)).unwrap();
+        assert!(!report.target_met, "nothing meeting the target is keepable");
+        assert_ne!(report.stop_reason, "target met");
+        assert!(!report.worker_failures.is_empty(), "the failure is kept");
+    }
+
+    #[test]
+    fn a_shiny_that_could_not_be_preserved_is_not_reported_as_met() {
+        let mut emulator = Scripted {
+            table: vec![NEAR_MISS, MATCH],
+            fail_checkpoint_from: Some(2),
+            ..Scripted::default()
+        };
+        let shiny = Target::parse("shiny").unwrap();
+        let report = search(&mut emulator, "base", 5, Some(shiny)).unwrap();
+        assert!(!report.target_met);
+        assert!(!report.worker_failures.is_empty());
+    }
+
+    #[test]
+    fn a_first_match_that_could_not_be_preserved_is_not_reported_as_met() {
+        let mut emulator = Scripted {
+            table: vec![MATCH],
+            fail_checkpoint_from: Some(1),
+            ..Scripted::default()
+        };
+        let report = search(&mut emulator, "base", 5, Some(target())).unwrap();
+        assert!(!report.target_met);
+        assert!(report.best.is_none());
+        assert!(!report.worker_failures.is_empty());
+    }
+
+    #[test]
+    fn equal_matches_keep_the_earliest_attempt() {
+        let progress = Progress::default();
+        let a = worker(&[MATCH], &[0], &Progress::default(), "branch-a");
+        let b = worker(&[MATCH], &[1], &Progress::default(), "branch-b");
+        let report = report(
+            "base",
+            Some(target()),
+            &progress,
+            vec![b, a],
+            Vec::new(),
+            None,
+            Instant::now(),
+        )
+        .unwrap();
+        assert_eq!(report.best.map(|best| best.delay), Some(0));
+    }
+
+    #[test]
+    fn without_a_target_the_highest_total_wins_and_nothing_is_met() {
+        let mut emulator = scripted(vec![NEAR_MISS, MATCH]);
+        let report = search(&mut emulator, "base", 2, None).unwrap();
+        assert!(!report.target_met);
+        assert_eq!(report.best.map(|best| best.delay), Some(0));
+    }
+
+    #[test]
+    fn a_target_never_met_exhausts_the_budget() {
+        let mut emulator = scripted(vec![NEAR_MISS]);
+        let report = search(&mut emulator, "base", 2, Some(target())).unwrap();
+        assert!(!report.target_met);
+        assert_eq!(report.stop_reason, "attempt budget exhausted");
     }
 }

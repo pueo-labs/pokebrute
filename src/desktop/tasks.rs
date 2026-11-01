@@ -583,20 +583,13 @@ fn run_hunt(
                 .iter()
                 .filter_map(|attempt| attempt.dvs.as_ref().map(search::score)),
         );
-        if let Some(best) = report.best.clone() {
-            let rank = |dvs: &Dvs| {
-                (
-                    request.target.is_some_and(|target| target.shiny)
-                        && pokebrute::game::gen2_shiny(dvs),
-                    search::score(dvs),
-                )
-            };
-            if kept
-                .as_ref()
-                .is_none_or(|known| rank(&best.dvs) > rank(&known.dvs))
-            {
-                kept = Some(best);
-            }
+        if let Some(best) = report.best.clone()
+            && kept.as_ref().is_none_or(|known| {
+                search::Target::rank(request.target, &best.dvs)
+                    > search::Target::rank(request.target, &known.dvs)
+            })
+        {
+            kept = Some(best);
         }
         if progress.cancel.load(Ordering::Acquire) {
             return Err(TAKEN_OVER.into());

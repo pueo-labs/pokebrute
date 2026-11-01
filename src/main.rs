@@ -362,6 +362,7 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
             backend,
             best.session.as_deref().map_or(directory, Path::new),
             best,
+            target,
         )?),
         _ => None,
     };
@@ -411,7 +412,13 @@ fn finish_best(
     backend: &Path,
     session: &Path,
     best: &pokebrute::search::Candidate,
+    target: Option<pokebrute::search::Target>,
 ) -> Result<String> {
+    if let Some(target) = target
+        && !target.met(&best.dvs)
+    {
+        return Err("Selected starter does not meet the requested target".into());
+    }
     use pokebrute::{client::Client, routine::WorkerDriver, search};
     let mut client = Client::spawn_headless(executable, session, backend)?;
     let mut driver = WorkerDriver::start(&mut client)?;
@@ -552,4 +559,41 @@ fn require_yellow(session: &Path) -> Result<()> {
         .into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finish_best_rejects_candidate_not_meeting_target() {
+        let best = pokebrute::search::Candidate {
+            attempt: 0,
+            delay: 0,
+            dvs: pokebrute::game::Dvs {
+                attack: 14,
+                defense: 15,
+                speed: 15,
+                special: 15,
+                hp: 15,
+            },
+            checkpoint: "cp".into(),
+            session: None,
+        };
+        let target = pokebrute::search::Target::parse("15,10,10,10").unwrap();
+        let result = finish_best(
+            Path::new("dummy"),
+            Path::new("dummy"),
+            Path::new("dummy"),
+            &best,
+            Some(target),
+        );
+        assert!(result.is_err());
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("does not meet the requested target")
+        );
+    }
 }
