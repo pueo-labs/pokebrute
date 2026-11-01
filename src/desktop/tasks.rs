@@ -533,8 +533,16 @@ fn run_hunt(
     let mut searched = 0;
     let mut kept: Option<search::Candidate> = None;
     let mut scores: Vec<(u32, u8)> = Vec::new();
+    let mut prior_finished = 0;
+    let mut prior_readable = 0;
+    let mut prior_unreadable = 0;
+    let mut batch = 1;
+    let mut tried_delays = std::collections::BTreeSet::<u32>::new();
     loop {
         let progress = Arc::new(search::Progress::default());
+        if let Some(best) = &kept {
+            progress.offer(request.target, best.delay, best.dvs);
+        }
         {
             let mut state = state.lock().unwrap();
             state.activity.title = format!("Searching for {name}");
@@ -544,6 +552,10 @@ fn run_hunt(
                 attempts: request.attempts,
                 shiny: request.target.is_some_and(|target| target.shiny),
                 workers: request.workers,
+                prior_finished,
+                prior_readable,
+                prior_unreadable,
+                batch,
             });
         }
         let options = search::Parallel {
@@ -576,7 +588,14 @@ fn run_hunt(
         state.lock().unwrap().hunt = None;
         let report = report?;
         searched += report.attempts.len();
-        first_delay += options.attempts;
+        prior_finished += report.attempts.len() as u32;
+        prior_readable += report.completed;
+        prior_unreadable += (report.attempts.len() as u32).saturating_sub(report.completed);
+        for attempt in &report.attempts {
+            tried_delays.insert(attempt.delay);
+        }
+        first_delay = search::next_untried_delay(first_delay, &tried_delays);
+        batch += 1;
         scores.extend(
             report
                 .attempts
@@ -646,10 +665,16 @@ fn run_hunt(
         match choose(state) {
             Choice::More => {
                 if first_delay >= search::MAX_ATTEMPTS {
-                    return Ok((
-                        "Search limit reached".into(),
-                        format!("All {} timings were searched.", search::MAX_ATTEMPTS),
-                    ));
+                    let msg = if tried_delays.len() >= search::MAX_ATTEMPTS as usize {
+                        format!("All {} timings were searched.", search::MAX_ATTEMPTS)
+                    } else {
+                        format!(
+                            "Search limit reached ({} of {} timings were searched).",
+                            tried_delays.len(),
+                            search::MAX_ATTEMPTS
+                        )
+                    };
+                    return Ok(("Search limit reached".into(), msg));
                 }
                 state.lock().unwrap().panel = Some("task");
                 continue;

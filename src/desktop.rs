@@ -75,6 +75,10 @@ struct HuntView {
     attempts: u32,
     shiny: bool,
     workers: usize,
+    prior_finished: u32,
+    prior_readable: u32,
+    prior_unreadable: u32,
+    batch: u32,
 }
 
 /// A party member as the team card shows it.
@@ -580,18 +584,60 @@ fn strings(items: &[String]) -> ModelRc<SharedString> {
 
 /// The panel's view of a running search.
 fn search_activity(hunt: &HuntView, title: &str) -> Activity {
-    let finished = hunt.progress.finished.load(Ordering::Relaxed);
-    let rate = f64::from(finished) / hunt.started.elapsed().as_secs_f64().max(0.001);
+    let batch_finished = hunt.progress.finished.load(Ordering::Relaxed);
+    let total_finished = hunt.prior_finished + batch_finished;
+    let readable_batch = hunt.progress.readable.load(Ordering::Relaxed);
+    let total_readable = hunt.prior_readable + readable_batch;
+    let unreadable_batch =
+        if readable_batch == 0 && batch_finished > 0 && hunt.progress.best().is_none() {
+            batch_finished
+        } else {
+            hunt.progress.unreadable.load(Ordering::Relaxed)
+        };
+    let total_unreadable = hunt.prior_unreadable + unreadable_batch;
+    let distinct = hunt.progress.distinct_outcomes();
+
+    let rate = f64::from(total_finished) / hunt.started.elapsed().as_secs_f64().max(0.001);
     let mut facts = vec![format!(
         "{rate:.1} attempts per second with {} background copies (up to {}).",
         hunt.progress.workers.load(Ordering::Relaxed),
         hunt.workers
     )];
     if hunt.shiny {
-        let chance = 1.0 - (1.0 - 1.0 / 8192.0f64).powf(f64::from(finished));
+        if total_readable > 0 {
+            let chance = 1.0 - (1.0 - 1.0 / 8192.0f64).powf(f64::from(total_readable));
+            facts.push(format!(
+                "Game-rule baseline: 1 in 8,192 per attempt. Assuming independent uniform trials, {} readable attempts would find a shiny in {:.0}% of searches; timings may not be independent.",
+                thousands(u64::from(total_readable)),
+                100.0 * chance
+            ));
+        } else {
+            facts.push(
+                "Game-rule baseline: 1 in 8,192 per attempt. Unreadable attempts are not confirmed non-shinies.".into(),
+            );
+        }
+    }
+    if total_unreadable > 0 {
         facts.push(format!(
-            "Each attempt has a 1 in 8,192 chance. A shiny would have appeared by now in {:.0}% of searches this long; it is not a countdown.",
-            100.0 * chance
+            "Observed: {} readable ({} distinct DV outcomes), {} unreadable.",
+            thousands(u64::from(total_readable)),
+            thousands(distinct as u64),
+            thousands(u64::from(total_unreadable)),
+        ));
+    } else if total_readable > 0 {
+        facts.push(format!(
+            "Observed: {} readable candidates with {} distinct DV outcomes.",
+            thousands(u64::from(total_readable)),
+            thousands(distinct as u64),
+        ));
+    }
+    if hunt.batch > 1 {
+        facts.push(format!(
+            "Batch {}: {} of {} attempts this batch; {} total finished across batches.",
+            hunt.batch,
+            thousands(u64::from(batch_finished)),
+            thousands(u64::from(hunt.attempts)),
+            thousands(u64::from(total_finished)),
         ));
     }
     let (stats, stats_title) = match hunt.progress.best() {
@@ -609,17 +655,31 @@ fn search_activity(hunt: &HuntView, title: &str) -> Activity {
         ),
         None => (Vec::new(), String::new()),
     };
+    let total_budget = hunt.batch.max(1) * hunt.attempts;
+    let (progress_fraction, progress_label) = if hunt.batch > 1 {
+        (
+            total_finished as f32 / total_budget.max(1) as f32,
+            format!(
+                "{} of {} attempts (batch {})",
+                thousands(u64::from(total_finished)),
+                thousands(u64::from(total_budget)),
+                hunt.batch
+            ),
+        )
+    } else {
+        (
+            total_finished as f32 / hunt.attempts.max(1) as f32,
+            format!(
+                "{} of {} attempts",
+                thousands(u64::from(total_finished)),
+                thousands(u64::from(hunt.attempts))
+            ),
+        )
+    };
     Activity {
         title: title.to_owned(),
         text: "Background copies of your game are trying different timings. Any key or Stop search ends it.".into(),
-        progress: Some((
-            finished as f32 / hunt.attempts.max(1) as f32,
-            format!(
-                "{} of {} attempts",
-                thousands(u64::from(finished)),
-                thousands(u64::from(hunt.attempts))
-            ),
-        )),
+        progress: Some((progress_fraction, progress_label)),
         facts,
         stats,
         stats_title,
@@ -1219,12 +1279,17 @@ mod tests {
                     progress.finished.store(4210, Ordering::Relaxed);
                     progress.workers.store(9, Ordering::Relaxed);
                     progress.offer(None, 2013, pokebrute::game::Dvs::from_packed([0xfe, 0xdc]));
+                    progress.readable.store(4210, Ordering::Relaxed);
                     state.hunt = Some(HuntView {
                         progress,
                         started: Instant::now() - Duration::from_secs(131),
                         attempts: 50_000,
                         shiny: true,
                         workers: 12,
+                        prior_finished: 0,
+                        prior_readable: 0,
+                        prior_unreadable: 0,
+                        batch: 1,
                     });
                     state.event("Co-player: finding a starter");
                 }),
@@ -1276,5 +1341,118 @@ mod tests {
             );
             std::fs::write(out.join(format!("{name}.ppm")), ppm).unwrap();
         }
+    }
+
+    /// Attempts that produced no readable DVs still count as finished. With
+    /// 8,192 finished and no readable result, the panel must not tell the
+    /// player that a shiny would have appeared by now in 63% of searches.
+    #[test]
+    fn shiny_odds_are_not_built_from_unreadable_attempts() {
+        let progress = Arc::new(search::Progress::default());
+        progress.finished.store(8192, Ordering::Relaxed);
+        assert!(progress.best().is_none(), "no attempt produced DVs");
+        let hunt = HuntView {
+            progress,
+            started: Instant::now() - Duration::from_secs(100),
+            attempts: 50_000,
+            shiny: true,
+            workers: 8,
+            prior_finished: 0,
+            prior_readable: 0,
+            prior_unreadable: 0,
+            batch: 1,
+        };
+        let activity = search_activity(&hunt, "Searching");
+        assert!(
+            !activity.facts.iter().any(|fact| fact.contains('%')),
+            "cumulative chance shown for attempts with no readable result: {:?}",
+            activity.facts
+        );
+        assert!(
+            activity
+                .facts
+                .iter()
+                .any(|fact| fact.contains("Unreadable attempts are not confirmed non-shinies")),
+            "missing qualification for unreadable attempts: {:?}",
+            activity.facts
+        );
+    }
+
+    #[test]
+    fn shiny_odds_qualify_baseline_and_state_independence_assumption() {
+        let progress = Arc::new(search::Progress::default());
+        progress.finished.store(500, Ordering::Relaxed);
+        progress.readable.store(500, Ordering::Relaxed);
+        progress.offer(None, 10, pokebrute::game::Dvs::from_packed([0x88, 0x88]));
+        let hunt = HuntView {
+            progress,
+            started: Instant::now() - Duration::from_secs(10),
+            attempts: 1000,
+            shiny: true,
+            workers: 4,
+            prior_finished: 0,
+            prior_readable: 0,
+            prior_unreadable: 0,
+            batch: 1,
+        };
+        let activity = search_activity(&hunt, "Searching");
+        assert!(
+            activity
+                .facts
+                .iter()
+                .any(|fact| fact.contains("Game-rule baseline: 1 in 8,192 per attempt")),
+            "missing game-rule baseline fact: {:?}",
+            activity.facts
+        );
+        assert!(
+            activity
+                .facts
+                .iter()
+                .any(|fact| fact.contains("independent uniform trials")),
+            "missing independent trials qualification: {:?}",
+            activity.facts
+        );
+    }
+
+    #[test]
+    fn search_activity_distinguishes_readable_unreadable_and_distinct_outcomes() {
+        let progress = Arc::new(search::Progress::default());
+        let dvs1 = pokebrute::game::Dvs::from_packed([0xfe, 0xdc]);
+        // Two attempts with equal DVs from distinct timings
+        progress.offer(None, 0, dvs1);
+        progress.offer(None, 1, dvs1);
+        progress.readable.store(2, Ordering::Relaxed);
+        progress.unreadable.store(3, Ordering::Relaxed);
+        progress.finished.store(5, Ordering::Relaxed);
+
+        let hunt = HuntView {
+            progress,
+            started: Instant::now() - Duration::from_secs(5),
+            attempts: 100,
+            shiny: false,
+            workers: 2,
+            prior_finished: 10,
+            prior_readable: 8,
+            prior_unreadable: 2,
+            batch: 2,
+        };
+        let activity = search_activity(&hunt, "Searching");
+        // Total readable: 8 + 2 = 10, Total unreadable: 2 + 3 = 5
+        assert!(
+            activity
+                .facts
+                .iter()
+                .any(|fact| fact.contains("10 readable") && fact.contains("5 unreadable")),
+            "failed to report mixed readable/unreadable: {:?}",
+            activity.facts
+        );
+        assert!(
+            activity
+                .facts
+                .iter()
+                .any(|fact| fact.contains("Batch 2: 5 of 100 attempts this batch")),
+            "missing multi-batch progress fact: {:?}",
+            activity.facts
+        );
     }
 }

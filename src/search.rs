@@ -16,7 +16,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::Path,
     sync::{
         Mutex, PoisonError,
@@ -186,6 +186,10 @@ pub struct AdmissionReport {
 pub struct Progress {
     /// Attempts finished, with or without DVs.
     pub finished: AtomicU32,
+    /// Attempts where observation produced valid DVs.
+    pub readable: AtomicU32,
+    /// Attempts where observation failed or produced no DVs.
+    pub unreadable: AtomicU32,
     /// Workers running attempts now.
     pub workers: AtomicU32,
     /// Set by the caller to stop every worker after its current attempt.
@@ -193,6 +197,7 @@ pub struct Progress {
     /// Set when an attempt meets the target.
     pub target_met: AtomicBool,
     best: Mutex<Option<(u32, Dvs)>>,
+    distinct: Mutex<BTreeSet<Dvs>>,
 }
 
 impl Progress {
@@ -205,9 +210,21 @@ impl Progress {
         *self.best.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Number of distinct DV outcomes observed so far.
+    pub fn distinct_outcomes(&self) -> usize {
+        self.distinct
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
     /// Record a finished attempt's DVs, keeping the best by the target's
     /// ranking and then the earliest delay.
     pub fn offer(&self, target: Option<Target>, delay: u32, dvs: Dvs) {
+        self.distinct
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(dvs);
         let mut best = self.best.lock().unwrap_or_else(PoisonError::into_inner);
         let better = best.is_none_or(|(known, current)| {
             (Target::rank(target, &dvs), std::cmp::Reverse(delay))
@@ -217,6 +234,20 @@ impl Progress {
             *best = Some((delay, dvs));
         }
     }
+}
+
+/// Find the first untried delay starting from `start`, given the set of delays already tried.
+pub fn next_untried_delay(mut start: u32, tried: &BTreeSet<u32>) -> u32 {
+    while tried.contains(&start) {
+        start += 1;
+    }
+    start
+}
+
+/// Compute the next delay for subsequent batches given the starting delay and the completed attempts.
+pub fn next_batch_delay(first_delay: u32, attempts: &[Attempt]) -> u32 {
+    let tried: BTreeSet<u32> = attempts.iter().map(|a| a.delay).collect();
+    next_untried_delay(first_delay, &tried)
 }
 
 /// Refuse a game that already has a Pokemon: the starter must be generated
@@ -620,6 +651,7 @@ fn run_attempts(
                         }
                     }
                 }
+                progress.readable.fetch_add(1, Ordering::Relaxed);
                 progress.offer(target, delay, dvs);
                 // Success needs a preserved candidate that meets the target.
                 if let Some(target) = target
@@ -634,6 +666,7 @@ fn run_attempts(
             Err(error) => {
                 failures += 1;
                 attempt.failure = Some(error.to_string());
+                progress.unreadable.fetch_add(1, Ordering::Relaxed);
             }
         }
         tally.attempts.push(attempt);
@@ -1722,5 +1755,51 @@ mod tests {
         let report = search(&mut emulator, "base", 2, Some(target())).unwrap();
         assert!(!report.target_met);
         assert_eq!(report.stop_reason, "attempt budget exhausted");
+    }
+
+    #[test]
+    fn next_untried_delay_handles_early_target_stop_and_gaps() {
+        use std::collections::BTreeSet;
+        // 1. Early target completion followed by Search more
+        // Budget was 100, attempts stopped after delay 4.
+        let mut tried = BTreeSet::new();
+        for d in 0..=4 {
+            tried.insert(d);
+        }
+        let next = next_untried_delay(0, &tried);
+        assert_eq!(next, 5, "should advance to 5 instead of skipping to 100");
+
+        // 2. Delays with a gap: delays 0, 1, 3 tried; delay 2 was skipped
+        let mut with_gap = BTreeSet::new();
+        with_gap.insert(0);
+        with_gap.insert(1);
+        with_gap.insert(3);
+        assert_eq!(next_untried_delay(0, &with_gap), 2);
+    }
+
+    #[test]
+    fn next_untried_delay_handles_multiple_batches_and_final_limit() {
+        use std::collections::BTreeSet;
+        // Batch 1: delays 0..5
+        let mut tried = BTreeSet::new();
+        for d in 0..5 {
+            tried.insert(d);
+        }
+        let batch2_start = next_untried_delay(0, &tried);
+        assert_eq!(batch2_start, 5);
+
+        // Batch 2: delays 5..10
+        for d in 5..10 {
+            tried.insert(d);
+        }
+        let batch3_start = next_untried_delay(batch2_start, &tried);
+        assert_eq!(batch3_start, 10);
+
+        // Final timing limit: all MAX_ATTEMPTS tried
+        let mut all = BTreeSet::new();
+        for d in 0..MAX_ATTEMPTS {
+            all.insert(d);
+        }
+        assert_eq!(next_untried_delay(0, &all), MAX_ATTEMPTS);
     }
 }

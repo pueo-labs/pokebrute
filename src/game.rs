@@ -181,7 +181,7 @@ pub fn verify_yellow(rom: &[u8]) -> Result<()> {
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Dvs {
     pub attack: u8,
     pub defense: u8,
