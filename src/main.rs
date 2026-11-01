@@ -60,7 +60,7 @@ fn run() -> Result<()> {
                 worker::run(Path::new(option("--session")?), &backend(&options)?, video)?;
             }
         }
-        "smoke" => smoke(Path::new(option("--session")?), &backend(&options)?)?,
+        "smoke" => smoke(Path::new(option("--session")?), &options)?,
         "starter-search" => starter_search(&options)?,
         "grind" => grind(&options)?,
         #[cfg(feature = "desktop")]
@@ -168,12 +168,13 @@ fn print_version(options: &BTreeMap<String, String>) -> Result<()> {
     Ok(())
 }
 
-fn smoke(directory: &Path, backend: &Path) -> Result<()> {
+fn smoke(directory: &Path, options: &BTreeMap<String, String>) -> Result<()> {
     use pokebrute::control::Owner;
     use pokebrute::{client::Client, protocol::Command};
     session::require_session(directory)?;
+    let backend = backend(options)?;
     let started = std::time::Instant::now();
-    let mut client = Client::spawn(&std::env::current_exe()?, directory, backend)?;
+    let mut client = Client::spawn(&std::env::current_exe()?, directory, &backend)?;
     let first = client.request(Command::Control {
         owner: Owner::Agent,
     })?;
@@ -435,17 +436,33 @@ fn backend(options: &BTreeMap<String, String>) -> Result<PathBuf> {
     if let Some(path) = options.get("--backend") {
         return Ok(PathBuf::from(path));
     }
+    if let Some(path) = std::env::var_os("POKEBRUTE_BACKEND") {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return Ok(path);
+        }
+    }
     let name = format!(
         "{}pokebrute_runtime{}",
         std::env::consts::DLL_PREFIX,
         std::env::consts::DLL_SUFFIX
     );
-    let executable = std::env::current_exe()?;
-    let directory = executable.parent().ok_or("Executable has no directory")?;
-    let mut candidates = vec![directory.join(&name)];
-    if let Some(project) = directory.parent().and_then(Path::parent) {
-        candidates.push(project.join("build/native/Release").join(&name));
-        candidates.push(project.join("build/native").join(&name));
+    let mut candidates = Vec::new();
+    if let Ok(executable) = std::env::current_exe()
+        && let Some(directory) = executable.parent()
+    {
+        candidates.push(directory.join(&name));
+        if let Some(project) = directory.parent().and_then(Path::parent) {
+            candidates.push(project.join("build/native/Release").join(&name));
+            candidates.push(project.join("build/native").join(&name));
+        }
+    }
+    candidates.push(PathBuf::from("build/native/Release").join(&name));
+    candidates.push(PathBuf::from("build/native").join(&name));
+    if let Some(manifest_dir) = option_env!("CARGO_MANIFEST_DIR") {
+        let base = Path::new(manifest_dir);
+        candidates.push(base.join("build/native/Release").join(&name));
+        candidates.push(base.join("build/native").join(&name));
     }
     if let Some(found) = candidates.iter().find(|candidate| candidate.is_file()) {
         return Ok(found.clone());
