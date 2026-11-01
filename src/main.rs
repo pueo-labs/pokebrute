@@ -18,7 +18,7 @@ fn main() {
     }
     if command == "--version" || command == "version" {
         if let Err(error) = print_version(&BTreeMap::new()) {
-            eprintln!("Pokebrute: {error}");
+            eprintln!("PokéBrute: {error}");
             std::process::exit(1);
         }
         return;
@@ -33,7 +33,7 @@ fn main() {
         }
     }
     if let Err(error) = run(&command, args) {
-        eprintln!("Pokebrute: {error}");
+        eprintln!("PokéBrute: {error}");
         std::process::exit(1);
     }
 }

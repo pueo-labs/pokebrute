@@ -5,22 +5,46 @@
 slint::slint! {
     import { Button, ComboBox, Palette, SpinBox } from "std-widgets.slint";
 
+    export global Theme {
+        in-out property <color> background: #0e1416;
+        in-out property <color> surface: #172124;
+        in-out property <color> surface-header: #1c2729;
+        in-out property <color> surface-popover: #1c2729;
+        in-out property <color> screen-bg: #070b0c;
+        in-out property <color> line: #283538;
+        in-out property <color> line-dim: #354447;
+        in-out property <color> text: #f4f0df;
+        in-out property <color> text-body: #c9d3d2;
+        in-out property <color> text-dim: #8fa1a2;
+        in-out property <color> text-muted: #6f8284;
+        in-out property <color> muted: #2a383b;
+        in-out property <color> accent: #e5c15b;
+        in-out property <color> accent-dim: #3a3219;
+        in-out property <color> accent-bright: #f1d98a;
+        in-out property <color> info: #5bc0be;
+        in-out property <color> info-dim: #16393a;
+        in-out property <color> info-bright: #8fe0de;
+        in-out property <color> success: #5cb85c;
+        in-out property <color> warning: #e8a65c;
+        in-out property <color> error: #d9534f;
+    }
+
     export struct TeamMember { name: string, level: int, hp: int, max-hp: int, note: string }
     export struct StatBar { label: string, value: int, maximum: int }
     export struct TaskOption { title: string, detail: string, available: bool }
 
     component Caption inherits Text {
-        color: #8fa1a2; font-size: 11px; letter-spacing: 1px;
+        color: Theme.text-dim; font-size: 11px; letter-spacing: 1px;
     }
 
     component Body inherits Text {
-        color: #c9d3d2; font-size: 13px; wrap: word-wrap;
+        color: Theme.text-body; font-size: 13px; wrap: word-wrap;
     }
 
     component Meter inherits Rectangle {
         in property <float> fraction;
-        in property <color> fill: #5bc0be;
-        height: 6px; border-radius: 3px; background: #2a383b;
+        in property <color> fill: Theme.info;
+        height: 6px; border-radius: 3px; background: Theme.muted;
         Rectangle {
             x: 0; y: 0; height: parent.height; border-radius: 3px; background: root.fill;
             width: parent.width * max(0, min(1, root.fraction));
@@ -28,7 +52,7 @@ slint::slint! {
     }
 
     component Card inherits Rectangle {
-        background: #172124; border-radius: 10px; border-width: 1px; border-color: #283538;
+        background: Theme.surface; border-radius: 10px; border-width: 1px; border-color: Theme.line;
     }
 
     component StatRow inherits HorizontalLayout {
@@ -36,19 +60,19 @@ slint::slint! {
         in property <int> value;
         in property <int> maximum;
         spacing: 8px;
-        Text { text: root.label; width: 34px; color: #8fa1a2; font-size: 12px; vertical-alignment: center; }
+        Text { text: root.label; width: 85px; color: Theme.text-dim; font-size: 11px; vertical-alignment: center; }
         VerticalLayout {
             alignment: center; horizontal-stretch: 1;
-            Meter { fraction: root.value / max(1, root.maximum); fill: root.value == root.maximum ? #e5c15b : #5bc0be; }
+            Meter { fraction: root.value / max(1, root.maximum); fill: root.value == root.maximum ? Theme.accent : Theme.info; }
         }
-        Text { text: root.value + " / " + root.maximum; width: 52px; color: #c9d3d2; font-size: 12px; horizontal-alignment: right; vertical-alignment: center; }
+        Text { text: root.value + " / " + root.maximum; width: 52px; color: Theme.text-body; font-size: 12px; horizontal-alignment: right; vertical-alignment: center; }
     }
 
     export component App inherits Window {
         title: "PokéBrute";
         preferred-width: 1120px; preferred-height: 700px;
         min-width: 900px; min-height: 600px;
-        background: #0e1416;
+        background: Theme.background;
         default-font-size: 14px;
 
         in property <image> game-image;
@@ -84,6 +108,9 @@ slint::slint! {
         in property <[TaskOption]> tasks;
         in property <[string]> events;
 
+        in property <string> theme-name: "Night";
+        in property <bool> theme-dark: true;
+
         in property <bool> shiny-supported: false;
         in property <bool> choose-starter: false;
         in-out property <int> hunt-target: 0;
@@ -98,6 +125,7 @@ slint::slint! {
         callback export-save();
         callback force-close();
         callback cycle-speed();
+        callback cycle-theme();
         callback choose-task(int);
         callback start-hunt();
         callback take-control();
@@ -106,8 +134,7 @@ slint::slint! {
         callback discard-result();
 
         focus-game => { game-input.focus(); }
-        // The window's own colors are dark; keep the standard widgets dark too.
-        init => { Palette.color-scheme = ColorScheme.dark; }
+        init => { Palette.color-scheme = root.theme-dark ? ColorScheme.dark : ColorScheme.light; }
 
         function key-code(text: string) -> int {
             if text == Key.UpArrow { return 64; }
@@ -124,9 +151,10 @@ slint::slint! {
         more-menu := PopupWindow {
             x: root.width - 276px; y: 64px; width: 260px;
             Rectangle {
-                background: #1c2729; border-radius: 10px; border-width: 1px; border-color: #354447;
+                background: Theme.surface-popover; border-radius: 10px; border-width: 1px; border-color: Theme.line-dim;
                 VerticalLayout {
                     padding: 8px; spacing: 6px;
+                    Button { text: "Theme: " + root.theme-name; clicked => { root.cycle-theme(); } }
                     Button { text: "Export saved progress"; enabled: !root.failed && !root.closing && !root.recovering; clicked => { root.export-save(); } }
                     Button { text: root.details-open ? "Hide details" : "Show details"; clicked => { root.details-open = !root.details-open; } }
                     Button { text: "Controls help"; clicked => { root.help-open = true; } }
@@ -139,23 +167,23 @@ slint::slint! {
 
             HorizontalLayout {
                 height: 44px; spacing: 12px;
-                Rectangle { width: 4px; background: #e5c15b; border-radius: 2px; }
+                Rectangle { width: 4px; background: Theme.accent; border-radius: 2px; }
                 VerticalLayout {
                     alignment: center; horizontal-stretch: 1;
-                    Text { text: root.game-line; color: #f4f0df; font-size: 16px; font-weight: 600; overflow: elide; }
-                    Text { text: root.save-line; color: root.save-warning ? #e8a65c : #8fa1a2; font-size: 12px; overflow: elide; }
+                    Text { text: root.game-line; color: Theme.text; font-size: 16px; font-weight: 600; overflow: elide; }
+                    Text { text: root.save-line; color: root.save-warning ? Theme.warning : Theme.text-dim; font-size: 12px; overflow: elide; }
                 }
                 VerticalLayout {
                     alignment: center;
                     Rectangle {
                         width: 190px; height: 32px; border-radius: 16px; border-width: 1px;
-                        background: root.owner-kind == 1 ? #16393a : root.owner-kind == 0 ? #3a3219 : #232c2e;
-                        border-color: root.owner-kind == 1 ? #5bc0be : root.owner-kind == 0 ? #e5c15b : #6b7a7c;
+                        background: root.owner-kind == 1 ? Theme.info-dim : root.owner-kind == 0 ? Theme.accent-dim : Theme.muted;
+                        border-color: root.owner-kind == 1 ? Theme.info : root.owner-kind == 0 ? Theme.accent : Theme.line-dim;
                         accessible-role: text;
                         accessible-label: "Controller: " + root.owner-text;
                         Text {
                             text: "Controller: " + root.owner-text; font-size: 13px; font-weight: 600;
-                            color: root.owner-kind == 1 ? #8fe0de : root.owner-kind == 0 ? #f1d98a : #b8c5c4;
+                            color: root.owner-kind == 1 ? Theme.info-bright : root.owner-kind == 0 ? Theme.accent-bright : Theme.text-body;
                             horizontal-alignment: center; vertical-alignment: center;
                         }
                     }
@@ -172,7 +200,7 @@ slint::slint! {
                     enabled: !root.failed && !root.closing;
                     clicked => { root.cycle-speed(); root.focus-game(); }
                 }
-                Button { text: "More"; width: 76px; accessible-label: "More: export, details, controls help"; clicked => { more-menu.show(); } }
+                Button { text: "More"; width: 76px; accessible-label: "More: theme, export, details, controls help"; clicked => { more-menu.show(); } }
             }
 
             HorizontalLayout {
@@ -181,11 +209,12 @@ slint::slint! {
                 VerticalLayout {
                     horizontal-stretch: 1; spacing: 8px;
                     Rectangle {
-                        vertical-stretch: 1; background: #070b0c; border-radius: 10px;
-                        border-width: 1px; border-color: #283538;
+                        vertical-stretch: 1; background: Theme.screen-bg; border-radius: 10px;
+                        border-width: 1px; border-color: Theme.line;
                         game-input := FocusScope {
                             accessible-role: groupbox;
                             accessible-label: "Game screen. Arrow keys move, Z is A, X is B, Enter is Start, Space is Select.";
+                            property <int> game-scale: max(1, min(floor((self.width - 16px) / 160px), floor((self.height - 16px) / 144px)));
                             key-pressed(event) => {
                                 if event.modifiers.control || event.modifiers.alt || event.modifiers.meta { return reject; }
                                 let code = root.key-code(event.text);
@@ -199,15 +228,18 @@ slint::slint! {
                             }
                             focus-lost => { root.release-keys(); }
                             Image {
-                                x: 8px; y: 8px; width: parent.width - 16px; height: parent.height - 16px;
+                                width: parent.game-scale * 160px;
+                                height: parent.game-scale * 144px;
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
                                 source: root.game-image; image-fit: contain; image-rendering: pixelated;
                             }
                         }
                         if root.help-open: Rectangle {
-                            background: #0e1416ee; border-radius: 10px;
+                            background: Theme.background; border-radius: 10px;
                             VerticalLayout {
                                 alignment: center; padding: 48px; spacing: 12px;
-                                Text { text: "Controls"; color: #f4f0df; font-size: 22px; font-weight: 600; }
+                                Text { text: "Controls"; color: Theme.text; font-size: 22px; font-weight: 600; }
                                 Body { text: "Keyboard: arrow keys move, Z is A, X is B, Enter is Start, Space is Select. Click the game first so it has keyboard focus."; }
                                 Body { text: "Gamepad: d-pad or left stick moves; the east face button is A and the south face button is B."; }
                                 Body { text: "While the co-player plays or searches, any key or button takes the controller back at once."; }
@@ -217,7 +249,7 @@ slint::slint! {
                     }
                     if root.show-hint && !root.help-open: Text {
                         text: "Arrow keys move. Z is A, X is B, Enter is Start, Space is Select. Click the game to play.";
-                        color: #6f8284; font-size: 12px; horizontal-alignment: center;
+                        color: Theme.text-muted; font-size: 12px; horizontal-alignment: center;
                     }
                 }
 
@@ -228,17 +260,17 @@ slint::slint! {
                         VerticalLayout {
                             padding: 12px; spacing: 7px;
                             Caption { text: "TEAM"; }
-                            if root.team.length == 0: Body { text: root.team-note; color: #8fa1a2; font-size: 12px; }
+                            if root.team.length == 0: Body { text: root.team-note; color: Theme.text-dim; font-size: 12px; }
                             for member in root.team: HorizontalLayout {
                                 spacing: 8px; height: 20px;
-                                Text { text: member.name; color: #f4f0df; font-weight: 600; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
-                                if member.note != "": Text { text: member.note; color: #e5c15b; font-size: 12px; vertical-alignment: center; }
-                                Text { text: "Lv " + member.level; color: #c9d3d2; font-size: 12px; width: 40px; vertical-alignment: center; }
+                                Text { text: member.name; color: Theme.text; font-weight: 600; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
+                                if member.note != "": Text { text: member.note; color: Theme.accent; font-size: 12px; vertical-alignment: center; }
+                                Text { text: "Lv " + member.level; color: Theme.text-body; font-size: 12px; width: 40px; vertical-alignment: center; }
                                 VerticalLayout {
                                     alignment: center; width: 76px;
                                     Meter {
                                         fraction: member.hp / max(1, member.max-hp);
-                                        fill: member.hp * 5 <= member.max-hp ? #d9534f : member.hp * 2 <= member.max-hp ? #e5c15b : #5cb85c;
+                                        fill: member.hp * 5 <= member.max-hp ? Theme.error : member.hp * 2 <= member.max-hp ? Theme.warning : Theme.success;
                                     }
                                 }
                             }
@@ -254,14 +286,14 @@ slint::slint! {
                                 alignment: start;
                                 spacing: 8px;
                                 Caption { text: "NOW"; }
-                                Text { text: root.activity-title; color: #f4f0df; font-size: 20px; font-weight: 600; wrap: word-wrap; }
+                                Text { text: root.activity-title; color: Theme.text; font-size: 20px; font-weight: 600; wrap: word-wrap; }
                                 Body { text: root.activity-text; }
                                 if root.progress-visible: VerticalLayout {
                                     spacing: 4px;
                                     Meter { fraction: root.progress; }
-                                    Text { text: root.progress-text; color: #8fa1a2; font-size: 12px; }
+                                    Text { text: root.progress-text; color: Theme.text-dim; font-size: 12px; }
                                 }
-                                for fact in root.facts: Body { text: fact; font-size: 12px; color: #a7b4b5; }
+                                for fact in root.facts: Body { text: fact; font-size: 12px; color: Theme.text-body; }
                                 if root.stats.length > 0: VerticalLayout {
                                     spacing: 5px;
                                     Caption { text: root.stats-title; }
@@ -277,7 +309,7 @@ slint::slint! {
                                 for task[index] in root.tasks: VerticalLayout {
                                     spacing: 3px;
                                     Button { text: task.title; enabled: task.available; clicked => { root.choose-task(index); root.focus-game(); } }
-                                    Body { text: task.detail; font-size: 12px; color: #8fa1a2; }
+                                    Body { text: task.detail; font-size: 12px; color: Theme.text-dim; }
                                 }
                             }
 
@@ -285,6 +317,7 @@ slint::slint! {
                                 alignment: start;
                                 spacing: 6px;
                                 Caption { text: "FIND A STARTER"; }
+                                Text { text: "Find a starter"; color: Theme.text; font-size: 20px; font-weight: 600; }
                                 Caption { text: "GOAL"; }
                                 ComboBox { model: root.shiny-supported ? ["Best stats in the budget", "A shiny"] : ["Best stats in the budget"]; current-index <=> root.hunt-target; }
                                 if root.choose-starter: Caption { text: "STARTER"; }
@@ -294,12 +327,12 @@ slint::slint! {
                                 Caption { text: "BACKGROUND COPIES"; }
                                 HorizontalLayout {
                                     spacing: 8px;
-                                    Text { text: "Up to"; color: #a7b4b5; vertical-alignment: center; }
+                                    Text { text: "Up to"; color: Theme.text-body; vertical-alignment: center; }
                                     SpinBox { minimum: 1; maximum: 16; value <=> root.hunt-workers; }
-                                    Text { text: "at once"; color: #a7b4b5; vertical-alignment: center; }
+                                    Text { text: "at once"; color: Theme.text-body; vertical-alignment: center; }
                                 }
                                 Body {
-                                    font-size: 12px; color: #8fa1a2;
+                                    font-size: 12px; color: Theme.text-dim;
                                     text: "The co-player walks to the starter, then background copies of your game try different timings. Your save changes only if you keep a result.";
                                 }
                             }
@@ -308,36 +341,37 @@ slint::slint! {
                                 alignment: start;
                                 spacing: 8px;
                                 Caption { text: "RESULT"; }
-                                Text { text: root.activity-title; color: #f4f0df; font-size: 20px; font-weight: 600; wrap: word-wrap; }
+                                Text { text: root.activity-title; color: Theme.text; font-size: 20px; font-weight: 600; wrap: word-wrap; }
                                 Body { text: root.activity-text; }
                                 if root.stats.length > 0: VerticalLayout {
                                     spacing: 5px;
                                     Caption { text: root.stats-title; }
                                     for stat in root.stats: StatRow { label: stat.label; value: stat.value; maximum: stat.maximum; }
                                 }
-                                for fact in root.facts: Body { text: fact; font-size: 12px; color: #a7b4b5; }
+                                for fact in root.facts: Body { text: fact; font-size: 12px; color: Theme.text-body; }
                             }
 
                             Rectangle { vertical-stretch: 1; }
 
-                            if root.panel == "play" && root.recovering: Button { text: "Resume recovered save"; height: 38px; clicked => { root.toggle-pause(); root.focus-game(); } }
-                            if root.panel == "play" && root.close-failed: Button { text: "Close using last saved revision"; height: 38px; clicked => { root.force-close(); } }
+                            if root.panel == "play" && root.recovering: Button { text: "Resume recovered save"; height: 38px; primary: true; clicked => { root.toggle-pause(); root.focus-game(); } }
+                            if root.panel == "play" && root.close-failed: Button { text: "Close using last saved revision"; height: 38px; primary: true; clicked => { root.force-close(); } }
                             if root.panel == "play": Button {
                                 text: "Hand over";
+                                primary: true;
                                 accessible-label: "Hand over: choose a task for the co-player";
                                 height: 40px; enabled: !root.failed && !root.closing && !root.recovering;
                                 clicked => { root.panel = "tasks"; }
                             }
-                            if root.panel == "task": Button { text: root.primary-text; height: 40px; clicked => { root.take-control(); root.focus-game(); } }
+                            if root.panel == "task": Button { text: root.primary-text; primary: true; height: 40px; clicked => { root.take-control(); root.focus-game(); } }
                             if root.panel == "tasks": Button { text: "Back"; height: 36px; clicked => { root.panel = "play"; } }
                             if root.panel == "search-setup": HorizontalLayout {
                                 spacing: 8px;
                                 Button { text: "Back"; height: 38px; clicked => { root.panel = "tasks"; } }
-                                Button { text: "Start search"; accessible-label: "Start the starter search"; height: 38px; horizontal-stretch: 1; clicked => { root.start-hunt(); root.focus-game(); } }
+                                Button { text: "Start search"; primary: true; accessible-label: "Start the starter search"; height: 38px; horizontal-stretch: 1; clicked => { root.start-hunt(); root.focus-game(); } }
                             }
                             if root.panel == "result": VerticalLayout {
                                 spacing: 8px;
-                                Button { text: "Keep it in my game"; accessible-label: "Keep this starter: replay it and save in your game"; height: 40px; clicked => { root.keep-result(); root.focus-game(); } }
+                                Button { text: "Keep it in my game"; primary: true; accessible-label: "Keep this starter: replay it and save in your game"; height: 40px; clicked => { root.keep-result(); root.focus-game(); } }
                                 HorizontalLayout {
                                     spacing: 8px;
                                     Button { text: "Search more"; height: 36px; horizontal-stretch: 1; clicked => { root.search-more(); root.focus-game(); } }
@@ -351,7 +385,7 @@ slint::slint! {
                         VerticalLayout {
                             padding: 12px; spacing: 4px;
                             Caption { text: "RECENT"; }
-                            for event in root.events: Text { text: event; color: #a7b4b5; font-size: 12px; overflow: elide; }
+                            for event in root.events: Text { text: event; color: Theme.text-body; font-size: 12px; overflow: elide; }
                         }
                     }
 
@@ -359,7 +393,7 @@ slint::slint! {
                         VerticalLayout {
                             padding: 12px; spacing: 4px;
                             Caption { text: "DETAILS"; }
-                            Text { text: root.details-text; color: #8fa1a2; font-size: 12px; wrap: word-wrap; }
+                            Text { text: root.details-text; color: Theme.text-dim; font-size: 12px; wrap: word-wrap; }
                         }
                     }
                 }

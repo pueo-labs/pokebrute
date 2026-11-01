@@ -1,6 +1,7 @@
 mod audio;
 mod gamepad;
 mod tasks;
+mod theme;
 mod view;
 
 use crate::runtime;
@@ -12,6 +13,7 @@ use pokebrute::{
     observation::Observation,
     protocol::{Command, Segment},
     search,
+    session::starter_result::StarterResultReceipt,
 };
 use slint::{
     CloseRequestResponse, ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer,
@@ -24,6 +26,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use theme::ThemeKind;
 use view::{App, StatBar, TaskOption, TeamMember};
 
 /// What the companion panel says about the current activity.
@@ -139,6 +142,8 @@ struct State {
     level_progress: Option<(f32, String)>,
     /// Co-play is running; its panel shows the lead's level progress.
     coplay: bool,
+    theme: ThemeKind,
+    saved_starter: Option<StarterResultReceipt>,
 }
 
 const PLAYING: &str =
@@ -181,6 +186,8 @@ impl State {
             phrase: None,
             level_progress: None,
             coplay: false,
+            theme: ThemeKind::Night,
+            saved_starter: None,
         }
     }
 
@@ -305,7 +312,11 @@ fn ago(since: Instant) -> String {
 }
 
 /// Tasks the co-player can take from here, with the reason when it cannot.
-fn tasks(game: Game, team: Option<&[Member]>) -> Vec<(String, String, bool)> {
+fn tasks(
+    game: Game,
+    team: Option<&[Member]>,
+    saved_starter: Option<&StarterResultReceipt>,
+) -> Vec<(String, String, bool)> {
     let has_team = team.is_some_and(|team| !team.is_empty());
     // An unknown team (the title screen) allows grinding: the task continues
     // the save and checks the party itself.
@@ -316,7 +327,7 @@ fn tasks(game: Game, team: Option<&[Member]>) -> Vec<(String, String, bool)> {
                 .to_owned(),
             true,
         ),
-        (Game::Yellow, true) => ("Needs a Pokemon first.".to_owned(), false),
+        (Game::Yellow, true) => ("Needs a Pokémon first.".to_owned(), false),
         (Game::Crystal, _) => (
             "Co-play routes are written for Yellow so far.".to_owned(),
             false,
@@ -324,7 +335,7 @@ fn tasks(game: Game, team: Option<&[Member]>) -> Vec<(String, String, bool)> {
     };
     let starter = if has_team {
         (
-            "This game already has a Pokemon. Start from a new game (Yellow) or a save before the starter (Crystal).".to_owned(),
+            "This game already has a Pokémon. Start from a new game (Yellow) or a save before the starter (Crystal).".to_owned(),
             false,
         )
     } else {
@@ -339,10 +350,25 @@ fn tasks(game: Game, team: Option<&[Member]>) -> Vec<(String, String, bool)> {
             ),
         }
     };
-    vec![
+    let mut list = vec![
         ("Grind a level on Route 1".into(), grind.0, grind.1),
         ("Find a starter".into(), starter.0, starter.1),
-    ]
+    ];
+    if let Some(saved) = saved_starter {
+        list.push((
+            "Review preserved starter".into(),
+            format!(
+                "Candidate from earlier search (timing {}, DVs {}/{}/{}/{}).",
+                saved.delay,
+                saved.dvs.attack,
+                saved.dvs.defense,
+                saved.dvs.speed,
+                saved.dvs.special
+            ),
+            true,
+        ));
+    }
+    list
 }
 
 /// Default output device name and sample rate.
@@ -368,7 +394,7 @@ pub fn run(session: &Path, backend: &Path) -> Result<()> {
         &pokebrute::game::read_bounded(&session.join("session.json"), 16384, "session manifest")?,
     )?;
     let game = Game::from_id(&manifest.game_id).ok_or("Unsupported session game")?;
-    // Only Crystal has shiny Pokemon and a choice of starter.
+    // Only Crystal has shiny Pokémon and a choice of starter.
     app.set_shiny_supported(game == Game::Crystal);
     app.set_choose_starter(game == Game::Crystal);
     let state = Arc::new(Mutex::new(State::new()));
@@ -493,11 +519,23 @@ fn connect(app: &App, state: &Arc<Mutex<State>>, game: Game) {
         });
     }
     {
+        let weak = app.as_weak();
+        let state = Arc::clone(state);
+        app.on_cycle_theme(move || {
+            let Some(app) = weak.upgrade() else {
+                return;
+            };
+            let mut state = state.lock().unwrap();
+            state.theme = state.theme.next();
+            theme::apply(&app, state.theme);
+        });
+    }
+    {
         let state = Arc::clone(state);
         let weak = app.as_weak();
         app.on_choose_task(move |index| {
             let mut state = state.lock().unwrap();
-            let options = tasks(game, state.team.as_deref());
+            let options = tasks(game, state.team.as_deref(), state.saved_starter.as_ref());
             let available = usize::try_from(index)
                 .ok()
                 .and_then(|index| options.get(index))
@@ -507,11 +545,45 @@ fn connect(app: &App, state: &Arc<Mutex<State>>, game: Game) {
             }
             match index {
                 0 => state.task_requested = true,
-                _ => {
+                1 => {
                     if let Some(app) = weak.upgrade() {
                         app.set_panel("search-setup".into());
                     }
                 }
+                2 => {
+                    if let Some(saved) = state.saved_starter.clone() {
+                        state.panel = Some("result");
+                        let name = match game {
+                            Game::Yellow => "Pikachu",
+                            Game::Crystal => "Starter",
+                        };
+                        state.activity = Activity {
+                            title: if saved.shiny {
+                                format!("A shiny {name}")
+                            } else {
+                                format!("Preserved {name}")
+                            },
+                            text: format!(
+                                "Found after {} attempts (timing {}).",
+                                thousands(saved.attempts),
+                                thousands(u64::from(saved.delay))
+                            ),
+                            stats: tasks::stat_bars(&saved.dvs),
+                            stats_title: "DVS, 15 IS THE MAXIMUM".into(),
+                            facts: vec![
+                                "Candidate from earlier search preserved in this session.".into(),
+                                "Keep it replays this attempt and saves it in your game.".into(),
+                                "Discard leaves your game just before the starter.".into(),
+                            ],
+                            primary: "Keep it in my game".into(),
+                            ..Activity::default()
+                        };
+                        if let Some(app) = weak.upgrade() {
+                            app.set_panel("result".into());
+                        }
+                    }
+                }
+                _ => {}
             }
         });
     }
@@ -753,7 +825,7 @@ fn render(app: &App, state: &mut State, game: Game, shown: &mut Shown) {
         app.set_team(ModelRc::new(VecModel::from(members)));
         app.set_team_note(
             match &state.team {
-                Some(_) => "No Pokemon yet.",
+                Some(_) => "No Pokémon yet.",
                 None => "Your team appears once the game shows it.",
             }
             .into(),
@@ -810,7 +882,7 @@ fn render(app: &App, state: &mut State, game: Game, shown: &mut Shown) {
         app.set_events(strings(&events));
         shown.events = events;
     }
-    let options = tasks(game, state.team.as_deref());
+    let options = tasks(game, state.team.as_deref(), state.saved_starter.as_ref());
     if shown.tasks != options {
         app.set_tasks(ModelRc::new(VecModel::from(
             options
@@ -866,6 +938,9 @@ fn supervise(
     let mut pads = gamepad::Pads::new();
     // Audio is captured only at normal speed; 0 disables it in the worker.
     let mut audio_rate = 0;
+    if let Ok(Some(receipt)) = pokebrute::session::starter_result::load(session) {
+        state.lock().unwrap().saved_starter = Some(receipt);
+    }
     let initial = client.request(Command::Control {
         owner: Owner::Paused,
     })?;
@@ -1114,14 +1189,14 @@ mod tests {
             max_hp: 20,
             shiny: false,
         };
-        let yellow = tasks(Game::Yellow, Some(std::slice::from_ref(&pikachu)));
+        let yellow = tasks(Game::Yellow, Some(std::slice::from_ref(&pikachu)), None);
         assert!(yellow[0].2 && !yellow[1].2);
-        let fresh = tasks(Game::Crystal, Some(&[]));
+        let fresh = tasks(Game::Crystal, Some(&[]), None);
         assert!(!fresh[0].2 && fresh[1].2);
         // Before the game shows a party both may start; each task checks
         // the party itself.
-        assert!(tasks(Game::Yellow, None)[0].2 && tasks(Game::Yellow, None)[1].2);
-        assert!(!tasks(Game::Yellow, Some(&[]))[0].2);
+        assert!(tasks(Game::Yellow, None, None)[0].2 && tasks(Game::Yellow, None, None)[1].2);
+        assert!(!tasks(Game::Yellow, Some(&[]), None)[0].2);
     }
 
     #[test]
@@ -1313,7 +1388,7 @@ mod tests {
                         stats_title: "DVS, 15 IS THE MAXIMUM".into(),
                         facts: vec![
                             "Shiny because Defense, Speed, and Special are 10 and Attack is 2, 3, 6, 7, 10, 11, 14, or 15.".into(),
-                            "Keep replays this attempt in your game and saves in game.".into(),
+                            "Keep it replays this attempt and saves it in your game.".into(),
                             "Discard leaves your game just before the starter; the candidate stays in its search copy.".into(),
                         ],
                         ..Activity::default()
@@ -1322,26 +1397,36 @@ mod tests {
             ),
         ];
         for (name, game, setup) in scenarios {
-            let mut state = State::new();
-            state.pixels = Some(frame.clone());
-            state.audio = "Audio 48000 Hz".into();
-            setup(&mut state);
-            app.set_shiny_supported(game == Game::Crystal);
-            app.set_choose_starter(game == Game::Crystal);
-            render(&app, &mut state, game, &mut Shown::default());
-            slint::platform::update_timers_and_animations();
-            window.request_redraw();
-            let mut buffer = vec![PremultipliedRgbaColor::default(); (width * height) as usize];
-            window.draw_if_needed(|renderer| {
-                renderer.render(&mut buffer, width as usize);
-            });
-            let mut ppm = format!("P6\n{width} {height}\n255\n").into_bytes();
-            ppm.extend(
-                buffer
-                    .iter()
-                    .flat_map(|pixel| [pixel.red, pixel.green, pixel.blue]),
-            );
-            std::fs::write(out.join(format!("{name}.ppm")), ppm).unwrap();
+            for theme_kind in ThemeKind::ALL {
+                let mut state = State::new();
+                state.theme = theme_kind;
+                state.pixels = Some(frame.clone());
+                state.audio = "Audio 48000 Hz".into();
+                setup(&mut state);
+                theme::apply(&app, theme_kind);
+                app.set_shiny_supported(game == Game::Crystal);
+                app.set_choose_starter(game == Game::Crystal);
+                render(&app, &mut state, game, &mut Shown::default());
+                slint::platform::update_timers_and_animations();
+                window.request_redraw();
+                let mut buffer = vec![PremultipliedRgbaColor::default(); (width * height) as usize];
+                window.draw_if_needed(|renderer| {
+                    renderer.render(&mut buffer, width as usize);
+                });
+                let mut ppm = format!("P6\n{width} {height}\n255\n").into_bytes();
+                ppm.extend(
+                    buffer
+                        .iter()
+                        .flat_map(|pixel| [pixel.red, pixel.green, pixel.blue]),
+                );
+                let theme_suffix = match theme_kind {
+                    ThemeKind::Night => "",
+                    ThemeKind::Light => "-light",
+                    ThemeKind::GreenScreen => "-greenscreen",
+                };
+                let path = out.join(format!("{name}{theme_suffix}.ppm"));
+                std::fs::write(&path, ppm).unwrap();
+            }
         }
     }
 

@@ -10,6 +10,7 @@ use std::{
 };
 
 pub mod checkpoint;
+pub mod starter_result;
 mod store;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -445,6 +446,19 @@ impl Session {
             &self.manifest.rom_sha256,
             engine,
         )
+    }
+
+    /// Persist a candidate starter receipt into this session.
+    pub fn save_starter_result(
+        &self,
+        receipt: &starter_result::StarterResultReceipt,
+    ) -> Result<PathBuf> {
+        starter_result::save(&self.directory, receipt)
+    }
+
+    /// Load the preserved starter receipt if one exists in this session.
+    pub fn load_starter_result(&self) -> Result<Option<starter_result::StarterResultReceipt>> {
+        starter_result::load(&self.directory)
     }
 
     /// Construct a minimal session in memory and on disk for synthetic tests.

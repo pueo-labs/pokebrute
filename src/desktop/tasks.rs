@@ -442,7 +442,7 @@ pub fn stat_bars(dvs: &Dvs) -> Vec<(String, i32, i32)> {
         ("DEF", dvs.defense),
         ("SPD", dvs.speed),
         ("SPC", dvs.special),
-        ("HP", dvs.hp),
+        ("HP (derived)", dvs.hp),
     ]
     .into_iter()
     .map(|(label, value)| (label.to_owned(), i32::from(value), 15))
@@ -652,6 +652,29 @@ fn run_hunt(
         let Some(best) = kept.clone() else {
             return Err(format!("no attempt produced a starter ({})", report.stop_reason).into());
         };
+        // Persist receipt so it is discoverable even if user closes or takes control.
+        let receipt = pokebrute::session::starter_result::StarterResultReceipt::from_params(
+            pokebrute::session::starter_result::StarterCandidateParams {
+                session_id: best.session.as_deref().unwrap_or("current"),
+                parent_session: files.session.to_str().unwrap_or(""),
+                candidate_checkpoint: &best.checkpoint,
+                branch_session: best.session.clone(),
+                game,
+                engine: "mGBA",
+                goal: if request.target.is_some_and(|t| t.shiny) {
+                    "A shiny"
+                } else {
+                    "Best stats in the budget"
+                },
+                delay: best.delay,
+                dvs: best.dvs,
+                attempts: searched as u64,
+                readable_attempts: u64::from(progress.readable.load(Ordering::Relaxed)),
+                save_revision: driver.state.lock().unwrap().revision.unwrap_or(0),
+            },
+        );
+        let _ = pokebrute::session::starter_result::save(files.session, &receipt);
+        driver.state.lock().unwrap().saved_starter = Some(receipt);
         let beaten = scores
             .iter()
             .filter(|&&score| score < search::score(&best.dvs))
@@ -689,7 +712,7 @@ fn run_hunt(
                 stats_title: "DVS, 15 IS THE MAXIMUM".into(),
                 facts: [
                     shiny.then(|| "Shiny because Defense, Speed, and Special are 10 and Attack is 2, 3, 6, 7, 10, 11, 14, or 15.".to_owned()),
-                    Some("Keep replays this attempt in your game and saves in game.".to_owned()),
+                    Some("Keep it replays this attempt and saves it in your game.".to_owned()),
                     Some("Discard leaves your game just before the starter; the candidate stays in its search copy.".to_owned()),
                 ]
                 .into_iter()
@@ -752,6 +775,13 @@ fn run_hunt(
                 }
                 driver.activity = "Saving in the game";
                 search::save_in_game(driver)?;
+                if let Ok(Some(mut receipt)) =
+                    pokebrute::session::starter_result::load(files.session)
+                {
+                    receipt.kept = true;
+                    let _ = pokebrute::session::starter_result::save(files.session, &receipt);
+                    driver.state.lock().unwrap().saved_starter = Some(receipt);
+                }
                 if let Some(session_path) = best.session.as_deref() {
                     let _ = pokebrute::session::remove_branch(Path::new(session_path));
                 }

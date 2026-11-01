@@ -68,7 +68,7 @@ fn smoke_on_an_ordinary_directory_does_not_write_a_lock() {
     assert!(!err.contains("failed to fill whole buffer"), "{err}");
     assert_eq!(
         err.lines()
-            .filter(|line| line.starts_with("Pokebrute:"))
+            .filter(|line| line.starts_with("PokéBrute:"))
             .count(),
         1,
         "{err}"
