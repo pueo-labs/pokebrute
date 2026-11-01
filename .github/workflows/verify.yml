@@ -23,12 +23,23 @@ env:
 jobs:
   lint:
     name: Format and supply chain
-    runs-on: ubuntu-26.04
+    runs-on: ${{ vars.CI_SELF_HOSTED_LINUX == 'true' && fromJSON('["self-hosted","Linux","X64","pueo-linux"]') || 'ubuntu-26.04' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Put the self-hosted runner's rustup on PATH
+        if: runner.environment == 'self-hosted' && runner.os != 'Windows'
+        run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Put the self-hosted runner's rustup on PATH (Windows)
+        if: runner.environment == 'self-hosted' && runner.os == 'Windows'
+        shell: pwsh
+        run: Add-Content -Path $env:GITHUB_PATH -Value 'C:\rust\cargo\bin'
+      - name: Install the pinned Rust toolchain on a self-hosted runner
+        # rust-toolchain.toml selects the toolchain inside this checkout; nothing global changes.
+        if: runner.environment == 'self-hosted'
+        run: rustup toolchain install --no-self-update
       - name: Install pinned Rust tools
         run: rustup show
       - name: Check formatting
@@ -45,12 +56,25 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-2025, ubuntu-26.04, macos-26]
-    runs-on: ${{ matrix.os }}
+    # The Linux leg stays hosted until the organization Linux runner has cmake and the desktop
+    # development libraries listed in the Linux desktop prerequisites step.
+    runs-on: ${{ (matrix.os == 'windows-2025' && vars.CI_SELF_HOSTED_WINDOWS == 'true' && fromJSON('["self-hosted","Windows","X64","pueo-windows"]')) || (matrix.os == 'macos-26' && vars.CI_SELF_HOSTED_MACOS == 'true' && fromJSON('["self-hosted","macOS","ARM64","pueo-macos"]')) || matrix.os }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Put the self-hosted runner's rustup on PATH
+        if: runner.environment == 'self-hosted' && runner.os != 'Windows'
+        run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Put the self-hosted runner's rustup on PATH (Windows)
+        if: runner.environment == 'self-hosted' && runner.os == 'Windows'
+        shell: pwsh
+        run: Add-Content -Path $env:GITHUB_PATH -Value 'C:\rust\cargo\bin'
+      - name: Install the pinned Rust toolchain on a self-hosted runner
+        # rust-toolchain.toml selects the toolchain inside this checkout; nothing global changes.
+        if: runner.environment == 'self-hosted'
+        run: rustup toolchain install --no-self-update
       - name: Install pinned Rust tools
         run: rustup show
       - name: Cache Cargo registry and targets
