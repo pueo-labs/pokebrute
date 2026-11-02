@@ -99,24 +99,34 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-2025, ubuntu-26.04, macos-26]
-    # The Rust legs stay GitHub-hosted: the organization Windows runner has no cmake, the Mac mini
-    # rustup is unreliable, and the Linux runner lacks the desktop development libraries below.
-    runs-on: ${{ matrix.os }}
+    # All three legs run on the organization runners.
+    runs-on: ${{ (matrix.os == 'ubuntu-26.04' && vars.CI_SELF_HOSTED_LINUX == 'true' && fromJSON('["self-hosted","Linux","X64","pueo-linux"]')) || (matrix.os == 'windows-2025' && vars.CI_SELF_HOSTED_WINDOWS == 'true' && fromJSON('["self-hosted","Windows","X64","pueo-windows"]')) || (matrix.os == 'macos-26' && vars.CI_SELF_HOSTED_MACOS == 'true' && fromJSON('["self-hosted","macOS","ARM64","pueo-macos"]')) || matrix.os }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Put the self-hosted runner's rustup on PATH
+        if: runner.environment == 'self-hosted' && runner.os != 'Windows'
+        run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Put the self-hosted runner's rustup on PATH (Windows)
+        if: runner.environment == 'self-hosted' && runner.os == 'Windows'
+        shell: pwsh
+        run: Add-Content -Path $env:GITHUB_PATH -Value 'C:\rust\cargo\bin'
       - name: Install pinned Rust tools
-        run: rustup toolchain install
+        run: rustup toolchain install --no-self-update
       - name: Cache Cargo registry and targets
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          # On a persistent runner cache-bin deletes the shared rustup from ~/.cargo/bin when the job ends.
+          cache-bin: ${{ runner.environment == 'github-hosted' }}
       - name: Identify runner image
         id: image
         shell: bash
-        run: echo "version=${ImageOS}-${ImageVersion}" >> "$GITHUB_OUTPUT"
+        # Self-hosted runners have no image variables; the OS name stands in and CMake still
+        # verifies the cached mGBA checkout.
+        run: echo "version=${ImageOS:-${RUNNER_OS}}-${ImageVersion:-self-hosted}" >> "$GITHUB_OUTPUT"
       - name: Cache native bridge build
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -133,7 +143,8 @@ jobs:
       - name: Check portable core warnings
         run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
       - name: Linux desktop prerequisites
-        if: runner.os == 'Linux'
+        # The organization Linux runner already has these packages and no sudo.
+        if: runner.os == 'Linux' && runner.environment == 'github-hosted'
         run: |
           sudo apt-get update
           sudo apt-get install -y libfontconfig1-dev libx11-xcb-dev libxcursor-dev libxkbcommon-x11-dev libx11-dev libasound2-dev libudev-dev
