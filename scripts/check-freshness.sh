@@ -55,6 +55,13 @@ latest_deny=$(gh api repos/EmbarkStudios/cargo-deny/releases/latest --jq .tag_na
 need "cargo-deny release" "$latest_deny"
 [ "$pinned_deny" = "$latest_deny" ] || report "cargo-deny $pinned_deny -> $latest_deny (.github/workflows/verify.yml)"
 
+pinned_gh=$(sed -n 's/^[[:space:]]*version=\([0-9][0-9.]*\)$/\1/p' .github/workflows/freshness.yml | head -1)
+need "gh pin" "$pinned_gh"
+latest_gh=$(gh api repos/cli/cli/releases/latest --jq .tag_name)
+latest_gh=${latest_gh#v}
+need "gh release" "$latest_gh"
+[ "$pinned_gh" = "$latest_gh" ] || report "gh $pinned_gh -> $latest_gh (.github/workflows/freshness.yml)"
+
 pinned_mgba=$(sed -n 's/.*mGBA \([0-9][0-9.]*\) declares.*/\1/p' native/CMakeLists.txt)
 latest_mgba=$(gh api repos/mgba-emu/mgba/releases/latest --jq .tag_name)
 need "mGBA release" "$latest_mgba"

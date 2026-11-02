@@ -23,6 +23,22 @@ jobs:
         run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: Install pinned Rust tools
         run: rustup toolchain install --no-self-update
+      - name: Install gh when the runner does not have it
+        # GitHub-hosted images include gh. The organization runner does not, and it has no sudo.
+        run: |
+          if command -v gh >/dev/null 2>&1; then
+            exit 0
+          fi
+          version=2.103.3
+          file="gh_${version}_linux_amd64.tar.gz"
+          archive="${RUNNER_TEMP}/${file}"
+          dir="${RUNNER_TEMP}/gh"
+          curl -fsSL -o "$archive" "https://github.com/cli/cli/releases/download/v${version}/${file}"
+          echo "4c806978ffce1cec70853302a56d70ac6da4f19bae7adca4e1a8ab00633dd91d  $archive" | sha256sum -c -
+          rm -rf "$dir"
+          mkdir -p "$dir"
+          tar -xzf "$archive" -C "$dir"
+          echo "${dir}/gh_${version}_linux_amd64/bin" >> "$GITHUB_PATH"
       - name: Report outdated inputs
         env:
           GH_TOKEN: ${{ github.token }}
