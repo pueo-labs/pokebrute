@@ -87,9 +87,21 @@ jobs:
       - name: Check version constants and documentation agree
         run: bash scripts/check-versions.sh
       - name: Check advisories, licenses, bans, and sources
-        uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
-        with:
-          command: check all
+        # cargo-deny 0.20.2 is the binary from EmbarkStudios/cargo-deny-action v2.1.1.
+        # The action's container downloads a musl toolchain for rust-toolchain.toml on
+        # every run, and that download times out on the organization runner. This step
+        # uses the toolchain installed above.
+        run: |
+          version=0.20.2
+          file="cargo-deny-${version}-x86_64-unknown-linux-musl.tar.gz"
+          archive="${RUNNER_TEMP}/${file}"
+          dir="${RUNNER_TEMP}/cargo-deny"
+          curl -fsSL -o "$archive" "https://github.com/EmbarkStudios/cargo-deny/releases/download/${version}/${file}"
+          echo "9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f  $archive" | sha256sum -c -
+          rm -rf "$dir"
+          mkdir -p "$dir"
+          tar -xzf "$archive" -C "$dir"
+          "$dir/cargo-deny-${version}-x86_64-unknown-linux-musl/cargo-deny" --log-level warn --manifest-path ./Cargo.toml --all-features check all
 
   portable:
     name: Rust and native bridge (${{ matrix.os }})
