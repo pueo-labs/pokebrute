@@ -48,6 +48,13 @@ grep -hoE 'uses: [^@ ]+@[0-9a-f]{40} # v[0-9.]+' .github/workflows/*.yml | sort 
     done > "$tmp/actions"
 while read -r line; do report "$line (.github/workflows)"; done < "$tmp/actions"
 
+# cargo-deny is a pinned release binary in verify.yml, not a GitHub Action.
+pinned_deny=$(sed -n 's/^[[:space:]]*version=\([0-9][0-9.]*\)$/\1/p' .github/workflows/verify.yml | head -1)
+need "cargo-deny pin" "$pinned_deny"
+latest_deny=$(gh api repos/EmbarkStudios/cargo-deny/releases/latest --jq .tag_name)
+need "cargo-deny release" "$latest_deny"
+[ "$pinned_deny" = "$latest_deny" ] || report "cargo-deny $pinned_deny -> $latest_deny (.github/workflows/verify.yml)"
+
 pinned_mgba=$(sed -n 's/.*mGBA \([0-9][0-9.]*\) declares.*/\1/p' native/CMakeLists.txt)
 latest_mgba=$(gh api repos/mgba-emu/mgba/releases/latest --jq .tag_name)
 need "mGBA release" "$latest_mgba"
