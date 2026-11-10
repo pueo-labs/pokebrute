@@ -52,72 +52,59 @@ fn kilobytes(text: &str, label: &str) -> Option<u64> {
 }
 
 #[cfg(target_os = "macos")]
+#[allow(deprecated)] // libc::mach_host_self; mach2 is not a project dependency.
 fn available_bytes() -> Option<u64> {
-    // SAFETY: os_proc_available_memory is in libSystem and takes no pointers.
-    // It returns how many bytes this process can allocate. macOS 11 and later.
-    let available = unsafe { os_proc_available_memory() };
-    (available > 0).then_some(available)
+    // os_proc_available_memory returns 0 for a process that is not an app.
+    // Admission needs host memory, the same kind of figure Linux reports as
+    // MemAvailable: free pages plus inactive and speculative pages, which the
+    // kernel can reclaim.
+    // SAFETY: vm_statistics64 is a plain C struct. Zero is a valid bit pattern,
+    // and host_statistics64 overwrites it before any field is read.
+    let mut stats = unsafe { std::mem::zeroed::<libc::vm_statistics64>() };
+    let mut count = libc::HOST_VM_INFO64_COUNT;
+    // SAFETY: stats is a zeroed vm_statistics64 and count is the field count
+    // libc derives from that struct. host_statistics64 writes into stats and
+    // updates count. mach_host_self returns the host port for this call.
+    let result = unsafe {
+        libc::host_statistics64(
+            libc::mach_host_self(),
+            libc::HOST_VM_INFO64,
+            (&mut stats as *mut libc::vm_statistics64).cast(),
+            &mut count,
+        )
+    };
+    if result != libc::KERN_SUCCESS {
+        return None;
+    }
+    let pages = u64::from(stats.free_count)
+        .saturating_add(u64::from(stats.inactive_count))
+        .saturating_add(u64::from(stats.speculative_count));
+    // SAFETY: sysconf(_SC_PAGESIZE) takes a constant and returns the page size
+    // or -1. It does not write through a pointer.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    let page = u64::try_from(page).ok().filter(|page| *page > 0)?;
+    Some(pages.saturating_mul(page))
 }
 
 #[cfg(target_os = "macos")]
 fn resident_bytes(pid: u32) -> Option<u64> {
-    let mut info = ProcTaskInfo::default();
-    let size = std::mem::size_of::<ProcTaskInfo>();
-    let wrote = i32::try_from(size).ok()?;
-    // SAFETY: info is a zeroed ProcTaskInfo and wrote is its size. proc_pidinfo
-    // writes at most that many bytes. The resident size is only read when the
-    // call reports at least the first two u64 fields.
+    // SAFETY: proc_taskinfo is a plain C struct. Zero is a valid bit pattern,
+    // and proc_pidinfo overwrites it before any field is read.
+    let mut info = unsafe { std::mem::zeroed::<libc::proc_taskinfo>() };
+    let size = i32::try_from(std::mem::size_of::<libc::proc_taskinfo>()).ok()?;
+    // SAFETY: info is a zeroed proc_taskinfo and size is its byte length.
+    // proc_pidinfo writes at most that many bytes. The resident field is read
+    // only when the call reports that it wrote the struct.
     let written = unsafe {
-        proc_pidinfo(
+        libc::proc_pidinfo(
             i32::try_from(pid).ok()?,
-            PROC_PIDTASKINFO,
+            libc::PROC_PIDTASKINFO,
             0,
-            (&mut info as *mut ProcTaskInfo).cast(),
-            wrote,
+            (&mut info as *mut libc::proc_taskinfo).cast(),
+            size,
         )
     };
-    (written >= 16 && info.resident_size > 0).then_some(info.resident_size)
-}
-
-#[cfg(target_os = "macos")]
-const PROC_PIDTASKINFO: i32 = 4;
-
-#[cfg(target_os = "macos")]
-#[repr(C)]
-#[derive(Default)]
-struct ProcTaskInfo {
-    virtual_size: u64,
-    resident_size: u64,
-    total_user: u64,
-    total_system: u64,
-    threads_user: u64,
-    threads_system: u64,
-    policy: i32,
-    faults: i32,
-    pageins: i32,
-    cow_faults: i32,
-    messages_sent: i32,
-    messages_received: i32,
-    syscalls_mach: i32,
-    syscalls_unix: i32,
-    csw: i32,
-    threadnum: i32,
-    numrunning: i32,
-    priority: i32,
-}
-
-#[cfg(target_os = "macos")]
-#[link(name = "c")]
-unsafe extern "C" {
-    // No pointers. The returned count is the whole result.
-    safe fn os_proc_available_memory() -> u64;
-    unsafe fn proc_pidinfo(
-        pid: i32,
-        flavor: i32,
-        arg: u64,
-        buffer: *mut u8,
-        buffersize: i32,
-    ) -> i32;
+    (written >= size && info.pti_resident_size > 0).then_some(info.pti_resident_size)
 }
 
 #[cfg(target_os = "windows")]
@@ -218,9 +205,14 @@ mod tests {
 
     #[test]
     fn this_process_reports_available_memory_and_a_resident_size() {
-        let sample = sample(std::process::id()).expect("host reports memory for this process");
-        assert!(sample.available > 0);
-        assert!(sample.worker_resident > 0);
+        let pid = std::process::id();
+        let available = available_bytes().unwrap_or(0);
+        let resident = resident_bytes(pid).unwrap_or(0);
+        assert!(available > 0, "available bytes were {available}");
+        assert!(resident > 0, "resident bytes of pid {pid} were {resident}");
+        let sample = sample(pid).expect("host reports memory for this process");
+        assert_eq!(sample.available, available);
+        assert_eq!(sample.worker_resident, resident);
     }
 
     #[cfg(target_os = "linux")]
