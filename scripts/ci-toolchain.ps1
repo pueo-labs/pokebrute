@@ -69,6 +69,7 @@ $rustup = Join-Path $cargoHome 'bin\rustup.exe'
 if (-not (Test-Path -LiteralPath $rustup)) {
     $init = Join-Path $root 'rustup-init.exe'
     Get-PinnedFile "https://static.rust-lang.org/rustup/archive/$($pins.RUSTUP_VERSION)/x86_64-pc-windows-msvc/rustup-init.exe" $init $pins.RUSTUP_WINDOWS_SHA256
+    $env:RUSTUP_INIT_SKIP_PATH_CHECK = 'yes'
     & $init -y --no-modify-path --default-toolchain none --profile minimal
     if ($LASTEXITCODE -ne 0) { throw 'rustup-init failed' }
 }
@@ -167,7 +168,10 @@ $libDirs = @(
     (Join-Path (Join-Path $sdkRoot 'Windows Kits\10\Lib') "$($sdkVer.Name)\ucrt\x64"),
     (Join-Path (Join-Path $sdkRoot 'Windows Kits\10\Lib') "$($sdkVer.Name)\um\x64")
 )
-$cflags = "--target=x86_64-pc-windows-msvc /winsysroot:$winsysroot"
+# /winsysroot makes clang-cl ignore INCLUDE, and its SDK directory scan misses
+# this layout. /imsvc adds each include directory explicitly.
+$imsvc = ($include -split ';' | ForEach-Object { "/imsvc:$($_ -replace '\\', '/')" }) -join ' '
+$cflags = "--target=x86_64-pc-windows-msvc $imsvc"
 $nativeLink = ($libDirs | ForEach-Object { "-L native=$($_ -replace '\\', '/')" }) -join ' '
 $rustflags = "-C linker-flavor=lld-link -C link-arg=/winsysroot:$winsysroot $nativeLink"
 $clangCl = Join-Path $llvmRoot 'bin\clang-cl.exe'
