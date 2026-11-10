@@ -603,6 +603,7 @@ fn run_hunt(
             first_delay,
             attempts: request.attempts.min(search::MAX_ATTEMPTS - first_delay),
             target: request.target,
+            memory: Some(crate::hostmem::sample),
         };
         let report = thread::scope(|scope| {
             let search = scope.spawn(|| search::search_parallel(&options, &progress));

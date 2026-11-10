@@ -39,6 +39,11 @@ impl Client {
         Self::spawn_with(executable, None, backend, video)
     }
 
+    /// Operating-system id of the worker process.
+    pub fn process_id(&self) -> u32 {
+        self.child.lock().unwrap().id()
+    }
+
     fn spawn_with(
         executable: &Path,
         session: Option<&Path>,
