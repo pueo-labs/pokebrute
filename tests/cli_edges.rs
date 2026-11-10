@@ -235,6 +235,67 @@ fn play_matches_the_desktop_feature() {
 }
 
 #[test]
+fn short_help_matches_long_help_and_names_defaults() {
+    for command in [
+        "doctor",
+        "prepare",
+        "play",
+        "starter-search",
+        "grind",
+        "inspect",
+        "smoke",
+        "worker",
+    ] {
+        let long = bin().args([command, "--help"]).output().unwrap();
+        let short = bin().args([command, "-h"]).output().unwrap();
+        assert_eq!(long.status.code(), short.status.code(), "{command}");
+        assert_eq!(text(&long.stdout), text(&short.stdout), "{command}");
+        assert_eq!(text(&long.stderr), text(&short.stderr), "{command}");
+    }
+
+    let search = bin().args(["starter-search", "-h"]).output().unwrap();
+    assert!(search.status.success(), "{}", text(&search.stderr));
+    let search_text = text(&search.stdout);
+    for phrase in [
+        "Default: 64",
+        "0-15",
+        "shiny",
+        "cyndaquil",
+        "Default: measured",
+        "Only best",
+        "Default: 1",
+        "Default: none",
+    ] {
+        assert!(
+            search_text.contains(phrase),
+            "missing {phrase}\n{search_text}"
+        );
+    }
+    for line in search_text.lines() {
+        assert!(line.len() <= 80, "line exceeds 80 columns: {line}");
+    }
+
+    let grind = bin().args(["grind", "-h"]).output().unwrap();
+    assert!(grind.status.success(), "{}", text(&grind.stderr));
+    let grind_text = text(&grind.stdout);
+    for phrase in [
+        "Required.",
+        "Default: 40",
+        "Default: 100",
+        "Default: off",
+        "true",
+    ] {
+        assert!(
+            grind_text.contains(phrase),
+            "missing {phrase}\n{grind_text}"
+        );
+    }
+    for line in grind_text.lines() {
+        assert!(line.len() <= 80, "line exceeds 80 columns: {line}");
+    }
+}
+
+#[test]
 fn unknown_command_exits_2_and_points_to_help() {
     let output = bin().arg("bogus").output().unwrap();
     assert_eq!(output.status.code(), Some(2));
