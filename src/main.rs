@@ -13,7 +13,7 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let command = args.next().unwrap_or_else(|| "help".into());
     if command == "--help" || command == "help" || command == "-h" {
-        println!("{HELP}");
+        println!("{}", top_help());
         return;
     }
     if command == "--version" || command == "version" {
@@ -27,6 +27,13 @@ fn main() {
         "inspect" | "prepare" | "worker" | "smoke" | "starter-search" | "grind" | "doctor" => {}
         #[cfg(feature = "desktop")]
         "play" => {}
+        #[cfg(not(feature = "desktop"))]
+        "play" => {
+            eprintln!(
+                "This build has no desktop window. Rebuild with `cargo build --features desktop`."
+            );
+            std::process::exit(2);
+        }
         unknown => {
             eprintln!("Unknown command '{unknown}'. Run pokebrute --help.");
             std::process::exit(2);
@@ -100,15 +107,22 @@ fn run(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
     Ok(())
 }
 
-const HELP: &str = concat!(
-    "PokéBrute ",
-    env!("CARGO_PKG_VERSION"),
-    "\nNative Pokémon sessions, observation, and controller handoff
+#[cfg(feature = "desktop")]
+const PLAY_SUMMARY: &str =
+    "  play            Live desktop window with game view and controller handoff";
+#[cfg(not(feature = "desktop"))]
+const PLAY_SUMMARY: &str = "  play            Desktop window; rebuild with --features desktop";
+
+fn top_help() -> String {
+    format!(
+        "\
+PokéBrute {version}
+Native Pokémon sessions, observation, and controller handoff
 
 Start here:
   doctor          Check native bridge, worker, and session environment
   prepare         Create a session workspace from a ROM and optional save
-  play            Live desktop window with game view and controller handoff
+{play}
 
 Search:
   starter-search  Search starter DVs across parallel worker sessions
@@ -124,8 +138,11 @@ Options:
   --version       Print version, git commit, and engine revision
   --help          Print this help summary
 
-Run 'pokebrute <command> --help' for command-specific options."
-);
+Run 'pokebrute <command> --help' for command-specific options.",
+        version = env!("CARGO_PKG_VERSION"),
+        play = PLAY_SUMMARY,
+    )
+}
 
 struct OptionSpec {
     name: &'static str,
@@ -249,7 +266,7 @@ fn command_spec(command: &str) -> Option<&'static CommandSpec> {
 }
 
 fn command_help(command: &str) -> &'static str {
-    command_spec(command).map_or(HELP, |spec| spec.usage)
+    command_spec(command).map_or("Run pokebrute --help.", |spec| spec.usage)
 }
 
 fn parse_options(

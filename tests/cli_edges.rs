@@ -199,6 +199,42 @@ fn unknown_options_exit_1_and_a_known_option_still_parses() {
 }
 
 #[test]
+fn play_matches_the_desktop_feature() {
+    let help = text(&bin().arg("--help").output().unwrap().stdout);
+    #[cfg(feature = "desktop")]
+    {
+        assert!(
+            help.contains("Live desktop window with game view and controller handoff"),
+            "{help}"
+        );
+        let usage = bin().args(["play", "--help"]).output().unwrap();
+        assert!(usage.status.success(), "{}", text(&usage.stderr));
+        assert!(text(&usage.stdout).contains("Usage: pokebrute play"));
+    }
+    #[cfg(not(feature = "desktop"))]
+    {
+        assert!(
+            help.contains("Desktop window; rebuild with --features desktop"),
+            "{help}"
+        );
+        assert!(!help.contains("Live desktop window"), "{help}");
+        let play = bin()
+            .args(["play", "--session", "missing"])
+            .output()
+            .unwrap();
+        let err = text(&play.stderr);
+        assert_eq!(play.status.code(), Some(2), "{err}");
+        assert_eq!(
+            err.trim(),
+            "This build has no desktop window. Rebuild with `cargo build --features desktop`."
+        );
+        let help_flag = bin().args(["play", "--help"]).output().unwrap();
+        assert_eq!(help_flag.status.code(), Some(2));
+        assert_eq!(text(&help_flag.stderr).trim(), err.trim());
+    }
+}
+
+#[test]
 fn unknown_command_exits_2_and_points_to_help() {
     let output = bin().arg("bogus").output().unwrap();
     assert_eq!(output.status.code(), Some(2));
