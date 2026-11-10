@@ -127,61 +127,154 @@ Options:
 Run 'pokebrute <command> --help' for command-specific options."
 );
 
-fn command_help(command: &str) -> &'static str {
-    match command {
-        "doctor" => {
-            "Usage: pokebrute doctor [--json] [--verbose] [--backend LIBRARY]\nCheck native bridge, worker, and session environment."
-        }
-        "prepare" => {
-            "Usage: pokebrute prepare --rom FILE [--save FILE] --sessions DIRECTORY\nCreate a new session workspace from a ROM and optional save."
-        }
-        "play" => {
-            "Usage: pokebrute play --session DIRECTORY [--backend LIBRARY]\nRun the desktop window with live game view and controller handoff."
-        }
-        "starter-search" => {
-            "Usage: pokebrute starter-search --session DIRECTORY [--backend LIBRARY]\n       [--attempts N] [--target ATK,DEF,SPD,SPC|shiny]\n       [--starter cyndaquil|totodile|chikorita] [--checkpoint ID [--delay N]]\n       [--workers N [--admission measured|fixed]] [--save best]\nSearch starter DVs across parallel worker sessions."
-        }
-        "grind" => {
-            "Usage: pokebrute grind --session DIRECTORY [--backend LIBRARY]\n       --target-level N [--heal-below PERCENT] [--max-battles N] [--save]\nLocal scripted co-player raising the party lead on Route 1."
-        }
-        "inspect" => {
-            "Usage: pokebrute inspect --rom FILE --save FILE\nRead ROM and save files, emitting JSON summary."
-        }
-        "smoke" => {
-            "Usage: pokebrute smoke --session DIRECTORY [--backend LIBRARY]\nExercise basic title, menu, and save cycles in a worker."
-        }
-        _ => HELP,
-    }
+struct OptionSpec {
+    name: &'static str,
+    /// Flags take no value. Grind `--save` may also be followed by `true`.
+    flag: bool,
 }
 
-/// Grind `--save`, worker `--probe`, and doctor `--json` are flags.
-/// Grind also accepts the historical `--save true`.
-fn flag_option(command: &str, key: &str) -> bool {
-    matches!(
-        (command, key),
-        ("grind", "--save")
-            | ("worker", "--probe")
-            | ("doctor", "--json")
-            | ("doctor", "--verbose")
-            | (_, "--help")
-            | (_, "-h")
-    )
+struct CommandSpec {
+    name: &'static str,
+    /// Printed by `<command> --help` and `<command> -h`.
+    usage: &'static str,
+    options: &'static [OptionSpec],
+}
+
+const fn flag(name: &'static str) -> OptionSpec {
+    OptionSpec { name, flag: true }
+}
+
+const fn value(name: &'static str) -> OptionSpec {
+    OptionSpec { name, flag: false }
+}
+
+/// Accepted options for each command. `--help` reads `usage`; the parser
+/// rejects any key that is not in `options`.
+const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        name: "doctor",
+        usage: "Usage: pokebrute doctor [--json] [--verbose] [--backend LIBRARY]\nCheck native bridge, worker, and session environment.",
+        options: &[
+            flag("--json"),
+            flag("--verbose"),
+            value("--backend"),
+            flag("--help"),
+            flag("-h"),
+        ],
+    },
+    CommandSpec {
+        name: "prepare",
+        usage: "Usage: pokebrute prepare --rom FILE [--save FILE] --sessions DIRECTORY\nCreate a new session workspace from a ROM and optional save.",
+        options: &[
+            value("--rom"),
+            value("--save"),
+            value("--sessions"),
+            flag("--help"),
+            flag("-h"),
+        ],
+    },
+    CommandSpec {
+        name: "play",
+        usage: "Usage: pokebrute play --session DIRECTORY [--backend LIBRARY]\nRun the desktop window with live game view and controller handoff.",
+        options: &[
+            value("--session"),
+            value("--backend"),
+            flag("--help"),
+            flag("-h"),
+        ],
+    },
+    CommandSpec {
+        name: "starter-search",
+        usage: "Usage: pokebrute starter-search --session DIRECTORY [--backend LIBRARY]\n       [--attempts N] [--target ATK,DEF,SPD,SPC|shiny]\n       [--starter cyndaquil|totodile|chikorita] [--checkpoint ID [--delay N]]\n       [--workers N [--admission measured|fixed]] [--save best]\nSearch starter DVs across parallel worker sessions.",
+        options: &[
+            value("--session"),
+            value("--backend"),
+            value("--attempts"),
+            value("--target"),
+            value("--starter"),
+            value("--checkpoint"),
+            value("--delay"),
+            value("--workers"),
+            value("--admission"),
+            value("--save"),
+            flag("--help"),
+            flag("-h"),
+        ],
+    },
+    CommandSpec {
+        name: "grind",
+        usage: "Usage: pokebrute grind --session DIRECTORY [--backend LIBRARY]\n       --target-level N [--heal-below PERCENT] [--max-battles N] [--save]\nLocal scripted co-player raising the party lead on Route 1.",
+        options: &[
+            value("--session"),
+            value("--backend"),
+            value("--target-level"),
+            value("--heal-below"),
+            value("--max-battles"),
+            flag("--save"),
+            flag("--help"),
+            flag("-h"),
+        ],
+    },
+    CommandSpec {
+        name: "inspect",
+        usage: "Usage: pokebrute inspect --rom FILE --save FILE\nRead ROM and save files, emitting JSON summary.",
+        options: &[value("--rom"), value("--save"), flag("--help"), flag("-h")],
+    },
+    CommandSpec {
+        name: "smoke",
+        usage: "Usage: pokebrute smoke --session DIRECTORY [--backend LIBRARY]\nExercise basic title, menu, and save cycles in a worker.",
+        options: &[
+            value("--session"),
+            value("--backend"),
+            flag("--help"),
+            flag("-h"),
+        ],
+    },
+    CommandSpec {
+        name: "worker",
+        usage: "Usage: pokebrute worker --session DIRECTORY [--backend LIBRARY]\n       [--video on|off] [--probe]\nRun one game session. --probe checks the native bridge without a session.",
+        options: &[
+            value("--session"),
+            value("--backend"),
+            value("--video"),
+            flag("--probe"),
+            flag("--help"),
+            flag("-h"),
+        ],
+    },
+];
+
+fn command_spec(command: &str) -> Option<&'static CommandSpec> {
+    COMMANDS.iter().find(|spec| spec.name == command)
+}
+
+fn command_help(command: &str) -> &'static str {
+    command_spec(command).map_or(HELP, |spec| spec.usage)
 }
 
 fn parse_options(
     command: &str,
     args: impl Iterator<Item = String>,
 ) -> Result<BTreeMap<String, String>> {
+    let spec = command_spec(command)
+        .ok_or_else(|| format!("Unknown command '{command}'. Run pokebrute --help."))?;
     let args: Vec<String> = args.collect();
     let mut options = BTreeMap::new();
     let mut index = 0;
     while index < args.len() {
         let key = args[index].clone();
-        if !key.starts_with("--") {
+        let Some(known) = spec.options.iter().find(|option| option.name == key) else {
+            if key.starts_with("--") || key == "-h" {
+                return Err(format!(
+                    "Unknown option {key} for '{command}'. Run pokebrute {command} --help."
+                )
+                .into());
+            }
             return Err(format!("Unexpected argument: {key}").into());
-        }
+        };
         index += 1;
-        let value = if flag_option(command, &key) {
+        // Grind also accepts the historical `--save true`.
+        let value = if known.flag {
             if command == "grind"
                 && key == "--save"
                 && index < args.len()
@@ -667,5 +760,88 @@ mod tests {
                 .to_string()
                 .contains("does not meet the requested target")
         );
+    }
+
+    #[test]
+    fn help_text_and_the_parser_share_one_option_list() {
+        for spec in COMMANDS {
+            for option in spec.options {
+                if option.name.starts_with("--") && option.name != "--help" {
+                    assert!(
+                        spec.usage.contains(option.name),
+                        "{} help omits {}",
+                        spec.name,
+                        option.name
+                    );
+                }
+            }
+            for token in spec.usage.split_whitespace() {
+                let token = token.trim_start_matches('[');
+                if !token.starts_with("--") {
+                    continue;
+                }
+                let end = token
+                    .find(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+                    .unwrap_or(token.len());
+                let name = &token[..end];
+                assert!(
+                    spec.options.iter().any(|option| option.name == name),
+                    "{} help mentions {name}, which the parser does not accept",
+                    spec.name
+                );
+            }
+            assert!(
+                spec.options.iter().any(|option| option.name == "-h"),
+                "{} does not accept -h",
+                spec.name
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_options_are_rejected_with_or_without_a_value() {
+        for (command, key) in [
+            ("doctor", "--jsno"),
+            ("doctor", "--bogus"),
+            ("inspect", "--bogus"),
+            ("starter-search", "--targt"),
+        ] {
+            let err = parse_options(command, [key.to_string()].into_iter())
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                err,
+                format!("Unknown option {key} for '{command}'. Run pokebrute {command} --help.")
+            );
+            let err = parse_options(command, [key.to_string(), "1".to_string()].into_iter())
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("Unknown option"), "{err}");
+            assert!(!err.contains("requires a value"), "{err}");
+        }
+    }
+
+    #[test]
+    fn known_options_still_parse() {
+        let options = parse_options(
+            "inspect",
+            ["--rom", "game.gb", "--save", "game.sav"]
+                .into_iter()
+                .map(str::to_string),
+        )
+        .unwrap();
+        assert_eq!(options.get("--rom").map(String::as_str), Some("game.gb"));
+        assert_eq!(options.get("--save").map(String::as_str), Some("game.sav"));
+
+        let options = parse_options("doctor", ["--json"].into_iter().map(str::to_string)).unwrap();
+        assert_eq!(options.get("--json").map(String::as_str), Some("true"));
+
+        let missing = parse_options(
+            "starter-search",
+            ["--attempts"].into_iter().map(str::to_string),
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(missing, "--attempts requires a value");
     }
 }
