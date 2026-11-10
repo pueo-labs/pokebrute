@@ -67,4 +67,52 @@ latest_mgba=$(gh api repos/mgba-emu/mgba/releases/latest --jq .tag_name)
 need "mGBA release" "$latest_mgba"
 [ "$pinned_mgba" = "$latest_mgba" ] || report "mGBA $pinned_mgba -> $latest_mgba (native/CMakeLists.txt)"
 
+pin() { sed -n "s/^$1=//p" scripts/ci-pins.env; }
+
+pinned_cmake=$(pin CMAKE_VERSION)
+latest_cmake=$(gh api repos/Kitware/CMake/releases/latest --jq .tag_name)
+latest_cmake=${latest_cmake#v}
+need "CMake release" "$latest_cmake"
+[ "$pinned_cmake" = "$latest_cmake" ] || report "CMake $pinned_cmake -> $latest_cmake (scripts/ci-pins.env)"
+
+pinned_rustup=$(pin RUSTUP_VERSION)
+stable_rustup=$(fetch https://static.rust-lang.org/rustup/release-stable.toml \
+    | sed -n "s/^version = '\\([^']*\\)'.*/\\1/p" | head -1)
+need "rustup release" "$stable_rustup"
+[ "$pinned_rustup" = "$stable_rustup" ] || report "rustup $pinned_rustup -> $stable_rustup (scripts/ci-pins.env)"
+
+pinned_ninja=$(pin NINJA_VERSION)
+latest_ninja=$(gh api repos/ninja-build/ninja/releases/latest --jq .tag_name)
+latest_ninja=${latest_ninja#v}
+need "Ninja release" "$latest_ninja"
+[ "$pinned_ninja" = "$latest_ninja" ] || report "Ninja $pinned_ninja -> $latest_ninja (scripts/ci-pins.env)"
+
+pinned_mamba=$(pin MICROMAMBA_VERSION)
+latest_mamba=$(gh api repos/mamba-org/micromamba-releases/releases/latest --jq .tag_name)
+need "micromamba release" "$latest_mamba"
+[ "$pinned_mamba" = "$latest_mamba" ] || report "micromamba $pinned_mamba -> $latest_mamba (scripts/ci-pins.env)"
+
+pinned_llvm=$(pin LLVM_VERSION)
+latest_llvm=$(gh api repos/llvm/llvm-project/releases/latest --jq .tag_name)
+latest_llvm=${latest_llvm#llvmorg-}
+need "LLVM release" "$latest_llvm"
+[ "$pinned_llvm" = "$latest_llvm" ] || report "LLVM $pinned_llvm -> $latest_llvm (scripts/ci-pins.env)"
+
+pinned_xwin=$(pin XWIN_VERSION)
+latest_xwin=$(gh api repos/Jake-Shadle/xwin/releases/latest --jq .tag_name)
+need "xwin release" "$latest_xwin"
+[ "$pinned_xwin" = "$latest_xwin" ] || report "xwin $pinned_xwin -> $latest_xwin (scripts/ci-pins.env)"
+
+pinned_zstd=$(pin ZSTD_VERSION)
+latest_zstd=$(gh api repos/facebook/zstd/releases/latest --jq .tag_name)
+latest_zstd=${latest_zstd#v}
+need "zstd release" "$latest_zstd"
+[ "$pinned_zstd" = "$latest_zstd" ] || report "zstd $pinned_zstd -> $latest_zstd (scripts/ci-pins.env)"
+
+pinned_vc=$(pin VC14_RUNTIME_VERSION)
+latest_vc=$(fetch https://api.anaconda.org/package/conda-forge/vc14_runtime \
+    | grep -o '"latest_version":"[^"]*"' | head -1 | cut -d'"' -f4)
+need "VC runtime release" "$latest_vc"
+[ "$pinned_vc" = "$latest_vc" ] || report "VC runtime $pinned_vc -> $latest_vc (scripts/ci-pins.env)"
+
 echo "freshness check: $stale outdated input(s)"

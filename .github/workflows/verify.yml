@@ -27,7 +27,7 @@ jobs:
   lint:
     name: Format and supply chain
     runs-on: ${{ vars.CI_SELF_HOSTED_LINUX == 'true' && fromJSON('["self-hosted","Linux","X64","pueo-linux"]') || 'ubuntu-26.04' }}
-    timeout-minutes: 10
+    timeout-minutes: 15
     outputs:
       code_changed: ${{ steps.detect_changes.outputs.code_changed }}
     steps:
@@ -69,19 +69,13 @@ jobs:
             fi
           fi
           echo "code_changed=$code_changed" >> "$GITHUB_OUTPUT"
-      - name: Put the self-hosted runner's rustup on PATH
-        if: runner.environment == 'self-hosted' && runner.os != 'Windows'
-        run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-      - name: Put the self-hosted runner's rustup on PATH (Windows)
-        if: runner.environment == 'self-hosted' && runner.os == 'Windows'
-        shell: pwsh
-        run: Add-Content -Path $env:GITHUB_PATH -Value 'C:\rust\cargo\bin'
-      - name: Install the pinned Rust toolchain on a self-hosted runner
-        # rust-toolchain.toml selects the toolchain inside this checkout; nothing global changes.
-        if: runner.environment == 'self-hosted'
-        run: rustup toolchain install --no-self-update
-      - name: Install pinned Rust tools
-        run: rustup toolchain install
+      - name: Restore the job toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ci-tools
+          key: ci-tools-${{ runner.os }}-${{ runner.arch }}-rust-${{ hashFiles('scripts/ci-pins.env', 'scripts/ci-toolchain.sh', 'scripts/ci-linux-forge.txt', 'rust-toolchain.toml') }}
+      - name: Install the job Rust toolchain
+        run: bash scripts/ci-toolchain.sh rust
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Check version constants and documentation agree
@@ -89,7 +83,7 @@ jobs:
       - name: Check advisories, licenses, bans, and sources
         # cargo-deny 0.20.2 is the binary from EmbarkStudios/cargo-deny-action v2.1.1.
         # The action's container downloads a musl toolchain for rust-toolchain.toml on
-        # every run, and that download times out on the organization runner. This step
+        # every run, and that download times out on the self-hosted runner. This step
         # uses the toolchain installed above.
         run: |
           version=0.20.2
@@ -111,30 +105,34 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-2025, ubuntu-26.04, macos-26]
-    # All three legs run on the organization runners. The Linux leg also
-    # requires pokebrute-native: that label is only on runners that have
-    # CMake. The wider pueo-linux pool includes machines that have Rust and
-    # not CMake, and this job cannot install packages there.
-    runs-on: ${{ (matrix.os == 'ubuntu-26.04' && vars.CI_SELF_HOSTED_LINUX == 'true' && fromJSON('["self-hosted","Linux","X64","pueo-linux","pokebrute-native"]')) || (matrix.os == 'windows-2025' && vars.CI_SELF_HOSTED_WINDOWS == 'true' && fromJSON('["self-hosted","Windows","X64","pueo-windows"]')) || (matrix.os == 'macos-26' && vars.CI_SELF_HOSTED_MACOS == 'true' && fromJSON('["self-hosted","macOS","ARM64","pueo-macos"]')) || matrix.os }}
-    timeout-minutes: 25
+    # Any runner with the OS label can take the job. The toolchain step
+    # downloads what the build needs into the job directory.
+    runs-on: ${{ (matrix.os == 'ubuntu-26.04' && vars.CI_SELF_HOSTED_LINUX == 'true' && fromJSON('["self-hosted","Linux","X64","pueo-linux"]')) || (matrix.os == 'windows-2025' && vars.CI_SELF_HOSTED_WINDOWS == 'true' && fromJSON('["self-hosted","Windows","X64","pueo-windows"]')) || (matrix.os == 'macos-26' && vars.CI_SELF_HOSTED_MACOS == 'true' && fromJSON('["self-hosted","macOS","ARM64","pueo-macos"]')) || matrix.os }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Put the self-hosted runner's rustup on PATH
-        if: runner.environment == 'self-hosted' && runner.os != 'Windows'
-        run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-      - name: Put the self-hosted runner's rustup on PATH (Windows)
-        if: runner.environment == 'self-hosted' && runner.os == 'Windows'
+      - name: Restore the job toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ci-tools
+          key: ci-tools-${{ runner.os }}-${{ runner.arch }}-native-${{ hashFiles('scripts/ci-pins.env', 'scripts/ci-toolchain.sh', 'scripts/ci-toolchain.ps1', 'scripts/ci-linux-forge.txt', 'rust-toolchain.toml') }}
+      - name: Install the job toolchain
+        if: runner.os != 'Windows'
+        run: bash scripts/ci-toolchain.sh native
+      - name: Install the job toolchain on Windows
+        if: runner.os == 'Windows'
         shell: pwsh
-        run: Add-Content -Path $env:GITHUB_PATH -Value 'C:\rust\cargo\bin'
-      - name: Install pinned Rust tools
-        run: rustup toolchain install --no-self-update
+        run: |
+          Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+          ./scripts/ci-toolchain.ps1 -Mode native
       - name: Cache Cargo registry and targets
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          # On a persistent runner cache-bin deletes the shared rustup from ~/.cargo/bin when the job ends.
+          # cache-bin deletes CARGO_HOME/bin when the job ends. The job toolchain
+          # keeps rustup there, so only a GitHub-hosted fallback uses it.
           cache-bin: ${{ runner.environment == 'github-hosted' }}
       - name: Identify runner image
         id: image
@@ -148,21 +146,15 @@ jobs:
           path: build/native
           # The image version covers compiler changes; CMake still verifies
           # the cached mGBA checkout is clean and at the pinned commit.
-          key: native-${{ steps.image.outputs.version }}-${{ hashFiles('native/**') }}
+          key: native-${{ steps.image.outputs.version }}-${{ hashFiles('native/**', 'scripts/ci-pins.env', 'scripts/ci-toolchain.sh', 'scripts/ci-toolchain.ps1', 'scripts/ci-linux-forge.txt') }}
       - name: Configure native bridge
-        run: cmake -S native -B build/native -DCMAKE_BUILD_TYPE=Release
+        run: cmake -S native -B build/native -G Ninja -DCMAKE_BUILD_TYPE=Release
       - name: Build native bridge
         run: cmake --build build/native --config Release --parallel
       - name: Test portable core and IPC
         run: cargo test --locked --all-targets --no-default-features
       - name: Check portable core warnings
         run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
-      - name: Linux desktop prerequisites
-        # The organization Linux runner already has these packages and no sudo.
-        if: runner.os == 'Linux' && runner.environment == 'github-hosted'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libfontconfig1-dev libx11-xcb-dev libxcursor-dev libxkbcommon-x11-dev libx11-dev libasound2-dev libudev-dev
       - name: Test desktop compilation and contracts
         run: cargo test --locked --all-targets --features desktop
       - name: Check desktop warnings

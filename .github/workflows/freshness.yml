@@ -13,16 +13,18 @@ permissions:
 jobs:
   report:
     runs-on: ${{ vars.CI_SELF_HOSTED_LINUX == 'true' && fromJSON('["self-hosted","Linux","X64","pueo-linux"]') || 'ubuntu-26.04' }}
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Put the self-hosted runner's rustup on PATH
-        if: runner.environment == 'self-hosted'
-        run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-      - name: Install pinned Rust tools
-        run: rustup toolchain install --no-self-update
+      - name: Restore the job toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ci-tools
+          key: ci-tools-${{ runner.os }}-${{ runner.arch }}-rust-${{ hashFiles('scripts/ci-pins.env', 'scripts/ci-toolchain.sh', 'scripts/ci-linux-forge.txt', 'rust-toolchain.toml') }}
+      - name: Install the job Rust toolchain
+        run: bash scripts/ci-toolchain.sh rust
       - name: Install gh when the runner does not have it
         # GitHub-hosted images include gh. The organization runner does not, and it has no sudo.
         run: |
