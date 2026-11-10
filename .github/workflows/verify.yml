@@ -141,6 +141,7 @@ jobs:
         # verifies the cached mGBA checkout.
         run: echo "version=${ImageOS:-${RUNNER_OS}}-${ImageVersion:-self-hosted}" >> "$GITHUB_OUTPUT"
       - name: Cache native bridge build
+        id: native-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: build/native
@@ -148,7 +149,18 @@ jobs:
           # the cached mGBA checkout is clean and at the pinned commit.
           key: native-${{ steps.image.outputs.version }}-${{ hashFiles('native/**', 'scripts/ci-pins.env', 'scripts/ci-toolchain.sh', 'scripts/ci-toolchain.ps1', 'scripts/ci-linux-forge.txt') }}
       - name: Configure native bridge
-        run: cmake -S native -B build/native -G Ninja -DCMAKE_BUILD_TYPE=Release
+        shell: bash
+        # A cache miss must not reuse a build directory left on the runner.
+        # Release is the CRT the job links; the debug import libs exist only
+        # so CMake's compiler test can link.
+        run: |
+          if [ "${{ steps.native-cache.outputs.cache-hit }}" != "true" ]; then
+            rm -rf build/native
+          fi
+          cmake -S native -B build/native -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TRY_COMPILE_CONFIGURATION=Release \
+            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL
       - name: Build native bridge
         run: cmake --build build/native --config Release --parallel
       - name: Test portable core and IPC

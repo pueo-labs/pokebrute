@@ -127,8 +127,10 @@ if (-not (Test-Path -LiteralPath $clangCl)) {
 Add-JobPath (Join-Path $llvmRoot 'bin')
 
 $sdkRoot = Join-Path $root 'winsdk'
-$crtInclude = Get-ChildItem -Path (Join-Path $sdkRoot 'VC\Tools\MSVC') -Filter 'include' -Directory -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-if (-not $crtInclude) {
+# The compiler test can link the debug CRT. xwin omits those import libraries
+# unless debug libs are requested, and a partial splat must not be reused.
+$debugLib = Get-ChildItem -Path $sdkRoot -Filter 'msvcrtd.lib' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+if (-not $debugLib) {
     $xwinArchive = Join-Path $root 'xwin.tar.gz'
     Get-PinnedFile "https://github.com/Jake-Shadle/xwin/releases/download/$($pins.XWIN_VERSION)/xwin-$($pins.XWIN_VERSION)-x86_64-pc-windows-msvc.tar.gz" $xwinArchive $pins.XWIN_WINDOWS_SHA256
     $xwinDir = Join-Path $root 'xwin-bin'
@@ -139,7 +141,7 @@ if (-not $crtInclude) {
     $xwin = Join-Path $xwinDir 'xwin.exe'
     $cache = Join-Path $root 'xwin-cache'
     if (Test-Path -LiteralPath $sdkRoot) { Remove-Item -LiteralPath $sdkRoot -Recurse -Force }
-    & $xwin --accept-license --cache-dir $cache --http-retry 3 splat --disable-symlinks --use-winsysroot-style --preserve-ms-arch-notation --output $sdkRoot
+    & $xwin --accept-license --cache-dir $cache --http-retry 3 splat --disable-symlinks --include-debug-libs --use-winsysroot-style --preserve-ms-arch-notation --output $sdkRoot
     if ($LASTEXITCODE -ne 0) { throw 'xwin splat failed' }
     if (Test-Path -LiteralPath $cache) { Remove-Item -LiteralPath $cache -Recurse -Force }
 }
