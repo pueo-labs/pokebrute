@@ -179,7 +179,8 @@ $libDirs = @(
 # /winsysroot makes clang-cl ignore INCLUDE, and its SDK directory scan misses
 # this layout. /imsvc adds each include directory explicitly.
 $imsvc = ($include -split ';' | ForEach-Object { "/imsvc:$($_ -replace '\\', '/')" }) -join ' '
-$cflags = "--target=x86_64-pc-windows-msvc $imsvc"
+# clang-cl errors on C pointer mismatches that the verified MSVC build accepts.
+$cflags = "--target=x86_64-pc-windows-msvc $imsvc /clang:-Wno-error=incompatible-pointer-types /clang:-Wno-error=int-conversion"
 $nativeLink = ($libDirs | ForEach-Object { "-L native=$($_ -replace '\\', '/')" }) -join ' '
 $rustflags = "-C linker-flavor=lld-link -C link-arg=/winsysroot:$winsysroot $nativeLink"
 $clangCl = Join-Path $llvmRoot 'bin\clang-cl.exe'
