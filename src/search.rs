@@ -157,7 +157,8 @@ pub enum Admission {
     /// Run exactly the requested count.
     Fixed,
     /// Admit one worker at a time, up to the requested count, while each new
-    /// worker adds at least half of the average worker's measured throughput.
+    /// worker adds at least half of the average worker's measured throughput
+    /// and the host still has room for that worker plus one of the same size.
     Measured,
 }
 
@@ -179,6 +180,19 @@ pub struct AdmissionReport {
     /// so the foreground session keeps a CPU.
     pub cpu_limit: u32,
     pub steps: Vec<AdmissionStep>,
+    /// Bytes the host reported available when admission last read them.
+    #[serde(default)]
+    pub memory_available: Option<u64>,
+    /// Resident bytes of the newest worker when admission last read them.
+    #[serde(default)]
+    pub worker_resident: Option<u64>,
+}
+
+/// One reading of host memory, in bytes, for the admission decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemorySample {
+    pub available: u64,
+    pub worker_resident: u64,
 }
 
 /// Live state of a search, shared by its workers and whoever displays it.
@@ -584,6 +598,8 @@ struct Slot {
     retire: AtomicBool,
     /// Attempts this worker finished.
     finished: AtomicU32,
+    /// Operating-system id of the worker process, once it has been spawned.
+    pid: AtomicU32,
 }
 
 /// Run delays from `base` until they run out, the search stops, or the slot
@@ -837,6 +853,10 @@ pub struct Parallel<'a> {
     pub first_delay: u32,
     pub attempts: u32,
     pub target: Option<Target>,
+    /// Reads available memory and one worker's resident size. `None` leaves
+    /// the memory budget unused; CPU and throughput limits still apply.
+    /// `--admission fixed` does not call it.
+    pub memory: Option<fn(u32) -> Option<MemorySample>>,
 }
 
 /// Next step of measured admission after the latest measurement.
@@ -851,7 +871,12 @@ enum Decision {
 /// Decide from measured throughput whether to admit another worker. A new
 /// worker must add at least half of the average worker's throughput before
 /// it joined; less means the host is saturated, and it is retired.
-fn decide(steps: &[AdmissionStep], requested: usize, cpu_limit: usize) -> Decision {
+fn decide(
+    steps: &[AdmissionStep],
+    requested: usize,
+    cpu_limit: usize,
+    memory: Option<MemorySample>,
+) -> Decision {
     let Some(current) = steps.last() else {
         return Decision::Admit;
     };
@@ -874,14 +899,39 @@ fn decide(steps: &[AdmissionStep], requested: usize, cpu_limit: usize) -> Decisi
         Decision::Hold(format!(
             "CPU budget reached: {cpu_limit} workers, with one logical CPU kept for the foreground"
         ))
+    } else if let Some(reason) = memory.and_then(memory_limit) {
+        Decision::Hold(reason)
     } else {
         Decision::Admit
+    }
+}
+
+/// Hold when available memory cannot cover another worker and still leave a
+/// reserve of that worker's measured resident size for the foreground.
+fn memory_limit(sample: MemorySample) -> Option<String> {
+    let needed = sample.worker_resident.saturating_mul(2);
+    if sample.worker_resident == 0 || sample.available >= needed {
+        None
+    } else {
+        Some(format!(
+            "memory budget: {} bytes available, newest worker resident {}, with one worker of that size kept for the foreground",
+            sample.available, sample.worker_resident
+        ))
     }
 }
 
 /// Admission measures throughput over at least this long and 20 attempts per
 /// worker, and at most `MAX_WINDOW`.
 const MIN_WINDOW: Duration = Duration::from_secs(3);
+
+fn read_memory(read: Option<fn(u32) -> Option<MemorySample>>, slot: &Slot) -> Option<MemorySample> {
+    let pid = slot.pid.load(Ordering::Acquire);
+    if pid == 0 {
+        return None;
+    }
+    read?(pid).filter(|sample| sample.worker_resident > 0)
+}
+
 const MAX_WINDOW: Duration = Duration::from_secs(30);
 
 type Handle<'scope> = thread::ScopedJoinHandle<'scope, Result<Tally>>;
@@ -903,6 +953,7 @@ pub fn search_parallel(options: &Parallel, progress: &Progress) -> Result<Report
         first_delay,
         attempts,
         target,
+        memory,
     } = options;
     check_attempts(attempts)?;
     let end = first_delay
@@ -940,6 +991,7 @@ pub fn search_parallel(options: &Parallel, progress: &Progress) -> Result<Report
                         return Err(error);
                     }
                 };
+                slot.pid.store(client.process_id(), Ordering::Release);
                 let mut driver = match WorkerDriver::start(&mut client) {
                     Ok(driver) => driver,
                     Err(error) => {
@@ -977,6 +1029,8 @@ pub fn search_parallel(options: &Parallel, progress: &Progress) -> Result<Report
         };
         let mut handles = Vec::new();
         let mut steps = Vec::new();
+        let mut memory_available = None;
+        let mut worker_resident = None;
         let reason = match admission {
             Admission::Fixed => {
                 handles.extend((0..workers).map(spawn));
@@ -1008,7 +1062,12 @@ pub fn search_parallel(options: &Parallel, progress: &Progress) -> Result<Report
                         workers: u32::try_from(handles.len()).unwrap_or(u32::MAX),
                         attempts_per_second: f64::from(done) / from.elapsed().as_secs_f64(),
                     });
-                    match decide(&steps, workers, cpu_limit) {
+                    let sample = read_memory(memory, &slots[newest]);
+                    if let Some(sample) = sample {
+                        memory_available = Some(sample.available);
+                        worker_resident = Some(sample.worker_resident);
+                    }
+                    match decide(&steps, workers, cpu_limit, sample) {
                         Decision::Admit => handles.push(spawn(handles.len())),
                         Decision::Hold(reason) => break reason,
                         Decision::Retire(reason) => {
@@ -1030,6 +1089,8 @@ pub fn search_parallel(options: &Parallel, progress: &Progress) -> Result<Report
             reason,
             cpu_limit: u32::try_from(cpu_limit).unwrap_or(u32::MAX),
             steps,
+            memory_available,
+            worker_resident,
         };
         let outcomes: Vec<Result<Tally>> = handles
             .into_iter()
@@ -1461,31 +1522,59 @@ mod tests {
             workers,
             attempts_per_second,
         };
-        assert_eq!(decide(&[], 8, 15), Decision::Admit);
-        assert_eq!(decide(&[step(1, 5.5)], 8, 15), Decision::Admit);
+        assert_eq!(decide(&[], 8, 15, None), Decision::Admit);
+        assert_eq!(decide(&[step(1, 5.5)], 8, 15, None), Decision::Admit);
         // 5.5 per worker; the second worker adds 6.1, well over 2.75.
         assert_eq!(
-            decide(&[step(1, 5.5), step(2, 11.6)], 8, 15),
+            decide(&[step(1, 5.5), step(2, 11.6)], 8, 15, None),
             Decision::Admit
         );
         // 43.3 with 12 is 3.6 per worker; a 13th adding 0.7 is retired.
         assert!(matches!(
-            decide(&[step(12, 43.3), step(13, 44.0)], 16, 15),
+            decide(&[step(12, 43.3), step(13, 44.0)], 16, 15, None),
             Decision::Retire(_)
         ));
         // Lower throughput after adding a worker also retires it.
         assert!(matches!(
-            decide(&[step(3, 16.0), step(4, 15.0)], 8, 15),
+            decide(&[step(3, 16.0), step(4, 15.0)], 8, 15, None),
             Decision::Retire(_)
         ));
         assert!(matches!(
-            decide(&[step(3, 16.0), step(4, 21.0)], 4, 15),
+            decide(&[step(3, 16.0), step(4, 21.0)], 4, 15, None),
             Decision::Hold(reason) if reason == "requested count reached"
         ));
         assert!(matches!(
-            decide(&[step(1, 5.0), step(2, 10.0)], 8, 2),
+            decide(&[step(1, 5.0), step(2, 10.0)], 8, 2, None),
             Decision::Hold(reason) if reason.starts_with("CPU budget")
         ));
+        let tight = MemorySample {
+            available: 30,
+            worker_resident: 20,
+        };
+        assert!(matches!(
+            decide(&[step(1, 5.0)], 8, 15, Some(tight)),
+            Decision::Hold(reason) if reason.starts_with("memory budget")
+        ));
+        // Twice the resident size covers the next worker and the foreground reserve.
+        let room = MemorySample {
+            available: 40,
+            worker_resident: 20,
+        };
+        assert_eq!(decide(&[step(1, 5.0)], 8, 15, Some(room)), Decision::Admit);
+        // A missing reading does not invent a byte limit.
+        assert_eq!(decide(&[step(1, 5.0)], 8, 15, None), Decision::Admit);
+        // The CPU hold stays the reported reason when memory is also short.
+        assert!(matches!(
+            decide(&[step(2, 10.0)], 8, 2, Some(tight)),
+            Decision::Hold(reason) if reason.starts_with("CPU budget")
+        ));
+        assert_eq!(
+            memory_limit(MemorySample {
+                available: 10,
+                worker_resident: 0
+            }),
+            None
+        );
     }
 
     #[test]

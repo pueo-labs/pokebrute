@@ -162,6 +162,7 @@ fn parallel_search_branches_sessions_and_matches_serial_outcomes() {
         first_delay: 0,
         attempts,
         target,
+        memory: None,
     };
     let fixed = search::Admission::Fixed;
     let progress = search::Progress::default();

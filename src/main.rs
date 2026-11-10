@@ -6,6 +6,7 @@ use std::{
 #[cfg(feature = "desktop")]
 pub(crate) mod desktop;
 mod doctor;
+mod hostmem;
 pub(crate) mod runtime;
 mod worker;
 
@@ -521,6 +522,7 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
             first_delay: 0,
             attempts,
             target,
+            memory: Some(hostmem::sample),
         };
         let progress = search::Progress::default();
         let done = std::sync::atomic::AtomicBool::new(false);
