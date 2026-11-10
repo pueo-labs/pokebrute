@@ -202,7 +202,7 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "starter-search",
-        usage: "Usage: pokebrute starter-search --session DIRECTORY [--backend LIBRARY]\n       [--attempts N] [--target ATK,DEF,SPD,SPC|shiny]\n       [--starter cyndaquil|totodile|chikorita] [--checkpoint ID [--delay N]]\n       [--workers N [--admission measured|fixed]] [--save best]\nSearch starter DVs across parallel worker sessions.",
+        usage: "Usage: pokebrute starter-search --session DIRECTORY [options]\n  --session DIRECTORY  Session to search. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --attempts N  Attempts to run. Default: 64. Not used with --delay.\n  --target SPEC  ATK,DEF,SPD,SPC (0-15 each) or shiny. Default: best found.\n  --starter NAME  chikorita, cyndaquil, or totodile. Default: cyndaquil.\n  --checkpoint ID  Checkpoint to replay. Default: walk to the starter first.\n  --delay N  Replay one delay. Requires --checkpoint. Default: none.\n  --workers N  Parallel workers, 1 to 64. Default: 1.\n  --admission MODE  measured or fixed. Default: measured.\n  --save VALUE  Only best writes the starter into the game. Default: off.\nSearch starter DVs across parallel worker sessions.",
         options: &[
             value("--session"),
             value("--backend"),
@@ -220,7 +220,7 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "grind",
-        usage: "Usage: pokebrute grind --session DIRECTORY [--backend LIBRARY]\n       --target-level N [--heal-below PERCENT] [--max-battles N] [--save]\nLocal scripted co-player raising the party lead on Route 1.",
+        usage: "Usage: pokebrute grind --session DIRECTORY --target-level N [options]\n  --session DIRECTORY  Yellow session to continue. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --target-level N  Party-lead level to reach. Required.\n  --heal-below PERCENT  Go home below this HP percent. Default: 40.\n  --max-battles N  Stop after this many battles. Default: 100.\n  --save  Save in the game afterwards. Default: off. Also accepts true.\nLocal scripted co-player raising the party lead on Route 1.",
         options: &[
             value("--session"),
             value("--backend"),
@@ -812,6 +812,13 @@ mod tests {
                 "{} does not accept -h",
                 spec.name
             );
+            for line in spec.usage.lines() {
+                assert!(
+                    line.len() <= 80,
+                    "{} help line exceeds 80 columns: {line}",
+                    spec.name
+                );
+            }
         }
     }
 
