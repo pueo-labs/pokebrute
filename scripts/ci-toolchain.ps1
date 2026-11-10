@@ -148,25 +148,33 @@ if (-not $debugLib) {
 }
 
 $vcVer = Get-ChildItem -Path (Join-Path $sdkRoot 'VC\Tools\MSVC') -Directory | Select-Object -First 1
-$sdkVer = Get-ChildItem -Path (Join-Path $sdkRoot 'Windows Kits\10\Include') -Directory | Select-Object -First 1
+# "Windows Kits" contains a space, which splits compiler and linker flags.
+# A junction gives the same tree a path with no spaces.
+$kitsLink = Join-Path $sdkRoot 'WinKits'
+if (-not (Test-Path -LiteralPath $kitsLink)) {
+    New-Item -ItemType Junction -Path $kitsLink -Target (Join-Path $sdkRoot 'Windows Kits') | Out-Null
+}
+$sdkVer = Get-ChildItem -Path (Join-Path $kitsLink '10\Include') -Directory | Select-Object -First 1
 if (-not $vcVer -or -not $sdkVer) { throw 'Windows SDK splat is missing the CRT or SDK version directory' }
+$sdkInclude = Join-Path $kitsLink "10\Include\$($sdkVer.Name)"
+$sdkLib = Join-Path $kitsLink "10\Lib\$($sdkVer.Name)"
 $winsysroot = ($sdkRoot -replace '\\', '/')
 $include = @(
     (Join-Path $vcVer.FullName 'include'),
-    (Join-Path $sdkVer.FullName 'ucrt'),
-    (Join-Path $sdkVer.FullName 'shared'),
-    (Join-Path $sdkVer.FullName 'um'),
-    (Join-Path $sdkVer.FullName 'winrt')
+    (Join-Path $sdkInclude 'ucrt'),
+    (Join-Path $sdkInclude 'shared'),
+    (Join-Path $sdkInclude 'um'),
+    (Join-Path $sdkInclude 'winrt')
 ) -join ';'
 $lib = @(
     (Join-Path $vcVer.FullName 'lib\x64'),
-    (Join-Path (Join-Path $sdkRoot 'Windows Kits\10\Lib') "$($sdkVer.Name)\ucrt\x64"),
-    (Join-Path (Join-Path $sdkRoot 'Windows Kits\10\Lib') "$($sdkVer.Name)\um\x64")
+    (Join-Path $sdkLib 'ucrt\x64'),
+    (Join-Path $sdkLib 'um\x64')
 ) -join ';'
 $libDirs = @(
     (Join-Path $vcVer.FullName 'lib\x64'),
-    (Join-Path (Join-Path $sdkRoot 'Windows Kits\10\Lib') "$($sdkVer.Name)\ucrt\x64"),
-    (Join-Path (Join-Path $sdkRoot 'Windows Kits\10\Lib') "$($sdkVer.Name)\um\x64")
+    (Join-Path $sdkLib 'ucrt\x64'),
+    (Join-Path $sdkLib 'um\x64')
 )
 # /winsysroot makes clang-cl ignore INCLUDE, and its SDK directory scan misses
 # this layout. /imsvc adds each include directory explicitly.
