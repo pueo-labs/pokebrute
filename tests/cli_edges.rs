@@ -145,6 +145,60 @@ fn version_and_help_describe_the_build() {
 }
 
 #[test]
+fn unknown_options_exit_1_and_a_known_option_still_parses() {
+    let cases = [
+        ("doctor", "--jsno"),
+        ("doctor", "--bogus"),
+        ("inspect", "--bogus"),
+        ("starter-search", "--targt"),
+    ];
+    for (command, option) in cases {
+        for args in [vec![command, option], vec![command, option, "1"]] {
+            let output = bin().args(&args).output().unwrap();
+            assert_eq!(output.status.code(), Some(1), "{args:?}");
+            let err = text(&output.stderr);
+            assert_eq!(
+                err.trim(),
+                format!(
+                    "PokéBrute: Unknown option {option} for '{command}'. Run pokebrute {command} --help."
+                ),
+                "{err}"
+            );
+            assert!(!err.contains("requires a value"), "{err}");
+            assert!(text(&output.stdout).is_empty(), "{args:?}");
+        }
+    }
+
+    let missing = bin().args(["inspect", "--rom"]).output().unwrap();
+    let err = text(&missing.stderr);
+    assert!(err.contains("--rom requires a value"), "{err}");
+    assert!(!err.contains("Unknown option"), "{err}");
+
+    let attempts = bin()
+        .args(["starter-search", "--attempts", "1"])
+        .output()
+        .unwrap();
+    let err = text(&attempts.stderr);
+    assert!(err.contains("Missing --session"), "{err}");
+    assert!(!err.contains("Unknown option"), "{err}");
+
+    let directory = scratch();
+    let json = bin()
+        .env("POKEBRUTE_SESSIONS", &directory)
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    let stdout = text(&json.stdout);
+    assert!(
+        stdout.contains("\"checks\""),
+        "{stdout} {}",
+        text(&json.stderr)
+    );
+    assert!(!text(&json.stderr).contains("Unknown option"), "{stdout}");
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn unknown_command_exits_2_and_points_to_help() {
     let output = bin().arg("bogus").output().unwrap();
     assert_eq!(output.status.code(), Some(2));
