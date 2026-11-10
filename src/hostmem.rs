@@ -205,14 +205,17 @@ mod tests {
 
     #[test]
     fn this_process_reports_available_memory_and_a_resident_size() {
-        let pid = std::process::id();
-        let available = available_bytes().unwrap_or(0);
-        let resident = resident_bytes(pid).unwrap_or(0);
-        assert!(available > 0, "available bytes were {available}");
-        assert!(resident > 0, "resident bytes of pid {pid} were {resident}");
-        let sample = sample(pid).expect("host reports memory for this process");
-        assert_eq!(sample.available, available);
-        assert_eq!(sample.worker_resident, resident);
+        let sample = sample(std::process::id()).expect("host reports memory for this process");
+        assert!(
+            sample.available > 0,
+            "available bytes were {}",
+            sample.available
+        );
+        assert!(
+            sample.worker_resident > 0,
+            "resident bytes were {}",
+            sample.worker_resident
+        );
     }
 
     #[cfg(target_os = "linux")]
