@@ -14,10 +14,10 @@ desktop = ["dep:slint", "dep:cpal", "dep:gilrs"]
 
 [dependencies]
 serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = "=1.0.151"
-sha2 = "=0.11.0"
-libloading = "=0.9.0"
-libc = "=0.2.189"
+serde_json = "=1.0.154"
+sha2 = "=0.11.3"
+libloading = "=0.9.1"
+libc = "=0.2.191"
 cpal = { version = "=0.18.2", optional = true }
 gilrs = { version = "=0.11.2", optional = true }
 slint = { version = "=1.18.1", optional = true, default-features = false, features = ["std", "backend-winit", "renderer-software", "accessibility", "compat-1-2"] }
