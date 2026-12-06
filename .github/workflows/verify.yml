@@ -26,7 +26,7 @@ env:
 jobs:
   lint:
     name: Format and supply chain
-    runs-on: ${{ vars.CI_SELF_HOSTED_LINUX == 'true' && fromJSON('["self-hosted","Linux","X64","pueo-linux"]') || 'ubuntu-26.04' }}
+    runs-on: [self-hosted, Linux, X64, pueo-linux]
     timeout-minutes: 10
     outputs:
       code_changed: ${{ steps.detect_changes.outputs.code_changed }}
@@ -115,7 +115,7 @@ jobs:
     # requires pokebrute-native: that label is only on runners that have
     # CMake. The wider pueo-linux pool includes machines that have Rust and
     # not CMake, and this job cannot install packages there.
-    runs-on: ${{ (matrix.os == 'ubuntu-26.04' && vars.CI_SELF_HOSTED_LINUX == 'true' && fromJSON('["self-hosted","Linux","X64","pueo-linux","pokebrute-native"]')) || (matrix.os == 'windows-2025' && vars.CI_SELF_HOSTED_WINDOWS == 'true' && fromJSON('["self-hosted","Windows","X64","pueo-windows"]')) || (matrix.os == 'macos-26' && vars.CI_SELF_HOSTED_MACOS == 'true' && fromJSON('["self-hosted","macOS","ARM64","pueo-macos"]')) || matrix.os }}
+    runs-on: ${{ matrix.os == 'ubuntu-26.04' && fromJSON('["self-hosted","Linux","X64","pueo-linux","pokebrute-native"]') || matrix.os == 'windows-2025' && fromJSON('["self-hosted","Windows","X64","pueo-windows"]') || fromJSON('["self-hosted","macOS","ARM64","pueo-macos"]') }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
