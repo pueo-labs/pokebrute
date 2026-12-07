@@ -172,18 +172,22 @@ pub fn branch(parent: &Path, checkpoint_id: &str, root: &Path) -> Result<(PathBu
     Ok((fs::canonicalize(directory)?, copy))
 }
 
-/// Remove a branch session directory safely. Refuses to remove a non-branch session
-/// (a session without a parent lineage) to protect primary sessions.
+/// Remove a branch session directory safely. Refuses to remove anything that is
+/// not a valid branch session manifest (with a parent lineage) to protect primary
+/// sessions and unrelated directories.
 pub fn remove_branch(directory: &Path) -> Result<()> {
     if !directory.is_dir() {
         return Ok(());
     }
     let manifest_path = directory.join("session.json");
-    if manifest_path.is_file()
-        && let Ok(bytes) = game::read_bounded(&manifest_path, 16384, "session manifest")
-        && let Ok(manifest) = serde_json::from_slice::<Manifest>(&bytes)
-        && manifest.parent.is_none()
-    {
+    if !manifest_path.is_file() {
+        return Err("Refusing to remove a directory without a branch session manifest".into());
+    }
+    let bytes = game::read_bounded(&manifest_path, 16384, "session manifest")
+        .map_err(|_| "Refusing to remove a directory with an unreadable session manifest")?;
+    let manifest: Manifest = serde_json::from_slice(&bytes)
+        .map_err(|_| "Refusing to remove a directory with an invalid session manifest")?;
+    if manifest.parent.is_none() {
         return Err("Refusing to remove a session that is not a branch".into());
     }
     fs::remove_dir_all(directory)?;
@@ -615,6 +619,19 @@ mod tests {
         assert!(!branch.exists());
         assert!(branches_for(&parent).unwrap().is_empty());
         assert_eq!(branches_size(&parent).unwrap(), 0);
+
+        // Refuse to delete unrelated or corrupt directories (fail closed).
+        let plain = root.join("unrelated-dir");
+        fs::create_dir_all(&plain).unwrap();
+        fs::write(plain.join("keep.txt"), b"important").unwrap();
+        assert!(remove_branch(&plain).is_err());
+        assert!(plain.join("keep.txt").exists());
+
+        let corrupt = root.join("corrupt-session");
+        fs::create_dir_all(&corrupt).unwrap();
+        fs::write(corrupt.join("session.json"), b"{not valid json").unwrap();
+        assert!(remove_branch(&corrupt).is_err());
+        assert!(corrupt.join("session.json").exists());
 
         fs::remove_dir_all(&root).unwrap();
     }

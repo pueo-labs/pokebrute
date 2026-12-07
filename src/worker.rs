@@ -247,7 +247,9 @@ impl<R: CoreRuntime> Worker<R> {
                 epoch,
                 owner,
             } => {
-                if !self.authorized(owner, epoch) {
+                if self.session.recovery().is_some() {
+                    out.error = Some("Acknowledge recovered progress before checkpointing".into());
+                } else if !self.authorized(owner, epoch) {
                     out.error = Some("Rejected stale checkpoint authority".into());
                 } else {
                     let state = self.runtime.save_state()?;
@@ -267,13 +269,16 @@ impl<R: CoreRuntime> Worker<R> {
                 epoch,
                 owner,
             } => {
-                if !self.authorized(owner, epoch) {
+                if self.session.recovery().is_some() {
+                    out.error = Some("Acknowledge recovered progress before restoring".into());
+                } else if !self.authorized(owner, epoch) {
                     out.error = Some("Rejected stale restore authority".into());
                 } else {
                     let engine = self.runtime.engine().to_owned();
                     match self.session.load_checkpoint(&checkpoint, &engine) {
                         Ok(loaded) => {
                             self.runtime.load_state(&loaded.state, &loaded.save)?;
+                            self.mark = None;
                             self.restored(loaded.receipt.frame, owner);
                             out.checkpoint = Some(checkpoint);
                         }
@@ -282,7 +287,9 @@ impl<R: CoreRuntime> Worker<R> {
                 }
             }
             Command::Mark { epoch, owner } => {
-                if !self.authorized(owner, epoch) {
+                if self.session.recovery().is_some() {
+                    out.error = Some("Acknowledge recovered progress before marking".into());
+                } else if !self.authorized(owner, epoch) {
                     out.error = Some("Rejected stale mark authority".into());
                 } else {
                     let state = self.runtime.save_state()?;
@@ -291,7 +298,9 @@ impl<R: CoreRuntime> Worker<R> {
                 }
             }
             Command::Rewind { epoch, owner } => {
-                if !self.authorized(owner, epoch) {
+                if self.session.recovery().is_some() {
+                    out.error = Some("Acknowledge recovered progress before rewinding".into());
+                } else if !self.authorized(owner, epoch) {
                     out.error = Some("Rejected stale rewind authority".into());
                 } else if let Some((state, save, frame)) = &self.mark {
                     self.runtime.load_state(state, save)?;
@@ -1102,6 +1111,74 @@ mod tests {
         let mut out2 = Vec::new();
         serve(&mut worker, &empty_input[..], &mut out2).unwrap();
         assert_eq!(worker.session.revision(), 1);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn restore_clears_previous_mark() {
+        let (mut worker, dir) = new_mock_worker(false);
+        worker.runtime.state_bytes[..4]
+            .copy_from_slice(&pokebrute::session::checkpoint::STATE_MAGIC.to_le_bytes());
+        worker.control.transition(Owner::Agent);
+        let epoch = worker.control.epoch();
+
+        // Create a checkpoint at frame 5.
+        worker.frame = 5;
+        let mut out = Outcome::default();
+        worker
+            .handle(
+                Command::Checkpoint {
+                    label: "cp".into(),
+                    epoch,
+                    owner: Owner::Agent,
+                },
+                &mut out,
+            )
+            .unwrap();
+        let cp = out.checkpoint.expect("checkpoint id");
+
+        // Create a mark at frame 20.
+        worker.frame = 20;
+        out = Outcome::default();
+        worker
+            .handle(
+                Command::Mark {
+                    epoch,
+                    owner: Owner::Agent,
+                },
+                &mut out,
+            )
+            .unwrap();
+        assert!(worker.mark.is_some());
+
+        // Restore the checkpoint; mark must be cleared.
+        out = Outcome::default();
+        worker
+            .handle(
+                Command::Restore {
+                    checkpoint: cp,
+                    epoch,
+                    owner: Owner::Agent,
+                },
+                &mut out,
+            )
+            .unwrap();
+        assert!(out.error.is_none());
+        assert!(worker.mark.is_none());
+
+        let new_epoch = worker.control.epoch();
+        out = Outcome::default();
+        worker
+            .handle(
+                Command::Rewind {
+                    epoch: new_epoch,
+                    owner: Owner::Agent,
+                },
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(out.error.as_deref(), Some("No mark to rewind to"));
 
         let _ = fs::remove_dir_all(dir);
     }
