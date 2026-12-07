@@ -44,6 +44,7 @@ pub struct UiDriver<'a> {
     pub audio: Option<&'a (u32, audio::Sink)>,
     pub audio_rate: u32,
     pub epoch: u64,
+    pub worker_owner: Owner,
     pub frames: u64,
     pub game: Game,
     /// The session ROM, for decoders such as the Crystal map view.
@@ -91,6 +92,9 @@ impl UiDriver<'_> {
             return Err(error.into());
         }
         if let Some(error) = reply.header.save_error.clone() {
+            self.epoch = reply.header.epoch;
+            self.worker_owner = Owner::Paused;
+            self.state.lock().unwrap().owner = Owner::Paused;
             return Err(format!("Save preservation failed: {error}").into());
         }
         self.epoch = reply.header.epoch;
@@ -278,6 +282,7 @@ fn begin(
     let mut state = state.lock().unwrap();
     state.owner = Owner::Agent;
     state.task_running = true;
+    state.choice = None;
     state.keys = 0;
     state.panel = Some("task");
     state.activity = Activity {
@@ -297,6 +302,7 @@ fn finish(state: &Arc<Mutex<State>>, title: &str, text: String) {
     let mut state = state.lock().unwrap();
     state.task_running = false;
     state.hunt = None;
+    state.choice = None;
     state.phrase = None;
     state.coplay = false;
     state.keys = 0;
@@ -340,6 +346,7 @@ pub fn co_play(
         audio,
         audio_rate,
         epoch,
+        worker_owner: Owner::Agent,
         frames: 0,
         game,
         rom,
@@ -412,6 +419,7 @@ pub fn co_play(
         )
     })();
     let epoch = driver.epoch;
+    let worker_owner = driver.worker_owner;
     match result {
         Ok(report) => finish(
             state,
@@ -429,10 +437,14 @@ pub fn co_play(
         Err(error) => finish(
             state,
             "Co-player paused",
-            format!("{error}. You have the controller."),
+            if worker_owner == Owner::Paused {
+                format!("{error}. Game paused to protect your save.")
+            } else {
+                format!("{error}. You have the controller.")
+            },
         ),
     }
-    Ok((Owner::Agent, epoch))
+    Ok((worker_owner, epoch))
 }
 
 /// The four stored DVs and derived HP as stat bars.
@@ -508,6 +520,7 @@ pub fn hunt(
         audio,
         audio_rate,
         epoch,
+        worker_owner: Owner::Agent,
         frames: 0,
         game,
         rom: files.rom,
@@ -515,6 +528,7 @@ pub fn hunt(
     };
     let result = run_hunt(&mut driver, files, request);
     let epoch = driver.epoch;
+    let worker_owner = driver.worker_owner;
     match result {
         Ok((title, text)) => finish(state, &title, text),
         Err(error) if error.to_string() == TAKEN_OVER => finish(
@@ -525,10 +539,14 @@ pub fn hunt(
         Err(error) => finish(
             state,
             "Starter search stopped",
-            format!("{error}. You have the controller."),
+            if worker_owner == Owner::Paused {
+                format!("{error}. Game paused to protect your save.")
+            } else {
+                format!("{error}. You have the controller.")
+            },
         ),
     }
-    Ok((Owner::Agent, epoch))
+    Ok((worker_owner, epoch))
 }
 
 /// Wait for Keep, Search more, or Discard. Input from the player, pausing, or
@@ -817,6 +835,7 @@ mod tests {
             audio: None,
             audio_rate: 0,
             epoch: 1,
+            worker_owner: Owner::Agent,
             frames: 0,
             game: Game::Yellow,
             rom: None,

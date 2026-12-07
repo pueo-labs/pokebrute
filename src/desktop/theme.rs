@@ -152,7 +152,7 @@ pub fn hex(s: &str) -> Color {
 
 pub fn try_hex(s: &str) -> Option<Color> {
     let s = s.strip_prefix('#')?;
-    if s.len() == 6 {
+    if s.len() == 6 && s.is_ascii() {
         let r = u8::from_str_radix(&s[0..2], 16).ok()?;
         let g = u8::from_str_radix(&s[2..4], 16).ok()?;
         let b = u8::from_str_radix(&s[4..6], 16).ok()?;
@@ -366,5 +366,11 @@ background = "not-a-color"
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("Invalid hex color"));
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn try_hex_rejects_six_byte_non_ascii_without_panicking() {
+        assert!(try_hex("#\u{65e5}\u{672c}").is_none());
+        assert!(try_hex("#\u{00e9}\u{00e9}\u{00e9}").is_none());
     }
 }

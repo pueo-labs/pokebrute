@@ -964,6 +964,8 @@ pub fn search_parallel(options: &Parallel, progress: &Progress) -> Result<Report
         return Err("At least one worker is required".into());
     }
     let started = Instant::now();
+    let parent_canonical = std::fs::canonicalize(parent)?;
+    let parent = parent_canonical.as_path();
     let root = parent
         .parent()
         .ok_or("Parent session has no containing directory")?;
@@ -996,6 +998,7 @@ pub fn search_parallel(options: &Parallel, progress: &Progress) -> Result<Report
                     Ok(driver) => driver,
                     Err(error) => {
                         let _ = client.stop();
+                        drop(client);
                         let _ = session::remove_branch(&directory);
                         return Err(error);
                     }
@@ -1021,6 +1024,7 @@ pub fn search_parallel(options: &Parallel, progress: &Progress) -> Result<Report
                 {
                     tally.failure = Some(format!("Worker did not stop cleanly: {error}"));
                 }
+                drop(client);
                 if tally.best.is_none() {
                     let _ = session::remove_branch(&directory);
                 }
@@ -1031,6 +1035,7 @@ pub fn search_parallel(options: &Parallel, progress: &Progress) -> Result<Report
         let mut steps = Vec::new();
         let mut memory_available = None;
         let mut worker_resident = None;
+        let mut failed_startup: usize = 0;
         let reason = match admission {
             Admission::Fixed => {
                 handles.extend((0..workers).map(spawn));
@@ -1043,7 +1048,13 @@ pub fn search_parallel(options: &Parallel, progress: &Progress) -> Result<Report
                     // Measure once the newest worker has finished its first
                     // attempt, which includes its startup and plan learning.
                     let running = || slots[newest].finished.load(Ordering::Relaxed) >= 1;
-                    if !wait_until(running, || over(&handles)) {
+                    if !wait_until(running, || over(&handles) || handles[newest].is_finished()) {
+                        if handles[newest].is_finished()
+                            && slots[newest].finished.load(Ordering::Relaxed) == 0
+                        {
+                            failed_startup += 1;
+                            break "a worker failed during startup while admitting".to_owned();
+                        }
                         break "the search ended while admitting".to_owned();
                     }
                     let from = Instant::now();
@@ -1085,7 +1096,8 @@ pub fn search_parallel(options: &Parallel, progress: &Progress) -> Result<Report
         let admitted = AdmissionReport {
             mode: admission,
             requested: u32::try_from(workers).unwrap_or(u32::MAX),
-            admitted: u32::try_from(handles.len() - retired).unwrap_or(u32::MAX),
+            admitted: u32::try_from(handles.len().saturating_sub(retired + failed_startup))
+                .unwrap_or(u32::MAX),
             reason,
             cpu_limit: u32::try_from(cpu_limit).unwrap_or(u32::MAX),
             steps,

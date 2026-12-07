@@ -692,6 +692,12 @@ fn grind(options: &BTreeMap<String, String>) -> Result<()> {
         heal_below_percent: get("--heal-below").map_or(Ok(40), str::parse)?,
         max_battles: get("--max-battles").map_or(Ok(100), str::parse)?,
     };
+    if !(1..=100).contains(&goal.target_level) {
+        return Err("--target-level must be from 1 to 100".into());
+    }
+    if goal.heal_below_percent > 100 {
+        return Err("--heal-below must be from 0 to 100".into());
+    }
     let save = options.contains_key("--save");
     let mut client = Client::spawn_headless(&std::env::current_exe()?, directory, &backend)?;
     let mut driver = WorkerDriver::start(&mut client)?;

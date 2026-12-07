@@ -103,6 +103,9 @@ impl Output {
             return Err("Audio device reports no channels".into());
         }
         let rate = config.sample_rate;
+        if !(8_000..=192_000).contains(&rate) {
+            return Err(format!("Unsupported audio sample rate {rate} Hz").into());
+        }
         let queue = Arc::new(Mutex::new(VecDeque::new()));
         let stream = match format {
             SampleFormat::F32 => build::<f32>(&device, config, Arc::clone(&queue))?,
