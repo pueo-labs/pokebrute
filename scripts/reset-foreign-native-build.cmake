@@ -110,10 +110,12 @@ function(pokebrute_reset_self_test)
         message(FATAL_ERROR "native build tree reset test rejected a relative matching path: ${relative_output}")
     endif()
 
-    file(READ "${root}/build/CMakeCache.txt" cache_text)
-    string(REGEX REPLACE "CMAKE_CACHEFILE_DIR:INTERNAL=[^\n]*" "CMAKE_CACHEFILE_DIR:INTERNAL=${root}/build/../build" cache_text "${cache_text}")
-    string(REGEX REPLACE "CMAKE_HOME_DIRECTORY:INTERNAL=[^\n]*" "CMAKE_HOME_DIRECTORY:INTERNAL=${root}/native/../native" cache_text "${cache_text}")
-    file(WRITE "${root}/build/CMakeCache.txt" "${cache_text}")
+    # Write the equivalent path with forward slashes. A Windows temp path in a
+    # regex replacement is parsed as a backslash escape.
+    file(TO_CMAKE_PATH "${root}" root_key)
+    file(WRITE "${root}/build/CMakeCache.txt"
+        "CMAKE_CACHEFILE_DIR:INTERNAL=${root_key}/build/../build\n"
+        "CMAKE_HOME_DIRECTORY:INTERNAL=${root_key}/native/../native\n")
     pokebrute_reset_foreign_build("${root}/native" "${root}/build" removed)
     if(removed OR NOT EXISTS "${root}/build/keep.txt")
         file(REMOVE_RECURSE "${root}")
