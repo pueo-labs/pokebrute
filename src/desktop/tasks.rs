@@ -263,16 +263,44 @@ fn lead_summary(activity: &str, observation: &Observation) -> String {
 
 /// Take the agent controller and mark a task as running. Returns the reply
 /// epoch and game, or None when the worker refused (for example during
-/// recovery), with the reason shown.
+/// recovery) or when a newer user action (pause, take control, key input, or
+/// close) superseded `expected_generation` before or during IPC.
 fn begin(
     client: &mut Client,
     state: &Arc<Mutex<State>>,
+    expected_generation: u64,
     title: &str,
     text: &str,
 ) -> Result<Option<(u64, Game)>> {
-    let reply = client.request(Command::Control {
-        owner: Owner::Agent,
-    })?;
+    begin_with(
+        |owner| client.request(Command::Control { owner }),
+        state,
+        expected_generation,
+        title,
+        text,
+    )
+}
+
+fn begin_with<F>(
+    request_control: F,
+    state: &Arc<Mutex<State>>,
+    expected_generation: u64,
+    title: &str,
+    text: &str,
+) -> Result<Option<(u64, Game)>>
+where
+    F: FnOnce(Owner) -> Result<pokebrute::protocol::Reply>,
+{
+    {
+        let state = state.lock().unwrap();
+        if state.closed
+            || state.owner == Owner::Paused
+            || state.intent_generation != expected_generation
+        {
+            return Ok(None);
+        }
+    }
+    let reply = request_control(Owner::Agent)?;
     if let Some(error) = reply.header.error {
         let mut state = state.lock().unwrap();
         state.activity = Activity::idle("The co-player could not start", &error);
@@ -280,6 +308,12 @@ fn begin(
     }
     let game = Game::from_id(&reply.header.game_id).ok_or("Worker reported an unsupported game")?;
     let mut state = state.lock().unwrap();
+    if state.closed
+        || state.owner == Owner::Paused
+        || state.intent_generation != expected_generation
+    {
+        return Ok(None);
+    }
     state.owner = Owner::Agent;
     state.task_running = true;
     state.choice = None;
@@ -293,6 +327,15 @@ fn begin(
     };
     state.event(title);
     Ok(Some((reply.header.epoch, game)))
+}
+
+fn restore_owner_after_cancelled_begin(state: &Arc<Mutex<State>>) -> Owner {
+    let guard = state.lock().unwrap();
+    if guard.owner == Owner::Paused {
+        Owner::Paused
+    } else {
+        Owner::Manual
+    }
 }
 
 /// End a task: hand the controller back unless the user paused, and show
@@ -323,19 +366,20 @@ pub fn co_play(
     audio: Option<&(u32, audio::Sink)>,
     audio_rate: u32,
     rom: Option<&[u8]>,
+    expected_generation: u64,
 ) -> Result<(Owner, u64)> {
     let (pad_keys, _) = pads.poll();
     let held_pad_mask = pad_keys;
     let Some((epoch, game)) = begin(
         client,
         state,
+        expected_generation,
         "Co-player: grinding a level",
         "Starting. Press any key to take the controller.",
     )?
     else {
-        let reply = client.request(Command::Control {
-            owner: Owner::Manual,
-        })?;
+        let owner = restore_owner_after_cancelled_begin(state);
+        let reply = client.request(Command::Control { owner })?;
         return Ok((reply.header.owner, reply.header.epoch));
     };
     let mut driver = UiDriver {
@@ -503,13 +547,13 @@ pub fn hunt(
     let Some((epoch, game)) = begin(
         client,
         state,
+        request.generation,
         "Co-player: finding a starter",
         "Walking to the starter. Press any key to take the controller.",
     )?
     else {
-        let reply = client.request(Command::Control {
-            owner: Owner::Manual,
-        })?;
+        let owner = restore_owner_after_cancelled_begin(state);
+        let reply = client.request(Command::Control { owner })?;
         return Ok((reply.header.owner, reply.header.epoch));
     };
     let mut driver = UiDriver {
@@ -956,5 +1000,126 @@ mod tests {
         assert!(stop);
         assert!(cancel.load(Ordering::Acquire));
         assert_eq!(state.lock().unwrap().owner, Owner::Manual);
+    }
+
+    fn ok_control_reply(epoch: u64) -> pokebrute::protocol::Reply {
+        pokebrute::protocol::Reply {
+            header: pokebrute::protocol::Header {
+                protocol: pokebrute::protocol::VERSION,
+                game_id: Game::Yellow.id().to_owned(),
+                frame: 1,
+                epoch,
+                owner: Owner::Agent,
+                title_byte: 0,
+                pixel_bytes: 0,
+                memory_bytes: 0,
+                audio_frames: 0,
+                export: None,
+                checkpoint: None,
+                revision: 0,
+                recovery: None,
+                save_error: None,
+                error: None,
+            },
+            pixels: Vec::new(),
+            memory: Vec::new(),
+            audio: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn pause_during_control_ipc_prevents_task_startup_from_overwriting_owner() {
+        use std::sync::mpsc;
+
+        for (title, text) in [
+            (
+                "Co-player: grinding a level",
+                "Starting. Press any key to take the controller.",
+            ),
+            (
+                "Co-player: finding a starter",
+                "Walking to the starter. Press any key to take the controller.",
+            ),
+        ] {
+            let state = Arc::new(Mutex::new(State::new()));
+            let start_gen = state.lock().unwrap().intent_generation;
+
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let worker_state = Arc::clone(&state);
+
+            let handle = std::thread::spawn(move || {
+                begin_with(
+                    |owner| {
+                        assert_eq!(owner, Owner::Agent);
+                        entered_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                        Ok(ok_control_reply(7))
+                    },
+                    &worker_state,
+                    start_gen,
+                    title,
+                    text,
+                )
+            });
+
+            // Wait until IPC is in flight (UI mutex is unlocked), then pause.
+            entered_rx.recv().unwrap();
+            {
+                let mut guard = state.lock().unwrap();
+                guard.owner = Owner::Paused;
+                guard.bump_intent();
+            }
+            release_tx.send(()).unwrap();
+
+            let begun = handle.join().unwrap().unwrap();
+            assert!(begun.is_none(), "paused startup must not enter task loop");
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.owner, Owner::Paused);
+            assert!(!guard.task_running);
+            drop(guard);
+            assert_eq!(restore_owner_after_cancelled_begin(&state), Owner::Paused);
+        }
+    }
+
+    #[test]
+    fn take_control_during_control_ipc_invalidates_task_startup() {
+        use std::sync::mpsc;
+
+        let state = Arc::new(Mutex::new(State::new()));
+        let start_gen = state.lock().unwrap().intent_generation;
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let worker_state = Arc::clone(&state);
+
+        let handle = std::thread::spawn(move || {
+            begin_with(
+                |_owner| {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Ok(ok_control_reply(9))
+                },
+                &worker_state,
+                start_gen,
+                "Co-player: grinding a level",
+                "Starting.",
+            )
+        });
+
+        entered_rx.recv().unwrap();
+        {
+            let mut guard = state.lock().unwrap();
+            guard.owner = Owner::Manual;
+            guard.bump_intent();
+        }
+        release_tx.send(()).unwrap();
+
+        let begun = handle.join().unwrap().unwrap();
+        assert!(begun.is_none());
+        let guard = state.lock().unwrap();
+        assert_eq!(guard.owner, Owner::Manual);
+        assert!(!guard.task_running);
+        drop(guard);
+        assert_eq!(restore_owner_after_cancelled_begin(&state), Owner::Manual);
     }
 }
