@@ -42,6 +42,9 @@ while read -r line; do report "lockfile $line"; done < "$tmp/lock"
 grep -hoE 'uses: [^@ ]+@[0-9a-f]{40} # v[0-9.]+' .github/workflows/*.yml | sort -u \
     | while read -r _ action _ tag; do
         repo=${action%@*}
+        # restore and save are entry points in the same action repository.
+        repo=${repo%/restore}
+        repo=${repo%/save}
         latest=$(gh api "repos/$repo/releases/latest" --jq .tag_name)
         need "$repo release" "$latest"
         [ "$tag" = "$latest" ] || echo "action $repo $tag -> $latest"
