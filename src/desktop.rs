@@ -69,6 +69,7 @@ struct HuntRequest {
     starter: search::CrystalStarter,
     attempts: u32,
     workers: usize,
+    generation: u64,
 }
 
 /// A running search's live counters for the panel.
@@ -113,10 +114,13 @@ struct State {
     speed: u32,
     gamepads: usize,
     audio: String,
-    /// The user asked the co-player to grind.
-    task_requested: bool,
-    /// A starter search the user asked to start.
+    /// The user asked the co-player to grind (tagged with the intent generation).
+    task_requested: Option<u64>,
+    /// A starter search the user asked to start (tagged with the intent generation).
     hunt_requested: Option<HuntRequest>,
+    /// Monotonic counter incremented on user ownership/pause/close changes so an
+    /// in-flight task startup cannot overwrite a newer user action.
+    intent_generation: u64,
     /// The co-player holds the controller.
     task_running: bool,
     /// Panel to show next; the window also switches panels on its own.
@@ -169,8 +173,9 @@ impl State {
             speed: 1,
             gamepads: 0,
             audio: String::new(),
-            task_requested: false,
+            task_requested: None,
             hunt_requested: None,
+            intent_generation: 0,
             task_running: false,
             panel: None,
             activity: Activity::idle("You're playing", PLAYING),
@@ -189,6 +194,12 @@ impl State {
             theme: ThemeKind::Night,
             saved_starter: None,
         }
+    }
+
+    /// Record a user ownership or lifecycle change, invalidating any in-flight
+    /// task startup from an older generation.
+    fn bump_intent(&mut self) {
+        self.intent_generation = self.intent_generation.wrapping_add(1);
     }
 
     /// Record an event for the timeline, keeping the most recent few.
@@ -483,9 +494,11 @@ fn connect(app: &App, state: &Arc<Mutex<State>>, game: Game) {
         } else {
             Owner::Paused
         };
+        state.bump_intent();
         state.keys = 0;
     }));
     app.on_take_control(shared(|state| {
+        state.bump_intent();
         if state.task_running {
             state.owner = Owner::Manual;
         }
@@ -496,6 +509,7 @@ fn connect(app: &App, state: &Arc<Mutex<State>>, game: Game) {
     app.on_force_close(shared(|state| {
         state.force_close = true;
         state.closed = true;
+        state.bump_intent();
     }));
     app.on_release_keys(shared(|state| state.keys = 0));
     app.on_export_save(shared(|state| state.export = true));
@@ -504,6 +518,9 @@ fn connect(app: &App, state: &Arc<Mutex<State>>, game: Game) {
         app.on_key_input(move |keys, down| {
             let mut state = state.lock().unwrap();
             state.input_seen = true;
+            if down {
+                state.bump_intent();
+            }
             if down && state.task_running {
                 // Any key takes the controller back immediately.
                 state.owner = Owner::Manual;
@@ -544,7 +561,7 @@ fn connect(app: &App, state: &Arc<Mutex<State>>, game: Game) {
                 return;
             }
             match index {
-                0 => state.task_requested = true,
+                0 => state.task_requested = Some(state.intent_generation),
                 1 => {
                     if let Some(app) = weak.upgrade() {
                         app.set_panel("search-setup".into());
@@ -615,11 +632,13 @@ fn connect(app: &App, state: &Arc<Mutex<State>>, game: Game) {
             let workers = usize::try_from(app.get_hunt_workers().clamp(1, 16)).unwrap_or(1);
             let mut state = state.lock().unwrap();
             if !state.task_running && !state.failed && !state.recovering && !state.closed {
+                let generation = state.intent_generation;
                 state.hunt_requested = Some(HuntRequest {
                     target,
                     starter,
                     attempts,
                     workers,
+                    generation,
                 });
             }
         });
@@ -1030,8 +1049,8 @@ fn supervise(
             )?;
             continue;
         }
-        let requested = std::mem::take(&mut state.lock().unwrap().task_requested);
-        if requested {
+        let requested = state.lock().unwrap().task_requested.take();
+        if let Some(generation) = requested {
             (owner, epoch) = tasks::co_play(
                 &mut client,
                 state,
@@ -1039,6 +1058,7 @@ fn supervise(
                 audio.as_ref(),
                 audio_rate,
                 rom.as_deref(),
+                generation,
             )?;
             continue;
         }
