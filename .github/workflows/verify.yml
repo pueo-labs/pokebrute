@@ -153,14 +153,39 @@ jobs:
           $imageOs = if ([string]::IsNullOrEmpty($env:ImageOS)) { $env:RUNNER_OS } else { $env:ImageOS }
           $imageVersion = if ([string]::IsNullOrEmpty($env:ImageVersion)) { 'self-hosted' } else { $env:ImageVersion }
           "version=$imageOs-$imageVersion" | Add-Content -Path $env:GITHUB_OUTPUT
-      - name: Cache native bridge build
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Identify work directory
+        id: workdir
+        # The build tree records absolute paths. Hash this checkout so another
+        # work directory cannot restore it. The hash is not the path.
+        run: cmake -P scripts/native-workspace-key.cmake
+      - name: Restore native bridge build
+        id: native_cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: build/native
-          # The image version covers compiler changes; CMake still verifies
-          # the cached mGBA checkout is clean and at the pinned commit.
+          # The image version covers compiler changes. The work directory hash
+          # keeps a tree configured elsewhere from being restored. CMake still
+          # verifies the cached mGBA checkout is clean and at the pinned commit.
           # Exactly one of the identify steps runs, so one output is empty.
-          key: native-${{ steps.image.outputs.version }}${{ steps.image_windows.outputs.version }}-${{ hashFiles('native/**') }}
+          key: native-${{ steps.image.outputs.version }}${{ steps.image_windows.outputs.version }}-${{ steps.workdir.outputs.id }}-${{ hashFiles('native/**') }}
+      - name: Remove an incomplete native cache download
+        if: steps.native_cache.outputs.cache-hit != 'true'
+        run: cmake -E rm -rf build/native
+      - name: Retry native bridge restore
+        id: native_cache_retry
+        if: steps.native_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/native
+          key: native-${{ steps.image.outputs.version }}${{ steps.image_windows.outputs.version }}-${{ steps.workdir.outputs.id }}-${{ hashFiles('native/**') }}
+      - name: Remove an incomplete native cache retry
+        if: steps.native_cache.outputs.cache-hit != 'true' && steps.native_cache_retry.outputs.cache-hit != 'true'
+        run: cmake -E rm -rf build/native
+      - name: Discard a native build tree from another work directory
+        if: steps.native_cache.outputs.cache-hit == 'true' || steps.native_cache_retry.outputs.cache-hit == 'true'
+        run: cmake -DSOURCE_DIR=native -DBINARY_DIR=build/native -P scripts/reset-foreign-native-build.cmake
+      - name: Check native build tree reset
+        run: cmake -DSELF_TEST=1 -P scripts/reset-foreign-native-build.cmake
       - name: Configure native bridge
         run: cmake -S native -B build/native -DCMAKE_BUILD_TYPE=Release
       - name: Build native bridge
@@ -179,3 +204,9 @@ jobs:
         run: cargo test --locked --all-targets --features desktop
       - name: Check desktop warnings
         run: cargo clippy --locked --all-targets --features desktop -- -D warnings
+      - name: Save native bridge build
+        if: success() && steps.native_cache.outputs.cache-hit != 'true' && steps.native_cache_retry.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/native
+          key: native-${{ steps.image.outputs.version }}${{ steps.image_windows.outputs.version }}-${{ steps.workdir.outputs.id }}-${{ hashFiles('native/**') }}
