@@ -20,7 +20,7 @@ libloading = "=0.9.1"
 libc = "=0.2.191"
 cpal = { version = "=0.18.2", optional = true }
 gilrs = { version = "=0.11.2", optional = true }
-slint = { version = "=1.18.1", optional = true, default-features = false, features = ["std", "backend-winit", "renderer-software", "accessibility", "compat-1-2"] }
+slint = { version = "=1.19.1", optional = true, default-features = false, features = ["std", "backend-winit", "renderer-software", "accessibility", "compat-1-2"] }
 
 [profile.release]
 lto = "thin"
