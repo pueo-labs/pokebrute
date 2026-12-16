@@ -1,6 +1,6 @@
 # Compatibility and fan-game plan
 
-Updated: 2026-09-24. Status: research candidates and admission rules, with an experimental Yellow/mGBA/Slint integration exercised on Windows x64. mGBA is the selected original-ROM runtime. No complete game/platform combination is certified for a release. See [development evidence](development.md).
+Updated: 2026-12-16. Status: research candidates and admission rules, with Yellow and Crystal 1.1 exercised on Windows x64 through mGBA and the experimental Slint window. mGBA is the selected original-ROM runtime. No complete game/platform combination is certified for a release. See [development evidence](development.md).
 
 The [design](../DESIGN.md) defines product scope, the [specification](specification.md) defines acceptance requirements, and the [roadmap](../ROADMAP.md) orders the checks below.
 
@@ -25,7 +25,7 @@ Parallel hunt support targets a configurable 1-16 sessions, with higher counts e
 
 ### Current development observation
 
-The [initial portable CI run](https://github.com/blisspixel/pokebrute/actions/runs/35550168207) passed Rust tests, formatting, Clippy with warnings denied, native bridge compilation, and desktop compilation/tests on Windows 2022, Ubuntu 24.04, and macOS 15 runners. This is build and synthetic-contract evidence. Interactive game, audio, accessibility, packaging, and private-fixture runs on macOS/Linux remain unverified; Windows fixture and native UI checks are recorded in [development](development.md).
+The [initial portable CI run](https://github.com/pueo-labs/pokebrute/actions/runs/35550168207) passed Rust tests, formatting, Clippy with warnings denied, native bridge compilation, and desktop compilation/tests on Windows 2022, Ubuntu 24.04, and macOS 15 runners. This is build and synthetic-contract evidence. Current Verify names windows-2025, ubuntu-26.04, and macos-26 and runs on the organization self-hosted runners; the Linux native leg also requires the `pokebrute-native` label. Interactive game, audio, accessibility, packaging, and private-fixture runs on macOS/Linux remain unverified; Windows fixture and native UI checks are recorded in [development](development.md).
 
 Read-only system inspection on 2026-09-20 reported Windows, a Ryzen 7 7840U with 8 cores/16 logical processors, Radeon 780M graphics, and approximately 62 GiB usable system RAM. The Ollama CLI reported version 0.34.2; attempts to query it timed out waiting for the local server, and the default endpoint was unavailable. Installed models and local inference performance were not established. These are environment observations, not performance claims or minimum requirements.
 
@@ -33,8 +33,8 @@ Read-only system inspection on 2026-09-20 reported Windows, a Ryzen 7 7840U with
 
 | Family | Initial scope | Runtime candidate | Cartridge route |
 | --- | --- | --- | --- |
-| Red / Blue / Yellow | Yellow first, with identified local ROM/save fixtures; headless starter search is experimental on Windows, co-player planned; original games have no native shiny presentation | mGBA through the Rust worker bridge (selected); Gen1Recomp deferred | Matching cartridge/save workflow; physical restore untested |
-| Gold / Silver / Crystal | Crystal after Yellow as the second official rules family and first native shiny-hunt candidate | mGBA through the Rust worker bridge, with the MBC3 clock pinned in workers | Matching GB/GBC cartridge and checked 32,768-byte save (clock footer stripped) |
+| Red / Blue / Yellow | English Yellow is identified and exercised on Windows: sessions, saves, checkpoints, observation, starter search, Route 1 co-play, and the desktop window. Red and Blue have no adapter. Original games have no native shiny presentation | mGBA through the Rust worker bridge (selected); Gen1Recomp deferred | Matching cartridge/save workflow; physical restore untested |
+| Gold / Silver / Crystal | Crystal 1.1 is the second official rules family. On Windows, sessions, saves, checkpoints, observation, navigation, starter search, and a shiny starter hunt in Elm's lab are verified. Wild and egg hunts are not. Gold and Silver have no adapter | mGBA through the Rust worker bridge, with the MBC3 clock pinned in workers | Matching GB/GBC cartridge and checked 32,768-byte save (clock footer stripped) |
 | Ruby / Sapphire / Emerald | Later Gen 3 expansion, with Emerald available locally; add per-game rules, methods, and RTC handling | mGBA-backed integration | Matching GBA cartridge and checked save |
 | FireRed / LeafGreen | Later Gen 3 expansion, with LeafGreen available locally; each revision gets an explicit adapter | mGBA-backed integration | Matching GBA cartridge and checked save |
 | Later console families | Deferred to separate integrations | Emulator/runtime to be researched per family | Separate hardware/save tooling required |
