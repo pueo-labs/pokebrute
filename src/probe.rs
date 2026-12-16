@@ -9,6 +9,12 @@ use std::sync::OnceLock;
 
 /// Byte written to WRAM `0xC000` once the program has run.
 pub const WRAM_SIGNATURE: u8 = 0xA5;
+/// Offset of the per-frame key latch in a WRAM snapshot (`0xC002`).
+///
+/// Each frame the program samples JOYP and stores an active-high mask: A, B,
+/// Select, Start, Right, Left, Up, Down. Those are the same bits the worker
+/// sends. A zero mask means no button was down on that frame.
+pub const KEY_LATCH: usize = 2;
 /// Frame count the doctor and the probe test execute before hashing the screen.
 pub const DOCTOR_FRAMES: u16 = 120;
 /// SHA-256 of the RGBA frame after [`DOCTOR_FRAMES`] on the pinned mGBA 0.10.5 bridge.
@@ -47,6 +53,9 @@ fn build() -> Vec<u8> {
         0xEA,
         0x01,
         0xC0, // ld (0xC001), a  ; per-frame counter
+        0xEA,
+        0x02,
+        0xC0, // ld (0xC002), a  ; key latch starts clear
         0x21,
         0x00,
         0x80, // ld hl, 0x8000
@@ -101,8 +110,41 @@ fn build() -> Vec<u8> {
         0x01,
         0xC0, // ld hl, 0xC001
         0x34, // inc (hl)
+        0x3E,
+        0x10, // ld a, 0x10      ; select button group
+        0xE0,
+        0x00, // ldh (JOYP), a
+        0xF0,
+        0x00, // ldh a, (JOYP)
+        0xF0,
+        0x00, // ldh a, (JOYP)
+        0x2F, // cpl
+        0xE6,
+        0x0F, // and 0x0F
+        0x4F, // ld c, a
+        0x3E,
+        0x20, // ld a, 0x20      ; select d-pad group
+        0xE0,
+        0x00, // ldh (JOYP), a
+        0xF0,
+        0x00, // ldh a, (JOYP)
+        0xF0,
+        0x00, // ldh a, (JOYP)
+        0x2F, // cpl
+        0xE6,
+        0x0F, // and 0x0F
+        0xCB,
+        0x37, // swap a
+        0xB1, // or c
+        0xEA,
+        0x02,
+        0xC0, // ld (0xC002), a
+        0x3E,
+        0x30, // ld a, 0x30      ; release both groups
+        0xE0,
+        0x00, // ldh (JOYP), a
         0x18,
-        0xEE, // jr wait_in
+        0xCD, // jr wait_in      ; -51, the whole loop
     ];
     rom[0x150..0x150 + code.len()].copy_from_slice(code);
     rom[0x14D] = header_checksum(&rom);
@@ -144,6 +186,29 @@ mod tests {
                 .windows(3)
                 .any(|bytes| bytes == [0x3E, WRAM_SIGNATURE, 0xEA])
         );
+        assert!(
+            rom[0x150..]
+                .windows(3)
+                .any(|bytes| bytes == [0xEA, 0x02, 0xC0]),
+            "key latch store"
+        );
         assert!(rom.len() < 2_000_000);
+    }
+
+    #[test]
+    fn key_sample_loop_returns_to_its_start() {
+        let rom = rom();
+        let code = &rom[0x150..0x1C0];
+        let wait = code
+            .windows(2)
+            .position(|bytes| bytes == [0xF0, 0x44])
+            .expect("LY wait");
+        let jump = code
+            .windows(2)
+            .position(|bytes| bytes == [0x18, 0xCD])
+            .expect("loop jump");
+        // 0xCD is the signed offset -51, the length of the sample loop.
+        let target = (jump + 2) as i16 - 51;
+        assert_eq!(target, wait as i16);
     }
 }
