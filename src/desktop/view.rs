@@ -3,6 +3,7 @@
 //! the screen plan in DESIGN.md.
 
 slint::slint! {
+    #[edition = "1.19"]
     import { Button, ComboBox, Palette, SpinBox } from "std-widgets.slint";
 
     export global Theme {
