@@ -4,6 +4,7 @@ pub mod client;
 pub mod control;
 pub mod game;
 pub mod grind;
+pub mod handoff;
 pub mod observation;
 pub mod probe;
 pub mod protocol;
