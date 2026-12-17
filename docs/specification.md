@@ -52,6 +52,8 @@ An exported game save must reopen in its intended runtime with the expected part
 
 For Gen1Recomp, test new-game and imported-save round trips in the matching original-ROM emulator. GB Operator transfer initially uses Epilogue Playback's documented workflow, with a destination backup. Mark physical compatibility verified only after restoration and boot on the exact game/build and hardware combination. Emulator progress may continue while that physical check remains pending.
 
+The export receipt names the game, the byte length, and the clock handling. Crystal cartridge SRAM is 32,768 bytes. An imported clock footer stays on the source backup and is not written into the cartridge file. The application does not upload a save to a cartridge and does not autosave onto one. The owner applies the labeled file with their own tool, after their own backup. The on-screen steps say that an upload replaces the cartridge.
+
 ## Observation and tasks
 
 ### OBS-01 Trustworthy local state
@@ -83,6 +85,12 @@ Generate candidates through gameplay without stat/RNG editing. Yellow starter re
 Each hunt must name an exact shiny-capable build and method. Original Gen 1 games, native-engine indicators, and mod-defined shininess must have distinct capability labels. Confirmed discoveries must be protected locally from automated flee/reset/release/knockout actions.
 
 Unknown detection must trigger observation or a pause and must never count as a non-shiny. Test positive/negative/unknown cases, failed captures, and full storage. Complete capture or acquisition and verify the saved result after a fresh boot; preserving an encounter checkpoint alone does not complete a hunt.
+
+A hunt samples encounters by playing the named method. Reloading a savestate to try another frame is not that method. The hunt does not write DVs, stats, personality, or RNG.
+
+Each method publishes its own denominator. Gen 2 wild, gift, and event shinies are one in 8,192 only when every DV spread is equally likely: Defense, Speed, and Special are 10, and Attack is 2, 3, 6, 7, 10, 11, 14, or 15. A spread of 15 in every stat fails that rule and is a separate target. The international Crystal Odd Egg is 14 percent shiny and shiny only at 2/10/10/10. Shiny-parent breeding is one in 64. The Shiny Charm does not apply. Repel changes the grass and headbutt species tables, and the log says so.
+
+Each worker reports its own attempts, distinct spreads, and repeats. A combined odds multiplier across workers is not a result. Any ROM other than the named build stops the hunt before input. A kept result records the SRAM revision before the encounter, the revision after the in-game save, and the four DVs. That record is what was preserved. It is not a claim that the Pokemon is legitimate, legal, or allowed in a tournament. A screenshot may sit beside the revisions. It does not replace them.
 
 ### SCALE-01 Independent sessions and honest throughput
 
