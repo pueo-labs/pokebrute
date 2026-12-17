@@ -146,6 +146,7 @@ fn party(memory: &Snapshot) -> Result<Vec<Pokemon>> {
             },
             experience: Some(u32::from_be_bytes([0, record[8], record[9], record[10]])),
             shiny: Some(gen2_shiny(&dvs)),
+            held_item: Some(record[1]),
         })?);
     }
     Ok(party)
@@ -175,6 +176,7 @@ fn battle_mon(memory: &Snapshot, address: u16) -> Result<Pokemon> {
         },
         experience: None,
         shiny: Some(gen2_shiny(&dvs)),
+        held_item: Some(record[1]),
     })
 }
 
@@ -396,6 +398,25 @@ mod tests {
             .unwrap();
         assert_eq!(party[0].species.as_deref(), Some("Cyndaquil"));
         assert_eq!(party[0].shiny, Some(true));
+        assert_eq!(party[0].held_item, Some(0));
+
+        let wild = snapshot(|set| {
+            set(BATTLE_MODE, &[1]);
+            let mut record = [0u8; 30];
+            record[0] = 155;
+            record[1] = 0x20;
+            record[6] = 0xaa;
+            record[7] = 0xaa;
+            record[13] = 3;
+            record[16..18].copy_from_slice(&12u16.to_be_bytes());
+            record[18..20].copy_from_slice(&12u16.to_be_bytes());
+            set(BATTLE_MON, &record);
+            record[1] = 0x20;
+            set(ENEMY_MON, &record);
+        });
+        let opponent = observe(None, &wild, &wild, 3).battle.unwrap().opponent;
+        assert_eq!(opponent.held_item, Some(0x20));
+        assert_eq!(opponent.shiny, Some(true));
     }
 
     #[test]

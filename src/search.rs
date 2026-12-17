@@ -1295,6 +1295,7 @@ mod tests {
             },
             experience: None,
             shiny: None,
+            held_item: None,
         });
         Observation {
             schema_version: crate::observation::SCHEMA_VERSION,

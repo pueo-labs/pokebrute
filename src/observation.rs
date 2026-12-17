@@ -77,6 +77,9 @@ pub struct Pokemon {
     /// Shininess in games that have it, decided from DVs.
     #[serde(default)]
     pub shiny: Option<bool>,
+    /// Held item when the reader established it. Absence is unknown, not "no item".
+    #[serde(default)]
+    pub held_item: Option<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
