@@ -118,6 +118,25 @@ pub enum BattleKind {
     Trainer,
 }
 
+/// Crystal `wBattleType` when two frames agreed. `Normal` is grass or surf.
+/// Surfing is not a separate value. Yellow leaves this empty.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EncounterKind {
+    /// `BATTLETYPE_NORMAL` (0). Grass and surf both use it.
+    Normal,
+    /// `BATTLETYPE_FISH` (4).
+    Fish,
+    /// `BATTLETYPE_ROAMING` (5).
+    Roaming,
+    /// `BATTLETYPE_CONTEST` (6).
+    Contest,
+    /// `BATTLETYPE_TREE` (8). A headbutt.
+    Tree,
+    /// Another named Crystal battle type. It is not a grass trial.
+    Other,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Battle {
     pub kind: BattleKind,
@@ -159,4 +178,13 @@ pub struct Observation {
     /// Yellow leaves this empty.
     #[serde(default)]
     pub repel_steps: Option<u8>,
+    /// How this wild battle was met, from `wBattleType`. Absence is unread.
+    /// Yellow leaves this empty and does not record an `unknown` entry.
+    #[serde(default)]
+    pub encounter_kind: Option<EncounterKind>,
+    /// `Some(true)` when the Bug-Catching Contest timer still has time.
+    /// `Some(false)` is not in the contest. Absence is unread.
+    /// Yellow leaves this empty.
+    #[serde(default)]
+    pub bug_contest: Option<bool>,
 }
