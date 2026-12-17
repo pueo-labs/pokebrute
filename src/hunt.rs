@@ -288,6 +288,60 @@ pub fn preservation_note() -> &'static str {
     "This record is what was preserved: the save revision before the encounter, the revision after the in-game save, and the four DVs."
 }
 
+/// JSON for one played run. `sealed` is false: a match hands the controller
+/// back and this report is not the two-revision keep.
+pub fn report(played: &Played) -> serde_json::Value {
+    serde_json::json!({
+        "stop": played.stop,
+        "odds": played.odds,
+        "readable": played.log.readable(),
+        "failures": played.log.failures(),
+        "distinct_spreads": played.log.distinct_spreads(),
+        "repeats": played.log.repeats(),
+        "trials": played.log.trials().iter().map(trial_value).collect::<Vec<_>>(),
+        "reading": played.reading.map(reading_value),
+        "sealed": false,
+        "note": "A match hands the controller back. It is not a sealed keep.",
+        "preservation": preservation_note(),
+    })
+}
+
+fn trial_value(trial: &Trial) -> serde_json::Value {
+    serde_json::json!({
+        "map": trial.map,
+        "x": trial.x,
+        "y": trial.y,
+        "time_of_day": trial.time_of_day,
+        "repel_steps": trial.repel_steps,
+        "encounter_kind": trial.encounter_kind,
+        "bug_contest": trial.bug_contest,
+        "flee_risk": trial.flee_risk.map(|risk| match risk {
+            FleeRisk::Sometimes => "sometimes",
+            FleeRisk::Often => "often",
+            FleeRisk::Always => "always",
+        }),
+        "verdict": match trial.verdict {
+            Verdict::Keep => "keep",
+            Verdict::Flee => "flee",
+            Verdict::Unreadable => "unreadable",
+        },
+    })
+}
+
+fn reading_value(reading: Reading) -> serde_json::Value {
+    serde_json::json!({
+        "species_index": reading.species_index,
+        "dvs": reading.dvs.map(|dvs| serde_json::json!({
+            "attack": dvs.attack,
+            "defense": dvs.defense,
+            "speed": dvs.speed,
+            "special": dvs.special,
+            "hp": dvs.hp,
+        })),
+        "held_item": reading.held_item,
+    })
+}
+
 /// One button toward RUN, or the text advance used before the menu is up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuMove {
@@ -1356,5 +1410,13 @@ mod tests {
             played.log.trials()[0].encounter_kind,
             Some(EncounterKind::Normal)
         );
+        let report = report(&played);
+        assert_eq!(report["stop"], "match");
+        assert_eq!(report["sealed"], false);
+        assert_eq!(report["trials"][0]["flee_risk"], "always");
+        assert_eq!(report["trials"][0]["verdict"], "keep");
+        let note = report["note"].as_str().unwrap();
+        assert!(note.contains("not a sealed keep"));
+        assert!(!note.to_lowercase().contains("legal"));
     }
 }

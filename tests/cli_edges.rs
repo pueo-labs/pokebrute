@@ -241,6 +241,7 @@ fn short_help_matches_long_help_and_names_defaults() {
         "prepare",
         "play",
         "starter-search",
+        "hunt",
         "grind",
         "inspect",
         "smoke",

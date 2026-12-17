@@ -25,7 +25,8 @@ fn main() {
         return;
     }
     match command.as_str() {
-        "inspect" | "prepare" | "worker" | "smoke" | "starter-search" | "grind" | "doctor" => {}
+        "inspect" | "prepare" | "worker" | "smoke" | "starter-search" | "grind" | "hunt"
+        | "doctor" => {}
         #[cfg(feature = "desktop")]
         "play" => {}
         #[cfg(not(feature = "desktop"))]
@@ -95,6 +96,7 @@ fn run(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
         "smoke" => smoke(Path::new(option("--session")?), &options)?,
         "starter-search" => starter_search(&options)?,
         "grind" => grind(&options)?,
+        "hunt" => hunt(&options)?,
         #[cfg(feature = "desktop")]
         "play" => desktop::run(Path::new(option("--session")?), &backend(&options)?)?,
         "doctor" => {
@@ -127,6 +129,7 @@ Start here:
 
 Search:
   starter-search  Search starter DVs across parallel worker sessions
+  hunt            Walk Crystal grass on one map and print the trial log
 
 Co-play:
   grind           Local scripted co-player raising the party lead on Route 1
@@ -215,6 +218,19 @@ const COMMANDS: &[CommandSpec] = &[
             value("--workers"),
             value("--admission"),
             value("--save"),
+            flag("--help"),
+            flag("-h"),
+        ],
+    },
+    CommandSpec {
+        name: "hunt",
+        usage: "Usage: pokebrute hunt --session DIRECTORY --map NAME [options]\n  --session DIRECTORY  English Crystal 1.1 session. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --map NAME  Observation map, such as ROUTE_29. Required.\n  --target SPEC  shiny, perfect, species:N, or item:N. Default: shiny.\n  --frames N  Frames after the continue screen. Default: 20000.\nWalk visible grass on that map and print each trial. A match stops\nbefore any further button. This does not save and does not seal.\nThe save must already be on that map. This is not a commercial-ROM run.",
+        options: &[
+            value("--session"),
+            value("--backend"),
+            value("--map"),
+            value("--target"),
+            value("--frames"),
             flag("--help"),
             flag("-h"),
         ],
@@ -751,6 +767,116 @@ fn require_yellow(session: &Path) -> Result<()> {
     Ok(())
 }
 
+fn require_crystal(session: &Path) -> Result<()> {
+    let game = session_game(session)?;
+    if game != game::Game::Crystal {
+        return Err(format!(
+            "A grass hunt needs English Crystal 1.1; this session is {}",
+            game.id()
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Observation map names are the pret constants, such as `ROUTE_29`.
+fn hunt_map(name: &str) -> Result<String> {
+    if (1..=32).contains(&name.len())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+    {
+        Ok(name.to_string())
+    } else {
+        Err("--map must be 1-32 characters of A-Z, digits, or underscore".into())
+    }
+}
+
+fn hunt_target(spec: &str) -> Result<pokebrute::hunt::Target> {
+    use pokebrute::hunt::Target;
+    if spec == "shiny" {
+        return Ok(Target::Shiny);
+    }
+    if spec == "perfect" {
+        return Ok(Target::PerfectDvs);
+    }
+    if let Some(rest) = spec.strip_prefix("species:") {
+        let index: u16 = rest
+            .parse()
+            .map_err(|_| "species target must be from 1 to 251")?;
+        if (1..=251).contains(&index) {
+            return Ok(Target::Species(u8::try_from(index)?));
+        }
+        return Err("species target must be from 1 to 251".into());
+    }
+    if let Some(rest) = spec.strip_prefix("item:") {
+        let index: u16 = rest
+            .parse()
+            .map_err(|_| "item target must be from 0 to 255")?;
+        if index <= 255 {
+            return Ok(Target::HeldItem(u8::try_from(index)?));
+        }
+        return Err("item target must be from 0 to 255".into());
+    }
+    Err("--target accepts shiny, perfect, species:N, or item:N".into())
+}
+
+fn hunt_frames(spec: Option<&str>) -> Result<u64> {
+    let frames = match spec {
+        None => 20_000,
+        Some(spec) => spec
+            .parse::<u64>()
+            .map_err(|_| "--frames must be from 1 to 2000000")?,
+    };
+    if (1..=2_000_000).contains(&frames) {
+        Ok(frames)
+    } else {
+        Err("--frames must be from 1 to 2000000".into())
+    }
+}
+
+/// Walk grass on one Crystal map and print the trial log.
+///
+/// The map string is kept for this process. The command runs one hunt.
+/// A match stops the walker. It does not save and does not seal.
+fn hunt(options: &BTreeMap<String, String>) -> Result<()> {
+    use pokebrute::{
+        client::Client,
+        hunt::{self, Method},
+        routine::{self, WorkerDriver},
+    };
+    let directory = Path::new(options.get("--session").ok_or("Missing --session")?);
+    require_crystal(directory)?;
+    let map_name = hunt_map(options.get("--map").ok_or("Missing --map")?)?;
+    let target = hunt_target(
+        options
+            .get("--target")
+            .map(String::as_str)
+            .unwrap_or("shiny"),
+    )?;
+    let frames = hunt_frames(options.get("--frames").map(String::as_str))?;
+    // Method stores the map for the life of the process, and this command
+    // hunts once.
+    let map: &'static str = Box::leak(map_name.into_boxed_str());
+    let method = Method::WildGrass { map };
+    hunt::admit(game::Game::Crystal, method)?;
+    let backend = backend(options)?;
+    let mut client = Client::spawn_headless(&std::env::current_exe()?, directory, &backend)?;
+    let mut driver = WorkerDriver::start(&mut client)?;
+    if driver.game != game::Game::Crystal {
+        return Err(format!(
+            "Worker reported {}; a grass hunt needs English Crystal 1.1",
+            driver.game.id()
+        )
+        .into());
+    }
+    routine::continue_saved_game(&mut driver, 6000)?;
+    let played = hunt::play(&mut driver, method, target, frames)?;
+    client.stop()?;
+    println!("{}", serde_json::to_string_pretty(&hunt::report(&played))?);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -875,5 +1001,53 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert_eq!(missing, "--attempts requires a value");
+    }
+
+    #[test]
+    fn hunt_options_name_a_crystal_map_and_a_target() {
+        assert_eq!(hunt_map("ROUTE_29").unwrap(), "ROUTE_29");
+        assert!(hunt_map("route_29").is_err());
+        assert!(hunt_map("").is_err());
+        assert!(matches!(
+            hunt_target("shiny").unwrap(),
+            pokebrute::hunt::Target::Shiny
+        ));
+        assert!(matches!(
+            hunt_target("perfect").unwrap(),
+            pokebrute::hunt::Target::PerfectDvs
+        ));
+        assert!(matches!(
+            hunt_target("species:155").unwrap(),
+            pokebrute::hunt::Target::Species(155)
+        ));
+        assert!(matches!(
+            hunt_target("item:0").unwrap(),
+            pokebrute::hunt::Target::HeldItem(0)
+        ));
+        assert!(hunt_target("species:0").is_err());
+        assert!(hunt_target("species:252").is_err());
+        assert!(hunt_target("item:256").is_err());
+        assert!(hunt_target("cyndaquil").is_err());
+        assert_eq!(hunt_frames(None).unwrap(), 20_000);
+        assert!(hunt_frames(Some("0")).is_err());
+        assert!(hunt_frames(Some("2000001")).is_err());
+        assert_eq!(hunt_frames(Some("10000")).unwrap(), 10_000);
+
+        let options = parse_options(
+            "hunt",
+            [
+                "--session",
+                "s",
+                "--map",
+                "ROUTE_29",
+                "--target",
+                "species:155",
+            ]
+            .into_iter()
+            .map(str::to_string),
+        )
+        .unwrap();
+        assert_eq!(options.get("--map").map(String::as_str), Some("ROUTE_29"));
+        assert!(parse_options("hunt", ["--bogus"].into_iter().map(str::to_string)).is_err());
     }
 }
