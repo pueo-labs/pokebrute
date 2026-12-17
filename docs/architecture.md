@@ -83,7 +83,7 @@ Observation schema 4 is implemented for Yellow (`src/observation.rs`, decoded in
 }
 ```
 
-Party entries also carry nickname, status, moves with PP, and experience. A field is reported only when two samples from consecutive frames agree and pass structural checks. Otherwise it is absent and `unknown` records the reason. Session, branch, control epoch, and a state revision are carried by the worker protocol and control layer rather than this schema. Adapter version, capture time, and per-field evidence sources are planned additions. A model's self-reported confidence is not a substitute for measured extraction accuracy.
+Party entries also carry nickname, status, moves with PP, and experience. Schema 4 also carries optional `time_of_day` and `repel_steps`. Absence means the adapter did not establish them. Crystal fills them from `wTimeOfDay` and `wRepelEffect` when two frames agree. Yellow leaves them empty and does not list that as unknown. A Repel value of zero means the effect is off. A field is reported only when two samples from consecutive frames agree and pass structural checks. Otherwise it is absent and `unknown` records the reason. Session, branch, control epoch, and a state revision are carried by the worker protocol and control layer rather than this schema. Adapter version, capture time, and per-field evidence sources are planned additions. A model's self-reported confidence is not a substitute for measured extraction accuracy.
 
 `state_revision` changes when action-relevant state changes. Frame numbers can advance during harmless animation and can move backward after a checkpoint restore. Branch identity and a monotonic control epoch prevent an old response from applying after reset or handoff.
 
