@@ -59,13 +59,13 @@ At narrow widths the companion panel moves below the game or into a drawer; the 
 | Co-play | Progress toward the goal; what it is doing and why; when it will stop | Objective with a progress bar (for example Lv 9 to 12, experience to next level); the current sentence; battles won and lost, heals, elapsed time; limits; recent timeline; Take control |
 | Starter search | How good the best is; how much has been searched; whether to keep going | Goal and budget; attempts, rate, and admitted workers; the best candidate with stat bars and its rank among attempts; for shiny goals, the odds per attempt and the chance a shiny would have appeared by now (not a countdown); Stop |
 | Result | What was found, and what happens if I keep it | Result card: species, DVs as bars with the maximum, shininess, attempt and rank; actions Keep it in my game (replay and save in game), Keep searching, and Discard. Nothing changes the player's save until they keep a result, and the candidate stays preserved either way |
-| Shiny hunt (encounters) | Encounter count, rate, odds, sessions running; the moment of discovery | Counter per session and total, encounters per hour, cumulative chance, session tiles; on discovery a banner and sound, the view switches to that session, protection is shown active (no running, knockout, or release), then catching and saving |
+| Shiny hunt (encounters) | Encounter count, rate, the odds of this method, sessions running; the moment of discovery | Counter per session, distinct spreads, encounters per hour, this method's chance, session tiles; on discovery a banner and sound, the view switches to that session, protection is shown active (no running, knockout, or release), then catching and saving. A perfect DV spread is a different stop from shiny. The record is the two SRAM revisions and the four DVs |
 | Paused or failed | Why it stopped, whether anything was lost, what to do | The reason in a sentence, the last in-game save, and the next step (resume, take over, recover) |
 
 ### Other screens
 
-- **Library** (start screen): recent sessions as cards with game, player, location, team, and last played; Add a game identifies the build and lists what it supports (play, co-play, starter search, shiny hunt, export), with reasons for anything unavailable.
-- **Saves**: in-game save history with time, location, and team; which save is current; export to a file or a cartridge with its destination identity and backup; recovery notices.
+- **Library** (start screen): recent sessions as cards with game, player, location, team, and last played; Add a game identifies the build and lists what it supports (play, co-play, starter search, shiny hunt, export), with reasons for anything unavailable. A living dex and a shiny dex count species only from published revisions of identified builds. An unknown field is not counted as uncaught or as not shiny. The library does not edit a party, a DV, an item, or a box.
+- **Saves**: in-game save history with time, location, and team; which save is current; export to a labeled file that names its length and clock handling; recovery notices. The steps for a cartridge name the destination and say that the upload replaces it. The application does not write the cartridge.
 - **Sessions** (hunting 1 to 16+): a grid of session tiles with state (running, paused, found, failed), counts, and rate. Background search workers without video show status only; selecting a tile makes it the main view without moving the controller.
 
 ### Principles
@@ -97,7 +97,7 @@ A runtime checkpoint resumes a compatible engine state; a cartridge save contain
 | --- | --- | --- |
 | Co-play | Grind in a specified area to a target level, with healing and intervention handling | Progress verified from the actual session; broader story coverage is added per tested segment |
 | Starter search | Generate Yellow starter candidates in a separate fresh-game branch and compare DVs | Best observed candidate or a verified target match, with exact values distinguished from inferred ranges |
-| Shiny hunt | Complete one tested method in a shiny-capable game such as Crystal | A confirmed result acquired, preserved, and verified after saving and reloading |
+| Shiny hunt | Complete one tested method on an admitted game | A confirmed result acquired, preserved, and verified after saving and reloading. The same session also carries co-play and the read-only collection. Another game needs its own adapter |
 
 The existing Yellow saves are post-starter. Searching for a new starter must use a fresh branch or a verified checkpoint before generation. Red, Blue, and Yellow have hidden DVs but no native shiny presentation. Native recreation indicators and mod-defined rules must be labeled separately. The [research](docs/research.md#shiny-and-starter-correctness) records the rule evidence.
 

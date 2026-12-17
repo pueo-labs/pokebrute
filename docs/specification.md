@@ -1,6 +1,6 @@
 # PokéBrute specification
 
-Updated: 2026-09-24. Status: acceptance requirements for the application. An experimental Windows integration implements parts of this contract; no full requirement is marked complete merely by that prototype. See the [development evidence](development.md) and [roadmap status](../ROADMAP.md).
+Updated: 2026-12-16. Status: acceptance requirements for the application. An experimental Windows integration implements parts of this contract; no full requirement is marked complete merely by that prototype. See the [development evidence](development.md) and [roadmap status](../ROADMAP.md).
 
 This is the canonical acceptance contract. The [product design](../DESIGN.md) explains the experience, the [architecture](architecture.md) proposes implementation, and the [roadmap](../ROADMAP.md) orders delivery. “Must” defines a requirement; a candidate or experiment remains undecided until its gate passes. Requirement IDs remain stable when wording is refined.
 
@@ -23,6 +23,8 @@ Before stack selection, record direct and transitive libraries, selected feature
 Each automated session must bind to a verified adapter identity including the exact game/build, rules, save schema, and runtime version. Native engines additionally require ruleset, mod, and converter identities. Filename/header similarity must not silently select an adapter.
 
 Manual launch, observation, each task, starter search, each hunt method, save export, and physical transfer must have separate evidence/status. Test rejection of unknown revisions and incompatible saves. Yellow is the first target; the initial Windows boot/control experiment does not establish other game, task, platform, or cartridge capabilities.
+
+The same session is the shiny-hunting platform and the co-player. A new supported game is its own adapter, not a flag on an existing one. mGBA covers Game Boy, Game Boy Color, and Game Boy Advance only. A hunt method on that game uses the played-encounter, per-method odds, per-worker log, and two-revision proof in [SHINY-01](#shiny-01-detection-through-acquisition). An unknown build may be opened for manual play. Exact stats, shininess, and automated export stay disabled. Fan-game rules are not inherited from the retail base.
 
 ## Sessions, viewing, and saves
 
@@ -51,6 +53,8 @@ Recovery from rejected newer data must be visible and require acknowledgment bef
 An exported game save must reopen in its intended runtime with the expected party, individual stats, storage, and progress. Runtime checkpoints and native-engine saves must not be offered as cartridge saves. Native conversion must validate representable content and reject unsupported conversions.
 
 For Gen1Recomp, test new-game and imported-save round trips in the matching original-ROM emulator. GB Operator transfer initially uses Epilogue Playback's documented workflow, with a destination backup. Mark physical compatibility verified only after restoration and boot on the exact game/build and hardware combination. Emulator progress may continue while that physical check remains pending.
+
+The export receipt names the game, the byte length, and the clock handling. Crystal cartridge SRAM is 32,768 bytes. An imported clock footer stays on the source backup and is not written into the cartridge file. The application does not upload a save to a cartridge and does not autosave onto one. The owner applies the labeled file with their own tool, after their own backup. The on-screen steps say that an upload replaces the cartridge.
 
 ## Observation and tasks
 
@@ -83,6 +87,12 @@ Generate candidates through gameplay without stat/RNG editing. Yellow starter re
 Each hunt must name an exact shiny-capable build and method. Original Gen 1 games, native-engine indicators, and mod-defined shininess must have distinct capability labels. Confirmed discoveries must be protected locally from automated flee/reset/release/knockout actions.
 
 Unknown detection must trigger observation or a pause and must never count as a non-shiny. Test positive/negative/unknown cases, failed captures, and full storage. Complete capture or acquisition and verify the saved result after a fresh boot; preserving an encounter checkpoint alone does not complete a hunt.
+
+A hunt samples encounters by playing the named method. Reloading a savestate to try another frame is not that method. The hunt does not write DVs, stats, personality, or RNG.
+
+Each method publishes its own denominator. Gen 2 wild, gift, and event shinies are one in 8,192 only when every DV spread is equally likely: Defense, Speed, and Special are 10, and Attack is 2, 3, 6, 7, 10, 11, 14, or 15. A spread of 15 in every stat fails that rule and is a separate target. The international Crystal Odd Egg is 14 percent shiny and shiny only at 2/10/10/10. Shiny-parent breeding is one in 64. The Shiny Charm does not apply. Repel changes the grass and headbutt species tables, and the log says so.
+
+Each worker reports its own attempts, distinct spreads, and repeats. A combined odds multiplier across workers is not a result. Any ROM other than the named build stops the hunt before input. A kept result records the SRAM revision before the encounter, the revision after the in-game save, and the four DVs. That record is what was preserved. It is not a claim that the Pokemon is legitimate, legal, or allowed in a tournament. A screenshot may sit beside the revisions. It does not replace them.
 
 ### SCALE-01 Independent sessions and honest throughput
 

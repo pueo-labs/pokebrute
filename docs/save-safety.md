@@ -1,6 +1,6 @@
 # Save preservation and recovery
 
-Updated: 2026-09-24. This describes the implemented Yellow SRAM store and the
+Updated: 2026-12-16. This describes the implemented SRAM store and the
 remaining protection work. A cartridge save records the last in-game save;
 it does not preserve the current battle or every frame of unsaved play.
 
@@ -103,6 +103,10 @@ Before autonomous hunting, implement and test:
    distinction between a protected opportunity and an owned shiny.
 4. Independently verifiable backup/restore and power-loss tests on every advertised
    filesystem/platform. Multiple local revisions do not replace external backups.
+5. A kept discovery records the revision before the encounter, the revision after
+   the in-game save, and the observed DVs. The application does not write a
+   cartridge. An export receipt names the byte length and whether a clock footer
+   was left on the source backup.
 
 Yellow has no native shiny presentation. No shiny detector or automated hunt is
 enabled; this SRAM foundation is not completed discovery protection.
