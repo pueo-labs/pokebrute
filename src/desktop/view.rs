@@ -22,9 +22,9 @@ slint::slint! {
         in-out property <color> accent: #e5c15b;
         in-out property <color> accent-dim: #3a3219;
         in-out property <color> accent-bright: #f1d98a;
-        in-out property <color> info: #5bc0be;
-        in-out property <color> info-dim: #16393a;
-        in-out property <color> info-bright: #8fe0de;
+        in-out property <color> info: #6e9fd4;
+        in-out property <color> info-dim: #1a2d44;
+        in-out property <color> info-bright: #e4f0fb;
         in-out property <color> success: #5cb85c;
         in-out property <color> warning: #e8a65c;
         in-out property <color> error: #d9534f;
@@ -44,7 +44,7 @@ slint::slint! {
 
     component Meter inherits Rectangle {
         in property <float> fraction;
-        in property <color> fill: Theme.info;
+        in property <color> fill: Theme.text-dim;
         height: 6px; border-radius: 3px; background: Theme.muted;
         Rectangle {
             x: 0; y: 0; height: parent.height; border-radius: 3px; background: root.fill;
@@ -64,7 +64,7 @@ slint::slint! {
         Text { text: root.label; width: 85px; color: Theme.text-dim; font-size: 11px; vertical-alignment: center; }
         VerticalLayout {
             alignment: center; horizontal-stretch: 1;
-            Meter { fraction: root.value / max(1, root.maximum); fill: root.value == root.maximum ? Theme.accent : Theme.info; }
+            Meter { fraction: root.value / max(1, root.maximum); fill: root.value == root.maximum ? Theme.accent : Theme.text-dim; }
         }
         Text { text: root.value + " / " + root.maximum; width: 52px; color: Theme.text-body; font-size: 12px; horizontal-alignment: right; vertical-alignment: center; }
     }
