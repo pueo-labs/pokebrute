@@ -3,8 +3,10 @@
 //! `judge` says whether a reading is a keep, a flee, or an unreadable
 //! failure. `play` walks toward visible grass on one named Crystal map,
 //! reads each wild encounter once, and flees when the reading is not a keep.
-//! A counted trial names the map, the coordinates, the time of day, and the
-//! Repel counter from that battle. A caller does not supply those.
+//! A counted trial names the map, the coordinates, the time of day, the Repel
+//! counter, the battle type, and whether the contest timer was running. A
+//! species on pret's flee list is named on that trial. A caller does not
+//! supply those.
 //! A flee is counted only after RUN is confirmed and the battle ends. Each
 //! worker keeps its own log. Nothing here multiplies one worker's odds by
 //! the number of workers. This does not save and does not write DVs.
@@ -13,7 +15,7 @@ use std::collections::BTreeSet;
 
 use crate::game::{Dvs, Game, gen2_shiny};
 use crate::grind::grass_direction;
-use crate::observation::{BattleKind, Observation, Pokemon, Scene, TimeOfDay};
+use crate::observation::{BattleKind, EncounterKind, Observation, Pokemon, Scene, TimeOfDay};
 use crate::protocol::Segment;
 use crate::routine::{A, B, DOWN, Driver, RIGHT};
 
@@ -61,7 +63,41 @@ pub struct Trial {
     pub y: Option<u8>,
     pub time_of_day: Option<TimeOfDay>,
     pub repel_steps: Option<u8>,
+    pub encounter_kind: Option<EncounterKind>,
+    pub bug_contest: Option<bool>,
+    /// Set when the species is on pret's flee list. Absence means it is not.
+    pub flee_risk: Option<FleeRisk>,
     pub verdict: Verdict,
+}
+
+/// How readily this species leaves on its own. From pret `data/wild/flee_mons.asm`
+/// at the tables pin. Indices are `const_def 1` values in `pokemon_constants.asm`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FleeRisk {
+    Sometimes,
+    Often,
+    Always,
+}
+
+/// Species that sometimes flee. Magnemite through Heracross.
+const SOMETIMES_FLEE: &[u8] = &[
+    0x51, 0x58, 0x72, 0x7a, 0x85, 0x89, 0x93, 0x94, 0xb0, 0xc5, 0xc9, 0xd1, 0xd6,
+];
+/// Species that often flee. Cubone through Teddiursa.
+const OFTEN_FLEE: &[u8] = &[0x68, 0x90, 0x91, 0x92, 0xc3, 0xe1, 0xe7, 0xd8];
+/// Raikou and Entei. Suicune is not on this list.
+const ALWAYS_FLEE: &[u8] = &[0xf3, 0xf4];
+
+pub fn flee_risk(species_index: u8) -> Option<FleeRisk> {
+    if ALWAYS_FLEE.contains(&species_index) {
+        Some(FleeRisk::Always)
+    } else if OFTEN_FLEE.contains(&species_index) {
+        Some(FleeRisk::Often)
+    } else if SOMETIMES_FLEE.contains(&species_index) {
+        Some(FleeRisk::Sometimes)
+    } else {
+        None
+    }
 }
 
 impl Trial {
@@ -252,6 +288,60 @@ pub fn preservation_note() -> &'static str {
     "This record is what was preserved: the save revision before the encounter, the revision after the in-game save, and the four DVs."
 }
 
+/// JSON for one played run. `sealed` is false: a match hands the controller
+/// back and this report is not the two-revision keep.
+pub fn report(played: &Played) -> serde_json::Value {
+    serde_json::json!({
+        "stop": played.stop,
+        "odds": played.odds,
+        "readable": played.log.readable(),
+        "failures": played.log.failures(),
+        "distinct_spreads": played.log.distinct_spreads(),
+        "repeats": played.log.repeats(),
+        "trials": played.log.trials().iter().map(trial_value).collect::<Vec<_>>(),
+        "reading": played.reading.map(reading_value),
+        "sealed": false,
+        "note": "A match hands the controller back. It is not a sealed keep.",
+        "preservation": preservation_note(),
+    })
+}
+
+fn trial_value(trial: &Trial) -> serde_json::Value {
+    serde_json::json!({
+        "map": trial.map,
+        "x": trial.x,
+        "y": trial.y,
+        "time_of_day": trial.time_of_day,
+        "repel_steps": trial.repel_steps,
+        "encounter_kind": trial.encounter_kind,
+        "bug_contest": trial.bug_contest,
+        "flee_risk": trial.flee_risk.map(|risk| match risk {
+            FleeRisk::Sometimes => "sometimes",
+            FleeRisk::Often => "often",
+            FleeRisk::Always => "always",
+        }),
+        "verdict": match trial.verdict {
+            Verdict::Keep => "keep",
+            Verdict::Flee => "flee",
+            Verdict::Unreadable => "unreadable",
+        },
+    })
+}
+
+fn reading_value(reading: Reading) -> serde_json::Value {
+    serde_json::json!({
+        "species_index": reading.species_index,
+        "dvs": reading.dvs.map(|dvs| serde_json::json!({
+            "attack": dvs.attack,
+            "defense": dvs.defense,
+            "speed": dvs.speed,
+            "special": dvs.special,
+            "hp": dvs.hp,
+        })),
+        "held_item": reading.held_item,
+    })
+}
+
 /// One button toward RUN, or the text advance used before the menu is up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuMove {
@@ -358,26 +448,50 @@ pub fn play(
             if here.is_some() && here != Some(map) {
                 break "wrong map";
             }
+            if let Some(stop) = grass_refusal(&observation) {
+                break stop;
+            }
             if pending.is_none() {
                 odds_repel = observation.repel_steps;
                 let seen = Seen::from_observation(&observation);
                 let reading = reading_of(&battle.opponent);
+                // An unread battle type or contest timer is not a grass
+                // trial. A DV match is handed back. Anything else stops
+                // without a button, and it is not counted as a non-match.
+                let grass_table = observation.encounter_kind == Some(EncounterKind::Normal)
+                    && observation.bug_contest == Some(false);
+                if !grass_table {
+                    if !matches!(target, Target::Species(_))
+                        && judge(target, reading) == Verdict::Keep
+                    {
+                        log.note(
+                            seen.trial(Verdict::Keep, reading.species_index),
+                            reading.dvs,
+                        );
+                        matched = Some(reading);
+                        break "match";
+                    }
+                    log.note(seen.trial(Verdict::Unreadable, reading.species_index), None);
+                    break "unreadable";
+                }
                 // The species table is the map and the time column. A shiny
                 // target still uses the DV rule when the time was not read.
-                if matches!(target, Target::Species(_))
-                    && (observation.time_of_day.is_none() || here.is_none())
+                if matches!(target, Target::Species(_)) && !species_table_known(&observation, here)
                 {
-                    log.note(seen.trial(Verdict::Unreadable), None);
+                    log.note(seen.trial(Verdict::Unreadable, reading.species_index), None);
                     break "unreadable";
                 }
                 match judge(target, reading) {
                     Verdict::Keep => {
-                        log.note(seen.trial(Verdict::Keep), reading.dvs);
+                        log.note(
+                            seen.trial(Verdict::Keep, reading.species_index),
+                            reading.dvs,
+                        );
                         matched = Some(reading);
                         break "match";
                     }
                     Verdict::Unreadable => {
-                        log.note(seen.trial(Verdict::Unreadable), None);
+                        log.note(seen.trial(Verdict::Unreadable, reading.species_index), None);
                         break "unreadable";
                     }
                     Verdict::Flee => pending = Some((reading, seen)),
@@ -415,11 +529,17 @@ pub fn play(
         }
         if let Some((reading, seen)) = pending.take() {
             if confirmed_run {
-                log.note(seen.trial(Verdict::Flee), reading.dvs);
+                log.note(
+                    seen.trial(Verdict::Flee, reading.species_index),
+                    reading.dvs,
+                );
                 confirmed_run = false;
             } else {
                 break "battle ended";
             }
+        }
+        if let Some(stop) = grass_refusal(&observation) {
+            break stop;
         }
         match observation.scene {
             Scene::Overworld => {
@@ -500,6 +620,8 @@ struct Seen {
     y: Option<u8>,
     time_of_day: Option<TimeOfDay>,
     repel_steps: Option<u8>,
+    encounter_kind: Option<EncounterKind>,
+    bug_contest: Option<bool>,
 }
 
 impl Seen {
@@ -511,19 +633,53 @@ impl Seen {
             y: location.map(|location| location.y),
             time_of_day: observation.time_of_day,
             repel_steps: observation.repel_steps,
+            encounter_kind: observation.encounter_kind,
+            bug_contest: observation.bug_contest,
         }
     }
 
-    fn trial(self, verdict: Verdict) -> Trial {
+    fn trial(self, verdict: Verdict, species_index: Option<u8>) -> Trial {
         Trial {
             map: self.map,
             x: self.x,
             y: self.y,
             time_of_day: self.time_of_day,
             repel_steps: self.repel_steps,
+            encounter_kind: self.encounter_kind,
+            bug_contest: self.bug_contest,
+            flee_risk: species_index.and_then(flee_risk),
             verdict,
         }
     }
+}
+
+/// A grass hunt does not press when the battle is another table, or when the
+/// contest timer is still running. `Normal` can still be surf; that byte is
+/// not separate. An unread kind does not stop here. A leftover battle type
+/// on the overworld does not stop either: pret's failed encounter check
+/// writes normal on the next step.
+fn grass_refusal(observation: &Observation) -> Option<&'static str> {
+    if observation.bug_contest == Some(true) {
+        return Some("bug contest");
+    }
+    if observation.battle.is_none() && observation.scene == Scene::Overworld {
+        return None;
+    }
+    match observation.encounter_kind {
+        Some(EncounterKind::Fish) => Some("fishing"),
+        Some(EncounterKind::Tree) => Some("headbutt"),
+        Some(EncounterKind::Contest) => Some("bug contest"),
+        Some(EncounterKind::Roaming) => Some("roaming"),
+        Some(EncounterKind::Other) => Some("not grass"),
+        Some(EncounterKind::Normal) | None => None,
+    }
+}
+
+fn species_table_known(observation: &Observation, map: Option<&str>) -> bool {
+    observation.time_of_day.is_some()
+        && map.is_some()
+        && observation.encounter_kind == Some(EncounterKind::Normal)
+        && observation.bug_contest == Some(false)
 }
 
 fn cannot_escape(observation: &Observation) -> bool {
@@ -749,6 +905,8 @@ mod tests {
             unknown: BTreeMap::new(),
             time_of_day: Some(TimeOfDay::Morning),
             repel_steps: Some(0),
+            encounter_kind: Some(EncounterKind::Normal),
+            bug_contest: Some(false),
         }
     }
 
@@ -1115,5 +1273,150 @@ mod tests {
         assert!(held.odds.contains("was not read"));
         assert!(!held.odds.contains("Repel is off"));
         assert!(!held.odds.contains("Repel is on"));
+    }
+
+    #[test]
+    fn a_grass_hunt_stops_before_input_on_another_table() {
+        let ordinary = dvs(1, 2, 3, 4);
+        let mut fishing = battle(ordinary, "▶FIGHT  PKMN");
+        fishing.encounter_kind = Some(EncounterKind::Fish);
+        let mut driver = script_of([fishing]);
+        let played = play(
+            &mut driver,
+            Method::WildGrass { map: "ROUTE_29" },
+            Target::Shiny,
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(played.stop, "fishing");
+        assert!(driver.presses.is_empty());
+        assert!(played.log.trials().is_empty());
+        assert_eq!(played.log.readable(), 0);
+
+        let mut tree = battle(ordinary, "▶FIGHT  PKMN");
+        tree.encounter_kind = Some(EncounterKind::Tree);
+        let mut driver = script_of([tree]);
+        let played = play(
+            &mut driver,
+            Method::WildGrass { map: "ROUTE_29" },
+            Target::Species(155),
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(played.stop, "headbutt");
+        assert!(driver.presses.is_empty());
+
+        let mut contest = overworld();
+        contest.bug_contest = Some(true);
+        contest.map_view = Some(vec!["....,....".into(); 9]);
+        let mut driver = script_of([contest]);
+        let played = play(
+            &mut driver,
+            Method::WildGrass { map: "ROUTE_29" },
+            Target::Shiny,
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(played.stop, "bug contest");
+        assert!(driver.presses.is_empty());
+
+        // An unread battle type is not a license to flee.
+        let mut unread = battle(ordinary, "▶FIGHT  PKMN");
+        unread.encounter_kind = None;
+        let mut driver = script_of([unread]);
+        let played = play(
+            &mut driver,
+            Method::WildGrass { map: "ROUTE_29" },
+            Target::Shiny,
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(played.stop, "unreadable");
+        assert!(driver.presses.is_empty());
+        assert_eq!(played.log.failures(), 1);
+        assert_eq!(played.log.readable(), 0);
+        assert_eq!(played.log.trials()[0].verdict, Verdict::Unreadable);
+
+        let shiny = dvs(10, 10, 10, 10);
+        let mut unread = battle(shiny, "▶FIGHT  PKMN");
+        unread.bug_contest = None;
+        let mut driver = script_of([unread]);
+        let played = play(
+            &mut driver,
+            Method::WildGrass { map: "ROUTE_29" },
+            Target::Shiny,
+            0,
+        )
+        .unwrap();
+        assert_eq!(played.stop, "match");
+        assert!(driver.presses.is_empty());
+        assert!(played.log.trials()[0].bug_contest.is_none());
+
+        // A finished fish or headbutt can leave its type in WRAM. The
+        // overworld must still be allowed to take the next step.
+        let mut stale = overworld();
+        stale.encounter_kind = Some(EncounterKind::Fish);
+        let mut driver = script_of([stale]);
+        let played = play(
+            &mut driver,
+            Method::WildGrass { map: "ROUTE_29" },
+            Target::Shiny,
+            1,
+        )
+        .unwrap();
+        assert_eq!(played.stop, "frame budget");
+        assert!(driver.presses.is_empty());
+
+        let mut intro = got_away();
+        intro.encounter_kind = Some(EncounterKind::Fish);
+        intro.screen_text = Some(vec!["The hooked Pokemon attacked!".into()]);
+        let mut driver = script_of([intro]);
+        let played = play(
+            &mut driver,
+            Method::WildGrass { map: "ROUTE_29" },
+            Target::Shiny,
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(played.stop, "fishing");
+        assert!(driver.presses.is_empty());
+        assert!(played.log.trials().is_empty());
+    }
+
+    #[test]
+    fn a_match_names_a_species_that_flees_on_its_own() {
+        assert_eq!(flee_risk(0xf3), Some(FleeRisk::Always));
+        assert_eq!(flee_risk(0xf4), Some(FleeRisk::Always));
+        assert_eq!(flee_risk(0x68), Some(FleeRisk::Often));
+        assert_eq!(flee_risk(0x51), Some(FleeRisk::Sometimes));
+        assert_eq!(flee_risk(155), None);
+
+        let shiny = dvs(10, 10, 10, 10);
+        let mut raikou = battle(shiny, "▶FIGHT  PKMN");
+        raikou.battle.as_mut().unwrap().opponent.species_index = 0xf3;
+        raikou.battle.as_mut().unwrap().opponent.species = Some("Raikou".into());
+        let mut driver = script_of([raikou]);
+        let played = play(
+            &mut driver,
+            Method::WildGrass { map: "ROUTE_29" },
+            Target::Shiny,
+            0,
+        )
+        .unwrap();
+        assert_eq!(played.stop, "match");
+        assert!(driver.presses.is_empty());
+        assert_eq!(played.log.trials()[0].flee_risk, Some(FleeRisk::Always));
+        assert_eq!(
+            played.log.trials()[0].encounter_kind,
+            Some(EncounterKind::Normal)
+        );
+        let report = report(&played);
+        assert_eq!(report["stop"], "match");
+        assert_eq!(report["sealed"], false);
+        assert_eq!(report["trials"][0]["flee_risk"], "always");
+        assert_eq!(report["trials"][0]["verdict"], "keep");
+        let note = report["note"].as_str().unwrap();
+        assert!(note.contains("not a sealed keep"));
+        assert!(!note.to_lowercase().contains("legal"));
     }
 }

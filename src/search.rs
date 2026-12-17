@@ -1313,6 +1313,8 @@ mod tests {
             unknown: BTreeMap::new(),
             time_of_day: None,
             repel_steps: None,
+            encounter_kind: None,
+            bug_contest: None,
         }
     }
 

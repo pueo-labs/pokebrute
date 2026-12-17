@@ -13,8 +13,8 @@ use super::{
 use crate::{
     Result,
     observation::{
-        Battle, BattleKind, Location, Menu, Moves, Observation, Player, Pokemon, Policy,
-        SCHEMA_VERSION, Scene, Stats, TimeOfDay,
+        Battle, BattleKind, EncounterKind, Location, Menu, Moves, Observation, Player, Pokemon,
+        Policy, SCHEMA_VERSION, Scene, Stats, TimeOfDay,
     },
 };
 use std::collections::BTreeMap;
@@ -24,6 +24,11 @@ const BATTLE_MON: u16 = 0xc62c;
 const MENU_CURSOR_Y: u16 = 0xcfa9;
 const ENEMY_MON: u16 = 0xd206;
 const BATTLE_MODE: u16 = 0xd22d;
+/// `wBattleType`. 0 normal, 4 fish, 5 roaming, 6 contest, 8 tree.
+const BATTLE_TYPE: u16 = 0xd230;
+/// `wBugContestMinsRemaining` and `wBugContestSecsRemaining`.
+const BUG_CONTEST_MINS: u16 = 0xd46c;
+const BUG_CONTEST_SECS: u16 = 0xd46d;
 const MAP_STATUS: u16 = 0xd432;
 const SCRIPT_RUNNING: u16 = 0xd438;
 const PLAYER_ID: u16 = 0xd47b;
@@ -224,6 +229,28 @@ fn repel_steps(memory: &Snapshot) -> Result<u8> {
     Ok(memory.byte(REPEL_EFFECT))
 }
 
+fn encounter_kind(memory: &Snapshot) -> Result<EncounterKind> {
+    // Values are the `const_def` order in pret constants/battle_constants.asm
+    // at e058e4f50b3bbf7377e036b81c25a72c54656c5c, the tables pin.
+    match memory.byte(BATTLE_TYPE) {
+        0 => Ok(EncounterKind::Normal),
+        4 => Ok(EncounterKind::Fish),
+        5 => Ok(EncounterKind::Roaming),
+        6 => Ok(EncounterKind::Contest),
+        8 => Ok(EncounterKind::Tree),
+        1 | 2 | 3 | 7 | 9 | 10 | 11 | 12 => Ok(EncounterKind::Other),
+        _ => Err("battle type is not a known Crystal kind".into()),
+    }
+}
+
+fn bug_contest(memory: &Snapshot) -> Result<bool> {
+    // The countdown ticks, so two frames are stable when they agree that
+    // time remains, not when the displayed minute is identical.
+    let minutes = memory.byte(BUG_CONTEST_MINS);
+    let seconds = memory.byte(BUG_CONTEST_SECS);
+    Ok(minutes != 0 || seconds != 0)
+}
+
 fn location(memory: &Snapshot) -> Location {
     let (group, number) = (memory.byte(MAP_GROUP), memory.byte(MAP_NUMBER));
     Location {
@@ -346,6 +373,18 @@ pub fn observe(
         repel_steps(previous),
         repel_steps(current),
     );
+    let encounter_kind = stable(
+        &mut unknown,
+        "encounter_kind",
+        encounter_kind(previous),
+        encounter_kind(current),
+    );
+    let bug_contest = stable(
+        &mut unknown,
+        "bug_contest",
+        bug_contest(previous),
+        bug_contest(current),
+    );
     let screen_text = Some(screen_rows(current.slice(TILE_MAP, 20 * 18)));
     let menu = screen_text
         .as_deref()
@@ -379,6 +418,8 @@ pub fn observe(
         unknown,
         time_of_day,
         repel_steps,
+        encounter_kind,
+        bug_contest,
     }
 }
 
@@ -557,9 +598,61 @@ mod tests {
         let object = value.as_object_mut().unwrap();
         object.remove("time_of_day");
         object.remove("repel_steps");
+        object.remove("encounter_kind");
+        object.remove("bug_contest");
         let restored: Observation = serde_json::from_value(value).unwrap();
         assert!(restored.time_of_day.is_none());
         assert!(restored.repel_steps.is_none());
         assert_eq!(restored.schema_version, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn battle_type_and_the_contest_timer_agree_or_stay_unknown() {
+        let grass = snapshot(|set| set(BATTLE_TYPE, &[0]));
+        let observation = observe(None, &grass, &grass, 1);
+        assert_eq!(observation.encounter_kind, Some(EncounterKind::Normal));
+        assert_eq!(observation.bug_contest, Some(false));
+
+        let cases = [
+            (4u8, EncounterKind::Fish),
+            (5, EncounterKind::Roaming),
+            (6, EncounterKind::Contest),
+            (8, EncounterKind::Tree),
+            (12, EncounterKind::Other),
+        ];
+        for (value, kind) in cases {
+            let memory = snapshot(|set| set(BATTLE_TYPE, &[value]));
+            assert_eq!(
+                observe(None, &memory, &memory, 2).encounter_kind,
+                Some(kind)
+            );
+        }
+
+        let unknown = snapshot(|set| set(BATTLE_TYPE, &[30]));
+        let observation = observe(None, &unknown, &unknown, 3);
+        assert!(observation.encounter_kind.is_none());
+        assert!(observation.unknown["encounter_kind"].contains("not a known"));
+
+        let before = snapshot(|set| set(BATTLE_TYPE, &[0]));
+        let after = snapshot(|set| set(BATTLE_TYPE, &[4]));
+        let observation = observe(None, &before, &after, 4);
+        assert!(observation.encounter_kind.is_none());
+        assert!(observation.unknown["encounter_kind"].contains("changed"));
+
+        let contest = snapshot(|set| {
+            set(BUG_CONTEST_MINS, &[20]);
+            set(BUG_CONTEST_SECS, &[0]);
+        });
+        assert_eq!(observe(None, &contest, &contest, 5).bug_contest, Some(true));
+        // A ticking minute still says the contest is running.
+        let before = snapshot(|set| set(BUG_CONTEST_MINS, &[20]));
+        let after = snapshot(|set| set(BUG_CONTEST_MINS, &[19]));
+        assert_eq!(observe(None, &before, &after, 6).bug_contest, Some(true));
+        // Crossing to zero is a real change, so the field stays unread.
+        let running = snapshot(|set| set(BUG_CONTEST_SECS, &[1]));
+        let done = snapshot(|set| set(BUG_CONTEST_SECS, &[0]));
+        let observation = observe(None, &running, &done, 7);
+        assert!(observation.bug_contest.is_none());
+        assert!(observation.unknown["bug_contest"].contains("changed"));
     }
 }
