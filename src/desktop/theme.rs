@@ -57,9 +57,9 @@ impl ThemeKind {
                 accent: hex("#e5c15b"),
                 accent_dim: hex("#3a3219"),
                 accent_bright: hex("#f1d98a"),
-                info: hex("#5bc0be"),
-                info_dim: hex("#16393a"),
-                info_bright: hex("#8fe0de"),
+                info: hex("#6e9fd4"),
+                info_dim: hex("#1a2d44"),
+                info_bright: hex("#e4f0fb"),
                 success: hex("#5cb85c"),
                 warning: hex("#e8a65c"),
                 error: hex("#d9534f"),
@@ -80,9 +80,9 @@ impl ThemeKind {
                 accent: hex("#b08210"),
                 accent_dim: hex("#f0e2b8"),
                 accent_bright: hex("#7c5c0b"),
-                info: hex("#1a7a78"),
-                info_dim: hex("#c7e8e7"),
-                info_bright: hex("#115251"),
+                info: hex("#1e5a96"),
+                info_dim: hex("#d7e6f6"),
+                info_bright: hex("#123a66"),
                 success: hex("#2e7d32"),
                 warning: hex("#b26a00"),
                 error: hex("#c62828"),
@@ -372,5 +372,94 @@ background = "not-a-color"
     fn try_hex_rejects_six_byte_non_ascii_without_panicking() {
         assert!(try_hex("#\u{65e5}\u{672c}").is_none());
         assert!(try_hex("#\u{00e9}\u{00e9}\u{00e9}").is_none());
+    }
+
+    /// Teal is green and blue both well above red and close to each other.
+    fn is_teal(color: Color) -> bool {
+        let red = i16::from(color.red());
+        let green = i16::from(color.green());
+        let blue = i16::from(color.blue());
+        green > red + 20 && blue > red + 20 && (green - blue).abs() < 25
+    }
+
+    fn contrast(foreground: Color, background: Color) -> f64 {
+        fn channel(value: u8) -> f64 {
+            let value = f64::from(value) / 255.0;
+            if value <= 0.04045 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        let luminance = |color: Color| {
+            0.2126 * channel(color.red())
+                + 0.7152 * channel(color.green())
+                + 0.0722 * channel(color.blue())
+        };
+        let (high, low) = {
+            let left = luminance(foreground);
+            let right = luminance(background);
+            (left.max(right), left.min(right))
+        };
+        (high + 0.05) / (low + 0.05)
+    }
+
+    #[test]
+    fn night_and_light_info_is_blue_and_badge_text_is_readable() {
+        for kind in [ThemeKind::Night, ThemeKind::Light] {
+            let palette = kind.palette();
+            for color in [palette.info, palette.info_dim, palette.info_bright] {
+                assert!(!is_teal(color), "{kind:?} still has a teal info color");
+            }
+            assert!(
+                contrast(palette.info_bright, palette.info_dim) >= 4.5,
+                "{kind:?} co-player badge"
+            );
+            assert!(
+                contrast(palette.accent_bright, palette.accent_dim) >= 4.5,
+                "{kind:?} you badge"
+            );
+            assert!(
+                contrast(palette.text_body, palette.muted) >= 4.5,
+                "{kind:?} paused badge"
+            );
+            assert_ne!(palette.info_dim, palette.accent_dim);
+            assert_ne!(palette.info_dim, palette.muted);
+            assert_ne!(palette.accent_dim, palette.muted);
+        }
+    }
+
+    #[test]
+    fn green_screen_keeps_the_phosphor_info_ramp() {
+        let palette = ThemeKind::GreenScreen.palette();
+        assert_eq!(palette.info, hex("#8bac0f"));
+        assert_eq!(palette.info_dim, hex("#1e4d1e"));
+        assert_eq!(palette.info_bright, hex("#9bbc0f"));
+    }
+
+    #[test]
+    fn a_user_theme_can_still_set_info() {
+        let path = std::env::temp_dir().join(format!(
+            "pokebrute-info-theme-{}-{}.toml",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::write(
+            &path,
+            r##"
+name = "Custom Blue"
+dark = true
+info = "#224466"
+"##,
+        )
+        .unwrap();
+        let (name, dark, palette) = load_user_theme(&path).unwrap();
+        assert_eq!(name, "Custom Blue");
+        assert!(dark);
+        assert_eq!(palette.info, hex("#224466"));
+        let _ = fs::remove_file(path);
     }
 }
