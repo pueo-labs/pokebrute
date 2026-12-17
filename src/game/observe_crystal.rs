@@ -14,7 +14,7 @@ use crate::{
     Result,
     observation::{
         Battle, BattleKind, Location, Menu, Moves, Observation, Player, Pokemon, Policy,
-        SCHEMA_VERSION, Scene, Stats,
+        SCHEMA_VERSION, Scene, Stats, TimeOfDay,
     },
 };
 use std::collections::BTreeMap;
@@ -34,6 +34,11 @@ const MAP_GROUP: u16 = 0xdcb5;
 const MAP_NUMBER: u16 = 0xdcb6;
 const Y_COORD: u16 = 0xdcb7;
 const X_COORD: u16 = 0xdcb8;
+/// `wTimeOfDay` in the pinned symbols. 0 morning, 1 day, 2 night.
+/// 3 is darkness (a palette), not a fourth grass column.
+const TIME_OF_DAY: u16 = 0xd269;
+/// `wRepelEffect`. Remaining steps. Zero means Repel is off.
+const REPEL_EFFECT: u16 = 0xdca1;
 const PARTY_COUNT: u16 = 0xdcd7;
 const PARTY_SPECIES: u16 = 0xdcd8;
 const PARTY_MONS: u16 = 0xdcdf;
@@ -206,6 +211,19 @@ fn player(memory: &Snapshot) -> Result<Player> {
     })
 }
 
+fn time_of_day(memory: &Snapshot) -> Result<TimeOfDay> {
+    match memory.byte(TIME_OF_DAY) {
+        0 => Ok(TimeOfDay::Morning),
+        1 => Ok(TimeOfDay::Day),
+        2 => Ok(TimeOfDay::Night),
+        _ => Err("time of day is not morning, day, or night".into()),
+    }
+}
+
+fn repel_steps(memory: &Snapshot) -> Result<u8> {
+    Ok(memory.byte(REPEL_EFFECT))
+}
+
 fn location(memory: &Snapshot) -> Location {
     let (group, number) = (memory.byte(MAP_GROUP), memory.byte(MAP_NUMBER));
     Location {
@@ -316,6 +334,18 @@ pub fn observe(
     let player = stable(&mut unknown, "player", player(previous), player(current));
     let party = stable(&mut unknown, "party", party(previous), party(current));
     let battle = stable(&mut unknown, "battle", battle(previous), battle(current)).flatten();
+    let time_of_day = stable(
+        &mut unknown,
+        "time_of_day",
+        time_of_day(previous),
+        time_of_day(current),
+    );
+    let repel_steps = stable(
+        &mut unknown,
+        "repel_steps",
+        repel_steps(previous),
+        repel_steps(current),
+    );
     let screen_text = Some(screen_rows(current.slice(TILE_MAP, 20 * 18)));
     let menu = screen_text
         .as_deref()
@@ -347,6 +377,8 @@ pub fn observe(
         menu,
         map_view,
         unknown,
+        time_of_day,
+        repel_steps,
     }
 }
 
@@ -465,5 +497,69 @@ mod tests {
         let before = snapshot(|_| {});
         let after = snapshot(|set| set(MAP_GROUP, &[24, 4]));
         assert!(observe(None, &before, &after, 4).location.is_none());
+    }
+
+    #[test]
+    fn time_of_day_and_repel_agree_or_stay_unknown() {
+        let morning = snapshot(|set| {
+            set(TIME_OF_DAY, &[0]);
+            set(REPEL_EFFECT, &[0]);
+        });
+        let observation = observe(None, &morning, &morning, 1);
+        assert_eq!(observation.time_of_day, Some(TimeOfDay::Morning));
+        assert_eq!(observation.repel_steps, Some(0));
+        let restored: Observation =
+            serde_json::from_str(&serde_json::to_string(&observation).unwrap()).unwrap();
+        assert_eq!(restored.time_of_day, Some(TimeOfDay::Morning));
+        assert_eq!(restored.repel_steps, Some(0));
+        assert!(!observation.unknown.contains_key("time_of_day"));
+        assert!(!observation.unknown.contains_key("repel_steps"));
+
+        let day = snapshot(|set| set(TIME_OF_DAY, &[1]));
+        assert_eq!(
+            observe(None, &day, &day, 2).time_of_day,
+            Some(TimeOfDay::Day)
+        );
+        let night = snapshot(|set| set(TIME_OF_DAY, &[2]));
+        assert_eq!(
+            observe(None, &night, &night, 3).time_of_day,
+            Some(TimeOfDay::Night)
+        );
+
+        // Darkness is a palette, not a grass column, and neither is any other byte.
+        for value in [3u8, 9] {
+            let dark = snapshot(|set| set(TIME_OF_DAY, &[value]));
+            let observation = observe(None, &dark, &dark, 4);
+            assert!(observation.time_of_day.is_none());
+            assert!(
+                observation.unknown["time_of_day"].contains("not morning"),
+                "{value}: {}",
+                observation.unknown["time_of_day"]
+            );
+        }
+
+        let before = snapshot(|set| set(TIME_OF_DAY, &[0]));
+        let after = snapshot(|set| set(TIME_OF_DAY, &[2]));
+        let observation = observe(None, &before, &after, 5);
+        assert!(observation.time_of_day.is_none());
+        assert!(observation.unknown["time_of_day"].contains("changed"));
+
+        let steps = snapshot(|set| set(REPEL_EFFECT, &[40]));
+        assert_eq!(observe(None, &steps, &steps, 6).repel_steps, Some(40));
+        let before = snapshot(|set| set(REPEL_EFFECT, &[40]));
+        let after = snapshot(|set| set(REPEL_EFFECT, &[39]));
+        let observation = observe(None, &before, &after, 7);
+        assert!(observation.repel_steps.is_none());
+        assert!(observation.unknown["repel_steps"].contains("changed"));
+
+        let json = serde_json::to_string(&observation).unwrap();
+        let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let object = value.as_object_mut().unwrap();
+        object.remove("time_of_day");
+        object.remove("repel_steps");
+        let restored: Observation = serde_json::from_value(value).unwrap();
+        assert!(restored.time_of_day.is_none());
+        assert!(restored.repel_steps.is_none());
+        assert_eq!(restored.schema_version, SCHEMA_VERSION);
     }
 }

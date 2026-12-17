@@ -3,6 +3,8 @@
 //! `judge` says whether a reading is a keep, a flee, or an unreadable
 //! failure. `play` walks toward visible grass on one named Crystal map,
 //! reads each wild encounter once, and flees when the reading is not a keep.
+//! A counted trial names the map, the coordinates, the time of day, and the
+//! Repel counter from that battle. A caller does not supply those.
 //! A flee is counted only after RUN is confirmed and the battle ends. Each
 //! worker keeps its own log. Nothing here multiplies one worker's odds by
 //! the number of workers. This does not save and does not write DVs.
@@ -11,7 +13,7 @@ use std::collections::BTreeSet;
 
 use crate::game::{Dvs, Game, gen2_shiny};
 use crate::grind::grass_direction;
-use crate::observation::{BattleKind, Observation, Pokemon, Scene};
+use crate::observation::{BattleKind, Observation, Pokemon, Scene, TimeOfDay};
 use crate::protocol::Segment;
 use crate::routine::{A, B, DOWN, Driver, RIGHT};
 
@@ -51,6 +53,29 @@ pub enum Verdict {
     Unreadable,
 }
 
+/// One judged wild battle. Absence means that field was not read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Trial {
+    pub map: Option<String>,
+    pub x: Option<u8>,
+    pub y: Option<u8>,
+    pub time_of_day: Option<TimeOfDay>,
+    pub repel_steps: Option<u8>,
+    pub verdict: Verdict,
+}
+
+impl Trial {
+    /// Morning, day, night, or the words used when the read was missing.
+    pub fn time_label(&self) -> &'static str {
+        match self.time_of_day {
+            Some(TimeOfDay::Morning) => "morning",
+            Some(TimeOfDay::Day) => "day",
+            Some(TimeOfDay::Night) => "night",
+            None => "time was unknown",
+        }
+    }
+}
+
 /// One worker's trials. Repeats are the same DV spread seen again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerLog {
@@ -58,6 +83,7 @@ pub struct WorkerLog {
     failures: u32,
     repeats: u32,
     spreads: BTreeSet<Dvs>,
+    trials: Vec<Trial>,
 }
 
 /// A kept encounter. The two revision numbers are the SRAM published before
@@ -86,14 +112,21 @@ pub fn admit(game: Game, method: Method) -> crate::Result<()> {
     }
 }
 
-/// The denominator for this method. Repel changes which species appear.
-pub fn odds(method: Method, repel: bool) -> &'static str {
-    match method {
-        Method::WildGrass { .. } if repel => {
-            "Repel limits which grass encounters appear. One in 8192 assumes every DV spread is equally likely."
+/// The denominator for this method.
+///
+/// `repel_steps` is the counter read from the game. `Some(0)` is off.
+/// `None` means that counter was not read, which is not recorded as off.
+pub fn odds(method: Method, repel_steps: Option<u8>) -> &'static str {
+    let Method::WildGrass { .. } = method;
+    match repel_steps {
+        Some(0) => {
+            "One in 8192 when every DV spread is equally likely. Defense, Speed, and Special are 10, and Attack is 2, 3, 6, 7, 10, 11, 14, or 15. Repel is off."
         }
-        Method::WildGrass { .. } => {
-            "One in 8192 when every DV spread is equally likely. Defense, Speed, and Special are 10, and Attack is 2, 3, 6, 7, 10, 11, 14, or 15."
+        Some(_) => {
+            "Repel is on, so wild Pokemon below the level of the first conscious party Pokemon do not appear in grass. One in 8192 assumes every DV spread is equally likely."
+        }
+        None => {
+            "Repel was not read, so this line does not say whether the grass table was filtered. One in 8192 assumes every DV spread is equally likely."
         }
     }
 }
@@ -131,7 +164,19 @@ impl WorkerLog {
             failures: 0,
             repeats: 0,
             spreads: BTreeSet::new(),
+            trials: Vec::new(),
         }
+    }
+
+    /// Record one judged wild battle, including an unreadable one.
+    pub fn note(&mut self, trial: Trial, dvs: Option<Dvs>) {
+        let verdict = trial.verdict;
+        self.trials.push(trial);
+        self.record(verdict, dvs);
+    }
+
+    pub fn trials(&self) -> &[Trial] {
+        &self.trials
     }
 
     /// Record one verdict. An unreadable reading increments failures only.
@@ -271,13 +316,13 @@ const SCRIPT_WAIT_LIMIT: u32 = 80;
 ///
 /// The first schedule is one frame with no button, so a different game id
 /// stops before any input. A flee is recorded once, after RUN is confirmed
-/// and the battle has ended. `repel` selects the odds text only; the Repel
-/// counter is not read here. This does not save and does not write DVs.
+/// and the battle has ended. The odds line uses the Repel counter on the
+/// last wild battle. A missing read is not treated as off. This does not
+/// save and does not write DVs.
 pub fn play(
     driver: &mut impl Driver,
     method: Method,
     target: Target,
-    repel: bool,
     budget: u64,
 ) -> crate::Result<Played> {
     admit(Game::Crystal, method)?;
@@ -286,11 +331,12 @@ pub fn play(
     let started = driver.frames();
     let mut observation = driver.run(&[Segment { keys: 0, frames: 1 }])?;
     let limit = started.saturating_add(budget);
-    let mut pending: Option<Reading> = None;
+    let mut pending: Option<(Reading, Seen)> = None;
     let mut confirmed_run = false;
     let mut matched = None;
     let mut blind = 0u8;
     let mut script_waits = 0u32;
+    let mut odds_repel = None;
     let stop = loop {
         if observation.game_id != Game::Crystal.id() {
             break "wrong game";
@@ -305,19 +351,36 @@ pub fn play(
             if battle.kind != BattleKind::Wild {
                 break "trainer battle";
             }
+            let here = observation
+                .location
+                .as_ref()
+                .and_then(|location| location.map.as_deref());
+            if here.is_some() && here != Some(map) {
+                break "wrong map";
+            }
             if pending.is_none() {
+                odds_repel = observation.repel_steps;
+                let seen = Seen::from_observation(&observation);
                 let reading = reading_of(&battle.opponent);
+                // The species table is the map and the time column. A shiny
+                // target still uses the DV rule when the time was not read.
+                if matches!(target, Target::Species(_))
+                    && (observation.time_of_day.is_none() || here.is_none())
+                {
+                    log.note(seen.trial(Verdict::Unreadable), None);
+                    break "unreadable";
+                }
                 match judge(target, reading) {
                     Verdict::Keep => {
-                        log.record(Verdict::Keep, reading.dvs);
+                        log.note(seen.trial(Verdict::Keep), reading.dvs);
                         matched = Some(reading);
                         break "match";
                     }
                     Verdict::Unreadable => {
-                        log.record(Verdict::Unreadable, None);
+                        log.note(seen.trial(Verdict::Unreadable), None);
                         break "unreadable";
                     }
-                    Verdict::Flee => pending = Some(reading),
+                    Verdict::Flee => pending = Some((reading, seen)),
                 }
             }
             // A match already returned. A faint or a failed flee is not a
@@ -350,9 +413,9 @@ pub fn play(
         if cannot_escape(&observation) {
             break "cannot escape";
         }
-        if let Some(reading) = pending.take() {
+        if let Some((reading, seen)) = pending.take() {
             if confirmed_run {
-                log.record(Verdict::Flee, reading.dvs);
+                log.note(seen.trial(Verdict::Flee), reading.dvs);
                 confirmed_run = false;
             } else {
                 break "battle ended";
@@ -424,10 +487,43 @@ pub fn play(
     Ok(Played {
         method,
         log,
-        odds: odds(method, repel),
+        odds: odds(method, odds_repel),
         stop,
         reading: matched,
     })
+}
+
+/// Map, coordinates, time, and Repel as read on the battle that was judged.
+struct Seen {
+    map: Option<String>,
+    x: Option<u8>,
+    y: Option<u8>,
+    time_of_day: Option<TimeOfDay>,
+    repel_steps: Option<u8>,
+}
+
+impl Seen {
+    fn from_observation(observation: &Observation) -> Self {
+        let location = observation.location.as_ref();
+        Self {
+            map: location.and_then(|location| location.map.clone()),
+            x: location.map(|location| location.x),
+            y: location.map(|location| location.y),
+            time_of_day: observation.time_of_day,
+            repel_steps: observation.repel_steps,
+        }
+    }
+
+    fn trial(self, verdict: Verdict) -> Trial {
+        Trial {
+            map: self.map,
+            x: self.x,
+            y: self.y,
+            time_of_day: self.time_of_day,
+            repel_steps: self.repel_steps,
+            verdict,
+        }
+    }
 }
 
 fn cannot_escape(observation: &Observation) -> bool {
@@ -560,8 +656,10 @@ mod tests {
     #[test]
     fn repel_changes_the_stated_odds_and_yellow_is_refused() {
         let method = Method::WildGrass { map: "ROUTE_29" };
-        assert!(odds(method, false).contains("One in 8192"));
-        assert!(odds(method, true).contains("Repel"));
+        assert!(odds(method, Some(0)).contains("Repel is off"));
+        assert!(odds(method, Some(40)).contains("Repel is on"));
+        assert!(odds(method, None).contains("was not read"));
+        assert!(!odds(method, None).contains("Repel is off"));
         assert!(admit(Game::Crystal, method).is_ok());
         assert!(admit(Game::Yellow, method).is_err());
         assert!(admit(Game::Crystal, Method::WildGrass { map: "" }).is_err());
@@ -649,6 +747,8 @@ mod tests {
             menu: None,
             map_view: Some(rows),
             unknown: BTreeMap::new(),
+            time_of_day: Some(TimeOfDay::Morning),
+            repel_steps: Some(0),
         }
     }
 
@@ -734,7 +834,6 @@ mod tests {
             &mut script,
             Method::WildGrass { map: "ROUTE_29" },
             Target::Shiny,
-            false,
             10_000,
         )
         .unwrap();
@@ -755,19 +854,31 @@ mod tests {
                 crate::routine::RIGHT,
             ]
         );
+        assert_eq!(played.log.trials().len(), 2);
+        assert_eq!(played.log.trials()[0].verdict, Verdict::Flee);
+        assert_eq!(played.log.trials()[1].verdict, Verdict::Keep);
+        assert_eq!(played.log.trials()[1].map.as_deref(), Some("ROUTE_29"));
+        assert_eq!(
+            (played.log.trials()[1].x, played.log.trials()[1].y),
+            (Some(4), Some(4))
+        );
+        assert_eq!(played.log.trials()[1].time_of_day, Some(TimeOfDay::Morning));
+        assert_eq!(played.log.trials()[1].repel_steps, Some(0));
+        assert!(played.odds.contains("Repel is off"));
 
         let mut trapped = battle(ordinary, "▶FIGHT  PKMN");
         trapped.screen_text = Some(vec!["Can't escape!".into()]);
+        trapped.repel_steps = Some(40);
         let trapped = play(
             &mut script_of([trapped]),
             Method::WildGrass { map: "ROUTE_29" },
             Target::Shiny,
-            true,
             10_000,
         )
         .unwrap();
         assert_eq!(trapped.stop, "cannot escape");
-        assert!(trapped.odds.contains("Repel"));
+        assert!(trapped.odds.contains("Repel is on"));
+        assert!(trapped.log.trials().is_empty());
         assert_eq!(trapped.log.readable(), 0);
         assert_eq!(trapped.log.failures(), 0);
         assert!(trapped.reading.is_none());
@@ -788,7 +899,6 @@ mod tests {
             &mut driver,
             Method::WildGrass { map: "ROUTE_29" },
             Target::Shiny,
-            false,
             10_000,
         )
         .unwrap();
@@ -810,7 +920,6 @@ mod tests {
             &mut driver,
             Method::WildGrass { map: "ROUTE_29" },
             Target::Species(155),
-            false,
             10_000,
         )
         .unwrap();
@@ -830,7 +939,6 @@ mod tests {
             &mut driver,
             Method::WildGrass { map: "ROUTE_29" },
             Target::Shiny,
-            false,
             0,
         )
         .unwrap();
@@ -845,7 +953,6 @@ mod tests {
             &mut driver,
             Method::WildGrass { map: "ROUTE_29" },
             Target::Shiny,
-            false,
             10_000,
         )
         .unwrap();
@@ -860,7 +967,6 @@ mod tests {
             &mut driver,
             Method::WildGrass { map: "ROUTE_29" },
             Target::Shiny,
-            false,
             10_000,
         )
         .unwrap();
@@ -876,7 +982,6 @@ mod tests {
             &mut driver,
             Method::WildGrass { map: "ROUTE_29" },
             Target::Shiny,
-            false,
             10_000,
         )
         .unwrap();
@@ -891,7 +996,6 @@ mod tests {
             &mut driver,
             Method::WildGrass { map: "ROUTE_29" },
             Target::Shiny,
-            false,
             10_000,
         )
         .unwrap();
@@ -911,7 +1015,6 @@ mod tests {
             &mut driver,
             Method::WildGrass { map: "ROUTE_29" },
             Target::Shiny,
-            false,
             10_000,
         )
         .unwrap();
@@ -933,7 +1036,6 @@ mod tests {
             &mut driver,
             Method::WildGrass { map: "ROUTE_29" },
             Target::Shiny,
-            false,
             10_000,
         )
         .unwrap();
@@ -948,7 +1050,6 @@ mod tests {
             &mut driver,
             Method::WildGrass { map: "ROUTE_29" },
             Target::Shiny,
-            false,
             10_000,
         )
         .unwrap();
@@ -963,11 +1064,56 @@ mod tests {
             &mut driver,
             Method::WildGrass { map: "ROUTE_29" },
             Target::Shiny,
-            false,
             10_000,
         )
         .unwrap();
         assert_eq!(played.stop, "scripted");
         assert!(driver.presses.is_empty());
+    }
+
+    #[test]
+    fn a_species_target_needs_the_time_and_a_shiny_does_not() {
+        let spread = dvs(1, 2, 3, 4);
+        let mut unread = battle(spread, "▶FIGHT  PKMN");
+        unread.time_of_day = None;
+        let mut driver = script_of([unread]);
+        let species = play(
+            &mut driver,
+            Method::WildGrass { map: "ROUTE_29" },
+            Target::Species(155),
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(species.stop, "unreadable");
+        assert_eq!(species.log.failures(), 1);
+        assert_eq!(species.log.readable(), 0);
+        assert!(driver.presses.is_empty());
+        assert_eq!(species.log.trials().len(), 1);
+        assert_eq!(species.log.trials()[0].time_label(), "time was unknown");
+        assert!(species.log.trials()[0].time_of_day.is_none());
+        assert_eq!(species.log.trials()[0].map.as_deref(), Some("ROUTE_29"));
+        assert_eq!(species.log.trials()[0].verdict, Verdict::Unreadable);
+
+        let shiny = dvs(10, 10, 10, 10);
+        let mut unread = battle(shiny, "▶FIGHT  PKMN");
+        unread.time_of_day = None;
+        unread.repel_steps = None;
+        let mut driver = script_of([unread]);
+        let held = play(
+            &mut driver,
+            Method::WildGrass { map: "ROUTE_29" },
+            Target::Shiny,
+            0,
+        )
+        .unwrap();
+        assert_eq!(held.stop, "match");
+        assert_eq!(held.reading.unwrap().dvs, Some(shiny));
+        assert!(driver.presses.is_empty());
+        assert_eq!(held.log.trials()[0].time_label(), "time was unknown");
+        assert!(held.log.trials()[0].time_of_day.is_none());
+        assert!(held.log.trials()[0].repel_steps.is_none());
+        assert!(held.odds.contains("was not read"));
+        assert!(!held.odds.contains("Repel is off"));
+        assert!(!held.odds.contains("Repel is on"));
     }
 }

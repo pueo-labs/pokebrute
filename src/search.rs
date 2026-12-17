@@ -1311,6 +1311,8 @@ mod tests {
             menu: None,
             map_view: None,
             unknown: BTreeMap::new(),
+            time_of_day: None,
+            repel_steps: None,
         }
     }
 

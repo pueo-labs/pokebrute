@@ -7,7 +7,19 @@ use std::collections::BTreeMap;
 
 /// Schema 2 adds stored stats and the visible menu cursor; schema 3 adds
 /// the walkable map view; schema 4 adds map groups and shininess.
+/// Later schema 4 fields (`held_item`, `time_of_day`, `repel_steps`) are
+/// optional and deserialize as absent when an older payload omits them.
 pub const SCHEMA_VERSION: u32 = 4;
+
+/// Crystal morning, day, or night. Darkness and any other value are unknown,
+/// not night. Yellow does not have this clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimeOfDay {
+    Morning,
+    Day,
+    Night,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -137,4 +149,14 @@ pub struct Observation {
     pub map_view: Option<Vec<String>>,
     /// Field path to the reason it could not be established.
     pub unknown: BTreeMap<String, String>,
+    /// Morning, day, or night when the adapter read it from two agreeing
+    /// frames. Absence is unknown, not a guess at night. Yellow leaves this
+    /// empty and does not record an `unknown` entry for it.
+    #[serde(default)]
+    pub time_of_day: Option<TimeOfDay>,
+    /// Remaining Repel steps when both frames agreed. `Some(0)` is off.
+    /// Absence means the counter was not read, or the frames disagreed.
+    /// Yellow leaves this empty.
+    #[serde(default)]
+    pub repel_steps: Option<u8>,
 }

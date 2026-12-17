@@ -462,6 +462,10 @@ pub fn observe(previous: &Snapshot, current: &Snapshot, frame: u64) -> Observati
             .flatten(),
         screen_text,
         unknown,
+        // Yellow has no Crystal clock and no Repel step counter at these
+        // addresses. Leaving the fields empty is not a failed read.
+        time_of_day: None,
+        repel_steps: None,
     }
 }
 
@@ -536,6 +540,8 @@ pub(crate) mod tests {
             Some("REDS_HOUSE_2F")
         );
         assert!(observation.unknown.is_empty(), "{:?}", observation.unknown);
+        assert!(observation.time_of_day.is_none());
+        assert!(observation.repel_steps.is_none());
 
         let got = Snapshot::new(with_pikachu(blank())).unwrap();
         let party = observe(&got, &got, 11).party.unwrap();
