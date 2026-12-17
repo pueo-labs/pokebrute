@@ -224,7 +224,7 @@ pub struct Played {
     pub log: WorkerLog,
     pub odds: &'static str,
     pub stop: &'static str,
-    /// Set only when `stop` is `kept`.
+    /// Set only when `stop` is `match`. A match is not a sealed keep.
     pub reading: Option<Reading>,
 }
 
@@ -266,8 +266,8 @@ const BLIND_GRASS_LIMIT: u8 = 8;
 /// story that never returns control has to stop.
 const SCRIPT_WAIT_LIMIT: u32 = 80;
 
-/// Walk grass on the named map until the target is kept, a reading fails, or
-/// the frame budget ends.
+/// Walk grass on the named map until the target matches, a reading fails, or
+/// the frame budget ends. A match stops the hunt. It is not a sealed keep.
 ///
 /// The first schedule is one frame with no button, so a different game id
 /// stops before any input. A flee is recorded once, after RUN is confirmed
@@ -288,7 +288,7 @@ pub fn play(
     let limit = started.saturating_add(budget);
     let mut pending: Option<Reading> = None;
     let mut confirmed_run = false;
-    let mut kept = None;
+    let mut matched = None;
     let mut blind = 0u8;
     let mut script_waits = 0u32;
     let stop = loop {
@@ -310,8 +310,8 @@ pub fn play(
                 match judge(target, reading) {
                     Verdict::Keep => {
                         log.record(Verdict::Keep, reading.dvs);
-                        kept = Some(reading);
-                        break "kept";
+                        matched = Some(reading);
+                        break "match";
                     }
                     Verdict::Unreadable => {
                         log.record(Verdict::Unreadable, None);
@@ -426,7 +426,7 @@ pub fn play(
         log,
         odds: odds(method, repel),
         stop,
-        reading: kept,
+        reading: matched,
     })
 }
 
@@ -738,7 +738,7 @@ mod tests {
             10_000,
         )
         .unwrap();
-        assert_eq!(played.stop, "kept");
+        assert_eq!(played.stop, "match");
         assert_eq!(played.reading.unwrap().dvs, Some(shiny));
         assert_eq!(played.log.readable(), 2);
         assert_eq!(played.log.failures(), 0);
@@ -814,7 +814,7 @@ mod tests {
             10_000,
         )
         .unwrap();
-        assert_eq!(held.stop, "kept");
+        assert_eq!(held.stop, "match");
         assert_eq!(held.reading.unwrap().species_index, Some(155));
         assert_eq!(held.log.readable(), 1);
         assert_eq!(driver.presses, vec![crate::routine::RIGHT]);
@@ -834,7 +834,7 @@ mod tests {
             0,
         )
         .unwrap();
-        assert_eq!(kept.stop, "kept");
+        assert_eq!(kept.stop, "match");
         assert_eq!(kept.reading.unwrap().dvs, Some(shiny));
         assert!(driver.presses.is_empty());
 
@@ -937,7 +937,7 @@ mod tests {
             10_000,
         )
         .unwrap();
-        assert_eq!(played.stop, "kept");
+        assert_eq!(played.stop, "match");
         assert_eq!(driver.presses, vec![crate::routine::RIGHT]);
 
         let mut intro = overworld();
@@ -952,7 +952,7 @@ mod tests {
             10_000,
         )
         .unwrap();
-        assert_eq!(played.stop, "kept");
+        assert_eq!(played.stop, "match");
         assert_eq!(driver.presses, vec![crate::routine::RIGHT]);
 
         let mut stuck = overworld();
