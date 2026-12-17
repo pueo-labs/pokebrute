@@ -1,13 +1,19 @@
-//! Shared decision for a played hunt.
+//! Shared decision and grass step machine for one played hunt.
 //!
-//! This does not walk the grass, flee, or save. A caller that has already
-//! read one encounter asks whether that reading is a keep, a flee, or an
-//! unreadable failure. Each worker keeps its own log. Nothing here multiplies
-//! one worker's odds by the number of workers.
+//! `judge` says whether a reading is a keep, a flee, or an unreadable
+//! failure. `play` walks toward visible grass on one named Crystal map,
+//! reads each wild encounter once, and flees when the reading is not a keep.
+//! A flee is counted only after RUN is confirmed and the battle ends. Each
+//! worker keeps its own log. Nothing here multiplies one worker's odds by
+//! the number of workers. This does not save and does not write DVs.
 
 use std::collections::BTreeSet;
 
 use crate::game::{Dvs, Game, gen2_shiny};
+use crate::grind::grass_direction;
+use crate::observation::{BattleKind, Observation, Pokemon, Scene};
+use crate::protocol::Segment;
+use crate::routine::{A, B, DOWN, Driver, RIGHT};
 
 /// A hunt method the platform can name. Only Crystal wild grass is admitted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -201,6 +207,263 @@ pub fn preservation_note() -> &'static str {
     "This record is what was preserved: the save revision before the encounter, the revision after the in-game save, and the four DVs."
 }
 
+/// One button toward RUN, or the text advance used before the menu is up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuMove {
+    Down,
+    Right,
+    Confirm,
+    Advance,
+}
+
+/// Where a played attempt stopped. A keep, an unreadable reading, a trainer,
+/// a faint, and a failed flee do not press the battle menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Played {
+    pub method: Method,
+    pub log: WorkerLog,
+    pub odds: &'static str,
+    pub stop: &'static str,
+    /// Set only when `stop` is `kept`.
+    pub reading: Option<Reading>,
+}
+
+/// The opponent fields a keep or a flee can use. A missing species name means
+/// the index was not established.
+pub fn reading_of(pokemon: &Pokemon) -> Reading {
+    Reading {
+        species_index: pokemon.species.as_ref().map(|_| pokemon.species_index),
+        dvs: Some(pokemon.dvs),
+        held_item: pokemon.held_item,
+    }
+}
+
+/// Cursor motion on the Crystal battle menu. FIGHT is up-left, PKMN up-right,
+/// PACK down-left, and RUN down-right. The cursor character marks the current
+/// item. Anything else is text: Confirm is A on RUN, and Advance is B.
+pub fn flee_menu(cursor_line: Option<&str>) -> MenuMove {
+    let Some(marked) = cursor_line.and_then(|line| line.split('▶').nth(1)) else {
+        return MenuMove::Advance;
+    };
+    if marked.starts_with("RUN") {
+        MenuMove::Confirm
+    } else if marked.starts_with("PKMN") {
+        MenuMove::Down
+    } else if marked.starts_with("PACK") {
+        MenuMove::Right
+    } else if marked.starts_with("FIGHT") {
+        MenuMove::Down
+    } else {
+        MenuMove::Advance
+    }
+}
+
+/// How many blank overworld views to wait out. A battle or warp can redraw
+/// the map, and `grind` uses this same bound before it reports no grass.
+const BLIND_GRASS_LIMIT: u8 = 8;
+/// Scripted observations to wait through. Crystal reports movement and text
+/// as the same scene, so a wild-battle intro has to be able to finish, and a
+/// story that never returns control has to stop.
+const SCRIPT_WAIT_LIMIT: u32 = 80;
+
+/// Walk grass on the named map until the target is kept, a reading fails, or
+/// the frame budget ends.
+///
+/// The first schedule is one frame with no button, so a different game id
+/// stops before any input. A flee is recorded once, after RUN is confirmed
+/// and the battle has ended. `repel` selects the odds text only; the Repel
+/// counter is not read here. This does not save and does not write DVs.
+pub fn play(
+    driver: &mut impl Driver,
+    method: Method,
+    target: Target,
+    repel: bool,
+    budget: u64,
+) -> crate::Result<Played> {
+    admit(Game::Crystal, method)?;
+    let Method::WildGrass { map } = method;
+    let mut log = WorkerLog::new();
+    let started = driver.frames();
+    let mut observation = driver.run(&[Segment { keys: 0, frames: 1 }])?;
+    let limit = started.saturating_add(budget);
+    let mut pending: Option<Reading> = None;
+    let mut confirmed_run = false;
+    let mut kept = None;
+    let mut blind = 0u8;
+    let mut script_waits = 0u32;
+    let stop = loop {
+        if observation.game_id != Game::Crystal.id() {
+            break "wrong game";
+        }
+        if observation.scene == Scene::Unknown || observation.unknown.contains_key("battle") {
+            log.record(Verdict::Unreadable, None);
+            break "unreadable";
+        }
+        if let Some(battle) = observation.battle.clone() {
+            blind = 0;
+            script_waits = 0;
+            if battle.kind != BattleKind::Wild {
+                break "trainer battle";
+            }
+            if pending.is_none() {
+                let reading = reading_of(&battle.opponent);
+                match judge(target, reading) {
+                    Verdict::Keep => {
+                        log.record(Verdict::Keep, reading.dvs);
+                        kept = Some(reading);
+                        break "kept";
+                    }
+                    Verdict::Unreadable => {
+                        log.record(Verdict::Unreadable, None);
+                        break "unreadable";
+                    }
+                    Verdict::Flee => pending = Some(reading),
+                }
+            }
+            // A match already returned. A faint or a failed flee is not a
+            // completed trial, and neither one is allowed to press on.
+            if battle.player.hp == 0 {
+                break "fainted";
+            }
+            if battle.opponent.hp == 0 || cannot_escape(&observation) {
+                break if cannot_escape(&observation) {
+                    "cannot escape"
+                } else {
+                    "battle ended"
+                };
+            }
+            let motion = flee_menu(
+                observation
+                    .menu
+                    .as_ref()
+                    .map(|menu| menu.cursor_line.as_str()),
+            );
+            if driver.frames() >= limit {
+                break "frame budget";
+            }
+            if motion == MenuMove::Confirm {
+                confirmed_run = true;
+            }
+            observation = driver.run(&press(menu_key(motion)))?;
+            continue;
+        }
+        if cannot_escape(&observation) {
+            break "cannot escape";
+        }
+        if let Some(reading) = pending.take() {
+            if confirmed_run {
+                log.record(Verdict::Flee, reading.dvs);
+                confirmed_run = false;
+            } else {
+                break "battle ended";
+            }
+        }
+        match observation.scene {
+            Scene::Overworld => {
+                script_waits = 0;
+                let here = observation
+                    .location
+                    .as_ref()
+                    .and_then(|location| location.map.as_deref());
+                if here != Some(map) {
+                    break "wrong map";
+                }
+                if let Some(direction) = observation.map_view.as_deref().and_then(grass_direction) {
+                    blind = 0;
+                    if driver.frames() >= limit {
+                        break "frame budget";
+                    }
+                    observation = driver.run(&[
+                        Segment {
+                            keys: direction,
+                            frames: 16,
+                        },
+                        Segment { keys: 0, frames: 2 },
+                    ])?;
+                } else {
+                    blind += 1;
+                    if blind >= BLIND_GRASS_LIMIT {
+                        break "no grass in view";
+                    }
+                    if driver.frames() >= limit {
+                        break "frame budget";
+                    }
+                    observation = driver.run(&[Segment {
+                        keys: 0,
+                        frames: 30,
+                    }])?;
+                }
+            }
+            Scene::TextOrMenu | Scene::Scripted => {
+                if choice_prompt(&observation) {
+                    break "prompt";
+                }
+                script_waits += 1;
+                if script_waits >= SCRIPT_WAIT_LIMIT {
+                    break "scripted";
+                }
+                if driver.frames() >= limit {
+                    break "frame budget";
+                }
+                // B dismisses a waiting text box and declines a nickname.
+                // A movement script ignores it, so the intro can finish.
+                observation = if waiting_for_button(&observation) {
+                    driver.run(&press(B))?
+                } else {
+                    driver.run(&[Segment { keys: 0, frames: 8 }])?
+                };
+            }
+            Scene::Battle => {
+                log.record(Verdict::Unreadable, None);
+                break "unreadable";
+            }
+            Scene::OutsideMap => break "outside map",
+            Scene::Unknown => break "unreadable",
+        }
+    };
+    Ok(Played {
+        method,
+        log,
+        odds: odds(method, repel),
+        stop,
+        reading: kept,
+    })
+}
+
+fn cannot_escape(observation: &Observation) -> bool {
+    observation
+        .screen_text
+        .as_ref()
+        .is_some_and(|lines| lines.iter().any(|line| line.contains("Can't escape")))
+}
+
+fn menu_key(motion: MenuMove) -> u8 {
+    match motion {
+        MenuMove::Down => DOWN,
+        MenuMove::Right => RIGHT,
+        MenuMove::Confirm => A,
+        MenuMove::Advance => B,
+    }
+}
+
+fn choice_prompt(observation: &Observation) -> bool {
+    observation
+        .menu
+        .as_ref()
+        .is_some_and(|menu| menu.cursor_line.contains('▶'))
+}
+
+fn waiting_for_button(observation: &Observation) -> bool {
+    observation
+        .screen_text
+        .as_ref()
+        .is_some_and(|lines| lines.iter().any(|line| line.contains('▼')))
+}
+
+fn press(keys: u8) -> Vec<Segment> {
+    vec![Segment { keys, frames: 4 }, Segment { keys: 0, frames: 8 }]
+}
+
 fn perfect(dvs: &Dvs) -> bool {
     dvs.attack == 15 && dvs.defense == 15 && dvs.speed == 15 && dvs.special == 15
 }
@@ -208,6 +471,7 @@ fn perfect(dvs: &Dvs) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::observation::Menu;
 
     fn dvs(attack: u8, defense: u8, speed: u8, special: u8) -> Dvs {
         Dvs::from_packed([(attack << 4) | defense, (speed << 4) | special])
@@ -318,5 +582,392 @@ mod tests {
         assert!(!lower.contains("legal"));
         assert!(!lower.contains("legitimate"));
         assert!(!lower.contains("tournament"));
+    }
+
+    #[test]
+    fn the_battle_menu_moves_toward_run_and_confirms_it() {
+        assert_eq!(flee_menu(Some("▶FIGHT  PKMN")), MenuMove::Down);
+        assert_eq!(flee_menu(Some(" FIGHT ▶PKMN")), MenuMove::Down);
+        assert_eq!(flee_menu(Some("▶PACK   RUN")), MenuMove::Right);
+        assert_eq!(flee_menu(Some(" PACK  ▶RUN")), MenuMove::Confirm);
+        assert_eq!(flee_menu(Some("Wild SENTRET appeared!")), MenuMove::Advance);
+        assert_eq!(flee_menu(None), MenuMove::Advance);
+    }
+
+    fn mon(spread: Dvs, item: u8) -> Pokemon {
+        use crate::observation::{Moves, Pokemon, Stats};
+
+        Pokemon {
+            species_index: 155,
+            species: Some("Cyndaquil".into()),
+            nickname: None,
+            level: 5,
+            hp: 20,
+            max_hp: 20,
+            status: 0,
+            dvs: spread,
+            moves: Moves {
+                ids: [0; 4],
+                pp: [0; 4],
+            },
+            stats: Stats {
+                attack: 10,
+                defense: 10,
+                speed: 10,
+                special: 10,
+            },
+            experience: None,
+            shiny: Some(gen2_shiny(&spread)),
+            held_item: Some(item),
+        }
+    }
+
+    fn overworld() -> Observation {
+        use std::collections::BTreeMap;
+
+        use crate::observation::{Location, Observation, Policy, SCHEMA_VERSION, Scene};
+
+        let mut rows = vec!["..........".to_string(); 9];
+        rows[4] = "....@,....".into();
+        Observation {
+            schema_version: SCHEMA_VERSION,
+            game_id: Game::Crystal.id().into(),
+            policy: Policy::MemoryAssisted,
+            frame: 0,
+            scene: Scene::Overworld,
+            location: Some(Location {
+                map_group: Some(1),
+                map_id: 0,
+                map: Some("ROUTE_29".into()),
+                x: 4,
+                y: 4,
+            }),
+            player: None,
+            party: None,
+            battle: None,
+            screen_text: None,
+            menu: None,
+            map_view: Some(rows),
+            unknown: BTreeMap::new(),
+        }
+    }
+
+    fn other_map() -> Observation {
+        let mut observation = overworld();
+        observation.location.as_mut().unwrap().map = Some("ROUTE_30".into());
+        observation
+    }
+
+    fn got_away() -> Observation {
+        use crate::observation::Scene;
+
+        let mut observation = overworld();
+        observation.scene = Scene::Scripted;
+        observation.map_view = None;
+        observation.screen_text = Some(vec!["Got away safely!▼".into()]);
+        observation
+    }
+
+    fn battle(spread: Dvs, cursor: &str) -> Observation {
+        use crate::observation::{Battle, BattleKind, Menu, Scene};
+
+        let mut observation = overworld();
+        observation.scene = Scene::Battle;
+        observation.map_view = None;
+        observation.battle = Some(Battle {
+            kind: BattleKind::Wild,
+            player: mon(dvs(8, 8, 8, 8), 0),
+            opponent: mon(spread, 0x20),
+        });
+        observation.menu = Some(Menu {
+            cursor_line: cursor.into(),
+            current_item: 1,
+            max_item: 0,
+        });
+        observation
+    }
+
+    struct Script {
+        frames: u64,
+        next: std::collections::VecDeque<Observation>,
+        presses: Vec<u8>,
+    }
+
+    fn script_of(frames: impl IntoIterator<Item = Observation>) -> Script {
+        Script {
+            frames: 0,
+            presses: Vec::new(),
+            next: frames.into_iter().collect(),
+        }
+    }
+
+    impl crate::routine::Driver for Script {
+        fn run(&mut self, segments: &[crate::protocol::Segment]) -> crate::Result<Observation> {
+            for segment in segments {
+                self.frames += u64::from(segment.frames);
+                if segment.keys != 0 {
+                    self.presses.push(segment.keys);
+                }
+            }
+            Ok(self.next.pop_front().unwrap_or_else(overworld))
+        }
+
+        fn frames(&self) -> u64 {
+            self.frames
+        }
+    }
+
+    #[test]
+    fn a_played_hunt_flees_once_and_holds_a_shiny_without_pressing_run() {
+        let ordinary = dvs(1, 1, 1, 1);
+        let shiny = dvs(10, 10, 10, 10);
+        let mut script = script_of([
+            overworld(),
+            battle(ordinary, "▶FIGHT  PKMN"),
+            battle(ordinary, "▶PACK   RUN"),
+            battle(ordinary, " PACK  ▶RUN"),
+            got_away(),
+            overworld(),
+            battle(shiny, "▶FIGHT  PKMN"),
+        ]);
+        let played = play(
+            &mut script,
+            Method::WildGrass { map: "ROUTE_29" },
+            Target::Shiny,
+            false,
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(played.stop, "kept");
+        assert_eq!(played.reading.unwrap().dvs, Some(shiny));
+        assert_eq!(played.log.readable(), 2);
+        assert_eq!(played.log.failures(), 0);
+        assert_eq!(played.log.distinct_spreads(), 2);
+        assert_eq!(played.method, Method::WildGrass { map: "ROUTE_29" });
+        assert_eq!(
+            script.presses,
+            vec![
+                crate::routine::RIGHT,
+                crate::routine::DOWN,
+                crate::routine::RIGHT,
+                crate::routine::A,
+                crate::routine::B,
+                crate::routine::RIGHT,
+            ]
+        );
+
+        let mut trapped = battle(ordinary, "▶FIGHT  PKMN");
+        trapped.screen_text = Some(vec!["Can't escape!".into()]);
+        let trapped = play(
+            &mut script_of([trapped]),
+            Method::WildGrass { map: "ROUTE_29" },
+            Target::Shiny,
+            true,
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(trapped.stop, "cannot escape");
+        assert!(trapped.odds.contains("Repel"));
+        assert_eq!(trapped.log.readable(), 0);
+        assert_eq!(trapped.log.failures(), 0);
+        assert!(trapped.reading.is_none());
+    }
+
+    #[test]
+    fn a_perfect_spread_is_fled_and_a_species_match_is_held() {
+        let perfect = dvs(15, 15, 15, 15);
+        assert!(!gen2_shiny(&perfect));
+        let mut driver = script_of([
+            overworld(),
+            battle(perfect, "▶FIGHT  PKMN"),
+            battle(perfect, "▶PACK   RUN"),
+            battle(perfect, " PACK  ▶RUN"),
+            other_map(),
+        ]);
+        let fled = play(
+            &mut driver,
+            Method::WildGrass { map: "ROUTE_29" },
+            Target::Shiny,
+            false,
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(fled.stop, "wrong map");
+        assert_eq!(fled.log.readable(), 1);
+        assert!(fled.reading.is_none());
+        assert_eq!(
+            driver.presses,
+            vec![
+                crate::routine::RIGHT,
+                crate::routine::DOWN,
+                crate::routine::RIGHT,
+                crate::routine::A,
+            ]
+        );
+
+        let mut driver = script_of([overworld(), battle(dvs(1, 2, 3, 4), "▶FIGHT  PKMN")]);
+        let held = play(
+            &mut driver,
+            Method::WildGrass { map: "ROUTE_29" },
+            Target::Species(155),
+            false,
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(held.stop, "kept");
+        assert_eq!(held.reading.unwrap().species_index, Some(155));
+        assert_eq!(held.log.readable(), 1);
+        assert_eq!(driver.presses, vec![crate::routine::RIGHT]);
+    }
+
+    #[test]
+    fn a_keep_survives_a_faint_and_a_zero_budget_and_other_games_press_nothing() {
+        let shiny = dvs(10, 10, 10, 10);
+        let mut opening = battle(shiny, "▶FIGHT  PKMN");
+        opening.battle.as_mut().unwrap().player.hp = 0;
+        let mut driver = script_of([opening]);
+        let kept = play(
+            &mut driver,
+            Method::WildGrass { map: "ROUTE_29" },
+            Target::Shiny,
+            false,
+            0,
+        )
+        .unwrap();
+        assert_eq!(kept.stop, "kept");
+        assert_eq!(kept.reading.unwrap().dvs, Some(shiny));
+        assert!(driver.presses.is_empty());
+
+        let mut yellow = overworld();
+        yellow.game_id = Game::Yellow.id().into();
+        let mut driver = script_of([yellow]);
+        let refused = play(
+            &mut driver,
+            Method::WildGrass { map: "ROUTE_29" },
+            Target::Shiny,
+            false,
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(refused.stop, "wrong game");
+        assert_eq!(refused.log.readable(), 0);
+        assert!(driver.presses.is_empty());
+
+        let mut unread = overworld();
+        unread.scene = Scene::Unknown;
+        let mut driver = script_of([unread]);
+        let failed = play(
+            &mut driver,
+            Method::WildGrass { map: "ROUTE_29" },
+            Target::Shiny,
+            false,
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(failed.stop, "unreadable");
+        assert_eq!(failed.log.failures(), 1);
+        assert_eq!(failed.log.readable(), 0);
+        assert!(driver.presses.is_empty());
+
+        let mut trainer = battle(dvs(1, 1, 1, 1), "▶FIGHT  PKMN");
+        trainer.battle.as_mut().unwrap().kind = BattleKind::Trainer;
+        let mut driver = script_of([trainer]);
+        let trainer = play(
+            &mut driver,
+            Method::WildGrass { map: "ROUTE_29" },
+            Target::Shiny,
+            false,
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(trainer.stop, "trainer battle");
+        assert_eq!(trainer.log.readable(), 0);
+        assert!(driver.presses.is_empty());
+
+        let mut lead_down = battle(dvs(1, 1, 1, 1), "▶FIGHT  PKMN");
+        lead_down.battle.as_mut().unwrap().player.hp = 0;
+        let mut driver = script_of([lead_down]);
+        let fainted = play(
+            &mut driver,
+            Method::WildGrass { map: "ROUTE_29" },
+            Target::Shiny,
+            false,
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(fainted.stop, "fainted");
+        assert_eq!(fainted.log.readable(), 0);
+        assert!(driver.presses.is_empty());
+
+        let mut prompt = overworld();
+        prompt.scene = Scene::Scripted;
+        prompt.menu = Some(Menu {
+            cursor_line: "▶YES  NO".into(),
+            current_item: 1,
+            max_item: 0,
+        });
+        let mut driver = script_of([prompt]);
+        let prompt = play(
+            &mut driver,
+            Method::WildGrass { map: "ROUTE_29" },
+            Target::Shiny,
+            false,
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(prompt.stop, "prompt");
+        assert!(driver.presses.is_empty());
+    }
+
+    #[test]
+    fn a_blank_map_and_a_moving_script_wait_and_a_stuck_script_stops() {
+        let shiny = dvs(10, 10, 10, 10);
+        let mut frames = vec![overworld(); 7];
+        for frame in &mut frames {
+            frame.map_view = None;
+        }
+        frames.push(overworld());
+        frames.push(battle(shiny, "▶FIGHT  PKMN"));
+        let mut driver = script_of(frames);
+        let played = play(
+            &mut driver,
+            Method::WildGrass { map: "ROUTE_29" },
+            Target::Shiny,
+            false,
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(played.stop, "kept");
+        assert_eq!(driver.presses, vec![crate::routine::RIGHT]);
+
+        let mut intro = overworld();
+        intro.scene = Scene::Scripted;
+        intro.map_view = None;
+        let mut driver = script_of([intro, overworld(), battle(shiny, "▶FIGHT  PKMN")]);
+        let played = play(
+            &mut driver,
+            Method::WildGrass { map: "ROUTE_29" },
+            Target::Shiny,
+            false,
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(played.stop, "kept");
+        assert_eq!(driver.presses, vec![crate::routine::RIGHT]);
+
+        let mut stuck = overworld();
+        stuck.scene = Scene::Scripted;
+        stuck.map_view = None;
+        let mut driver = script_of(vec![stuck; usize::from(80u16)]);
+        let played = play(
+            &mut driver,
+            Method::WildGrass { map: "ROUTE_29" },
+            Target::Shiny,
+            false,
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(played.stop, "scripted");
+        assert!(driver.presses.is_empty());
     }
 }
