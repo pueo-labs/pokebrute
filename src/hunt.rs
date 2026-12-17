@@ -601,10 +601,15 @@ impl Seen {
 
 /// A grass hunt does not press when the battle is another table, or when the
 /// contest timer is still running. `Normal` can still be surf; that byte is
-/// not separate. An unread kind does not stop here.
+/// not separate. An unread kind does not stop here. A leftover battle type
+/// on the overworld does not stop either: pret's failed encounter check
+/// writes normal on the next step.
 fn grass_refusal(observation: &Observation) -> Option<&'static str> {
     if observation.bug_contest == Some(true) {
         return Some("bug contest");
+    }
+    if observation.battle.is_none() && observation.scene == Scene::Overworld {
+        return None;
     }
     match observation.encounter_kind {
         Some(EncounterKind::Fish) => Some("fishing"),
@@ -1292,6 +1297,36 @@ mod tests {
         assert_eq!(played.stop, "match");
         assert!(driver.presses.is_empty());
         assert!(played.log.trials()[0].bug_contest.is_none());
+
+        // A finished fish or headbutt can leave its type in WRAM. The
+        // overworld must still be allowed to take the next step.
+        let mut stale = overworld();
+        stale.encounter_kind = Some(EncounterKind::Fish);
+        let mut driver = script_of([stale]);
+        let played = play(
+            &mut driver,
+            Method::WildGrass { map: "ROUTE_29" },
+            Target::Shiny,
+            1,
+        )
+        .unwrap();
+        assert_eq!(played.stop, "frame budget");
+        assert!(driver.presses.is_empty());
+
+        let mut intro = got_away();
+        intro.encounter_kind = Some(EncounterKind::Fish);
+        intro.screen_text = Some(vec!["The hooked Pokemon attacked!".into()]);
+        let mut driver = script_of([intro]);
+        let played = play(
+            &mut driver,
+            Method::WildGrass { map: "ROUTE_29" },
+            Target::Shiny,
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(played.stop, "fishing");
+        assert!(driver.presses.is_empty());
+        assert!(played.log.trials().is_empty());
     }
 
     #[test]
