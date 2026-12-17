@@ -1,6 +1,6 @@
 # PokéBrute specification
 
-Updated: 2026-09-24. Status: acceptance requirements for the application. An experimental Windows integration implements parts of this contract; no full requirement is marked complete merely by that prototype. See the [development evidence](development.md) and [roadmap status](../ROADMAP.md).
+Updated: 2026-12-16. Status: acceptance requirements for the application. An experimental Windows integration implements parts of this contract; no full requirement is marked complete merely by that prototype. See the [development evidence](development.md) and [roadmap status](../ROADMAP.md).
 
 This is the canonical acceptance contract. The [product design](../DESIGN.md) explains the experience, the [architecture](architecture.md) proposes implementation, and the [roadmap](../ROADMAP.md) orders delivery. “Must” defines a requirement; a candidate or experiment remains undecided until its gate passes. Requirement IDs remain stable when wording is refined.
 
@@ -23,6 +23,8 @@ Before stack selection, record direct and transitive libraries, selected feature
 Each automated session must bind to a verified adapter identity including the exact game/build, rules, save schema, and runtime version. Native engines additionally require ruleset, mod, and converter identities. Filename/header similarity must not silently select an adapter.
 
 Manual launch, observation, each task, starter search, each hunt method, save export, and physical transfer must have separate evidence/status. Test rejection of unknown revisions and incompatible saves. Yellow is the first target; the initial Windows boot/control experiment does not establish other game, task, platform, or cartridge capabilities.
+
+The same session is the shiny-hunting platform and the co-player. A new supported game is its own adapter, not a flag on an existing one. mGBA covers Game Boy, Game Boy Color, and Game Boy Advance only. A hunt method on that game uses the played-encounter, per-method odds, per-worker log, and two-revision proof in [SHINY-01](#shiny-01-detection-through-acquisition). An unknown build may be opened for manual play. Exact stats, shininess, and automated export stay disabled. Fan-game rules are not inherited from the retail base.
 
 ## Sessions, viewing, and saves
 

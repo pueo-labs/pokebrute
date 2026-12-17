@@ -110,6 +110,8 @@ RTC metadata, flash/save hardware, ROM capacity, and real-hardware behavior requ
 
 ## Suggested expansion order
 
-Start with the identified Yellow ROM and save fixtures on the mGBA runtime. Target Crystal as the second official rules family, then one source-available fan hack in an already tested console family. Emerald and LeafGreen are later Gen 3 candidates. Gen1Recomp mods and ROM patches use separate admission paths. Expand to larger hacks after the first adapter passes. Add standalone PC fan games through a separate integration once the shared controller and observation contracts are proven.
+The product is one platform. Shiny hunting, starter and DV search, co-play, handback, and the read-only collection share a session. A game joins as an adapter: a `Game` identity, a save check, an observation reader, and at least one played method. Capabilities stay independent. Crystal's shiny starter does not mean a Crystal wild hunt, and Yellow's Route 1 grind does not mean a Yellow shiny hunt.
+
+mGBA can run Game Boy, Game Boy Color, and Game Boy Advance. Those are the games this platform can host. Nintendo DS and later are out of scope until a runtime for them is chosen. The admission queue is English Crystal 1.1, then English Yellow for what it already does, then English Gold and Silver, English Red and Blue, then Ruby, Sapphire, Emerald, FireRed, and LeafGreen. Emerald repeats one boot seed, so a repeated soft reset is not a new trial. Fan games stay off this queue until the retail game they are based on has one played hunt method, and they need their own rules. Gen1Recomp stays on its deferred track. The queue and the shared contract are [issue 87](https://github.com/pueo-labs/pokebrute/issues/87).
 
 For each new target, confirm the desired capability first. A watchable bounded task can be useful before a full-story agent or exact starter optimizer is available.

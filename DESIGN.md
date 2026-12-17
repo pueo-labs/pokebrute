@@ -97,7 +97,7 @@ A runtime checkpoint resumes a compatible engine state; a cartridge save contain
 | --- | --- | --- |
 | Co-play | Grind in a specified area to a target level, with healing and intervention handling | Progress verified from the actual session; broader story coverage is added per tested segment |
 | Starter search | Generate Yellow starter candidates in a separate fresh-game branch and compare DVs | Best observed candidate or a verified target match, with exact values distinguished from inferred ranges |
-| Shiny hunt | Complete one tested method in a shiny-capable game such as Crystal | A confirmed result acquired, preserved, and verified after saving and reloading |
+| Shiny hunt | Complete one tested method on an admitted game | A confirmed result acquired, preserved, and verified after saving and reloading. The same session also carries co-play and the read-only collection. Another game needs its own adapter |
 
 The existing Yellow saves are post-starter. Searching for a new starter must use a fresh branch or a verified checkpoint before generation. Red, Blue, and Yellow have hidden DVs but no native shiny presentation. Native recreation indicators and mod-defined rules must be labeled separately. The [research](docs/research.md#shiny-and-starter-correctness) records the rule evidence.
 
