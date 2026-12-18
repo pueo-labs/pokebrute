@@ -13,10 +13,17 @@ There are two ways in, and they run the same code:
 - The `pokebrute mcp` server, when its tools are listed (`doctor`, `library`,
   `session`, `inspect`, `prepare`, `reach`, `hunt`, `grind`, `travel`,
   `starter_search`, `export`).
-- The `pokebrute` command line. Every command prints JSON on standard
-  output and messages on standard error. `pokebrute <command> --help` lists
-  the options. The tool arguments below are the command options with
-  underscores (`max_battles` is `--max-battles`).
+- The `pokebrute` command line. The played commands and `library`,
+  `inspect`, and `export` print JSON on standard output and messages on
+  standard error. `doctor` prints JSON only with `--json`, and `prepare`
+  prints the new session's path. `pokebrute <command> --help` lists the
+  options.
+
+The names below are the server's tool arguments. On the command line most
+are the same word with dashes (`max_battles` is `--max-battles`), with
+three differences: the tool `starter_search` is the command
+`starter-search`, `keep_best: true` is `--save best`, and `max_seconds`
+exists only on the server.
 
 ## Order of work
 
@@ -49,16 +56,18 @@ There are two ways in, and they run the same code:
   save changes only with `keep_best: true`. Ask first.
 - `export`: writes the newest saved revision as `save.sav` with a receipt.
 
-Every played step needs an explicit budget (`frames`, `max_battles`,
-`attempts`, or `max_seconds`). Start small. A run that hits its budget is
-a normal result.
+Every played tool needs an explicit budget (`frames`, `max_battles`,
+`attempts`, or `max_seconds`). On the command line `hunt`, `grind`, and
+`starter-search` have default budgets, and `reach` and `travel` run until
+they arrive or hand back, so always pass a budget there too where one
+exists. Start small. A run that hits its budget is a normal result.
 
 ## Reading a stop
 
 A stop is a handback, not an error to retry in a loop. Read it and tell
 the user what happened.
 
-- `grind` `stop_reason`: `target level reached` is success. `battle budget
+- `grind` `report.stop_reason`: `target level reached` is success. `battle budget
   exhausted` and `frame budget exhausted` mean run again with a budget if
   the user wants more. `the lead fainted`, `a new move is offered`, `no
   Poke Balls for the catch policy`, `the party is full for the catch
@@ -72,8 +81,13 @@ the user what happened.
   `sealed` true is the only sign that a keep record was written.
 - "Session is already owned by another worker" means a window or another
   command has the session. Do not work around it. Wait or ask the user.
-- A result marked as an error with "time budget" means the command and its
-  worker were stopped. Read the session again before doing anything else.
+- A result marked as an error with "time budget" means the command was
+  stopped before it printed its result. A step that was saving may be
+  incomplete, and a catch can be saved without a keep record. Read the
+  session again before doing anything else. If the result says a process
+  may still hold the session, tell the user and stop.
+- `export` refuses when the newest revision could not be read. Do not look
+  for another way to get the file. Tell the user.
 
 ## Unknown is not zero
 

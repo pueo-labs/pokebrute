@@ -27,7 +27,7 @@ use std::{
     process::{Command, Stdio},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -48,7 +48,7 @@ const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 const UNSUPPORTED_VERSION: i64 = -32022;
 
-/// Played tools that may run at once. A further call is refused.
+/// Command tools that may run at once. A further call is refused.
 const MAX_RUNNING: usize = 4;
 /// A tool that names no time budget gets this one, in seconds.
 const DEFAULT_SECONDS: u64 = 3600;
@@ -108,8 +108,8 @@ pub struct Server {
     out: Output,
     /// A client opened with the `initialize` handshake.
     handshake: AtomicBool,
+    /// Running command tools, by request id. At most `MAX_RUNNING`.
     calls: Mutex<BTreeMap<String, Arc<Running>>>,
-    played: AtomicUsize,
 }
 
 fn error(id: Value, code: i64, message: &str, data: Option<Value>) -> Value {
@@ -205,7 +205,13 @@ impl<'a> Arguments<'a> {
     fn number(&self, key: &str, least: u64, most: u64) -> std::result::Result<Option<u64>, String> {
         match self.given.get(key) {
             None => Ok(None),
-            Some(value) => match value.as_u64() {
+            // A whole number written as 5.0 is still a whole number.
+            Some(value) => match value.as_u64().or_else(|| {
+                value
+                    .as_f64()
+                    .filter(|number| number.fract() == 0.0 && (0.0..1e15).contains(number))
+                    .map(|number| number as u64)
+            }) {
                 Some(number) if (least..=most).contains(&number) => Ok(Some(number)),
                 _ => Err(format!(
                     "'{key}' must be a whole number from {least} to {most}"
@@ -240,7 +246,6 @@ enum Plan {
     Command {
         arguments: Vec<String>,
         seconds: u64,
-        played: bool,
         /// The command prints one line that is not JSON, under this name.
         line_as: Option<&'static str>,
     },
@@ -316,8 +321,8 @@ pub fn tools() -> Vec<Value> {
         tool(
             "doctor",
             "Check the installation",
-            "Check the native bridge, a worker round trip on a generated test ROM, and the sessions directory. Reads only. Run this first.",
-            true,
+            "Check the native bridge, a worker round trip on a generated test ROM, and the sessions directory. It changes no session and no save. It does create the sessions directory when it is missing, writes and removes one probe file there, and starts a worker. Run this first.",
+            false,
             &[],
             |_| {},
         ),
@@ -416,7 +421,7 @@ pub fn tools() -> Vec<Value> {
                     "frames",
                     "Emulated frames to play after the continue screen. This is the budget.",
                     1,
-                    5_000_000,
+                    2_000_000,
                 );
                 boolean(
                     p,
@@ -500,9 +505,9 @@ pub fn tools() -> Vec<Value> {
                 integer(
                     p,
                     "attempts",
-                    "Attempts to run. This is the budget.",
+                    "Attempts to run. This is the budget. Every attempt is listed in the result.",
                     1,
-                    1_000_000,
+                    20_000,
                 );
                 string(
                     p,
@@ -588,11 +593,11 @@ fn plan(name: &str, given: &Map<String, Value>) -> std::result::Result<Plan, Str
             .number("max_seconds", 1, MAX_SECONDS)
             .map(|seconds| seconds.unwrap_or(DEFAULT_SECONDS))
     };
-    let (seconds, played, line_as) = match name {
+    let (seconds, line_as) = match name {
         "doctor" => {
             arguments.only(&[])?;
             push(&["doctor", "--json"]);
-            (120, false, None)
+            (120, None)
         }
         "library" => {
             arguments.only(&["sessions"])?;
@@ -628,7 +633,7 @@ fn plan(name: &str, given: &Map<String, Value>) -> std::result::Result<Plan, Str
                 "--save",
                 arguments.required("save")?,
             ]);
-            (120, false, None)
+            (120, None)
         }
         "prepare" => {
             arguments.only(&["rom", "save", "sessions"])?;
@@ -637,7 +642,7 @@ fn plan(name: &str, given: &Map<String, Value>) -> std::result::Result<Plan, Str
                 push(&["--save", save]);
             }
             push(&["--sessions", arguments.required("sessions")?]);
-            (120, false, Some("session"))
+            (120, Some("session"))
         }
         "reach" => {
             arguments.only(&["session", "starter", "until", "max_seconds"])?;
@@ -648,7 +653,7 @@ fn plan(name: &str, given: &Map<String, Value>) -> std::result::Result<Plan, Str
             if let Some(until) = arguments.choice("until", &["grass", "poke-balls"])? {
                 push(&["--until", until]);
             }
-            (arguments.budget("max_seconds", 1, MAX_SECONDS)?, true, None)
+            (arguments.budget("max_seconds", 1, MAX_SECONDS)?, None)
         }
         "hunt" => {
             arguments.only(&["session", "map", "target", "frames", "catch", "max_seconds"])?;
@@ -657,12 +662,12 @@ fn plan(name: &str, given: &Map<String, Value>) -> std::result::Result<Plan, Str
             if let Some(wanted) = arguments.text("target")? {
                 push(&["--target", target(wanted)?]);
             }
-            let frames = arguments.budget("frames", 1, 5_000_000)?.to_string();
+            let frames = arguments.budget("frames", 1, 2_000_000)?.to_string();
             push(&["--frames", &frames]);
             if arguments.flag("catch")? {
                 push(&["--catch"]);
             }
-            (seconds(&arguments)?, true, None)
+            (seconds(&arguments)?, None)
         }
         "grind" => {
             arguments.only(&[
@@ -695,7 +700,7 @@ fn plan(name: &str, given: &Map<String, Value>) -> std::result::Result<Plan, Str
             if arguments.flag("save")? {
                 push(&["--save"]);
             }
-            (seconds(&arguments)?, true, None)
+            (seconds(&arguments)?, None)
         }
         "travel" => {
             arguments.only(&["session", "to", "wild", "save", "max_seconds"])?;
@@ -710,7 +715,7 @@ fn plan(name: &str, given: &Map<String, Value>) -> std::result::Result<Plan, Str
             if arguments.flag("save")? {
                 push(&["--save"]);
             }
-            (arguments.budget("max_seconds", 1, MAX_SECONDS)?, true, None)
+            (arguments.budget("max_seconds", 1, MAX_SECONDS)?, None)
         }
         "starter_search" => {
             arguments.only(&[
@@ -727,7 +732,7 @@ fn plan(name: &str, given: &Map<String, Value>) -> std::result::Result<Plan, Str
                 "--session",
                 arguments.required("session")?,
             ]);
-            let attempts = arguments.budget("attempts", 1, 1_000_000)?.to_string();
+            let attempts = arguments.budget("attempts", 1, 20_000)?.to_string();
             push(&["--attempts", &attempts]);
             if let Some(wanted) = arguments.text("target")? {
                 push(&["--target", target(wanted)?]);
@@ -741,19 +746,18 @@ fn plan(name: &str, given: &Map<String, Value>) -> std::result::Result<Plan, Str
             if arguments.flag("keep_best")? {
                 push(&["--save", "best"]);
             }
-            (seconds(&arguments)?, true, None)
+            (seconds(&arguments)?, None)
         }
         "export" => {
             arguments.only(&["session"])?;
             push(&["export", "--session", arguments.required("session")?]);
-            (120, false, None)
+            (120, None)
         }
         _ => unreachable!("the caller checks the tool name"),
     };
     Ok(Plan::Command {
         arguments: command,
         seconds,
-        played,
         line_as,
     })
 }
@@ -771,8 +775,13 @@ enum Stopped {
 struct Finished {
     success: bool,
     stdout: String,
+    /// The command printed more than `OUTPUT_LIMIT`.
+    truncated: bool,
     stderr: Vec<String>,
     stopped: Option<Stopped>,
+    /// A pipe stayed open after the command ended: something it started
+    /// is still running.
+    left_running: bool,
 }
 
 impl Server {
@@ -783,7 +792,6 @@ impl Server {
             out: Arc::new(Mutex::new(out)),
             handshake: AtomicBool::new(false),
             calls: Mutex::new(BTreeMap::new()),
-            played: AtomicUsize::new(0),
         }
     }
 
@@ -913,24 +921,13 @@ impl Server {
         }
     }
 
-    /// The handshake of the earlier revisions.
+    /// The handshake of the earlier revisions. A client that asks for a
+    /// revision this server does not answer by handshake, the current one
+    /// included, is offered the newest one that it does.
     fn initialize(&self, id: Value, params: &Value) -> Value {
-        let requested = params.get("protocolVersion").and_then(Value::as_str);
-        if requested == Some(PROTOCOL) || requested.is_none() {
-            // This revision has no handshake.
-            return error(
-                id,
-                INVALID_REQUEST,
-                &format!(
-                    "Protocol {PROTOCOL} has no initialize handshake: send requests with {VERSION_KEY} in _meta, or initialize with {}.",
-                    HANDSHAKE_PROTOCOLS.join(" or ")
-                ),
-                Some(json!({ "supported": Self::supported() })),
-            );
-        }
-        // An earlier client is offered the newest handshake revision when
-        // it asks for one this server does not have.
-        let version = requested
+        let version = params
+            .get("protocolVersion")
+            .and_then(Value::as_str)
             .filter(|version| HANDSHAKE_PROTOCOLS.contains(version))
             .unwrap_or(HANDSHAKE_PROTOCOLS[0]);
         self.handshake.store(true, Ordering::SeqCst);
@@ -974,52 +971,75 @@ impl Server {
                 return;
             }
         };
-        let (arguments, seconds, played, line_as) = match plan(name, given) {
+        match plan(name, given) {
             Ok(Plan::Read(value)) => {
                 let text = serde_json::to_string_pretty(&value).unwrap_or_default();
                 self.send(&complete(id, text_result(text, Some(value), false)));
-                return;
             }
             Ok(Plan::Command {
                 arguments,
                 seconds,
-                played,
                 line_as,
-            }) => (arguments, seconds, played, line_as),
+            }) => {
+                let token = params
+                    .get("_meta")
+                    .and_then(|meta| meta.get("progressToken"))
+                    .filter(|token| token.is_string() || token.is_number())
+                    .cloned();
+                self.start(id, arguments, seconds, line_as, token);
+            }
             // A wrong argument is the caller's to fix, so it is a tool
             // result the model can read, not a protocol error.
-            Err(problem) => {
-                self.send(&complete(id, refusal(problem)));
+            Err(problem) => self.send(&complete(id, refusal(problem))),
+        }
+    }
+
+    /// Run one command on its own thread and answer the request when it
+    /// ends, unless the request was cancelled.
+    fn start(
+        self: &Arc<Self>,
+        id: Value,
+        arguments: Vec<String>,
+        seconds: u64,
+        line_as: Option<&'static str>,
+        token: Option<Value>,
+    ) {
+        let running = Arc::new(Running::default());
+        {
+            let mut calls = self.calls.lock().unwrap();
+            // A second call under a running call's id could not be told
+            // apart from it by a cancellation.
+            if calls.contains_key(&id.to_string()) {
+                drop(calls);
+                self.send(&error(
+                    id,
+                    INVALID_REQUEST,
+                    "This request id belongs to a call that is still running",
+                    None,
+                ));
                 return;
             }
-        };
-        if played && self.played.fetch_add(1, Ordering::SeqCst) >= MAX_RUNNING {
-            self.played.fetch_sub(1, Ordering::SeqCst);
-            self.send(&complete(
-                id,
-                refusal(format!(
-                    "{MAX_RUNNING} played tools are already running. Wait for one to finish or cancel it."
-                )),
-            ));
-            return;
-        }
-        let token = params
-            .get("_meta")
-            .and_then(|meta| meta.get("progressToken"))
-            .filter(|token| token.is_string() || token.is_number())
-            .cloned();
-        let running = Arc::new(Running::default());
-        self.calls
-            .lock()
-            .unwrap()
-            .insert(id.to_string(), Arc::clone(&running));
-        let server = Arc::clone(self);
-        thread::spawn(move || {
-            let finished = server.run(&arguments, seconds, &running, token);
-            server.calls.lock().unwrap().remove(&id.to_string());
-            if played {
-                server.played.fetch_sub(1, Ordering::SeqCst);
+            if calls.len() >= MAX_RUNNING {
+                drop(calls);
+                self.send(&complete(
+                    id,
+                    refusal(format!(
+                        "{MAX_RUNNING} commands are already running. Wait for one to finish or cancel it."
+                    )),
+                ));
+                return;
             }
+            calls.insert(id.to_string(), Arc::clone(&running));
+        }
+        // The entry goes when the thread ends, however it ends.
+        let slot = Slot {
+            server: Arc::clone(self),
+            key: id.to_string(),
+        };
+        thread::spawn(move || {
+            let finished = slot.server.run(&arguments, seconds, &running, token);
+            let server = Arc::clone(&slot.server);
+            drop(slot);
             let result = match finished {
                 // No further message is sent for a cancelled request.
                 Ok(Finished {
@@ -1061,8 +1081,11 @@ impl Server {
             let mut limited = stdout.take(OUTPUT_LIMIT);
             let _ = limited.read_to_end(&mut text);
             // Drain what is past the limit so the child is never blocked.
-            let _ = std::io::copy(&mut limited.into_inner(), &mut std::io::sink());
-            String::from_utf8_lossy(&text).into_owned()
+            let more = std::io::copy(&mut limited.into_inner(), &mut std::io::sink());
+            (
+                String::from_utf8_lossy(&text).into_owned(),
+                more.is_ok_and(|bytes| bytes > 0),
+            )
         });
         let progress = token.map(|token| {
             Arc::new(Progress {
@@ -1076,7 +1099,16 @@ impl Server {
         let lines = thread::spawn(move || {
             let mut tail: VecDeque<String> = VecDeque::new();
             let mut last: Option<Instant> = None;
-            for line in BufReader::new(stderr).lines().map_while(|line| line.ok()) {
+            let mut stderr = BufReader::new(stderr);
+            let mut bytes = Vec::new();
+            loop {
+                bytes.clear();
+                // Bytes, so a line that is not UTF-8 does not end the read.
+                match (&mut stderr).take(65536).read_until(b'\n', &mut bytes) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let line = String::from_utf8_lossy(&bytes).trim_end().to_owned();
                 // Progress is the command's own standard error, at most
                 // five lines a second.
                 if let Some(notes) = &notes
@@ -1124,11 +1156,20 @@ impl Server {
             }
             thread::sleep(Duration::from_millis(25));
         };
+        // The pipes close when the last process holding them exits, and a
+        // worker holds the command's standard error. A worker that does
+        // not exit must not hold this call, and its slot, for good.
+        let output = join_within(reader, PIPE_WAIT);
+        let messages = join_within(lines, PIPE_WAIT);
+        let left_running = output.is_none() || messages.is_none();
+        let (stdout, truncated) = output.unwrap_or_default();
         Ok(Finished {
             success: status.is_some_and(|status| status.success()),
-            stdout: reader.join().unwrap_or_default(),
-            stderr: lines.join().unwrap_or_default(),
+            stdout,
+            truncated,
+            stderr: messages.unwrap_or_default(),
             stopped,
+            left_running,
         })
     }
 
@@ -1144,11 +1185,65 @@ impl Server {
     }
 }
 
+/// How long a finished or stopped command's pipes are waited for.
+const PIPE_WAIT: Duration = Duration::from_secs(5);
+
+/// One running call's place in `Server::calls`.
+struct Slot {
+    server: Arc<Server>,
+    key: String,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut calls = self
+            .server
+            .calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        calls.remove(&self.key);
+    }
+}
+
+/// The thread's result, or None when it has not ended within `limit`. The
+/// thread is then left to end on its own.
+fn join_within<T>(handle: thread::JoinHandle<T>, limit: Duration) -> Option<T> {
+    let deadline = Instant::now() + limit;
+    while !handle.is_finished() {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    handle.join().ok()
+}
+
 /// Turn a finished command into a tool result.
 fn outcome(finished: Finished, seconds: u64, line_as: Option<&'static str>) -> Value {
+    let worker = if finished.left_running {
+        " A process it started did not exit within 5 seconds and may still hold the session."
+    } else {
+        ""
+    };
     if let Some(Stopped::TimeBudget) = finished.stopped {
+        let mut text = format!(
+            "Stopped at the time budget of {seconds} seconds. The command was stopped before it printed a result.{worker} A step that was saving or sealing may be incomplete, so a catch can be saved without a keep record. Read the session before the next step."
+        );
+        if !finished.stderr.is_empty() {
+            text.push_str("\nLast messages:\n");
+            text.push_str(&finished.stderr.join("\n"));
+        }
+        return refusal(text);
+    }
+    if finished.truncated {
         return refusal(format!(
-            "Stopped at the time budget of {seconds} seconds. The command and its worker were stopped. Saved revisions are as the last in-game save left them; read the session before the next step."
+            "The command {} and printed more than {} MiB, so its result is not returned here. What it saved is in the session: read the session.{worker}",
+            if finished.success {
+                "finished"
+            } else {
+                "failed"
+            },
+            OUTPUT_LIMIT / (1024 * 1024)
         ));
     }
     let output = finished.stdout.trim();
@@ -1164,12 +1259,13 @@ fn outcome(finished: Finished, seconds: u64, line_as: Option<&'static str>) -> V
             if !finished.success && !finished.stderr.is_empty() {
                 text = format!("{}\n{text}", finished.stderr.join("\n"));
             }
+            text.push_str(worker.trim_start());
             text_result(text, Some(value), !finished.success)
         }
         None => refusal(if finished.stderr.is_empty() {
-            "The command printed no result.".to_owned()
+            format!("The command printed no result.{worker}")
         } else {
-            finished.stderr.join("\n")
+            format!("{}{worker}", finished.stderr.join("\n"))
         }),
     }
 }
@@ -1194,9 +1290,24 @@ pub fn serve(backend: Option<PathBuf>) -> Result<()> {
             break;
         }
         if line.len() > LINE_LIMIT && !line.ends_with(b"\n") {
-            // Too long to be a request. Skip the rest of the line.
-            let mut rest = Vec::new();
-            input.read_until(b'\n', &mut rest)?;
+            // Too long to be a request. Pass over the rest of the line
+            // without keeping it.
+            loop {
+                let buffered = input.fill_buf()?;
+                if buffered.is_empty() {
+                    break;
+                }
+                match buffered.iter().position(|byte| *byte == b'\n') {
+                    Some(end) => {
+                        input.consume(end + 1);
+                        break;
+                    }
+                    None => {
+                        let length = buffered.len();
+                        input.consume(length);
+                    }
+                }
+            }
             server.send(&error(
                 Value::Null,
                 INVALID_REQUEST,
@@ -1213,7 +1324,7 @@ pub fn serve(backend: Option<PathBuf>) -> Result<()> {
     }
     // The client closed the input: stop running tools and leave promptly.
     server.cancel_all();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + PIPE_WAIT * 2;
     while !server.idle() && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(25));
     }
@@ -1357,7 +1468,8 @@ mod tests {
         assert!(reply["result"]["tools"].as_array().unwrap().len() > 5);
 
         // A revision this server never had is offered the newest handshake
-        // revision, and the current revision has no handshake at all.
+        // revision, and so is a client that opens the current revision with
+        // a handshake.
         let (server, sink) = super::tests::server();
         let reply = ask(
             &server,
@@ -1373,8 +1485,7 @@ mod tests {
             json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize",
                 "params": { "protocolVersion": PROTOCOL } }),
         );
-        assert_eq!(reply["error"]["code"], INVALID_REQUEST);
-        assert_eq!(reply["error"]["data"]["supported"][0], PROTOCOL);
+        assert_eq!(reply["result"]["protocolVersion"], HANDSHAKE_PROTOCOLS[0]);
     }
 
     #[test]
@@ -1579,157 +1690,244 @@ mod tests {
         );
     }
 
+    fn finished(success: bool, stdout: &str, stderr: &[&str]) -> Finished {
+        Finished {
+            success,
+            stdout: stdout.into(),
+            truncated: false,
+            stderr: stderr.iter().map(|line| (*line).to_owned()).collect(),
+            stopped: None,
+            left_running: false,
+        }
+    }
+
+    fn said(result: &Value) -> &str {
+        result["content"][0]["text"].as_str().unwrap()
+    }
+
     #[test]
     fn a_command_result_keeps_its_json_and_a_stop_is_named() {
-        let report = Finished {
-            success: true,
-            stdout: "{\"stop_reason\":\"match\",\"save_revision\":1}\n".into(),
-            stderr: Vec::new(),
-            stopped: None,
-        };
+        let report = finished(
+            true,
+            "{\"stop_reason\":\"match\",\"save_revision\":1}\n",
+            &[],
+        );
         let result = outcome(report, 60, None);
         assert_eq!(result["isError"], false);
         assert_eq!(result["structuredContent"]["stop_reason"], "match");
         // A failed command that still printed its report keeps the report.
-        let failed = Finished {
-            success: false,
-            stdout: "{\"ok\":false,\"checks\":[]}".into(),
-            stderr: vec!["bridge missing".into()],
-            stopped: None,
-        };
+        let failed = finished(false, "{\"ok\":false,\"checks\":[]}", &["bridge missing"]);
         let result = outcome(failed, 60, None);
         assert_eq!(result["isError"], true);
         assert_eq!(result["structuredContent"]["ok"], false);
-        let refused = Finished {
-            success: false,
-            stdout: String::new(),
-            stderr: vec!["PokeBrute: Session is already owned by another worker".into()],
-            stopped: None,
-        };
+        let refused = finished(
+            false,
+            "",
+            &["PokeBrute: Session is already owned by another worker"],
+        );
         let result = outcome(refused, 60, None);
         assert_eq!(result["isError"], true);
-        assert!(
-            result["content"][0]["text"]
-                .as_str()
-                .unwrap()
-                .contains("already owned")
-        );
+        assert!(said(&result).contains("already owned"));
+        // A stop at the time budget keeps the last messages and says what
+        // may be incomplete.
         let late = Finished {
-            success: false,
-            stdout: String::new(),
-            stderr: Vec::new(),
             stopped: Some(Stopped::TimeBudget),
+            ..finished(false, "{\"half\":", &["saving"])
         };
         let result = outcome(late, 5, None);
-        assert!(
-            result["content"][0]["text"]
-                .as_str()
-                .unwrap()
-                .contains("5 seconds")
-        );
-        let made = Finished {
-            success: true,
-            stdout: "C:/sessions/yellow-1\n".into(),
-            stderr: Vec::new(),
-            stopped: None,
+        assert_eq!(result["isError"], true);
+        assert!(result.get("structuredContent").is_none());
+        for needed in ["5 seconds", "without a keep record", "saving"] {
+            assert!(said(&result).contains(needed), "{needed}");
+        }
+        assert!(!said(&result).contains("did not exit"));
+        // A process that outlived the command is named, never hidden.
+        let stuck = Finished {
+            stopped: Some(Stopped::TimeBudget),
+            left_running: true,
+            ..finished(false, "", &[])
         };
+        assert!(said(&outcome(stuck, 5, None)).contains("may still hold the session"));
+        // Output past the limit is not parsed as a result or as a failure.
+        let long = Finished {
+            truncated: true,
+            ..finished(true, "{\"attempts\":[", &[])
+        };
+        let result = outcome(long, 60, None);
+        assert_eq!(result["isError"], true);
+        assert!(said(&result).contains("finished and printed more than 8 MiB"));
+        let made = finished(true, "C:/sessions/yellow-1\n", &[]);
         assert_eq!(
             outcome(made, 60, Some("session"))["structuredContent"]["session"],
             "C:/sessions/yellow-1"
         );
     }
 
-    /// Not a test of its own: the child the next test starts and stops.
+    #[test]
+    fn budgets_match_what_the_commands_accept() {
+        // `hunt --frames` takes at most 2,000,000.
+        let most = json!({ "session": "s", "map": "M", "frames": 2_000_000 });
+        assert!(planned("hunt", most).is_ok());
+        let over = json!({ "session": "s", "map": "M", "frames": 2_000_001 });
+        assert!(planned("hunt", over).is_err());
+        // A search lists every attempt, so its size is bounded here.
+        let over = json!({ "session": "s", "attempts": 20_001 });
+        assert!(planned("starter_search", over).is_err());
+        // A whole number may arrive as 5.0, and 5.5 is not one.
+        let whole = json!({ "session": "s", "map": "M", "frames": 5.0 });
+        assert!(planned("hunt", whole).unwrap().contains(&"5".to_owned()));
+        let part = json!({ "session": "s", "map": "M", "frames": 5.5 });
+        assert!(planned("hunt", part).is_err());
+    }
+
+    /// Not a test of its own: the child the next test starts and stops. It
+    /// writes a line every 300 ms and would then sit for a minute.
     #[test]
     #[ignore = "started as a child process by the stop test"]
     fn a_child_that_would_run_for_a_minute() {
-        eprintln!("child started");
+        for line in 0..8 {
+            eprintln!("child line {line}");
+            thread::sleep(Duration::from_millis(300));
+        }
         thread::sleep(Duration::from_secs(60));
         println!("{{\"finished\":true}}");
     }
 
-    /// A real child process is stopped on cancel and at its time budget,
-    /// and its progress lines reach the client first.
+    fn until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// A real child process, started the way a tool call starts one, is
+    /// stopped by the client's cancellation and by its time budget.
     #[test]
     fn a_cancelled_or_late_command_is_stopped() {
         let sink = Sink::default();
-        let server = Server::new(
+        let server = Arc::new(Server::new(
             std::env::current_exe().unwrap(),
             None,
             Box::new(sink.clone()),
-        );
-        let child: Vec<String> = [
-            "--ignored",
-            "--exact",
-            "mcp::tests::a_child_that_would_run_for_a_minute",
-            "--nocapture",
-        ]
-        .map(String::from)
-        .to_vec();
-
-        let running = Arc::new(Running::default());
-        let cancel = {
-            let running = Arc::clone(&running);
-            thread::spawn(move || {
-                thread::sleep(Duration::from_millis(1500));
-                running.cancelled.store(true, Ordering::SeqCst);
-            })
+        ));
+        let child = || -> Vec<String> {
+            [
+                "--ignored",
+                "--exact",
+                "mcp::tests::a_child_that_would_run_for_a_minute",
+                "--nocapture",
+            ]
+            .map(String::from)
+            .to_vec()
         };
+        let progress = |sink: &Sink| -> Vec<Value> {
+            replies(sink)
+                .into_iter()
+                .filter(|note| note["method"] == "notifications/progress")
+                .collect()
+        };
+
         let started = Instant::now();
-        let finished = server.run(&child, 50, &running, Some(json!("p1"))).unwrap();
-        cancel.join().unwrap();
-        assert!(matches!(finished.stopped, Some(Stopped::Cancelled)));
-        assert!(!finished.success);
+        server.start(json!(7), child(), 300, None, Some(json!("p1")));
+        // Its standard error arrives as progress while it runs.
+        until("two progress notes", || progress(&sink).len() >= 2);
+        // The id of a running call cannot start a second one.
+        server.start(json!(7), child(), 300, None, None);
+        until("the refusal", || {
+            replies(&sink)
+                .iter()
+                .any(|reply| reply["error"]["code"] == INVALID_REQUEST)
+        });
+        assert!(!server.idle());
+        // The client cancels, as a notification on the wire.
+        server.handle(
+            &json!({ "jsonrpc": "2.0", "method": "notifications/cancelled",
+                "params": { "requestId": 7, "reason": "test" } })
+            .to_string(),
+        );
+        until("the call to end", || server.idle());
         assert!(
-            started.elapsed() < Duration::from_secs(30),
+            started.elapsed() < Duration::from_secs(60),
             "not waited out"
         );
-        assert!(!finished.stdout.contains("finished"));
-        assert!(finished.stderr.iter().any(|line| line == "child started"));
-        let notes = replies(&sink);
-        let progress: Vec<&Value> = notes
-            .iter()
-            .filter(|note| note["method"] == "notifications/progress")
-            .collect();
-        assert!(!progress.is_empty(), "standard error became progress");
+        let notes = progress(&sink);
+        assert!(notes.len() >= 2);
         assert!(
-            progress
+            notes
                 .iter()
                 .all(|note| note["params"]["progressToken"] == "p1")
         );
-        assert!(progress.iter().all(|note| note.get("id").is_none()));
-        let counts: Vec<u64> = progress
+        assert!(notes.iter().all(|note| note.get("id").is_none()));
+        assert!(notes.iter().all(|note| {
+            note["params"]["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("child line")
+        }));
+        let counts: Vec<u64> = notes
             .iter()
             .map(|note| note["params"]["progress"].as_u64().unwrap())
             .collect();
-        assert!(counts.windows(2).all(|pair| pair[0] < pair[1]));
-        // Nothing is sent for the request once it is cancelled.
-        let late = Progress {
-            out: Arc::new(Mutex::new(Box::new(sink.clone()))),
-            token: json!("p1"),
-            running: Arc::clone(&running),
-            sent: Mutex::new(0),
-        };
-        late.note("after the cancel");
-        assert_eq!(replies(&sink).len(), notes.len());
-
-        // The time budget stops it the same way, with no token and so no
-        // progress, and the result says what happened.
-        let before = replies(&sink).len();
-        let started = Instant::now();
-        let finished = server
-            .run(&child, 1, &Arc::new(Running::default()), None)
-            .unwrap();
-        assert!(matches!(finished.stopped, Some(Stopped::TimeBudget)));
-        assert!(started.elapsed() < Duration::from_secs(30));
-        assert_eq!(replies(&sink).len(), before);
-        let result = outcome(finished, 1, None);
-        assert_eq!(result["isError"], true);
         assert!(
-            result["content"][0]["text"]
-                .as_str()
-                .unwrap()
-                .contains("time budget")
+            counts.windows(2).all(|pair| pair[0] < pair[1]),
+            "{counts:?}"
         );
+        // Nothing more is sent for the cancelled request: no result, and
+        // no progress.
+        let settled = replies(&sink).len();
+        thread::sleep(Duration::from_millis(700));
+        let all = replies(&sink);
+        assert_eq!(all.len(), settled);
+        assert!(
+            !all.iter()
+                .any(|reply| reply["id"] == 7 && reply.get("result").is_some())
+        );
+
+        // The time budget stops it the same way and answers with what
+        // happened and the last messages.
+        let started = Instant::now();
+        server.start(json!(8), child(), 2, None, None);
+        until("the late result", || {
+            replies(&sink).iter().any(|reply| reply["id"] == 8)
+        });
+        assert!(started.elapsed() < Duration::from_secs(60));
+        assert!(server.idle());
+        let all = replies(&sink);
+        let late = all.iter().find(|reply| reply["id"] == 8).unwrap();
+        assert_eq!(late["result"]["isError"], true);
+        assert_eq!(late["result"]["resultType"], "complete");
+        assert!(said(&late["result"]).contains("time budget of 2 seconds"));
+        assert!(said(&late["result"]).contains("child line 0"));
+        assert!(!said(&late["result"]).contains("finished"));
+        assert_eq!(progress(&sink).len(), notes.len(), "no token, no progress");
+    }
+
+    #[test]
+    fn a_fifth_running_command_is_refused() {
+        let (server, sink) = server();
+        for id in 0..MAX_RUNNING {
+            server
+                .calls
+                .lock()
+                .unwrap()
+                .insert(id.to_string(), Arc::new(Running::default()));
+        }
+        server.start(json!("next"), vec!["doctor".into()], 5, None, None);
+        let all = replies(&sink);
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0]["result"]["isError"], true);
+        assert!(said(&all[0]["result"]).contains("already running"));
+        assert_eq!(server.calls.lock().unwrap().len(), MAX_RUNNING);
+    }
+
+    #[test]
+    fn a_thread_that_does_not_end_is_not_waited_for() {
+        let slow = thread::spawn(|| thread::sleep(Duration::from_secs(3)));
+        let started = Instant::now();
+        assert!(join_within(slow, Duration::from_millis(100)).is_none());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let quick = thread::spawn(|| 5);
+        assert_eq!(join_within(quick, Duration::from_secs(5)), Some(5));
     }
 }

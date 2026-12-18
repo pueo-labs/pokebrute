@@ -8,30 +8,54 @@ use std::{
     fs,
     io::{BufRead, BufReader, Write},
     path::PathBuf,
-    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::mpsc::{Receiver, channel},
+    thread,
+    time::{Duration, Instant},
 };
 
 const PROTOCOL: &str = "2026-07-28";
 
+/// How long any one reply or the exit may take before the test fails
+/// instead of hanging.
+const PATIENCE: Duration = Duration::from_secs(120);
+
 struct Agent {
     child: Child,
     input: Option<ChildStdin>,
-    output: BufReader<ChildStdout>,
+    /// Lines the server wrote, read on another thread so a stalled server
+    /// fails the test.
+    output: Receiver<String>,
+    /// The sessions directory given to the server, so `doctor` does not
+    /// touch the real one of whoever runs the tests.
+    sessions: PathBuf,
 }
 
 impl Agent {
     fn start() -> Self {
+        let sessions = scratch("sessions");
         let mut child = Command::new(env!("CARGO_BIN_EXE_pokebrute"))
             .arg("mcp")
+            .env("POKEBRUTE_SESSIONS", &sessions)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (sender, output) = channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(|line| line.ok()) {
+                if sender.send(line).is_err() {
+                    break;
+                }
+            }
+        });
         Self {
             input: child.stdin.take(),
-            output: BufReader::new(child.stdout.take().unwrap()),
+            output,
             child,
+            sessions,
         }
     }
 
@@ -44,8 +68,10 @@ impl Agent {
     /// The next line the server writes. Every line must be one JSON-RPC
     /// message: nothing else may reach standard output.
     fn next(&mut self) -> Value {
-        let mut line = String::new();
-        assert!(self.output.read_line(&mut line).unwrap() > 0, "no reply");
+        let line = self
+            .output
+            .recv_timeout(PATIENCE)
+            .expect("a reply within the time allowed");
         let message: Value = serde_json::from_str(&line).expect("one JSON message a line");
         assert_eq!(message["jsonrpc"], "2.0", "{line}");
         message
@@ -80,11 +106,24 @@ impl Agent {
     /// Close the input and wait: the server must leave on its own.
     fn finish(mut self) {
         drop(self.input.take());
-        let status = self.child.wait().unwrap();
+        let deadline = Instant::now() + PATIENCE;
+        let status = loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = self.child.kill();
+                panic!("the server did not exit at end of input");
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
         assert!(status.success(), "the server exits cleanly at end of input");
-        let mut rest = String::new();
-        self.output.read_line(&mut rest).unwrap();
-        assert!(rest.is_empty(), "nothing more is written: {rest}");
+        // The reader ends with the pipe, and nothing more was written.
+        assert!(
+            self.output.recv_timeout(PATIENCE).is_err(),
+            "nothing more is written"
+        );
+        let _ = fs::remove_dir_all(&self.sessions);
     }
 }
 
@@ -209,6 +248,9 @@ fn an_agent_discovers_lists_reads_and_is_refused_over_pipes() {
     assert!(!session.join("exports").exists());
 
     // Doctor prints its report whether or not the bridge is built here.
+    // It is not marked read only: it probes the sessions directory.
+    let described = tools.iter().find(|tool| tool["name"] == "doctor").unwrap();
+    assert_eq!(described["annotations"]["readOnlyHint"], false);
     let doctor = agent.call(9, "doctor", json!({}));
     assert!(doctor["structuredContent"]["checks"].is_array(), "{doctor}");
     assert_eq!(
@@ -275,6 +317,18 @@ fn an_earlier_client_still_gets_through_its_handshake() {
         "params": { "name": "reach", "arguments": { "session": "s" } } }));
     let refused = agent.next();
     assert_eq!(refused["result"]["isError"], true);
+    agent.finish();
+
+    // A client of both eras that opens with a handshake naming the current
+    // revision is offered the newest handshake revision.
+    let mut agent = Agent::start();
+    agent.send(
+        &json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
+        "protocolVersion": PROTOCOL, "capabilities": {},
+        "clientInfo": { "name": "both", "version": "1" },
+    } }),
+    );
+    assert_eq!(agent.next()["result"]["protocolVersion"], "2025-11-25");
     agent.finish();
 }
 

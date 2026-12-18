@@ -115,9 +115,17 @@ fn run(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
             // Opening takes the writer lock, so a session a window or a
             // worker owns is refused instead of read mid-save.
             let session = session::Session::open(Path::new(option("--session")?))?;
+            // After a recovery the store holds an older revision than the
+            // newest one written. That is not exported as if it were.
+            if let Some(recovery) = session.recovery() {
+                return Err(format!(
+                    "The newest saved revision could not be read, so nothing is exported: {recovery}. Open the session in the window and acknowledge the recovery first."
+                )
+                .into());
+            }
             if session.revision() == 0 {
                 return Err(
-                    "Nothing has been saved in this session yet. Save inside the game first."
+                    "No revision has been saved in this session yet. Save inside the game first."
                         .into(),
                 );
             }
@@ -234,7 +242,7 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "export",
-        usage: "Usage: pokebrute export --session DIRECTORY\n  --session DIRECTORY  Session to export. Required.\nWrite the newest saved revision as exports/NAME/save.sav with a receipt\nthat names the game, its 32768 bytes, and the clock handling, and print\nboth as JSON. Earlier exports are kept. Refused while a window or a\nworker owns the session, and when nothing has been saved yet.\nThis does not write a cartridge.",
+        usage: "Usage: pokebrute export --session DIRECTORY\n  --session DIRECTORY  Session to export. Required.\nWrite the newest saved revision as exports/NAME/save.sav with a receipt\nthat names the game, its 32768 bytes, and the clock handling, and print\nboth as JSON. Earlier exports are kept. Refused while a window or a\nworker owns the session, when no revision has been saved yet, and\nwhen the newest revision could not be read and an older one was\nrecovered. This does not write a cartridge.",
         options: &[value("--session"), flag("--help"), flag("-h")],
     },
     CommandSpec {
