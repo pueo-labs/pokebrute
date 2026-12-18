@@ -13,6 +13,7 @@ it does not preserve the current battle or every frame of unsaved play.
 | `writer.lock` | OS exclusive lock held for the session owner's lifetime |
 | `revisions/revision-N/` | Published revision: `save.sav` plus `receipt.json`; N is a zero-padded 20-digit sequence |
 | `revisions/.pending-*/` | Unfinished publication, never selected for play or automatically deleted |
+| `keeps/keep-N/` | Sealed keep: `keep.json` names the save before an encounter, the published revision N after the in-game save, and the four DVs. Published once and never rewritten |
 | `exports/GAME-ID/` | Separate cartridge SRAM and receipt, named for the game (`yellow` or `crystal`); use its `save.sav` for the intended transfer workflow |
 | `checkpoints/checkpoint-ID/` | Immutable runtime checkpoint: raw engine `state.bin`, the SRAM captured with it, and a receipt binding session, ROM, engine build, model, frame, and hashes (schema 2 adds the origin of a branched copy). Never exported as a cartridge save |
 
