@@ -68,6 +68,8 @@ pub(crate) fn overworld(party: Vec<Pokemon>, poke_balls: u8) -> Observation {
         bug_contest: None,
         area: None,
         towns_visited: Some(0b11),
+        registered_item: None,
+        fish_swarm: None,
         bag: Some(Bag {
             balls: (poke_balls > 0)
                 .then_some(ItemCount {

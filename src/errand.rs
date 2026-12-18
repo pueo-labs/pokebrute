@@ -487,6 +487,8 @@ mod tests {
             grass_swarm: None,
             rate_music: None,
             towns_visited: None,
+            registered_item: None,
+            fish_swarm: None,
         }
     }
 

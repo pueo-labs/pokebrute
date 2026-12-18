@@ -12,6 +12,7 @@ use crate::{
 
 pub const A: u8 = 1;
 pub const B: u8 = 2;
+pub const SELECT: u8 = 4;
 pub const START: u8 = 8;
 pub const RIGHT: u8 = 16;
 pub const LEFT: u8 = 32;
