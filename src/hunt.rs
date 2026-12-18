@@ -89,7 +89,8 @@ pub enum Outcome {
     Matched,
     /// RUN was confirmed and the battle ended.
     FledByUs,
-    /// The battle ended with both Pokemon standing and without our RUN.
+    /// The game's text said the wild Pokemon fled, or that Teleport, Roar,
+    /// or Whirlwind ended the battle.
     FledByPokemon,
     /// The wild Pokemon fainted. The hunt never attacks, so this stops it.
     Fainted,
@@ -468,8 +469,10 @@ const UNREAD_SCENE_LIMIT: u8 = 8;
 /// the frame budget ends. A match stops the hunt. It is not a sealed keep.
 ///
 /// The first schedule is one frame with no button, so a different game id
-/// stops before any input. A flee is recorded once, after RUN is confirmed
-/// and the battle has ended. The odds line uses the Repel counter on the
+/// stops before any input. A non-match is recorded once, when its battle is
+/// read as over: after our RUN was confirmed, or after the game's text said
+/// the wild Pokemon fled. A wild Pokemon that faints is recorded and stops
+/// the hunt. Any other ending stops the hunt without a record. The odds line uses the Repel counter on the
 /// last wild battle. A missing read is not treated as off. This does not
 /// save and does not write DVs.
 pub fn play(
@@ -486,6 +489,7 @@ pub fn play(
     let limit = started.saturating_add(budget);
     let mut pending: Option<(Reading, Seen)> = None;
     let mut confirmed_run = false;
+    let mut wild_fled = false;
     let mut matched = None;
     let mut blind = 0u8;
     let mut script_waits = 0u32;
@@ -507,6 +511,9 @@ pub fn play(
         {
             log.record(Verdict::Unreadable, None);
             break "unreadable";
+        }
+        if pending.is_some() && fled_text(&observation) {
+            wild_fled = true;
         }
         if let Some(battle) = observation.battle.clone() {
             blind = 0;
@@ -539,14 +546,11 @@ pub fn play(
                     if !matches!(target, Target::Species(_))
                         && judge(target, reading) == Verdict::Keep
                     {
-                        log.note(
-                            seen.trial(Verdict::Keep, reading.species_index),
-                            reading.dvs,
-                        );
+                        log.note(seen.matched(reading.species_index), reading.dvs);
                         matched = Some(reading);
                         break "match";
                     }
-                    log.note(seen.trial(Verdict::Unreadable, reading.species_index), None);
+                    log.note(seen.unreadable(reading.species_index), None);
                     break "unreadable";
                 }
                 // The species table is the map, the time column, and whether
@@ -554,27 +558,25 @@ pub fn play(
                 // when the time or the swarm was not read.
                 if matches!(target, Target::Species(_)) && !species_table_known(&observation, here)
                 {
-                    log.note(seen.trial(Verdict::Unreadable, reading.species_index), None);
+                    log.note(seen.unreadable(reading.species_index), None);
                     break "unreadable";
                 }
                 match judge(target, reading) {
                     Verdict::Keep => {
-                        log.note(
-                            seen.trial(Verdict::Keep, reading.species_index),
-                            reading.dvs,
-                        );
+                        log.note(seen.matched(reading.species_index), reading.dvs);
                         matched = Some(reading);
                         break "match";
                     }
                     Verdict::Unreadable => {
-                        log.note(seen.trial(Verdict::Unreadable, reading.species_index), None);
+                        log.note(seen.unreadable(reading.species_index), None);
                         break "unreadable";
                     }
                     Verdict::Flee => pending = Some((reading, seen)),
                 }
             }
-            // A match already returned. A faint or a failed flee is not a
-            // completed trial, and neither one is allowed to press on.
+            // A match already returned. The lead fainting or a failed flee
+            // is not a completed trial, and neither one is allowed to press
+            // on.
             if battle.player.hp == 0 {
                 break "fainted";
             }
@@ -586,7 +588,7 @@ pub fn play(
                 // the wild Pokemon's own. The reading still counts once.
                 if let Some((reading, seen)) = pending.take() {
                     log.note(
-                        seen.ended(Verdict::Flee, Outcome::Fainted, reading.species_index),
+                        seen.fled(Outcome::Fainted, reading.species_index),
                         reading.dvs,
                     );
                 }
@@ -603,6 +605,12 @@ pub fn play(
             }
             if motion == MenuMove::Confirm {
                 confirmed_run = true;
+            } else if motion != MenuMove::Advance {
+                // The menu is up again after a RUN that did not end the
+                // battle, so that RUN is not what ends it later. Text after
+                // a RUN, such as the game's own "Got away safely!", is not
+                // the menu and leaves the RUN standing.
+                confirmed_run = false;
             }
             observation = driver.run(&press(menu_key(motion)))?;
             continue;
@@ -610,20 +618,25 @@ pub fn play(
         if cannot_escape(&observation) {
             break "cannot escape";
         }
-        if let Some((reading, seen)) = pending.take() {
-            // Both Pokemon were standing on the last battle sample. Without
-            // our RUN, the wild Pokemon left on its own, and the hunt goes
-            // on. Either way the reading is one finished trial.
-            let fled = if confirmed_run {
+        // A pending trial finishes only on an ending that was read: the
+        // battle scene is gone and the battle record is not merely unread.
+        // Two frames that disagree while the battle is still up are waited
+        // out below, and the same Pokemon is not judged twice.
+        let battle_over = observation.scene != Scene::Battle && observation.scene != Scene::Unknown;
+        if battle_over && let Some((reading, seen)) = pending.take() {
+            // The game's own text is the evidence that the wild Pokemon
+            // ended it. Without that text and without our RUN, the ending
+            // is not known, and the hunt stops as it always has.
+            let fled = if wild_fled {
+                Outcome::FledByPokemon
+            } else if confirmed_run {
                 Outcome::FledByUs
             } else {
-                Outcome::FledByPokemon
+                break "battle ended";
             };
-            log.note(
-                seen.ended(Verdict::Flee, fled, reading.species_index),
-                reading.dvs,
-            );
+            log.note(seen.fled(fled, reading.species_index), reading.dvs);
             confirmed_run = false;
+            wild_fled = false;
         }
         if let Some(stop) = grass_refusal(&observation) {
             break stop;
@@ -1038,13 +1051,20 @@ impl Seen {
         }
     }
 
-    /// A keep is a match, an unreadable reading is unreadable, and a flee
-    /// ended the way `fled` says.
-    fn trial(self, verdict: Verdict, species_index: Option<u8>) -> Trial {
-        self.ended(verdict, Outcome::FledByUs, species_index)
+    fn matched(self, species_index: Option<u8>) -> Trial {
+        self.ended(Verdict::Keep, Outcome::Matched, species_index)
     }
 
-    fn ended(self, verdict: Verdict, fled: Outcome, species_index: Option<u8>) -> Trial {
+    fn unreadable(self, species_index: Option<u8>) -> Trial {
+        self.ended(Verdict::Unreadable, Outcome::Unreadable, species_index)
+    }
+
+    /// A non-match whose battle ended the way `outcome` says.
+    fn fled(self, outcome: Outcome, species_index: Option<u8>) -> Trial {
+        self.ended(Verdict::Flee, outcome, species_index)
+    }
+
+    fn ended(self, verdict: Verdict, outcome: Outcome, species_index: Option<u8>) -> Trial {
         Trial {
             map: self.map,
             x: self.x,
@@ -1058,11 +1078,7 @@ impl Seen {
             rate_music: self.rate_music,
             flee_risk: species_index.and_then(flee_risk),
             verdict,
-            outcome: match verdict {
-                Verdict::Keep => Outcome::Matched,
-                Verdict::Unreadable => Outcome::Unreadable,
-                Verdict::Flee => fled,
-            },
+            outcome,
         }
     }
 }
@@ -1076,7 +1092,10 @@ fn grass_refusal(observation: &Observation) -> Option<&'static str> {
     if observation.bug_contest == Some(true) {
         return Some("bug contest");
     }
-    // On water the game uses the water table and its own slot odds.
+    // On water the game uses the water table and its own slot odds. The
+    // game decides that from the tile under the player (`CheckOnWater`).
+    // The player state stands in for it here: only a surfing player can
+    // be on a water tile.
     if observation.travel == Some(Travel::Surf) {
         return Some("surfing");
     }
@@ -1103,6 +1122,16 @@ fn species_table_known(observation: &Observation, map: Option<&str>) -> bool {
             observation.travel,
             Some(Travel::OnFoot | Travel::Bike | Travel::Other)
         )
+}
+
+/// "Wild X fled!", "fled from battle!" after Teleport, and "fled in fear!"
+/// after Roar or Whirlwind (pret data/text/battle.asm). "Got away safely!"
+/// is our own RUN and has no such word.
+fn fled_text(observation: &Observation) -> bool {
+    observation
+        .screen_text
+        .as_ref()
+        .is_some_and(|lines| lines.iter().any(|line| line.contains("fled")))
 }
 
 fn cannot_escape(observation: &Observation) -> bool {
@@ -1351,6 +1380,24 @@ mod tests {
         observation.scene = Scene::Scripted;
         observation.map_view = None;
         observation.screen_text = Some(vec!["Got away safely!▼".into()]);
+        observation
+    }
+
+    /// The wild Pokemon's own flee, as the battle shows it.
+    fn fled_away(spread: Dvs) -> Observation {
+        let mut observation = battle(spread, "");
+        observation.menu = None;
+        observation.screen_text = Some(vec!["Wild PIDGEY".into(), "fled!".into()]);
+        observation
+    }
+
+    /// A battle scene whose record was not read on this sample.
+    fn unread_battle() -> Observation {
+        use crate::observation::Scene;
+
+        let mut observation = overworld();
+        observation.scene = Scene::Battle;
+        observation.map_view = None;
         observation
     }
 
@@ -2041,8 +2088,12 @@ mod tests {
             battle(ordinary, " PACK  ▶RUN"),
             got_away(),
             overworld(),
-            // The second leaves before RUN is reached.
+            // The second leaves before RUN is reached, and the game says so.
             battle(other, "▶FIGHT  PKMN"),
+            fled_away(other),
+            // Two frames that disagree while the text is still up are not
+            // the end of the battle.
+            unread_battle(),
             overworld(),
             battle(shiny, "▶FIGHT  PKMN"),
         ]);
@@ -2088,6 +2139,86 @@ mod tests {
         assert_eq!(played.log.trials().len(), 1);
         assert_eq!(played.log.trials()[0].outcome, Outcome::Fainted);
         assert_eq!(played.log.readable(), 1);
+
+        // An unread sample in the middle of a battle does not end the
+        // trial, so the same Pokemon is one reading.
+        let mut script = script_of([
+            overworld(),
+            battle(ordinary, "▶FIGHT  PKMN"),
+            unread_battle(),
+            battle(ordinary, "▶PACK   RUN"),
+            battle(ordinary, " PACK  ▶RUN"),
+            got_away(),
+            overworld(),
+            battle(shiny, "▶FIGHT  PKMN"),
+        ]);
+        let played = play(
+            &mut script,
+            Method::WildGrass { map: "ROUTE_29" },
+            Target::Shiny,
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(played.stop, "match");
+        assert_eq!(played.log.readable(), 2);
+        assert_eq!(played.log.repeats(), 0);
+        assert_eq!(played.log.trials()[0].outcome, Outcome::FledByUs);
+
+        // A battle that ends with no RUN of ours and no text that the wild
+        // Pokemon left is not labelled. The hunt stops and counts nothing.
+        let mut script = script_of([overworld(), battle(ordinary, "▶FIGHT  PKMN"), overworld()]);
+        let played = play(
+            &mut script,
+            Method::WildGrass { map: "ROUTE_29" },
+            Target::Shiny,
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(played.stop, "battle ended");
+        assert!(played.log.trials().is_empty());
+        assert_eq!(played.log.readable(), 0);
+
+        // The game's text after our RUN is still part of that RUN.
+        let mut leaving = battle(ordinary, "");
+        leaving.menu = None;
+        leaving.screen_text = Some(vec!["Got away safely!".into()]);
+        let mut script = script_of([
+            overworld(),
+            battle(ordinary, " PACK  ▶RUN"),
+            leaving,
+            overworld(),
+            battle(shiny, "▶FIGHT  PKMN"),
+        ]);
+        let played = play(
+            &mut script,
+            Method::WildGrass { map: "ROUTE_29" },
+            Target::Shiny,
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(played.stop, "match");
+        assert_eq!(played.log.trials()[0].outcome, Outcome::FledByUs);
+
+        // A RUN that failed is not what ended a battle the wild Pokemon
+        // then left.
+        let mut script = script_of([
+            overworld(),
+            battle(ordinary, "▶PACK   RUN"),
+            battle(ordinary, " PACK  ▶RUN"),
+            battle(ordinary, "▶FIGHT  PKMN"),
+            fled_away(ordinary),
+            overworld(),
+            battle(shiny, "▶FIGHT  PKMN"),
+        ]);
+        let played = play(
+            &mut script,
+            Method::WildGrass { map: "ROUTE_29" },
+            Target::Shiny,
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(played.log.trials()[0].outcome, Outcome::FledByPokemon);
+        assert_eq!(played.log.readable(), 2);
 
         // An unreadable reading says so in both fields.
         let mut blank = battle(ordinary, "▶FIGHT  PKMN");
