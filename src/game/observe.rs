@@ -10,8 +10,8 @@ use super::{Dvs, tables};
 use crate::{
     Result,
     observation::{
-        Battle, BattleKind, Location, Menu, Moves, Observation, Player, Pokemon, Policy,
-        SCHEMA_VERSION, Scene, Stats,
+        AREA_BORDER, Bag, Battle, BattleKind, ItemCount, Location, Menu, Moves, Observation,
+        Player, Pokemon, Policy, SCHEMA_VERSION, Scene, Stats,
     },
 };
 use std::collections::BTreeMap;
@@ -51,6 +51,19 @@ const X_COORD: u16 = 0xd361;
 const STATUS_FLAGS_5: u16 = 0xd72f;
 const CURRENT_MENU_ITEM: u16 = 0xcc26;
 const MAX_MENU_ITEM: u16 = 0xcc28;
+const OVERWORLD_MAP: u16 = 0xc6e8;
+const OVERWORLD_MAP_END: u16 = 0xcbfc;
+const TILESET_BANK: u16 = 0xd52a;
+const TILESET_BLOCKS: u16 = 0xd52b;
+const TOWN_VISITED_FLAG: u16 = 0xd70a;
+const NUM_BAG_ITEMS: u16 = 0xd31c;
+const BAG_ITEMS: u16 = 0xd31d;
+/// `BAG_ITEM_CAPACITY` in pret constants/item_constants.asm.
+const MAX_BAG_ITEMS: usize = 20;
+/// Master, Ultra, Great, Poke, and Safari Ball item ids.
+const BALL_ITEMS: [u8; 5] = [0x01, 0x02, 0x03, 0x04, 0x08];
+/// Blocks of connected map kept around the current map in `wOverworldMap`.
+const MAP_BORDER_BLOCKS: usize = 3;
 const PARTY_STRUCT: usize = 44;
 const NAME_BYTES: usize = 11;
 
@@ -233,6 +246,28 @@ pub const VIEW_ROWS: usize = 9;
 /// The player's step in the view.
 pub const VIEW_PLAYER: (usize, usize) = (4, 4);
 
+/// View cells, as (row, column), touched by a sprite other than the player.
+/// Sprite 0 is the player; others block the steps they touch. Moving sprites
+/// can straddle two steps, so both are returned.
+fn sprite_cells(memory: &Snapshot) -> Vec<(usize, usize)> {
+    let mut cells = Vec::new();
+    for sprite in 1..16u16 {
+        let data = memory.slice(SPRITE_STATE_1 + sprite * 16, 16);
+        if data[0] == 0 || data[2] == 0xff {
+            continue;
+        }
+        let (y, x) = (usize::from(data[4]) + 4, usize::from(data[6]));
+        for row in [y / 16, y.div_ceil(16)] {
+            for column in [x / 16, x.div_ceil(16)] {
+                if row < VIEW_ROWS && column < VIEW_COLUMNS {
+                    cells.push((row, column));
+                }
+            }
+        }
+    }
+    cells
+}
+
 /// The game tests the bottom-left tile of each 2x2 step for collision (the
 /// player stands on screen tile 8, 9) against the tileset's passable list.
 fn map_view(memory: &Snapshot) -> Option<Vec<String>> {
@@ -249,21 +284,8 @@ fn map_view(memory: &Snapshot) -> Option<Vec<String>> {
             }
         }
     }
-    // Sprite 0 is the player; others block the steps they touch. Moving
-    // sprites can straddle two steps, so both are marked.
-    for sprite in 1..16u16 {
-        let data = memory.slice(SPRITE_STATE_1 + sprite * 16, 16);
-        if data[0] == 0 || data[2] == 0xff {
-            continue;
-        }
-        let (y, x) = (usize::from(data[4]) + 4, usize::from(data[6]));
-        for row in [y / 16, y.div_ceil(16)] {
-            for column in [x / 16, x.div_ceil(16)] {
-                if row < VIEW_ROWS && column < VIEW_COLUMNS {
-                    grid[row][column] = b'o';
-                }
-            }
-        }
+    for (row, column) in sprite_cells(memory) {
+        grid[row][column] = b'o';
     }
     grid[VIEW_PLAYER.1][VIEW_PLAYER.0] = b'@';
     Some(
@@ -271,6 +293,101 @@ fn map_view(memory: &Snapshot) -> Option<Vec<String>> {
             .map(|row| String::from_utf8_lossy(row).into_owned())
             .collect(),
     )
+}
+
+/// The whole current map with its border of connected maps, in steps.
+///
+/// `wOverworldMap` holds block ids for the map and three blocks of border on
+/// every side. A block is four by four tiles from the tileset's block data
+/// in the ROM, which is two by two steps. Each step is judged the way
+/// `map_view` judges it: by its bottom-left tile. Sprites on screen are
+/// marked from their screen positions. A sprite that is off screen is not
+/// marked, and the walker finds it by being refused that step.
+fn area(memory: &Snapshot, rom: &[u8]) -> Option<Vec<String>> {
+    let tileset = usize::from(memory.byte(CUR_MAP_TILESET));
+    let passable = tables::PASSABLE_TILES.get(tileset)?;
+    let grass = tables::GRASS_TILE.get(tileset).copied().flatten();
+    let width = usize::from(memory.byte(CUR_MAP_WIDTH));
+    let height = usize::from(memory.byte(CUR_MAP_HEIGHT));
+    let stride = width + 2 * MAP_BORDER_BLOCKS;
+    let rows = height + 2 * MAP_BORDER_BLOCKS;
+    let capacity = usize::from(OVERWORLD_MAP_END - OVERWORLD_MAP);
+    if width == 0 || height == 0 || stride * rows > capacity {
+        return None;
+    }
+    let bank = usize::from(memory.byte(TILESET_BANK));
+    let pointer = memory.slice(TILESET_BLOCKS, 2);
+    let pointer = usize::from(u16::from_le_bytes([pointer[0], pointer[1]]));
+    if !(0x4000..0x8000).contains(&pointer) {
+        return None;
+    }
+    let blocks = bank * 0x4000 + pointer - 0x4000;
+    let ids = memory.slice(OVERWORLD_MAP, stride * rows);
+    let mut grid = vec![vec![b'#'; stride * 2]; rows * 2];
+    for (index, id) in ids.iter().enumerate() {
+        let start = blocks + usize::from(*id) * 16;
+        let block = rom.get(start..start + 16)?;
+        let (row, column) = (index / stride, index % stride);
+        for step_y in 0..2 {
+            for step_x in 0..2 {
+                let tile = block[(step_y * 2 + 1) * 4 + step_x * 2];
+                if passable.contains(&tile) {
+                    grid[row * 2 + step_y][column * 2 + step_x] =
+                        if Some(tile) == grass { b',' } else { b'.' };
+                }
+            }
+        }
+    }
+    // The player's step is view cell (4, 4), so a view cell maps to the
+    // player's coordinates plus its offset from there.
+    let (x, y) = (
+        i32::from(memory.byte(X_COORD)),
+        i32::from(memory.byte(Y_COORD)),
+    );
+    for (row, column) in sprite_cells(memory) {
+        let grid_row = y + row as i32 - VIEW_PLAYER.1 as i32 + AREA_BORDER;
+        let grid_column = x + column as i32 - VIEW_PLAYER.0 as i32 + AREA_BORDER;
+        if let Some(cell) = usize::try_from(grid_row)
+            .ok()
+            .and_then(|row| grid.get_mut(row))
+            .and_then(|cells| cells.get_mut(usize::try_from(grid_column).ok()?))
+        {
+            *cell = b'o';
+        }
+    }
+    grid.into_iter()
+        .map(|row| String::from_utf8(row).ok())
+        .collect()
+}
+
+fn towns_visited(memory: &Snapshot) -> u16 {
+    let flags = memory.slice(TOWN_VISITED_FLAG, 2);
+    u16::from_le_bytes([flags[0], flags[1]])
+}
+
+/// The bag's ball stacks. Gen 1 has one bag, so there is no Key Items
+/// pocket to list.
+fn bag(memory: &Snapshot) -> Result<Bag> {
+    let count = usize::from(memory.byte(NUM_BAG_ITEMS));
+    if count > MAX_BAG_ITEMS {
+        return Err("bag item count is above the bag's capacity".into());
+    }
+    let entries = memory.slice(BAG_ITEMS, count * 2 + 1);
+    if entries[count * 2] != 0xff {
+        return Err("bag item list is not terminated".into());
+    }
+    let (pairs, _) = entries[..count * 2].as_chunks::<2>();
+    if pairs.iter().any(|[item, _]| *item == 0 || *item == 0xff) {
+        return Err("bag item list holds an empty entry".into());
+    }
+    Ok(Bag {
+        balls: pairs
+            .iter()
+            .filter(|[item, _]| BALL_ITEMS.contains(item))
+            .map(|&[item, count]| ItemCount { item, count })
+            .collect(),
+        key_items: Vec::new(),
+    })
 }
 
 fn stats(record: &[u8], offset: usize) -> Stats {
@@ -424,7 +541,12 @@ pub(super) fn stable<T: PartialEq>(
 }
 
 /// Build an observation from samples taken at the end of two consecutive frames.
-pub fn observe(previous: &Snapshot, current: &Snapshot, frame: u64) -> Observation {
+pub fn observe(
+    rom: Option<&[u8]>,
+    previous: &Snapshot,
+    current: &Snapshot,
+    frame: u64,
+) -> Observation {
     let mut unknown = BTreeMap::new();
     let scene = match (scene(previous), scene(current)) {
         (first, second) if first == second => second,
@@ -446,6 +568,17 @@ pub fn observe(previous: &Snapshot, current: &Snapshot, frame: u64) -> Observati
     let battle = stable(&mut unknown, "battle", battle(previous), battle(current)).flatten();
     let screen_text = matches!(scene, Scene::TextOrMenu | Scene::Battle | Scene::OutsideMap)
         .then(|| screen_text(current));
+    let bag = stable(&mut unknown, "bag", bag(previous), bag(current));
+    let towns_visited = stable(
+        &mut unknown,
+        "towns_visited",
+        Ok(towns_visited(previous)),
+        Ok(towns_visited(current)),
+    );
+    let area = match (scene, rom) {
+        (Scene::Overworld, Some(rom)) => area(current, rom),
+        _ => None,
+    };
     Observation {
         schema_version: SCHEMA_VERSION,
         game_id: "yellow-en-canonical".into(),
@@ -468,11 +601,12 @@ pub fn observe(previous: &Snapshot, current: &Snapshot, frame: u64) -> Observati
         repel_steps: None,
         encounter_kind: None,
         bug_contest: None,
-        area: None,
-        bag: None,
+        area,
+        bag,
         travel: None,
         grass_swarm: None,
         rate_music: None,
+        towns_visited,
     }
 }
 
@@ -492,6 +626,7 @@ pub(crate) mod tests {
         );
         set(PLAYER_MONEY, &[0x00, 0x30, 0x00]);
         set(PARTY_SPECIES, &[0xff]);
+        set(BAG_ITEMS, &[0xff]);
         set(CUR_MAP, &[0x26]);
         set(CUR_MAP_HEIGHT, &[4, 4]);
         set(UPDATE_SPRITES_ENABLED, &[1]);
@@ -526,6 +661,82 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_bag_lists_ball_stacks_only_when_the_list_is_well_formed() {
+        let read = |items: &[u8], count: u8| {
+            let mut bytes = blank();
+            let offset = usize::from(NUM_BAG_ITEMS - WRAM_START);
+            bytes[offset] = count;
+            bytes[offset + 1..offset + 1 + items.len()].copy_from_slice(items);
+            let memory = Snapshot::new(bytes).unwrap();
+            observe(None, &memory, &memory, 1)
+        };
+        // A Potion, five Poke Balls, and two Great Balls.
+        let seen = read(&[0x14, 1, 0x04, 5, 0x03, 2, 0xff], 3);
+        let bag = seen.bag.unwrap();
+        assert_eq!(bag.balls_of(0x04), 5);
+        assert_eq!(bag.balls_of(0x03), 2);
+        assert_eq!(bag.balls.len(), 2);
+        assert!(bag.key_items.is_empty());
+        assert_eq!(read(&[0xff], 0).bag.unwrap().balls, vec![]);
+        // A count that disagrees with the terminator, or is too large, is
+        // an unread bag, not an empty one.
+        for (items, count) in [(&[0x04u8, 5, 0xff][..], 2u8), (&[0xff][..], 21)] {
+            let seen = read(items, count);
+            assert!(seen.bag.is_none());
+            assert!(seen.unknown.contains_key("bag"));
+        }
+    }
+
+    #[test]
+    fn the_area_is_the_whole_map_with_its_border_from_the_rom_blocks() {
+        // A two by one block map on the Overworld tileset. Block 1 is all
+        // path tile 0x00, block 2 has grass 0x52 under its left steps, and
+        // block 0, the border, is all wall.
+        let mut rom = vec![0xffu8; 0x8000 * 2];
+        let blocks = 3 * 0x4000 + 0x100;
+        rom[blocks..blocks + 16].fill(0x01);
+        rom[blocks + 16..blocks + 32].fill(0x00);
+        rom[blocks + 32..blocks + 48].fill(0x00);
+        for row in [1, 3] {
+            rom[blocks + 32 + row * 4] = 0x52;
+        }
+        assert!(tables::PASSABLE_TILES[0].contains(&0x00));
+        assert!(tables::PASSABLE_TILES[0].contains(&0x52));
+        assert!(!tables::PASSABLE_TILES[0].contains(&0x01));
+        let mut bytes = blank();
+        let mut set = |address: u16, values: &[u8]| {
+            let offset = usize::from(address - WRAM_START);
+            bytes[offset..offset + values.len()].copy_from_slice(values);
+        };
+        set(CUR_MAP_TILESET, &[0]);
+        set(CUR_MAP_HEIGHT, &[1, 2]);
+        set(TILESET_BANK, &[3]);
+        set(TILESET_BLOCKS, &0x4100u16.to_le_bytes());
+        // Stride is 2 + 6 and there are 1 + 6 rows. The map row is row 3.
+        let mut map = vec![0u8; 8 * 7];
+        map[3 * 8 + 3] = 1;
+        map[3 * 8 + 4] = 2;
+        // One block of the connected map above the left block.
+        map[2 * 8 + 3] = 1;
+        set(OVERWORLD_MAP, &map);
+        set(Y_COORD, &[0, 0]);
+        let memory = Snapshot::new(bytes).unwrap();
+        let seen = observe(Some(&rom), &memory, &memory, 1);
+        let area = seen.area.unwrap();
+        assert_eq!(area.len(), 14);
+        assert!(area.iter().all(|row| row.len() == 16));
+        // Map step (x, y) is at row y + 6, column x + 6.
+        assert_eq!(&area[6][6..10], "..,.");
+        assert_eq!(&area[7][6..10], "..,.");
+        assert_eq!(&area[5][6..10], "..##");
+        assert_eq!(&area[8][6..10], "####");
+        assert_eq!(&area[6][..6], "######");
+        // Without the ROM, or with a block pointer outside the bank, the
+        // area is absent, not guessed.
+        assert!(observe(None, &memory, &memory, 1).area.is_none());
+    }
+
+    #[test]
     fn decodes_text_and_rejects_unterminated_or_unmapped_bytes() {
         assert_eq!(
             decode_text(&[0x8f, 0xa8, 0xe7, 0xf7, 0x50]).unwrap(),
@@ -538,7 +749,7 @@ pub(crate) mod tests {
     #[test]
     fn reports_empty_party_before_the_starter_and_exact_dvs_after() {
         let empty = Snapshot::new(blank()).unwrap();
-        let observation = observe(&empty, &empty, 10);
+        let observation = observe(None, &empty, &empty, 10);
         assert_eq!(observation.party, Some(vec![]));
         assert_eq!(observation.scene, Scene::Overworld);
         assert_eq!(observation.player.unwrap().money, 3000);
@@ -553,7 +764,7 @@ pub(crate) mod tests {
         assert!(observation.bug_contest.is_none());
 
         let got = Snapshot::new(with_pikachu(blank())).unwrap();
-        let party = observe(&got, &got, 11).party.unwrap();
+        let party = observe(None, &got, &got, 11).party.unwrap();
         assert_eq!(party[0].species.as_deref(), Some("Pikachu"));
         assert_eq!(party[0].nickname.as_deref(), Some("PIKACHU"));
         assert_eq!(party[0].dvs, Dvs::from_packed([0xa7, 0x3c]));
@@ -564,7 +775,7 @@ pub(crate) mod tests {
     fn disagreeing_or_malformed_samples_stay_unknown() {
         let before = Snapshot::new(blank()).unwrap();
         let after = Snapshot::new(with_pikachu(blank())).unwrap();
-        let observation = observe(&before, &after, 12);
+        let observation = observe(None, &before, &after, 12);
         assert!(observation.party.is_none());
         assert_eq!(
             observation.unknown["party"],
@@ -574,21 +785,21 @@ pub(crate) mod tests {
         let mut bytes = with_pikachu(blank());
         bytes[usize::from(PARTY_MONS - WRAM_START) + 41] += 3; // Speed off the formula
         let torn = Snapshot::new(bytes).unwrap();
-        let observation = observe(&torn, &torn, 13);
+        let observation = observe(None, &torn, &torn, 13);
         assert!(observation.party.is_none());
         assert!(observation.unknown["party"].contains("stats do not fit"));
 
         let mut bytes = with_pikachu(blank());
         bytes[usize::from(PARTY_MONS - WRAM_START) + 33] = 0; // level 0
         let broken = Snapshot::new(bytes).unwrap();
-        let observation = observe(&broken, &broken, 13);
+        let observation = observe(None, &broken, &broken, 13);
         assert!(observation.party.is_none());
         assert!(observation.unknown.contains_key("party"));
 
         let mut bytes = blank();
         bytes[usize::from(IS_IN_BATTLE - WRAM_START)] = 0xff;
         let ending = Snapshot::new(bytes).unwrap();
-        let observation = observe(&ending, &ending, 14);
+        let observation = observe(None, &ending, &ending, 14);
         assert_eq!(observation.scene, Scene::Unknown);
         assert!(observation.unknown.contains_key("battle"));
         assert!(Snapshot::new(vec![0; 10]).is_err());
@@ -599,7 +810,7 @@ pub(crate) mod tests {
         let mut bytes = blank();
         bytes[usize::from(CUR_MAP_HEIGHT - WRAM_START)] = 0;
         let intro = Snapshot::new(bytes).unwrap();
-        let observation = observe(&intro, &intro, 15);
+        let observation = observe(None, &intro, &intro, 15);
         assert_eq!(observation.scene, Scene::OutsideMap);
         assert!(observation.location.is_none());
         assert!(observation.unknown.contains_key("location"));

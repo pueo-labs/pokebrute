@@ -409,7 +409,7 @@ pub fn co_play(
             .map(|lead| lead.level)
             .ok_or("Start or continue a game with a party first")?;
         let goal_line = format!(
-            "Goal: the lead reaches Lv {} on Route 1, healing at home below 40% HP, within 30 battles.",
+            "Goal: the lead reaches Lv {} on Route 1, healing below 40% HP, within 30 battles. It fights wild Pokemon.",
             level.saturating_add(1)
         );
         {
@@ -424,6 +424,7 @@ pub fn co_play(
             target_level: level.saturating_add(1),
             heal_below_percent: 40,
             max_battles: 30,
+            wild: pokebrute::journey::Wild::Fight,
         };
         let notify = |report: &pokebrute::grind::Report| {
             let mut state = state.lock().unwrap();
@@ -444,12 +445,12 @@ pub fn co_play(
                     state.event(&format!("The lead reached Lv {reached}"));
                 }
                 "healing" => {
-                    state.phrase = Some("Walking home to heal".into());
-                    state.event(&format!("Heading home to heal at {}", event.detail));
+                    state.phrase = Some("Walking to heal".into());
+                    state.event(&format!("Heading to heal at {}", event.detail));
                 }
                 "heal" => {
                     state.phrase = Some("Grinding on Route 1".into());
-                    state.event("Healed at home");
+                    state.event("Healed");
                 }
                 _ => {}
             }
@@ -457,7 +458,7 @@ pub fn co_play(
         pokebrute::grind::grind(
             &mut driver,
             goal,
-            pokebrute::grind::heal_at_home,
+            |driver| pokebrute::grind::heal(driver, pokebrute::grind::HealAt::Auto, goal.wild),
             600_000,
             notify,
         )

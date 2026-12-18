@@ -456,6 +456,36 @@ pub enum BattleOutcome {
     Lost,
     /// Neither side was observed at 0 HP (for example, running away).
     Ended,
+    /// The player's active Pokemon has no HP left and the battle is still
+    /// open. Only `fight_with` returns this, when asked to.
+    LeadFainted,
+    /// The game offered a move that does not fit, and nothing was answered.
+    /// Only `fight_with` returns this, when asked to.
+    NewMove,
+}
+
+/// When `fight_with` stops and gives the controller back instead of
+/// playing on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Returns {
+    /// Stop as soon as the lead has no HP, with the battle still open.
+    pub on_faint: bool,
+    /// Stop when the game says a Pokemon is trying to learn a move that
+    /// does not fit, before any answer.
+    pub on_new_move: bool,
+}
+
+impl Returns {
+    /// Play the battle to its end and decline a move that does not fit.
+    pub const NEVER: Self = Self {
+        on_faint: false,
+        on_new_move: false,
+    };
+    /// Give the controller back on a faint and on a move offer.
+    pub const TO_PLAYER: Self = Self {
+        on_faint: true,
+        on_new_move: true,
+    };
 }
 
 fn text_contains(observation: &Observation, needle: &str) -> bool {
@@ -509,6 +539,16 @@ fn battle_input(observation: &Observation) -> Vec<Segment> {
 /// declining to replace moves on level-up and advancing all other text.
 /// Returns once the battle has ended and the state settles.
 pub fn fight(driver: &mut impl Driver, budget: u64) -> Result<(Observation, BattleOutcome)> {
+    fight_with(driver, budget, Returns::NEVER)
+}
+
+/// `fight`, with the stops in `returns`. A stop presses nothing more: the
+/// faint text or the move offer is left on screen for the player.
+pub fn fight_with(
+    driver: &mut impl Driver,
+    budget: u64,
+    returns: Returns,
+) -> Result<(Observation, BattleOutcome)> {
     let limit = driver.frames() + budget;
     let mut observation = driver.run(&[Segment { keys: 0, frames: 2 }])?;
     let mut last = None;
@@ -516,6 +556,13 @@ pub fn fight(driver: &mut impl Driver, budget: u64) -> Result<(Observation, Batt
     loop {
         if let Some(battle) = &observation.battle {
             last = Some((battle.player.hp, battle.opponent.hp));
+            if returns.on_faint && observation.scene == Scene::Battle && battle.player.hp == 0 {
+                return Ok((observation, BattleOutcome::LeadFainted));
+            }
+        }
+        // "X is trying to learn Y!" comes before the question, in both games.
+        if returns.on_new_move && text_contains(&observation, "trying to") {
+            return Ok((observation, BattleOutcome::NewMove));
         }
         if observation.scene == Scene::Battle || observation.scene == Scene::Unknown {
             left_battle = 0;

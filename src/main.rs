@@ -26,7 +26,7 @@ fn main() {
     }
     match command.as_str() {
         "inspect" | "prepare" | "worker" | "smoke" | "starter-search" | "grind" | "hunt"
-        | "reach" | "doctor" => {}
+        | "reach" | "travel" | "doctor" => {}
         #[cfg(feature = "desktop")]
         "play" => {}
         #[cfg(not(feature = "desktop"))]
@@ -98,6 +98,7 @@ fn run(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
         "grind" => grind(&options)?,
         "hunt" => hunt(&options)?,
         "reach" => reach(&options)?,
+        "travel" => travel(&options)?,
         #[cfg(feature = "desktop")]
         "play" => desktop::run(Path::new(option("--session")?), &backend(&options)?)?,
         "doctor" => {
@@ -135,6 +136,7 @@ Search:
 
 Co-play:
   grind           Local scripted co-player raising the party lead on Route 1
+  travel          Walk Yellow between Route 1, Viridian City, and its Center
 
 Tools:
   inspect         Read ROM and save files, emitting JSON summary
@@ -254,14 +256,30 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "grind",
-        usage: "Usage: pokebrute grind --session DIRECTORY --target-level N [options]\n  --session DIRECTORY  Yellow session to continue. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --target-level N  Party-lead level to reach. Required.\n  --heal-below PERCENT  Go home below this HP percent. Default: 40.\n  --max-battles N  Stop after this many battles. Default: 100.\n  --save  Save in the game afterwards. Default: off. Also accepts true.\nLocal scripted co-player raising the party lead on Route 1.",
+        usage: "Usage: pokebrute grind --session DIRECTORY --target-level N [options]\n  --session DIRECTORY  Yellow session to continue. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --target-level N  Party-lead level to reach. Required.\n  --heal-below PERCENT  Heal below this HP percent. Default: 40.\n  --heal-at PLACE  auto, home, or center. Default: auto.\n  --wild POLICY  fight, flee, or catch. Default: fight.\n  --max-battles N  Stop after this many battles. Default: 100.\n  --save  Save in the game afterwards. Default: off. Also accepts true.\nLocal scripted co-player raising the party lead on Route 1.\nauto heals at the Viridian Pokemon Center once the save has been to\nViridian City, and with Mom until then.\nThe controller comes back when the lead faints, a move that does not\nfit is offered, the battle budget is hit, or a catch cannot be made.",
         options: &[
             value("--session"),
             value("--backend"),
             value("--target-level"),
             value("--heal-below"),
+            value("--heal-at"),
+            value("--wild"),
             value("--max-battles"),
             flag("--save"),
+            flag("--help"),
+            flag("-h"),
+        ],
+    },
+    CommandSpec {
+        name: "travel",
+        usage: "Usage: pokebrute travel --session DIRECTORY --to PLACE [options]\n  --session DIRECTORY  Yellow session to continue. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --to PLACE  viridian-city, center, or route-1. Required.\n  --wild POLICY  fight, flee, or catch. Default: flee.\n  --save  Save in the game afterwards. Default: off.\n  --trace  Write scene, place, battle, and text changes to standard error.\nLocal scripted co-player walking one segment of Yellow.\nStart on Route 1, in Viridian City, or in its Pokemon Center.\ncenter heals at the Viridian Pokemon Center and stops at its door.\nroute-1 stops on the nearest Route 1 grass.\nThe controller comes back when the lead faints or a move is offered.",
+        options: &[
+            value("--session"),
+            value("--backend"),
+            value("--to"),
+            value("--wild"),
+            flag("--save"),
+            flag("--trace"),
             flag("--help"),
             flag("-h"),
         ],
@@ -703,7 +721,8 @@ fn backend(options: &BTreeMap<String, String>) -> Result<PathBuf> {
 }
 
 /// Local scripted co-play: continue the saved game and raise the party lead
-/// to a target level on Route 1, healing at home. Supports saves in Pallet
+/// to a target level on Route 1, healing with Mom or at the Viridian Pokemon
+/// Center. Supports saves in Pallet
 /// Town, Red's house, Oak's lab, or Route 1. With --save, saves in game afterward.
 fn grind(options: &BTreeMap<String, String>) -> Result<()> {
     require_yellow(Path::new(
@@ -724,7 +743,12 @@ fn grind(options: &BTreeMap<String, String>) -> Result<()> {
             .parse()?,
         heal_below_percent: get("--heal-below").map_or(Ok(40), str::parse)?,
         max_battles: get("--max-battles").map_or(Ok(100), str::parse)?,
+        wild: get("--wild").map_or(
+            Ok(pokebrute::journey::Wild::Fight),
+            pokebrute::journey::Wild::parse,
+        )?,
     };
+    let heal_at = get("--heal-at").map_or(Ok(grind::HealAt::Auto), grind::HealAt::parse)?;
     if !(1..=100).contains(&goal.target_level) {
         return Err("--target-level must be from 1 to 100".into());
     }
@@ -739,7 +763,7 @@ fn grind(options: &BTreeMap<String, String>) -> Result<()> {
     let report = grind::grind(
         &mut driver,
         goal,
-        grind::heal_at_home,
+        |driver| grind::heal(driver, heal_at, goal.wild),
         3_000_000,
         |report| {
             if let Some(event) = report.events.last() {
@@ -757,6 +781,84 @@ fn grind(options: &BTreeMap<String, String>) -> Result<()> {
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({ "report": report, "export": export }))?
+    );
+    Ok(())
+}
+
+/// Local scripted co-play: continue the saved Yellow game and walk one
+/// segment between Route 1, Viridian City, and its Pokemon Center.
+fn travel(options: &BTreeMap<String, String>) -> Result<()> {
+    use pokebrute::{
+        client::Client,
+        journey::{self, Walked, Wild},
+        routine::{self, Traced, WorkerDriver},
+        search,
+    };
+    let get = |key: &str| options.get(key).map(String::as_str);
+    let directory = Path::new(get("--session").ok_or("Missing --session")?);
+    require_yellow(directory)?;
+    let to = get("--to").ok_or("Missing --to")?;
+    if !["viridian-city", "center", "route-1"].contains(&to) {
+        return Err("--to must be viridian-city, center, or route-1".into());
+    }
+    let wild = get("--wild").map_or(Ok(Wild::Flee), Wild::parse)?;
+    let save = options.contains_key("--save");
+    let backend = backend(options)?;
+    let mut client = Client::spawn_headless(&std::env::current_exe()?, directory, &backend)?;
+    let mut driver = WorkerDriver::start(&mut client)?;
+    fn go(driver: &mut impl routine::Driver, to: &str, wild: Wild) -> Result<Walked> {
+        routine::continue_saved_game(driver, 6000)?;
+        match to {
+            "viridian-city" => journey::to_viridian(driver, wild),
+            "center" => journey::heal_at_center(driver, wild),
+            _ => journey::to_route_1_grass(driver, wild),
+        }
+    }
+    let walked = if options.contains_key("--trace") {
+        go(&mut Traced::new(&mut driver), to, wild)
+    } else {
+        go(&mut driver, to, wild)
+    };
+    let walked = match walked {
+        Ok(walked) => walked,
+        Err(error) => {
+            client.stop()?;
+            return Err(error);
+        }
+    };
+    let (handback, observation) = match walked {
+        Walked::Arrived(observation) => (None, observation),
+        Walked::HandedBack(why, observation) => (Some(why.reason()), observation),
+    };
+    // A handback leaves a battle or a prompt open, and that is not saved.
+    let saved = if save && handback.is_none() {
+        search::save_in_game(&mut driver)?;
+        true
+    } else {
+        false
+    };
+    client.stop()?;
+    let location = observation.location.as_ref();
+    let lead = observation.party.as_ref().and_then(|party| party.first());
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "to": to,
+            "wild_policy": wild.label(),
+            "arrived": handback.is_none(),
+            "handback": handback,
+            "map": location.and_then(|location| location.map.clone()),
+            "x": location.map(|location| location.x),
+            "y": location.map(|location| location.y),
+            "lead": lead.map(|lead| serde_json::json!({
+                "species": lead.species,
+                "level": lead.level,
+                "hp": lead.hp,
+                "max_hp": lead.max_hp,
+            })),
+            "poke_balls": journey::poke_balls(&observation),
+            "saved": saved,
+        }))?
     );
     Ok(())
 }
