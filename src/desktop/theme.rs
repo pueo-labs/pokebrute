@@ -99,13 +99,13 @@ impl ThemeKind {
                 text_body: hex("#8bac0f"),
                 text_dim: hex("#8bac0f"),
                 text_muted: hex("#306230"),
-                muted: hex("#1e4d1e"),
+                muted: hex("#173f17"),
                 accent: hex("#9bbc0f"),
-                accent_dim: hex("#1e4d1e"),
+                accent_dim: hex("#0f380f"),
                 accent_bright: hex("#9bbc0f"),
-                info: hex("#8bac0f"),
-                info_dim: hex("#1e4d1e"),
-                info_bright: hex("#9bbc0f"),
+                info: hex("#9bbc0f"),
+                info_dim: hex("#8bac0f"),
+                info_bright: hex("#0f380f"),
                 success: hex("#9bbc0f"),
                 warning: hex("#8bac0f"),
                 error: hex("#0f380f"),
@@ -429,12 +429,33 @@ background = "not-a-color"
         }
     }
 
+    /// Green Screen has four phosphor shades, so its three owner badges
+    /// differ by fill as well as by label: You is the dark screen with a
+    /// bright edge, Co-player is lit (dark text on a light fill), and Paused
+    /// is a dim well. Every label still reads at 4.5 to 1.
     #[test]
-    fn green_screen_keeps_the_phosphor_info_ramp() {
+    fn green_screen_badges_are_readable_and_distinct() {
         let palette = ThemeKind::GreenScreen.palette();
-        assert_eq!(palette.info, hex("#8bac0f"));
-        assert_eq!(palette.info_dim, hex("#1e4d1e"));
-        assert_eq!(palette.info_bright, hex("#9bbc0f"));
+        let ramp = ["#0f380f", "#306230", "#8bac0f", "#9bbc0f"].map(hex);
+        for role in [
+            palette.info,
+            palette.info_dim,
+            palette.info_bright,
+            palette.accent_dim,
+        ] {
+            assert!(ramp.contains(&role), "badge colours stay on the ramp");
+        }
+        assert!(contrast(palette.info_bright, palette.info_dim) >= 4.5);
+        assert!(contrast(palette.accent_bright, palette.accent_dim) >= 4.5);
+        assert!(contrast(palette.text_body, palette.muted) >= 4.5);
+        assert_ne!(palette.info_dim, palette.accent_dim);
+        assert_ne!(palette.info_dim, palette.muted);
+        assert_ne!(palette.accent_dim, palette.muted);
+        for fill in [palette.info_dim, palette.accent_dim, palette.muted] {
+            assert_ne!(fill, palette.surface_header, "a badge is not the header");
+        }
+        // The meter track shares the muted role and sits on a card.
+        assert_ne!(palette.muted, palette.surface);
     }
 
     #[test]
