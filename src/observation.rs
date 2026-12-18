@@ -93,6 +93,10 @@ pub struct Pokemon {
     /// Held item when the reader established it. Absence is unknown, not "no item".
     #[serde(default)]
     pub held_item: Option<u8>,
+    /// True for an unhatched Egg in the party. Its species and moves are
+    /// what will hatch, and it cannot battle or use a field move.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub egg: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,6 +147,62 @@ pub struct Battle {
     pub kind: BattleKind,
     pub player: Pokemon,
     pub opponent: Pokemon,
+}
+
+/// The way the player faces on the overworld, from Crystal
+/// `wPlayerDirection`. A rod and Headbutt act on the tile in front.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Facing {
+    Down,
+    Up,
+    Left,
+    Right,
+}
+
+impl Facing {
+    /// One step in this direction, in map coordinates.
+    pub fn step(self) -> (i32, i32) {
+        match self {
+            Self::Down => (0, 1),
+            Self::Up => (0, -1),
+            Self::Left => (-1, 0),
+            Self::Right => (1, 0),
+        }
+    }
+}
+
+/// `Observation::area` mark for water, as the game's own permission table
+/// classes the tile.
+pub const AREA_WATER: u8 = b'~';
+/// `Observation::area` mark for a tree that Headbutt can shake.
+pub const AREA_HEADBUTT_TREE: u8 = b'T';
+/// `Observation::area` mark for a small tree that Cut removes.
+pub const AREA_CUT_TREE: u8 = b'c';
+
+/// Story progress on the way to Headbutt, from the game's own event flags
+/// (pret `constants/event_flags.asm`). Crystal only.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Story {
+    /// `EVENT_GAVE_MYSTERY_EGG_TO_ELM`: the errand that opens the story
+    /// past New Bark Town is done.
+    pub gave_mystery_egg: bool,
+    /// `EVENT_GOT_TOGEPI_EGG_FROM_ELMS_AIDE`.
+    pub got_togepi_egg: bool,
+    /// `EVENT_AZALEA_TOWN_SLOWPOKETAIL_ROCKET`: Kurt has run to the well
+    /// and its guard is gone.
+    pub kurt_left_for_well: bool,
+    /// `EVENT_CLEARED_SLOWPOKE_WELL`.
+    pub cleared_slowpoke_well: bool,
+    /// `EVENT_HERDED_FARFETCHD`.
+    pub herded_farfetchd: bool,
+    /// `EVENT_GOT_HM01_CUT`.
+    pub got_hm_cut: bool,
+    /// `EVENT_GOT_TM02_HEADBUTT`.
+    pub got_tm_headbutt: bool,
+    /// `wFarfetchdPosition`: where the bird stands in Ilex Forest, 1 to 10.
+    pub farfetchd_position: u8,
 }
 
 /// How the player is moving, from Crystal `wPlayerState`. Wild Pokemon on
@@ -283,8 +343,31 @@ pub struct Observation {
     /// Today's fishing swarm. Absence is unread. Crystal only.
     #[serde(default)]
     pub fish_swarm: Option<crate::game::methods::FishSwarm>,
+    /// Which way the player faces. Crystal only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facing: Option<Facing>,
+    /// Story flags the road to Headbutt decides from. Crystal only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub story: Option<Story>,
     /// Bag pockets when both frames agreed. Absence is unread, not empty.
     /// Crystal only.
     #[serde(default)]
     pub bag: Option<Bag>,
+}
+
+impl Observation {
+    /// The `area` mark of the tile in front of the player. None when the
+    /// place, the facing, or the map was not read.
+    pub fn ahead(&self) -> Option<u8> {
+        let location = self.location.as_ref()?;
+        let (dx, dy) = self.facing?.step();
+        let column = usize::try_from(i32::from(location.x) + dx + AREA_BORDER).ok()?;
+        let row = usize::try_from(i32::from(location.y) + dy + AREA_BORDER).ok()?;
+        self.area
+            .as_ref()?
+            .get(row)?
+            .as_bytes()
+            .get(column)
+            .copied()
+    }
 }

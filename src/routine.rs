@@ -511,12 +511,46 @@ pub fn best_move(observation: &Observation) -> Option<usize> {
     })
 }
 
+/// The current HP on a party list row such as `▶  QUILAVA     0/ 45`: the
+/// number before the slash. None when the row has no slash.
+fn row_hp(row: &str) -> Option<u32> {
+    // The HP is the last field of the row, so a slash in a nickname is
+    // not mistaken for it.
+    let before = &row[..row.rfind('/')?];
+    let digits: String = before
+        .chars()
+        .rev()
+        .skip_while(|character| character.is_whitespace())
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.chars().rev().collect::<String>().parse().ok()
+}
+
 /// Input for one battle decision under the local scripted policy.
 fn battle_input(observation: &Observation) -> Vec<Segment> {
     let cursor = observation.menu.as_ref();
     // Keep the current moves when a new one cannot fit.
     if text_contains(observation, "make room") && cursor.is_some() {
         return press(B, 4, 16);
+    }
+    // "Will PLAYER change POKeMON?" after a trainer's Pokemon faints, when
+    // the party has another that can battle. The lead stays in.
+    if text_contains(observation, "change")
+        && text_contains(observation, "Will")
+        && cursor.is_some_and(|menu| menu.cursor_line.contains("▶YES"))
+    {
+        return press(B, 4, 16);
+    }
+    // Crystal's party list after the lead faints: "Which PKMN?". Send out
+    // the first row that shows HP left. An Egg row shows no HP.
+    if text_contains(observation, "Which PKMN?")
+        && let Some(menu) = cursor
+    {
+        return if row_hp(&menu.cursor_line).is_some_and(|hp| hp > 0) {
+            press(A, 4, 16)
+        } else {
+            press(DOWN, 4, 12)
+        };
     }
     if cursor.is_some_and(|menu| menu.cursor_line.starts_with("▶FIGHT")) {
         return press(A, 4, 16);
@@ -789,5 +823,43 @@ mod tests {
             "##########",
         ]);
         assert_eq!(plan_step(&stuck, (4, 20)), None);
+    }
+
+    #[test]
+    fn the_lead_stays_in_when_a_trainer_battle_offers_a_switch() {
+        use crate::testkit::{battle, mon, overworld};
+
+        let base = overworld(vec![mon(25, [0x12, 0x34], 20)], 0);
+        let asked = battle(
+            &base,
+            mon(16, [0x12, 0x34], 10),
+            &["▶YES", "NO", "Will A", "change POKéMON?"],
+        );
+        assert_eq!(battle_input(&asked)[0].keys, B);
+        // After a faint the list is read: a fainted row and an Egg row are
+        // passed over, and a row with HP left is sent out.
+        assert_eq!(row_hp("▶  QUILAVA     0/ 45"), Some(0));
+        assert_eq!(row_hp("▶  PIDGEY     15/ 15"), Some(15));
+        assert_eq!(row_hp("▶  QUILAVA    10/ 45"), Some(10));
+        assert_eq!(row_hp("▶  EGG"), None);
+        assert_eq!(row_hp("▶  A/7        0/ 45"), Some(0));
+        let list = |row: &str| {
+            let shown = battle(
+                &base,
+                mon(16, [0x12, 0x34], 10),
+                &[row, "CANCEL", "Which PKMN?"],
+            );
+            battle_input(&shown)[0].keys
+        };
+        assert_eq!(list("▶  QUILAVA     0/ 45"), DOWN);
+        assert_eq!(list("▶  EGG"), DOWN);
+        assert_eq!(list("▶  PIDGEY     15/ 15"), A);
+        // The same cursor under any other text is not that question.
+        let other = battle(
+            &base,
+            mon(16, [0x12, 0x34], 10),
+            &["▶YES", "NO", "Give up?"],
+        );
+        assert_eq!(battle_input(&other)[0].keys, A);
     }
 }

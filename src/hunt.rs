@@ -19,7 +19,8 @@ use crate::game::methods::{self, FishSwarm, Rod};
 use crate::game::{Dvs, Game, gen2_shiny};
 use crate::grind::grass_direction;
 use crate::observation::{
-    BattleKind, EncounterKind, Observation, Pokemon, RateMusic, Scene, TimeOfDay, Travel,
+    AREA_HEADBUTT_TREE, AREA_WATER, BattleKind, EncounterKind, Observation, Pokemon, RateMusic,
+    Scene, TimeOfDay, Travel,
 };
 use crate::protocol::Segment;
 use crate::routine::{A, B, DOWN, Driver, LEFT, RIGHT, SELECT};
@@ -1089,20 +1090,36 @@ fn try_refusal(method: Method, observation: &Observation) -> Option<&'static str
         Method::Fishing { .. } => match observation.registered_item {
             None => Some("rod not read"),
             Some(item) if Rod::from_item(item).is_none() => Some("no rod on select"),
-            Some(_) => None,
+            Some(_) => facing_refusal(observation, AREA_WATER, "not facing water"),
         },
         Method::Headbutt { .. } => match observation.party.as_ref() {
             None => Some("party not read"),
             Some(party)
                 if !party
                     .iter()
-                    .any(|member| member.moves.ids.contains(&HEADBUTT)) =>
+                    .any(|member| !member.egg && member.moves.ids.contains(&HEADBUTT)) =>
             {
                 Some("no headbutt")
             }
-            Some(_) => None,
+            Some(_) => facing_refusal(observation, AREA_HEADBUTT_TREE, "not facing a tree"),
         },
         Method::WildGrass { .. } | Method::OddEgg => None,
+    }
+}
+
+/// The game acts on the tile in front of the player (pret `FishFunction`,
+/// `HeadbuttFunction`). That tile is read from the map before the button: an
+/// unread place, facing, or map does not authorize it, and neither does a
+/// person or an item standing there.
+fn facing_refusal(
+    observation: &Observation,
+    wanted: u8,
+    otherwise: &'static str,
+) -> Option<&'static str> {
+    match observation.ahead() {
+        None => Some("facing not read"),
+        Some(mark) if mark == wanted => None,
+        Some(_) => Some(otherwise),
     }
 }
 
@@ -1730,6 +1747,7 @@ mod tests {
             experience: None,
             shiny: Some(gen2_shiny(&spread)),
             held_item: Some(item),
+            egg: false,
         }
     }
 
@@ -1772,6 +1790,8 @@ mod tests {
             towns_visited: None,
             registered_item: None,
             fish_swarm: None,
+            facing: None,
+            story: None,
         }
     }
 
@@ -2940,8 +2960,21 @@ mod tests {
     }
 
     /// The player faces water with this item on SELECT.
+    /// The whole map as the adapter marks it, with `mark` on the tile to
+    /// the right of the player at (4, 4), who faces it.
+    fn facing_right(mut observation: Observation, mark: u8) -> Observation {
+        use crate::observation::{AREA_BORDER, Facing};
+
+        let border = AREA_BORDER as usize;
+        let mut rows = vec![".".repeat(10 + 2 * border); 9 + 2 * border];
+        rows[4 + border].replace_range(5 + border..=5 + border, &char::from(mark).to_string());
+        observation.area = Some(rows);
+        observation.facing = Some(Facing::Right);
+        observation
+    }
+
     fn by_water(item: Option<u8>) -> Observation {
-        let mut observation = overworld();
+        let mut observation = facing_right(overworld(), AREA_WATER);
         observation.registered_item = item;
         observation.fish_swarm = Some(FishSwarm::None);
         observation
@@ -3173,6 +3206,22 @@ mod tests {
         let played = play(&mut script, FISHING, Target::Shiny, 10_000).unwrap();
         assert_eq!(played.stop, "unreadable");
         assert_eq!(script.presses, vec![crate::routine::SELECT]);
+        // Land or a person in front is not water, and an unread map
+        // authorizes nothing.
+        for mark in [b'.', b'o', AREA_HEADBUTT_TREE] {
+            let mut ashore = facing_right(overworld(), mark);
+            ashore.registered_item = Some(0x3a);
+            let mut script = script_of([ashore]);
+            let played = play(&mut script, FISHING, Target::Shiny, 10_000).unwrap();
+            assert_eq!(played.stop, "not facing water");
+            assert!(script.presses.is_empty());
+        }
+        let mut unread = by_water(Some(0x3a));
+        unread.area = None;
+        let mut script = script_of([unread]);
+        let played = play(&mut script, FISHING, Target::Shiny, 10_000).unwrap();
+        assert_eq!(played.stop, "facing not read");
+        assert!(script.presses.is_empty());
         // The game refuses a rod while surfing, so nothing is pressed.
         let mut surfing = by_water(Some(0x3a));
         surfing.travel = Some(Travel::Surf);
@@ -3241,7 +3290,7 @@ mod tests {
     #[test]
     fn headbutt_answers_only_its_own_question_and_logs_the_tree_set() {
         let shiny = dvs(2, 10, 10, 10);
-        let tree = || knows_headbutt(overworld());
+        let tree = || knows_headbutt(facing_right(overworld(), AREA_HEADBUTT_TREE));
         let mut question = says(&["Want to HEADBUTT", "it?"]);
         question.menu = Some(Menu {
             cursor_line: "▶YES".into(),
@@ -3300,7 +3349,35 @@ mod tests {
         let played = play(&mut script, HEADBUTTING, Target::Shiny, 10_000).unwrap();
         assert_eq!(played.stop, "no headbutt");
         assert!(script.presses.is_empty());
+        // An Egg's moves do not count: the game's own check skips it.
+        let mut egg = mon(dvs(8, 8, 8, 8), 0);
+        egg.moves.ids = [HEADBUTT, 0, 0, 0];
+        egg.egg = true;
+        let mut carrying = facing_right(overworld(), AREA_HEADBUTT_TREE);
+        carrying.party = Some(vec![mon(dvs(8, 8, 8, 8), 0), egg]);
+        let mut script = script_of([carrying]);
+        let played = play(&mut script, HEADBUTTING, Target::Shiny, 10_000).unwrap();
+        assert_eq!(played.stop, "no headbutt");
+        assert!(script.presses.is_empty());
         // Another map, read before any press.
+        // Land, a person, or water in front is not a tree, and an unread
+        // facing authorizes nothing.
+        for (mark, stop) in [
+            (b'.', "not facing a tree"),
+            (b'o', "not facing a tree"),
+            (AREA_WATER, "not facing a tree"),
+        ] {
+            let mut script = script_of([knows_headbutt(facing_right(overworld(), mark))]);
+            let played = play(&mut script, HEADBUTTING, Target::Shiny, 10_000).unwrap();
+            assert_eq!(played.stop, stop);
+            assert!(script.presses.is_empty());
+        }
+        let mut unread = knows_headbutt(facing_right(overworld(), AREA_HEADBUTT_TREE));
+        unread.facing = None;
+        let mut script = script_of([unread]);
+        let played = play(&mut script, HEADBUTTING, Target::Shiny, 10_000).unwrap();
+        assert_eq!(played.stop, "facing not read");
+        assert!(script.presses.is_empty());
         let mut script = script_of([knows_headbutt(other_map())]);
         let played = play(&mut script, HEADBUTTING, Target::Shiny, 10_000).unwrap();
         assert_eq!(played.stop, "wrong map");

@@ -376,6 +376,8 @@ mod tests {
                 towns_visited: None,
                 registered_item: None,
                 fish_swarm: None,
+                facing: None,
+                story: None,
             }
         }
     }

@@ -380,7 +380,7 @@ pub fn tools() -> Vec<Value> {
         tool(
             "reach",
             "Walk Crystal to Route 29",
-            "Crystal 1.1 only. Play from a new game or the current save to Route 29, stop on land with grass in view, and save in the game. With until poke-balls, first run the Mystery Egg errand that gives the first five Poke Balls. It does not hunt and does not seal a result.",
+            "Crystal 1.1 only. Play from a new game or the current save to Route 29, stop on land with grass in view, and save in the game. With until poke-balls, first run the Mystery Egg errand that gives the first five Poke Balls. With until old-rod, play on through Falkner's badge to the Old Rod, register it on SELECT, and stop on Route 32 facing water, which is where a fish hunt starts; it fights trainers and wild Pokemon on the way. It does not hunt and does not seal a result.",
             false,
             &["session", "max_seconds"],
             |p| {
@@ -395,7 +395,7 @@ pub fn tools() -> Vec<Value> {
                     p,
                     "until",
                     "Where to stop. Default: grass.",
-                    &["grass", "poke-balls"],
+                    &["grass", "poke-balls", "old-rod"],
                 );
                 integer(p, "max_seconds", SECONDS, 1, MAX_SECONDS);
             },
@@ -403,7 +403,7 @@ pub fn tools() -> Vec<Value> {
         tool(
             "hunt",
             "Hunt wild Pokemon on one Crystal map",
-            "Crystal 1.1 only. On the named map, which the save must already be on, walk visible grass, or with method fish cast the rod registered on SELECT at the water the player faces, or with method headbutt use Headbutt on the tree the player faces, and return the trial log with that method's own odds. fish and headbutt do not walk, and neither has been played on the commercial ROM yet. What the player faces is not read, so the button is pressed at whatever is in front: use them only when the user says the player is facing water or a headbutt tree. A match stops before any further button and hands the battle back. Without catch nothing is saved and nothing is sealed. With catch, a match is followed by balls from the bag, an in-game save, and a keep record over the two revisions; it never chooses FIGHT or RUN. This plays the encounter. It is not a savestate frame search.",
+            "Crystal 1.1 only. On the named map, which the save must already be on, walk visible grass, or with method fish cast the rod registered on SELECT at the water the player faces, or with method headbutt use Headbutt on the tree the player faces, and return the trial log with that method's own odds. fish and headbutt do not walk: each stops before any button unless the tile in front of the player is water, or a headbutt tree. reach with until old-rod ends where a fish hunt starts. Headbutt has not been played on the commercial ROM yet. A match stops before any further button and hands the battle back. Without catch nothing is saved and nothing is sealed. With catch, a match is followed by balls from the bag, an in-game save, and a keep record over the two revisions; it never chooses FIGHT or RUN. This plays the encounter. It is not a savestate frame search.",
             false,
             &["session", "map", "frames"],
             |p| {
@@ -658,7 +658,7 @@ fn plan(name: &str, given: &Map<String, Value>) -> std::result::Result<Plan, Str
             if let Some(starter) = arguments.choice("starter", &STARTERS)? {
                 push(&["--starter", starter]);
             }
-            if let Some(until) = arguments.choice("until", &["grass", "poke-balls"])? {
+            if let Some(until) = arguments.choice("until", &["grass", "poke-balls", "old-rod"])? {
                 push(&["--until", until]);
             }
             (arguments.budget("max_seconds", 1, MAX_SECONDS)?, None)
