@@ -514,7 +514,9 @@ pub fn best_move(observation: &Observation) -> Option<usize> {
 /// The current HP on a party list row such as `▶  QUILAVA     0/ 45`: the
 /// number before the slash. None when the row has no slash.
 fn row_hp(row: &str) -> Option<u32> {
-    let before = row.split('/').next().filter(|_| row.contains('/'))?;
+    // The HP is the last field of the row, so a slash in a nickname is
+    // not mistaken for it.
+    let before = &row[..row.rfind('/')?];
     let digits: String = before
         .chars()
         .rev()
@@ -840,6 +842,7 @@ mod tests {
         assert_eq!(row_hp("▶  PIDGEY     15/ 15"), Some(15));
         assert_eq!(row_hp("▶  QUILAVA    10/ 45"), Some(10));
         assert_eq!(row_hp("▶  EGG"), None);
+        assert_eq!(row_hp("▶  A/7        0/ 45"), Some(0));
         let list = |row: &str| {
             let shown = battle(
                 &base,

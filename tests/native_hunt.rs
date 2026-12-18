@@ -256,9 +256,14 @@ fn a_blank_cartridge_is_played_to_a_rod_and_fished() {
     assert_eq!(fished["failures"], 0);
     let trials = fished["trials"].as_array().unwrap();
     assert!(!trials.is_empty());
-    assert_eq!(
-        fished["tries"].as_u64().unwrap(),
-        fished["misses"].as_u64().unwrap() + trials.len() as u64
+    // Every cast ends as a miss or a trial. The frame budget can end one
+    // cast before the game answers it, and that cast is in neither count.
+    assert_eq!(fished["stop"], "frame budget");
+    let answered = fished["misses"].as_u64().unwrap() + trials.len() as u64;
+    let tries = fished["tries"].as_u64().unwrap();
+    assert!(
+        tries == answered || tries == answered + 1,
+        "{tries} tries, {answered} answered"
     );
     for trial in trials {
         assert_eq!(trial["encounter_kind"], "fish");

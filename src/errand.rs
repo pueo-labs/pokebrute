@@ -140,15 +140,16 @@ fn flee(driver: &mut impl Driver, budget: u64) -> Result<Observation> {
 /// advanced with B, which also answers NO to a question. Returns on the
 /// overworld.
 pub(crate) fn clear(driver: &mut impl Driver, budget: u64) -> Result<Observation> {
-    clear_answering(driver, budget, false)
+    clear_answering(driver, budget, &[])
 }
 
-/// `clear`, answering YES to a question when `yes` is set. That is how the
-/// road accepts a heal, an egg, and a rod. Nothing else is confirmed with A.
+/// `clear`, answering YES to a question whose own words are on screen. Each
+/// entry of `questions` is a phrase of one question. That is how the road
+/// accepts a heal, an egg, and a rod. Every other question still gets NO.
 pub(crate) fn clear_answering(
     driver: &mut impl Driver,
     budget: u64,
-    yes: bool,
+    questions: &[&str],
 ) -> Result<Observation> {
     let limit = driver.frames().saturating_add(budget);
     let mut observation = driver.run(&[Segment { keys: 0, frames: 2 }])?;
@@ -178,11 +179,11 @@ pub(crate) fn clear_answering(
                 None => Some(None),
             };
             match wild {
-                // The errand has no Poke Balls, so it cannot keep a shiny.
-                // It must not knock one out or run from it either.
+                // This walk does not catch, so it cannot keep a shiny. It
+                // must not knock one out or run from it either.
                 Some(Some(true)) => {
                     return Err(format!(
-                        "A shiny wild Pokemon appeared on the errand. The battle is open and \
+                        "A shiny wild Pokemon appeared on the way. The battle is open and \
                          no button was pressed for it: {}",
                         describe(&observation)
                     )
@@ -215,12 +216,28 @@ pub(crate) fn clear_answering(
         }
         observation = if naming_screen(&observation) {
             driver.run(&[press(START), press(A)].concat())?
-        } else if yes && yes_marked(&observation) {
+        } else if yes_marked(&observation) && asked(&observation, questions) {
             driver.run(&press(A))?
         } else {
             driver.run(&press(B))?
         };
     }
+}
+
+/// One of these questions is on screen. A phrase may span two rows, so
+/// the rows are joined with their spaces collapsed.
+fn asked(observation: &Observation, questions: &[&str]) -> bool {
+    let text = observation
+        .screen_text
+        .as_ref()
+        .map(|rows| {
+            rows.iter()
+                .flat_map(|row| row.split_whitespace())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default();
+    questions.iter().any(|question| text.contains(question))
 }
 
 /// The cursor of a YES/NO box rests on YES.
@@ -631,5 +648,52 @@ mod tests {
         let mut talk = observation(None);
         talk.screen_text = Some(vec!["THE END of the road".into()]);
         assert!(!naming_screen(&talk));
+    }
+
+    fn question(rows: &[&str]) -> Observation {
+        let mut shown = settled();
+        shown.scene = Scene::TextOrMenu;
+        shown.screen_text = Some(rows.iter().map(|row| (*row).to_owned()).collect());
+        shown.menu =
+            rows.iter()
+                .find(|row| row.contains('▶'))
+                .map(|row| crate::observation::Menu {
+                    cursor_line: row.trim().to_owned(),
+                    current_item: 1,
+                    max_item: 0,
+                });
+        shown
+    }
+
+    fn settled() -> Observation {
+        let mut shown = observation(None);
+        shown.location = Some(crate::observation::Location {
+            map_group: Some(10),
+            map_id: 1,
+            map: None,
+            x: 1,
+            y: 1,
+        });
+        shown
+    }
+
+    #[test]
+    fn yes_is_pressed_only_for_a_question_that_was_named() {
+        use crate::testkit::Script;
+
+        let nurse = question(&["▶YES", " NO", " Shall we heal", "", " your POK MON?"]);
+        let tail = question(&["▶YES", " NO", " Want to buy a", "", " SLOWPOKETAIL?"]);
+        // Named: A. The phrase spans two rows of the box.
+        let mut script = Script::new([nurse.clone()], settled());
+        clear_answering(&mut script, 10_000, &["Shall we heal your"]).unwrap();
+        assert_eq!(script.presses, vec![A]);
+        // Another question under the same cursor: B, which is NO.
+        let mut script = Script::new([tail], settled());
+        clear_answering(&mut script, 10_000, &["Shall we heal your"]).unwrap();
+        assert_eq!(script.presses, vec![B]);
+        // `clear` names no question, so it never presses A.
+        let mut script = Script::new([nurse], settled());
+        clear(&mut script, 10_000).unwrap();
+        assert_eq!(script.presses, vec![B]);
     }
 }
