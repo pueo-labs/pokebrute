@@ -1,0 +1,496 @@
+//! The Crystal errand that ends with Poke Balls in the bag.
+//!
+//! English Crystal 1.1 sells and gives no Poke Ball until the Mystery Egg has
+//! been carried from Mr. Pokemon's house on Route 30 back to Elm. This plays
+//! that errand with buttons: west along Route 29, north through Cherrygrove
+//! City, up Route 30, the scene in the house, the rival in Cherrygrove on the
+//! way back, the officer and Elm in the lab, and the aide's five Poke Balls at
+//! the door. It writes nothing to memory. Map coordinates are pret's at the
+//! tables pin (`maps/*.asm`).
+
+use crate::{
+    Result,
+    game::Game,
+    observation::{BattleKind, Observation, Scene},
+    protocol::Segment,
+    routine::{self, A, B, DOWN, Driver, LEFT, RIGHT, START, UP},
+    walk::{self, Goal, MapKey},
+};
+
+/// pret `POKE_BALL` in `constants/item_constants.asm`.
+pub const POKE_BALL: u8 = 0x05;
+
+const JOHTO: Option<u8> = Some(24);
+const CHERRYGROVE: Option<u8> = Some(26);
+const ROUTE_29: MapKey = (JOHTO, 3);
+const NEW_BARK_TOWN: MapKey = (JOHTO, 4);
+const ELMS_LAB: MapKey = (JOHTO, 5);
+const ROUTE_30: MapKey = (CHERRYGROVE, 1);
+const CHERRYGROVE_CITY: MapKey = (CHERRYGROVE, 3);
+const MR_POKEMONS_HOUSE: MapKey = (CHERRYGROVE, 10);
+
+const PLAYERS_HOUSE_1F: MapKey = (JOHTO, 6);
+const PLAYERS_HOUSE_2F: MapKey = (JOHTO, 7);
+
+/// pret `MYSTERY_EGG` in `constants/item_constants.asm`.
+const MYSTERY_EGG: u8 = 0x45;
+/// Hops before the errand gives up. The straight errand is eleven.
+const HOP_LIMIT: u32 = 48;
+/// Below this share of its HP, the lead runs from a wild battle.
+const FLEE_BELOW_PERCENT: u32 = 40;
+/// RUN attempts in one battle before the lead fights instead.
+const FLEE_TRIES: u8 = 3;
+
+/// Bug Catcher Don stands at (1, 7) on Route 30 and looks three steps south.
+const ROUTE_30_AVOID: &[(u8, u8)] = &[(1, 8), (1, 9), (1, 10)];
+
+/// One leg may cross a whole route with battles on the way.
+const LEG_BUDGET: u64 = 120_000;
+/// The scene in Mr. Pokemon's house, with Oak, is the longest text.
+const SCENE_BUDGET: u64 = 80_000;
+
+fn press(keys: u8) -> [Segment; 2] {
+    [
+        Segment { keys, frames: 4 },
+        Segment {
+            keys: 0,
+            frames: 12,
+        },
+    ]
+}
+
+fn shows(observation: &Observation, needle: &str) -> bool {
+    observation
+        .screen_text
+        .as_ref()
+        .is_some_and(|lines| lines.iter().any(|line| line.contains(needle)))
+}
+
+fn describe(observation: &Observation) -> String {
+    format!(
+        "{:?} at {:?} text {:?}",
+        observation.scene,
+        observation.location.as_ref().map(|location| (
+            location.map.clone(),
+            location.x,
+            location.y
+        )),
+        observation.screen_text.as_ref().map(|lines| lines
+            .iter()
+            .map(|line| line.trim())
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join(" / "))
+    )
+}
+
+/// How many Poke Balls the bag holds, when the bag was read.
+pub fn poke_balls(observation: &Observation) -> Option<u8> {
+    observation.bag.as_ref().map(|bag| bag.balls_of(POKE_BALL))
+}
+
+fn holds_egg(observation: &Observation) -> Option<bool> {
+    observation
+        .bag
+        .as_ref()
+        .map(|bag| bag.has_key_item(MYSTERY_EGG))
+}
+
+fn lead_is_low(observation: &Observation) -> bool {
+    observation.battle.as_ref().is_some_and(|battle| {
+        battle.kind == BattleKind::Wild
+            && u32::from(battle.player.hp) * 100
+                < u32::from(battle.player.max_hp) * FLEE_BELOW_PERCENT
+    })
+}
+
+/// Run from a wild battle with the RUN entry. Returns once the battle is
+/// over, or once RUN has been refused `FLEE_TRIES` times.
+fn flee(driver: &mut impl Driver, budget: u64) -> Result<Observation> {
+    let limit = driver.frames().saturating_add(budget);
+    let mut observation = driver.run(&[Segment { keys: 0, frames: 2 }])?;
+    let mut confirmed = 0u8;
+    while observation.scene == Scene::Battle || observation.scene == Scene::Unknown {
+        if driver.frames() >= limit || confirmed >= FLEE_TRIES {
+            break;
+        }
+        let cursor = observation
+            .menu
+            .as_ref()
+            .map(|menu| menu.cursor_line.as_str());
+        let keys = match crate::hunt::flee_menu(cursor) {
+            crate::hunt::MenuMove::Down => DOWN,
+            crate::hunt::MenuMove::Right => RIGHT,
+            crate::hunt::MenuMove::Confirm => {
+                confirmed += 1;
+                A
+            }
+            crate::hunt::MenuMove::Advance => B,
+        };
+        observation = driver.run(&press(keys))?;
+    }
+    Ok(observation)
+}
+
+/// Clear whatever stands between the player and free movement.
+///
+/// A battle is fought with the local move policy, except that a lead low on
+/// HP runs from a wild Pokemon first. The naming keyboard is left
+/// with START and A, which keeps the game's default name. Every other text is
+/// advanced with B, which also answers NO to a question. Returns on the
+/// overworld.
+fn clear(driver: &mut impl Driver, budget: u64) -> Result<Observation> {
+    let limit = driver.frames().saturating_add(budget);
+    let mut observation = driver.run(&[Segment { keys: 0, frames: 2 }])?;
+    let mut quiet = 0u8;
+    loop {
+        if observation.scene == Scene::Overworld && observation.location.is_some() {
+            // A script can pause between two of its steps. Two quiet samples
+            // in a row mean the player really has the controls.
+            quiet += 1;
+            if quiet >= 2 {
+                return Ok(observation);
+            }
+            observation = driver.run(&[Segment { keys: 0, frames: 8 }])?;
+            continue;
+        }
+        quiet = 0;
+        if driver.frames() >= limit {
+            return Err(format!("Text did not end: {}", describe(&observation)).into());
+        }
+        if observation.scene == Scene::Battle {
+            // The rival in Cherrygrove may win: the game heals the party
+            // and the story goes on. A blackout moves the player instead,
+            // and the caller's map check reports that.
+            if lead_is_low(&observation) {
+                observation = flee(driver, budget)?;
+                if observation.scene != Scene::Battle {
+                    continue;
+                }
+            }
+            observation = routine::fight(driver, budget)?.0;
+            continue;
+        }
+        if observation.scene == Scene::OutsideMap
+            || observation.scene == Scene::Unknown
+            || observation.location.is_none()
+        {
+            observation = driver.run(&[Segment { keys: 0, frames: 8 }])?;
+            continue;
+        }
+        observation = if naming_screen(&observation) {
+            driver.run(&[press(START), press(A)].concat())?
+        } else {
+            driver.run(&press(B))?
+        };
+    }
+}
+
+/// The naming keyboard shows its END key. Dialogue never does.
+fn naming_screen(observation: &Observation) -> bool {
+    shows(observation, "END") && shows(observation, "DEL")
+}
+
+/// Walk one leg, clearing battles and text on the way, until the map changes
+/// or the tile is reached.
+fn leg(
+    driver: &mut impl Driver,
+    map: MapKey,
+    goal: Goal,
+    avoid: &[(u8, u8)],
+) -> Result<Observation> {
+    let limit = driver.frames().saturating_add(LEG_BUDGET);
+    loop {
+        let observation = walk::walk(driver, map, goal, avoid, LEG_BUDGET)?;
+        if walk::map_key(&observation) != Some(map) {
+            return Ok(observation);
+        }
+        if observation.scene == Scene::Overworld {
+            return Ok(observation);
+        }
+        if driver.frames() >= limit {
+            return Err(
+                format!("Leg to {goal:?} did not finish: {}", describe(&observation)).into(),
+            );
+        }
+        let cleared = clear(driver, SCENE_BUDGET)?;
+        if walk::map_key(&cleared) != Some(map) {
+            return Ok(cleared);
+        }
+    }
+}
+
+fn expect(observation: &Observation, map: MapKey, what: &str) -> Result<()> {
+    if walk::map_key(observation) == Some(map) {
+        return Ok(());
+    }
+    Err(format!("Expected {what}: {}", describe(observation)).into())
+}
+
+/// Step onto a warp from the tile beside it, then wait for the next map.
+fn through(driver: &mut impl Driver, from: MapKey, keys: u8) -> Result<Observation> {
+    let mut observation = driver.run(&[Segment { keys: 0, frames: 2 }])?;
+    for _ in 0..12 {
+        if walk::map_key(&observation).is_some_and(|map| map != from)
+            && observation.scene != Scene::OutsideMap
+            && observation.scene != Scene::Unknown
+        {
+            return Ok(observation);
+        }
+        observation =
+            if observation.scene == Scene::Overworld && walk::map_key(&observation) == Some(from) {
+                walk::tap(driver, keys)?
+            } else {
+                driver.run(&[Segment {
+                    keys: 0,
+                    frames: 16,
+                }])?
+            };
+    }
+    Err(format!("The door did not open: {}", describe(&observation)).into())
+}
+
+/// One hop toward Mr. Pokemon's house, from whichever map the player is on.
+fn outward(driver: &mut impl Driver, here: MapKey, current: Observation) -> Result<Observation> {
+    match here {
+        PLAYERS_HOUSE_2F | PLAYERS_HOUSE_1F => {
+            crate::search::leave_players_house(driver, current)?;
+            clear(driver, SCENE_BUDGET)
+        }
+        ELMS_LAB => crate::search::exit_elms_lab(driver, current),
+        NEW_BARK_TOWN => leg(driver, NEW_BARK_TOWN, Goal::Edge(LEFT), &[]),
+        ROUTE_29 => leg(driver, ROUTE_29, Goal::Edge(LEFT), &[]),
+        CHERRYGROVE_CITY => leg(driver, CHERRYGROVE_CITY, Goal::Edge(UP), &[]),
+        ROUTE_30 => {
+            // The door is at (17, 5). Stand below it and step up.
+            let below = leg(driver, ROUTE_30, Goal::Tile(17, 6), ROUTE_30_AVOID)?;
+            if walk::map_key(&below) != Some(ROUTE_30) {
+                return Ok(below);
+            }
+            through(driver, ROUTE_30, UP)
+        }
+        MR_POKEMONS_HOUSE => {
+            // The scene starts on entry: the egg, Oak, and the Pokedex.
+            let after = clear(driver, SCENE_BUDGET)?;
+            if holds_egg(&after) == Some(true) {
+                Ok(after)
+            } else {
+                Err(format!("Mr. Pokemon gave no egg: {}", describe(&after)).into())
+            }
+        }
+        _ => Err(format!("The errand does not know this map: {}", describe(&current)).into()),
+    }
+}
+
+/// One hop toward Elm with the egg, from whichever map the player is on.
+fn homeward(driver: &mut impl Driver, here: MapKey, current: Observation) -> Result<Observation> {
+    match here {
+        MR_POKEMONS_HOUSE => {
+            // The exit warps are (2, 7) and (3, 7), left by stepping down.
+            let mat = leg(driver, MR_POKEMONS_HOUSE, Goal::Tile(3, 7), &[])?;
+            if walk::map_key(&mat) != Some(MR_POKEMONS_HOUSE) {
+                return Ok(mat);
+            }
+            through(driver, MR_POKEMONS_HOUSE, DOWN)?;
+            // Elm phones as soon as the player is outside.
+            clear(driver, SCENE_BUDGET)
+        }
+        ROUTE_30 => leg(driver, ROUTE_30, Goal::Edge(DOWN), ROUTE_30_AVOID),
+        // The rival steps out at (33, 6) and (33, 7). `leg` fights him.
+        CHERRYGROVE_CITY => leg(driver, CHERRYGROVE_CITY, Goal::Edge(RIGHT), &[]),
+        ROUTE_29 => leg(driver, ROUTE_29, Goal::Edge(RIGHT), &[]),
+        PLAYERS_HOUSE_2F | PLAYERS_HOUSE_1F => {
+            crate::search::leave_players_house(driver, current)?;
+            clear(driver, SCENE_BUDGET)
+        }
+        NEW_BARK_TOWN => {
+            // Elm's door is at (6, 3). Stand below it and step up.
+            let below = leg(driver, NEW_BARK_TOWN, Goal::Tile(6, 4), &[])?;
+            if walk::map_key(&below) != Some(NEW_BARK_TOWN) {
+                return Ok(below);
+            }
+            through(driver, NEW_BARK_TOWN, UP)
+        }
+        ELMS_LAB => hand_over_the_egg(driver),
+        _ => Err(format!("The errand does not know this map: {}", describe(&current)).into()),
+    }
+}
+
+/// In Elm's lab with the egg: answer the officer, give Elm the egg, and walk
+/// to the door, where the aide hands over the Poke Balls.
+fn hand_over_the_egg(driver: &mut impl Driver) -> Result<Observation> {
+    // The officer stands at (5, 3) and stops the player at (4, 5) or (5, 5)
+    // to ask for the rival's name. `leg` answers him, and he leaves.
+    let mut observation = leg(driver, ELMS_LAB, Goal::Tile(4, 5), &[])?;
+    expect(&observation, ELMS_LAB, "the officer in Elm's lab")?;
+    // Elm stands at (5, 2), so the walk ends below him.
+    observation = leg(driver, ELMS_LAB, Goal::Tile(5, 3), &[])?;
+    expect(&observation, ELMS_LAB, "Elm's desk")?;
+    if observation
+        .location
+        .as_ref()
+        .is_none_or(|location| (location.x, location.y) != (5, 3))
+    {
+        return Err(format!("Did not reach Elm: {}", describe(&observation)).into());
+    }
+    // Face Elm, then talk. The first press can only turn the player.
+    walk::tap(driver, UP)?;
+    driver.run(&press(A))?;
+    observation = clear(driver, SCENE_BUDGET)?;
+    if holds_egg(&observation) != Some(false) {
+        return Err(format!("Elm did not take the egg: {}", describe(&observation)).into());
+    }
+    // The aide stops the player on the row y = 8 and gives five Poke Balls.
+    observation = leg(driver, ELMS_LAB, Goal::Tile(5, 10), &[])?;
+    expect(&observation, ELMS_LAB, "Elm's lab by the door")?;
+    match poke_balls(&observation) {
+        Some(count) if count > 0 => Ok(observation),
+        Some(_) => Err(format!("The aide gave no Poke Balls: {}", describe(&observation)).into()),
+        None => Err("The bag was not read after the aide".into()),
+    }
+}
+
+/// Play the Mystery Egg errand until the aide has handed over Poke Balls.
+///
+/// Starts anywhere between New Bark Town and Mr. Pokemon's house with a
+/// Pokemon and no Poke Ball, before the egg has reached Elm. Each hop is
+/// chosen from the map the player is on and from whether the bag holds the
+/// egg, so a blackout, which sends the player home healed, is simply walked
+/// out of. Ends in Elm's lab, by the door, with the balls in the bag.
+pub fn fetch_poke_balls(driver: &mut impl Driver) -> Result<Observation> {
+    let mut observation = clear(driver, SCENE_BUDGET)?;
+    if observation.game_id != Game::Crystal.id() {
+        return Err("The Poke Ball errand is English Crystal 1.1 only".into());
+    }
+    if observation
+        .party
+        .as_ref()
+        .is_none_or(|party| party.is_empty())
+    {
+        return Err("The errand needs a Pokemon from Elm first".into());
+    }
+    match poke_balls(&observation) {
+        Some(0) => {}
+        Some(_) => return Err("The bag already holds Poke Balls".into()),
+        None => return Err("The bag was not read, so the errand did not start".into()),
+    }
+    for _ in 0..HOP_LIMIT {
+        if poke_balls(&observation).is_some_and(|count| count > 0) {
+            return Ok(observation);
+        }
+        let Some(here) = walk::map_key(&observation) else {
+            return Err(format!("No place on the errand: {}", describe(&observation)).into());
+        };
+        observation = match holds_egg(&observation) {
+            Some(true) => homeward(driver, here, observation)?,
+            Some(false) => outward(driver, here, observation)?,
+            None => return Err("The bag was not read on the errand".into()),
+        };
+        if observation.scene != Scene::Overworld || observation.bag.is_none() {
+            observation = clear(driver, SCENE_BUDGET)?;
+        }
+    }
+    Err(format!("The errand did not finish: {}", describe(&observation)).into())
+}
+
+/// The catching tutorial is offered at (53, 8) and (53, 9) on Route 29 once
+/// Elm has the egg. A hunt stops at any question, so the offer is met here
+/// and declined before the hunt starts.
+const TUTORIAL_TILE: (u8, u8) = (53, 8);
+
+/// From a new game, or a save in the house, the lab, New Bark Town, or Route
+/// 29: take Elm's starter when the party is empty, play the errand when the
+/// bag has no Poke Ball, decline the catching tutorial, and stop on Route 29
+/// land with grass in view. Does not save.
+pub fn reach_route_29_with_poke_balls(
+    driver: &mut impl Driver,
+    starter: crate::search::CrystalStarter,
+) -> Result<Observation> {
+    let mut observation = crate::search::reach_route_29(driver, starter)?;
+    match poke_balls(&observation) {
+        Some(0) => {
+            observation = fetch_poke_balls(driver)?;
+            observation = crate::search::exit_elms_lab(driver, observation)?;
+            observation = crate::search::exit_new_bark_west(driver, observation)?;
+        }
+        Some(_) => {}
+        None => return Err("The bag was not read on Route 29".into()),
+    }
+    expect(&observation, ROUTE_29, "Route 29 with Poke Balls")?;
+    observation = leg(
+        driver,
+        ROUTE_29,
+        Goal::Tile(TUTORIAL_TILE.0, TUTORIAL_TILE.1),
+        &[],
+    )?;
+    expect(&observation, ROUTE_29, "Route 29 at the tutorial tile")?;
+    observation = crate::search::walk_route_29_to_grass(driver, observation)?;
+    match poke_balls(&observation) {
+        Some(count) if count > 0 => Ok(observation),
+        _ => Err("Route 29 was reached without Poke Balls in the bag".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::observation::{Bag, ItemCount, Policy, SCHEMA_VERSION};
+    use std::collections::BTreeMap;
+
+    fn observation(bag: Option<Bag>) -> Observation {
+        Observation {
+            schema_version: SCHEMA_VERSION,
+            game_id: Game::Crystal.id().into(),
+            policy: Policy::MemoryAssisted,
+            frame: 0,
+            scene: Scene::Overworld,
+            location: None,
+            player: None,
+            party: None,
+            battle: None,
+            screen_text: None,
+            menu: None,
+            map_view: None,
+            unknown: BTreeMap::new(),
+            time_of_day: None,
+            repel_steps: None,
+            encounter_kind: None,
+            bug_contest: None,
+            area: None,
+            bag,
+        }
+    }
+
+    #[test]
+    fn an_unread_bag_is_not_an_empty_bag() {
+        assert_eq!(poke_balls(&observation(None)), None);
+        assert_eq!(
+            poke_balls(&observation(Some(Bag {
+                balls: Vec::new(),
+                key_items: Vec::new(),
+            }))),
+            Some(0)
+        );
+        let bag = Bag {
+            balls: vec![
+                ItemCount { item: 4, count: 2 },
+                ItemCount {
+                    item: POKE_BALL,
+                    count: 5,
+                },
+            ],
+            key_items: Vec::new(),
+        };
+        assert_eq!(poke_balls(&observation(Some(bag))), Some(5));
+    }
+
+    #[test]
+    fn the_naming_keyboard_is_told_from_dialogue() {
+        let mut keyboard = observation(None);
+        keyboard.screen_text = Some(vec!["RIVAL'S NAME?".into(), "lower  DEL   END".into()]);
+        assert!(naming_screen(&keyboard));
+        let mut talk = observation(None);
+        talk.screen_text = Some(vec!["THE END of the road".into()]);
+        assert!(!naming_screen(&talk));
+    }
+}

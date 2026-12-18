@@ -10,6 +10,7 @@ use std::{
 };
 
 pub mod checkpoint;
+pub mod keep;
 pub mod starter_result;
 mod store;
 
@@ -482,6 +483,69 @@ impl Session {
             &self.manifest.rom_sha256,
             engine,
         )
+    }
+
+    /// Seal a kept encounter.
+    ///
+    /// Reads the revision from before the encounter and the current head
+    /// (revision 0 is the save the session started from), checks that the
+    /// head is newer and that its party holds a new Pokemon
+    /// with the claimed species and DVs, and publishes an immutable record
+    /// under `keeps/`. A second seal for the same later revision is refused.
+    pub fn seal_keep(&self, claim: &keep::Claim) -> Result<(PathBuf, keep::KeepRecord)> {
+        // Revision 0 is the save the session started from. `open` has
+        // already checked that file against the manifest.
+        let before_save = if claim.before_revision == 0 {
+            game::read_bounded(
+                &self.directory.join("working.sav"),
+                game::SAVE_SIZE,
+                "starting save",
+            )?
+        } else {
+            self.store.revision(claim.before_revision)?.1
+        };
+        let (after, after_save) = self.store.revision(self.revision())?;
+        let before_summary = self.game.inspect_save(&before_save)?;
+        let after_summary = self.game.inspect_save(&after_save)?;
+        let level = keep::verify(claim, &before_summary, after.sequence, &after_summary)?;
+        let record = keep::KeepRecord {
+            schema_version: keep::SCHEMA_VERSION,
+            session_id: self.manifest.session_id.clone(),
+            game_id: self.manifest.game_id.clone(),
+            rom_sha256: self.manifest.rom_sha256.clone(),
+            method: claim.method.clone(),
+            target: claim.target.clone(),
+            map: claim.map.clone(),
+            x: claim.x,
+            y: claim.y,
+            time_of_day: claim.time_of_day,
+            repel_steps: claim.repel_steps,
+            species_index: claim.species_index,
+            level,
+            dvs: claim.dvs,
+            held_item: claim.held_item,
+            shiny: (self.game == Game::Crystal).then(|| game::gen2_shiny(&claim.dvs)),
+            before: keep::RevisionRef {
+                revision: claim.before_revision,
+                save_sha256: before_summary.sha256,
+            },
+            after: keep::RevisionRef {
+                revision: after.sequence,
+                save_sha256: after.save_sha256,
+            },
+            readable: claim.readable,
+            failures: claim.failures,
+            distinct_spreads: claim.distinct_spreads,
+            repeats: claim.repeats,
+            balls_thrown: claim.balls_thrown,
+            note: keep::NOTE.into(),
+        };
+        let directory = store::publish(
+            &self.directory.join("keeps"),
+            &format!("keep-{:020}", after.sequence),
+            &[("keep.json", &serde_json::to_vec_pretty(&record)?)],
+        )?;
+        Ok((directory.join("keep.json"), record))
     }
 
     /// Persist a candidate starter receipt into this session.

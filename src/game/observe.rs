@@ -468,6 +468,8 @@ pub fn observe(previous: &Snapshot, current: &Snapshot, frame: u64) -> Observati
         repel_steps: None,
         encounter_kind: None,
         bug_contest: None,
+        area: None,
+        bag: None,
     }
 }
 

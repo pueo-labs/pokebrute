@@ -506,7 +506,10 @@ fn enter_elms_lab(driver: &mut impl Driver) -> Result<Observation> {
 /// A new game wakes upstairs. Walk to the stairs, let Mom finish on the
 /// ground floor, and leave by the south door. A save already in town or in
 /// the lab is left where it is.
-fn leave_players_house(driver: &mut impl Driver, current: Observation) -> Result<Observation> {
+pub(crate) fn leave_players_house(
+    driver: &mut impl Driver,
+    current: Observation,
+) -> Result<Observation> {
     let Some((map, _, _)) = place(&current) else {
         return Ok(current);
     };
@@ -631,7 +634,7 @@ fn fading(observation: &Observation) -> bool {
         || place(observation).is_none()
 }
 
-fn grass_visible(view: &[String]) -> bool {
+pub(crate) fn grass_visible(view: &[String]) -> bool {
     view.iter().any(|row| row.as_bytes().contains(&b','))
 }
 
@@ -705,7 +708,7 @@ fn dismiss_until_overworld(driver: &mut impl Driver, budget: u64) -> Result<Obse
 /// door warps are y=11. `navigate_to` does not press buttons during a
 /// script, so the aide is stepped onto from the tile above, then the text
 /// is dismissed, then the door is stepped onto from the north.
-fn exit_elms_lab(driver: &mut impl Driver, current: Observation) -> Result<Observation> {
+pub(crate) fn exit_elms_lab(driver: &mut impl Driver, current: Observation) -> Result<Observation> {
     if place(&current).is_none() {
         return Err("No position before leaving Elm's lab".into());
     }
@@ -792,7 +795,10 @@ fn exit_elms_lab(driver: &mut impl Driver, current: Observation) -> Result<Obser
 
 /// Walk to the west side of New Bark and step onto Route 29.
 /// The teacher no longer blocks that edge once Elm has given a Pokemon.
-fn exit_new_bark_west(driver: &mut impl Driver, current: Observation) -> Result<Observation> {
+pub(crate) fn exit_new_bark_west(
+    driver: &mut impl Driver,
+    current: Observation,
+) -> Result<Observation> {
     if on_route_29(&current) {
         return Ok(current);
     }
@@ -856,7 +862,7 @@ fn exit_new_bark_west(driver: &mut impl Driver, current: Observation) -> Result<
 }
 
 /// On Route 29, step west on land until grass is visible, then stop.
-fn walk_route_29_to_grass(
+pub(crate) fn walk_route_29_to_grass(
     driver: &mut impl Driver,
     mut observation: Observation,
 ) -> Result<Observation> {
@@ -1818,6 +1824,8 @@ mod tests {
             repel_steps: None,
             encounter_kind: None,
             bug_contest: None,
+            area: None,
+            bag: None,
         }
     }
 
@@ -2180,6 +2188,8 @@ mod tests {
                 repel_steps: None,
                 encounter_kind: None,
                 bug_contest: None,
+                area: None,
+                bag: None,
             }
         }
 

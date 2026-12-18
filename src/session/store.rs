@@ -112,6 +112,19 @@ impl Store {
         self.recovery = None;
     }
 
+    /// One published revision, validated the same way as on open.
+    pub(super) fn revision(&self, sequence: u64) -> Result<(Revision, Vec<u8>)> {
+        if sequence == 0 {
+            return Err("Revision 0 is the session's starting save, not a publication".into());
+        }
+        read_revision(
+            &self.root.join(format!("revision-{sequence:020}")),
+            &self.session_id,
+            self.game,
+            sequence,
+        )
+    }
+
     pub(super) fn persist(&mut self, bytes: &[u8]) -> Result<u64> {
         if self.recovery.is_some() {
             return Err("Acknowledge recovered progress before writing a new revision".into());
