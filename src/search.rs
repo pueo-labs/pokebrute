@@ -1834,6 +1834,7 @@ mod tests {
             registered_item: None,
             fish_swarm: None,
             facing: None,
+            story: None,
         }
     }
 
@@ -2205,6 +2206,7 @@ mod tests {
                 registered_item: None,
                 fish_swarm: None,
                 facing: None,
+                story: None,
             }
         }
 

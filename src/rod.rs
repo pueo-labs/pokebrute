@@ -27,8 +27,8 @@ const ZEPHYR_BADGE: u8 = 1;
 const GYM_LEVEL: u8 = 14;
 /// Below this share of its HP after a battle, the lead goes back to heal.
 const HEAL_BELOW_PERCENT: u32 = 50;
-/// Losses to Falkner before the road stops. Each one costs half the
-/// player's money, as any blackout does.
+/// Blackouts in the gym before the road stops. Each one costs half the
+/// player's money.
 const GYM_TRIES: u8 = 5;
 /// Hops before the road gives up. The straight road is about twenty, and
 /// every training trip adds four.
@@ -227,15 +227,26 @@ fn train(
         return Err(format!("No grass to train in: {}", describe(&current)).into());
     };
     let mut observation = current;
+    let mut blocked = 0u8;
     for step in 0..2000u32 {
         if walk::map_key(&observation) != Some(map) || !wants_training(&observation, level) {
             return Ok(observation);
         }
         let tile = if step % 2 == 0 { first } else { second };
         observation = match leg(driver, map, Goal::Tile(tile.0, tile.1), &[]) {
-            Ok(next) => next,
-            // Someone wandered onto the tile. The other one is next.
-            Err(_) => clear(driver, SCENE_BUDGET)?,
+            Ok(next) => {
+                blocked = 0;
+                next
+            }
+            // Someone wandered onto the tile. The other one is next, and
+            // a second failure in a row is the error it looks like.
+            Err(error) => {
+                blocked += 1;
+                if blocked >= 2 {
+                    return Err(error);
+                }
+                clear(driver, SCENE_BUDGET)?
+            }
         };
         if observation.scene != Scene::Overworld || observation.party.is_none() {
             observation = clear(driver, SCENE_BUDGET)?;
@@ -259,15 +270,35 @@ struct Road {
     /// The Violet Center was entered with the badge, where the aide's egg
     /// is taken if he still holds it.
     aide_asked: bool,
-    /// Battles lost to Falkner on this run.
+    /// Blackouts in the gym on this run, to Falkner or to his trainers.
     losses: u8,
+    /// The lead's level at the last of them.
+    lost_at: u8,
 }
 
 impl Road {
     /// The level the lead trains to before the next try at the gym: two
-    /// more for every loss.
+    /// above the level it last lost at.
     fn gym_level(&self) -> u8 {
-        GYM_LEVEL.saturating_add(self.losses.saturating_mul(2))
+        if self.losses == 0 {
+            GYM_LEVEL
+        } else {
+            GYM_LEVEL.max(self.lost_at.saturating_add(2))
+        }
+    }
+
+    fn lost(&mut self, after: &Observation) -> Result<()> {
+        self.losses += 1;
+        self.lost_at = self.lost_at.max(lead_level(after).unwrap_or(0));
+        if self.losses > GYM_TRIES {
+            return Err(format!(
+                "The gym was lost {} times. The road stops here: {}",
+                self.losses,
+                describe(after)
+            )
+            .into());
+        }
+        Ok(())
     }
 }
 
@@ -374,6 +405,13 @@ fn hop(
             if walk::map_key(&observation) != Some(here) {
                 return Ok(observation);
             }
+            if aide_stands(&observation) {
+                return Err(format!(
+                    "The aide still holds the egg, and Route 32 stays closed without it: {}",
+                    describe(&observation)
+                )
+                .into());
+            }
         }
         // Known only in here, and only with the badge: he arrives after
         // Falkner and is gone once the egg is taken.
@@ -398,19 +436,12 @@ fn hop(
             return through(driver, here, DOWN);
         }
         // Falkner stands at (5, 1). `leg` fights the two trainers on the way.
-        // He asks nothing, so nothing is answered YES. A loss leaves the
-        // gym by blackout, and the next try trains two levels higher.
+        // He asks nothing, so nothing is answered YES. A loss to him or to
+        // a trainer on the way leaves the gym by blackout, and the next
+        // try trains to two levels above that one.
         let after = talk(driver, here, (5, 2), UP, &[])?;
         if walk::map_key(&after) != Some(here) && has_badge(&after) == Some(false) {
-            road.losses += 1;
-            if road.losses > GYM_TRIES {
-                return Err(format!(
-                    "Falkner won {} times. The road stops here: {}",
-                    road.losses,
-                    describe(&after)
-                )
-                .into());
-            }
+            road.lost(&after)?;
         }
         return Ok(after);
     }
@@ -434,6 +465,15 @@ fn hop(
         return Ok(observation);
     }
     Err(format!("The road does not know this map: {}", describe(&current)).into())
+}
+
+/// The aide's egg is still to be taken and the party has no slot for it.
+fn no_room_for_egg(observation: &Observation) -> bool {
+    observation.story.is_some_and(|story| !story.got_togepi_egg)
+        && observation
+            .party
+            .as_ref()
+            .is_some_and(|party| party.len() >= 6)
 }
 
 /// Elm's aide is an object at (4, 3) in the Violet Center while he holds the
@@ -461,12 +501,7 @@ pub fn fetch_old_rod(driver: &mut impl Driver) -> Result<Observation> {
     {
         return Err("The road needs a Pokemon from Elm first".into());
     }
-    if has_rod(&observation) == Some(false)
-        && observation
-            .party
-            .as_ref()
-            .is_some_and(|party| party.len() >= 6)
-    {
+    if has_rod(&observation) == Some(false) && no_room_for_egg(&observation) {
         return Err(
             "The road needs a free party slot: Route 32 stays closed until the aide's egg is taken"
                 .into(),
@@ -589,9 +624,10 @@ pub fn register_rod(driver: &mut impl Driver) -> Result<Observation> {
                     },
                 ])?;
                 // A opens a menu a moment later. Until the cursor row has
-                // changed, a second A would land on whatever opens under it.
+                // changed, a second A could land on whatever opens under it.
                 for _ in 0..8 {
-                    if keys != A || marked_row(&next) != was {
+                    let opening = next.menu.is_none() && next.scene != Scene::Overworld;
+                    if keys != A || (marked_row(&next) != was && !opening) {
                         break;
                     }
                     next = driver.run(&[Segment {
@@ -599,9 +635,7 @@ pub fn register_rod(driver: &mut impl Driver) -> Result<Observation> {
                         frames: 12,
                     }])?;
                 }
-                if keys == A && marked_row(&next) == was {
-                    return Err(format!("The menu did not answer: {}", describe(&next)).into());
-                }
+                // A press the game dropped is read again and pressed again.
                 next
             }
         };
@@ -664,8 +698,8 @@ pub fn face_water(driver: &mut impl Driver, map: MapKey) -> Result<Observation> 
 }
 
 /// The Mystery Egg errand is still ahead: there is no Pokemon yet, or the
-/// player is on one of the errand's own first maps with no badge and no
-/// Poke Ball. Anywhere else an empty Balls pocket only means they were used.
+/// player is on one of the errand's own first maps and the game's flag for
+/// the egg given to Elm is clear. An empty Balls pocket is no sign of it.
 fn needs_errand(maps: &Maps, observation: &Observation) -> bool {
     if observation
         .party
@@ -685,9 +719,9 @@ fn needs_errand(maps: &Maps, observation: &Observation) -> bool {
         .contains(&here)
     });
     early
-        && has_badge(observation) == Some(false)
-        && has_rod(observation) == Some(false)
-        && crate::errand::poke_balls(observation) == Some(0)
+        && observation
+            .story
+            .is_some_and(|story| !story.gave_mystery_egg)
 }
 
 /// The whole road: the rod, the rod on SELECT, and the player on Route 32
@@ -720,7 +754,7 @@ pub fn reach_route_32_with_rod(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::observation::{Facing, Location, Menu, Player};
+    use crate::observation::{Facing, Location, Menu, Player, Story};
     use crate::testkit::{Script, mon, overworld};
 
     /// A Crystal overworld on `map` at (x, y) with a level 10 lead.
@@ -915,10 +949,21 @@ mod tests {
         assert_eq!(violet_plan(&road, true, true, false), Violet::Center);
         road.aide_asked = true;
         assert_eq!(violet_plan(&road, true, true, false), Violet::Route32);
-        // Each loss to Falkner raises the level the next try trains to.
+        // A loss raises the next try to two levels above the lead's level
+        // at that loss, which the gym's own trainers may have raised.
         assert_eq!(road.gym_level(), GYM_LEVEL);
-        road.losses = 2;
-        assert_eq!(road.gym_level(), GYM_LEVEL + 4);
+        let mut beaten = crystal("VIOLET_POKECENTER_1F", 3, 3);
+        beaten.party.as_mut().unwrap()[0].level = 17;
+        road.lost(&beaten).unwrap();
+        assert_eq!(road.gym_level(), 19);
+        beaten.party.as_mut().unwrap()[0].level = 12;
+        road.lost(&beaten).unwrap();
+        assert_eq!(road.gym_level(), 19);
+        for _ in 0..GYM_TRIES - 2 {
+            road.lost(&beaten).unwrap();
+        }
+        let error = road.lost(&beaten).unwrap_err();
+        assert!(error.to_string().contains("lost 6 times"));
     }
 
     #[test]
@@ -927,28 +972,28 @@ mod tests {
         let mut new_game = crystal("PLAYERS_HOUSE_2F", 3, 3);
         new_game.party = Some(Vec::new());
         assert!(needs_errand(&maps, &new_game));
-        let mut no_balls = crystal("ROUTE_29", 50, 8);
-        no_balls.bag.as_mut().unwrap().balls.clear();
-        assert!(needs_errand(&maps, &no_balls));
-        let mut stocked = no_balls.clone();
-        stocked.bag.as_mut().unwrap().balls = vec![crate::observation::ItemCount {
-            item: crate::errand::POKE_BALL,
-            count: 5,
-        }];
-        assert!(!needs_errand(&maps, &stocked));
-        // Balls spent on Route 32 or in Violet City are not a missing errand.
+        // On the errand's first maps the game's own flag decides. Thrown
+        // balls do not restart a finished errand.
+        let story = |gave_mystery_egg| {
+            Some(Story {
+                gave_mystery_egg,
+                ..Story::default()
+            })
+        };
+        let mut undone = crystal("ROUTE_29", 50, 8);
+        undone.story = story(false);
+        assert!(needs_errand(&maps, &undone));
+        let mut done = undone.clone();
+        done.story = story(true);
+        done.bag.as_mut().unwrap().balls.clear();
+        assert!(!needs_errand(&maps, &done));
+        // Past those maps, or with the flag unread, nothing starts.
         for map in ["ROUTE_32", "VIOLET_CITY", "VIOLET_GYM"] {
-            let mut spent = crystal(map, 5, 5);
-            spent.bag.as_mut().unwrap().balls.clear();
-            assert!(!needs_errand(&maps, &spent), "{map}");
+            let mut later = crystal(map, 5, 5);
+            later.story = story(false);
+            assert!(!needs_errand(&maps, &later), "{map}");
         }
-        // An unread bag or badge starts nothing.
-        let mut unread = no_balls.clone();
-        unread.bag = None;
-        assert!(!needs_errand(&maps, &unread));
-        let mut unread = no_balls;
-        unread.player = None;
-        assert!(!needs_errand(&maps, &unread));
+        assert!(!needs_errand(&maps, &crystal("ROUTE_29", 50, 8)));
         // The lead is the first member that is not an Egg.
         let mut carrying = crystal("VIOLET_CITY", 5, 5);
         let mut egg = mon(175, [0x12, 0x34], 0);
@@ -982,14 +1027,22 @@ mod tests {
         let mut script = Script::new([], done);
         assert!(fetch_old_rod(&mut script).is_ok());
         assert!(script.presses.is_empty());
-        // A full party cannot take the aide's egg.
+        // A full party cannot take the aide's egg. One that already took
+        // it is not refused.
         let mut full = crystal("ROUTE_29", 1, 1);
         let one = full.party.as_ref().unwrap()[0].clone();
         full.party = Some(vec![one; 6]);
-        let mut script = Script::new([], full);
+        full.story = Some(Story::default());
+        assert!(no_room_for_egg(&full));
+        let mut script = Script::new([], full.clone());
         let error = fetch_old_rod(&mut script).unwrap_err();
         assert!(error.to_string().contains("free party slot"));
         assert!(script.presses.is_empty());
+        full.story = Some(Story {
+            got_togepi_egg: true,
+            ..Story::default()
+        });
+        assert!(!no_room_for_egg(&full));
         // A map off the road is an error, not a guess.
         let mut script = Script::new([], crystal("GOLDENROD_CITY", 1, 1));
         let error = fetch_old_rod(&mut script).unwrap_err();

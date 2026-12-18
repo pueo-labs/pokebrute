@@ -527,6 +527,7 @@ mod tests {
             registered_item: None,
             fish_swarm: None,
             facing: None,
+            story: None,
         }
     }
 
@@ -689,6 +690,15 @@ mod tests {
         assert_eq!(script.presses, vec![A]);
         // Another question under the same cursor: B, which is NO.
         let mut script = Script::new([tail], settled());
+        clear_answering(&mut script, 10_000, &["Shall we heal your"]).unwrap();
+        assert_eq!(script.presses, vec![B]);
+        // Named, but the cursor is on NO or there is none: B.
+        let on_no = question(&[" YES", "▶NO", " Shall we heal", "", " your POK MON?"]);
+        let mut script = Script::new([on_no], settled());
+        clear_answering(&mut script, 10_000, &["Shall we heal your"]).unwrap();
+        assert_eq!(script.presses, vec![B]);
+        let unmarked = question(&[" Shall we heal", "", " your POK MON?"]);
+        let mut script = Script::new([unmarked], settled());
         clear_answering(&mut script, 10_000, &["Shall we heal your"]).unwrap();
         assert_eq!(script.presses, vec![B]);
         // `clear` names no question, so it never presses A.

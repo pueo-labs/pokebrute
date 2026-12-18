@@ -177,6 +177,33 @@ impl Facing {
 pub const AREA_WATER: u8 = b'~';
 /// `Observation::area` mark for a tree that Headbutt can shake.
 pub const AREA_HEADBUTT_TREE: u8 = b'T';
+/// `Observation::area` mark for a small tree that Cut removes.
+pub const AREA_CUT_TREE: u8 = b'c';
+
+/// Story progress on the way to Headbutt, from the game's own event flags
+/// (pret `constants/event_flags.asm`). Crystal only.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Story {
+    /// `EVENT_GAVE_MYSTERY_EGG_TO_ELM`: the errand that opens the story
+    /// past New Bark Town is done.
+    pub gave_mystery_egg: bool,
+    /// `EVENT_GOT_TOGEPI_EGG_FROM_ELMS_AIDE`.
+    pub got_togepi_egg: bool,
+    /// `EVENT_AZALEA_TOWN_SLOWPOKETAIL_ROCKET`: Kurt has run to the well
+    /// and its guard is gone.
+    pub kurt_left_for_well: bool,
+    /// `EVENT_CLEARED_SLOWPOKE_WELL`.
+    pub cleared_slowpoke_well: bool,
+    /// `EVENT_HERDED_FARFETCHD`.
+    pub herded_farfetchd: bool,
+    /// `EVENT_GOT_HM01_CUT`.
+    pub got_hm_cut: bool,
+    /// `EVENT_GOT_TM02_HEADBUTT`.
+    pub got_tm_headbutt: bool,
+    /// `wFarfetchdPosition`: where the bird stands in Ilex Forest, 1 to 10.
+    pub farfetchd_position: u8,
+}
 
 /// How the player is moving, from Crystal `wPlayerState`. Wild Pokemon on
 /// water come from the water table, so a grass hunt needs this.
@@ -319,6 +346,9 @@ pub struct Observation {
     /// Which way the player faces. Crystal only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub facing: Option<Facing>,
+    /// Story flags the road to Headbutt decides from. Crystal only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub story: Option<Story>,
     /// Bag pockets when both frames agreed. Absence is unread, not empty.
     /// Crystal only.
     #[serde(default)]

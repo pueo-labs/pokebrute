@@ -14,9 +14,9 @@ use super::{
 use crate::{
     Result,
     observation::{
-        AREA_BORDER, AREA_HEADBUTT_TREE, AREA_WATER, Bag, Battle, BattleKind, EncounterKind,
-        Facing, ItemCount, Location, Menu, Moves, Observation, Player, Pokemon, Policy, RateMusic,
-        SCHEMA_VERSION, Scene, Stats, TimeOfDay, Travel,
+        AREA_BORDER, AREA_CUT_TREE, AREA_HEADBUTT_TREE, AREA_WATER, Bag, Battle, BattleKind,
+        EncounterKind, Facing, ItemCount, Location, Menu, Moves, Observation, Player, Pokemon,
+        Policy, RateMusic, SCHEMA_VERSION, Scene, Stats, Story, TimeOfDay, Travel,
     },
 };
 use std::collections::BTreeMap;
@@ -88,6 +88,33 @@ const COLLISION_BANK: u16 = 0xd1df;
 const COLLISION_ADDRESS: u16 = 0xd1e0;
 const COLL_LONG_GRASS: u8 = 0x14;
 const COLL_TALL_GRASS: u8 = 0x18;
+/// pret `COLL_CUT_TREE`, the tile `CheckMapForSomethingToCut` accepts.
+const COLL_CUT_TREE: u8 = 0x12;
+/// pret `wEventFlags` and `wFarfetchdPosition` in the pinned symbol file.
+const EVENT_FLAGS: u16 = 0xda72;
+const FARFETCHD_POSITION: u16 = 0xd964;
+const EVENT_GOT_HM01_CUT: u16 = 0x10;
+const EVENT_GAVE_MYSTERY_EGG_TO_ELM: u16 = 0x1f;
+const EVENT_HERDED_FARFETCHD: u16 = 0x29;
+const EVENT_CLEARED_SLOWPOKE_WELL: u16 = 0x2b;
+const EVENT_GOT_TOGEPI_EGG: u16 = 0x2d;
+const EVENT_GOT_TM02_HEADBUTT: u16 = 0x5f;
+const EVENT_AZALEA_TOWN_SLOWPOKETAIL_ROCKET: u16 = 0x6fa;
+
+fn story(memory: &Snapshot) -> Result<Story> {
+    let set = |event: u16| memory.byte(EVENT_FLAGS + event / 8) & (1 << (event % 8)) != 0;
+    Ok(Story {
+        gave_mystery_egg: set(EVENT_GAVE_MYSTERY_EGG_TO_ELM),
+        got_togepi_egg: set(EVENT_GOT_TOGEPI_EGG),
+        kurt_left_for_well: set(EVENT_AZALEA_TOWN_SLOWPOKETAIL_ROCKET),
+        cleared_slowpoke_well: set(EVENT_CLEARED_SLOWPOKE_WELL),
+        herded_farfetchd: set(EVENT_HERDED_FARFETCHD),
+        got_hm_cut: set(EVENT_GOT_HM01_CUT),
+        got_tm_headbutt: set(EVENT_GOT_TM02_HEADBUTT),
+        farfetchd_position: memory.byte(FARFETCHD_POSITION),
+    })
+}
+
 /// pret `COLL_HEADBUTT_TREE`, the tile `CheckHeadbuttTreeTile` accepts.
 const COLL_HEADBUTT_TREE: u8 = 0x15;
 /// pret `wPlayerDirection`: the player object's direction byte.
@@ -499,6 +526,8 @@ fn area(memory: &Snapshot, rom: &[u8]) -> Option<Vec<String>> {
                 };
             } else if collision == COLL_HEADBUTT_TREE {
                 *cell = AREA_HEADBUTT_TREE;
+            } else if collision == COLL_CUT_TREE {
+                *cell = AREA_CUT_TREE;
             } else if water_tile(collision) {
                 *cell = AREA_WATER;
             }
@@ -648,6 +677,7 @@ pub fn observe(
         fish_swarm(current),
     );
     let facing = stable(&mut unknown, "facing", facing(previous), facing(current));
+    let story = stable(&mut unknown, "story", story(previous), story(current));
     let area = match (scene, rom) {
         (Scene::Overworld, Some(rom)) => area(current, rom),
         _ => None,
@@ -687,6 +717,7 @@ pub fn observe(
         registered_item,
         fish_swarm,
         facing,
+        story,
     }
 }
 
@@ -1089,6 +1120,30 @@ mod tests {
         // The border shows the connected strip above column 0 and wall elsewhere.
         assert_eq!(&area[border - 1][border..border + 4], ".,##");
         assert_eq!(&area[border][..border], "######");
+    }
+
+    #[test]
+    fn story_flags_are_read_from_the_event_bits() {
+        let memory = snapshot(|set| {
+            // 0x1f is byte 3 bit 7, 0x2d is byte 5 bit 5, 0x6fa is byte
+            // 0xdf bit 2.
+            set(EVENT_FLAGS + 3, &[0x80]);
+            set(EVENT_FLAGS + 5, &[0x20]);
+            set(EVENT_FLAGS + 0xdf, &[0x04]);
+            set(FARFETCHD_POSITION, &[7]);
+        });
+        let read = story(&memory).unwrap();
+        assert_eq!(
+            read,
+            Story {
+                gave_mystery_egg: true,
+                got_togepi_egg: true,
+                kurt_left_for_well: true,
+                farfetchd_position: 7,
+                ..Story::default()
+            }
+        );
+        assert_eq!(story(&snapshot(|_| {})).unwrap(), Story::default());
     }
 
     #[test]
