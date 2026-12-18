@@ -45,7 +45,12 @@ exists only on the server.
   gives the first five Poke Balls.
 - `hunt` (Crystal): walks grass on the map the save is already on and
   returns one entry per encounter in `trials`. A match stops before any
-  further button. With `catch: true` a match is followed by Poke Balls, an
+  further button. `method: "fish"` casts the rod registered on SELECT at
+  the water the player already faces, and `method: "headbutt"` uses
+  Headbutt on the tree the player already faces. Neither walks, and
+  neither has been played on the commercial ROM yet, so say so when you
+  report a result. Quote the `odds` line of the report, never one in 8192
+  from memory: the Odd Egg, for one, is 14 in 100 and is not played. With `catch: true` a match is followed by Poke Balls, an
   in-game save, and a keep record. Ask the user before setting `catch`:
   it spends their Poke Balls and saves their game.
 - `grind` (Yellow): battles on Route 1 until the lead reaches

@@ -609,6 +609,8 @@ pub fn observe(
         grass_swarm: None,
         rate_music: None,
         towns_visited,
+        registered_item: None,
+        fish_swarm: None,
     }
 }
 

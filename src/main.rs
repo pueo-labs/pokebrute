@@ -291,11 +291,12 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "hunt",
-        usage: "Usage: pokebrute hunt --session DIRECTORY --map NAME [options]\n  --session DIRECTORY  English Crystal 1.1 session. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --map NAME  Observation map, such as ROUTE_29. Required.\n  --target SPEC  shiny, perfect, species:N, or item:N. Default: shiny.\n  --frames N  Frames after the continue screen. Default: 20000.\n  --catch  On a match, throw balls from the bag, save in the game, and seal.\n  --trace  Write scene, place, battle, and text changes to standard error.\nWalk visible grass on that map and print each trial. A match stops\nbefore any further button. The report names the published save revision\nthe hunt started from. Without --catch this does not save and does not seal.\nWith --catch a match is followed by balls from the Balls pocket. It never\nchooses FIGHT or RUN. A catch is saved in the game, and the keep record\nnames the revision before the encounter, the revision after that save,\nand the four DVs. A Pokemon that breaks out of every ball is not a keep.\nThe save must already be on that map.",
+        usage: "Usage: pokebrute hunt --session DIRECTORY --map NAME [options]\n  --session DIRECTORY  English Crystal 1.1 session. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --map NAME  Observation map, such as ROUTE_29. Required, except odd-egg.\n  --method NAME  grass, fish, headbutt, or odd-egg. Default: grass.\n  --target SPEC  shiny, perfect, species:N, or item:N. Default: shiny.\n  --frames N  Frames after the continue screen. Default: 20000.\n  --catch  On a match, throw balls from the bag, save in the game, and seal.\n  --trace  Write scene, place, battle, and text changes to standard error.\nWalk visible grass on that map and print each trial. A match stops\nbefore any further button. The report names the published save revision\nthe hunt started from. Without --catch this does not save and does not seal.\nWith --catch a match is followed by balls from the Balls pocket. It never\nchooses FIGHT or RUN. A catch is saved in the game, and the keep record\nnames the revision before the encounter, the revision after that save,\nand the four DVs. A Pokemon that breaks out of every ball is not a keep.\nThe save must already be on that map.\nfish casts the rod registered on SELECT at the water the player faces.\nheadbutt answers YES at the tree the player faces. Neither walks, and\nneither has been played on the commercial ROM yet. odd-egg presses\nnothing: it prints the Odd Egg's odds and its fourteen eggs.",
         options: &[
             value("--session"),
             value("--backend"),
             value("--map"),
+            value("--method"),
             value("--target"),
             value("--frames"),
             flag("--catch"),
@@ -1234,6 +1235,40 @@ fn hunt(options: &BTreeMap<String, String>) -> Result<()> {
     };
     let directory = Path::new(options.get("--session").ok_or("Missing --session")?);
     require_crystal(directory)?;
+    let chosen = options.get("--method").map_or("grass", String::as_str);
+    if chosen == "odd-egg" {
+        // Named, not played: the odds and the fourteen eggs, so that a
+        // result from the Day Care is never read against one in 8192.
+        let target = hunt_target(options.get("--target").map_or("shiny", String::as_str))?;
+        hunt::admit_target(Method::OddEgg, target)?;
+        let eggs: Vec<serde_json::Value> = game::methods::odd_eggs()
+            .iter()
+            .map(|egg| {
+                serde_json::json!({
+                    "species": game::methods::species_name(egg.species),
+                    "species_index": egg.species,
+                    "percent": egg.percent,
+                    "shiny": egg.shiny,
+                    "attack": egg.dvs.attack,
+                    "defense": egg.dvs.defense,
+                    "speed": egg.dvs.speed,
+                    "special": egg.dvs.special,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "method": Method::OddEgg.name(),
+                "played": false,
+                "odds": hunt::odds(Method::OddEgg, None),
+                "shiny_percent": game::methods::odd_egg_shiny_percent(),
+                "eggs": eggs,
+                "note": "This build does not play the Day Care. Nothing was pressed and nothing was saved.",
+            }))?
+        );
+        return Ok(());
+    }
     let map_name = hunt_map(options.get("--map").ok_or("Missing --map")?)?;
     let target = hunt_target(
         options
@@ -1246,8 +1281,18 @@ fn hunt(options: &BTreeMap<String, String>) -> Result<()> {
     // Method stores the map for the life of the process, and this command
     // hunts once.
     let map: &'static str = Box::leak(map_name.into_boxed_str());
-    let method = Method::WildGrass { map };
+    let method = match chosen {
+        "grass" => Method::WildGrass { map },
+        "fish" => Method::Fishing { map },
+        "headbutt" => Method::Headbutt { map },
+        other => {
+            return Err(
+                format!("--method takes grass, fish, headbutt, or odd-egg, not {other}").into(),
+            );
+        }
+    };
     hunt::admit(game::Game::Crystal, method)?;
+    hunt::admit_target(method, target)?;
     // Read the published head before the worker takes the writer lock.
     // That number is the save from before any encounter this command plays.
     let save_revision = {
@@ -1259,7 +1304,7 @@ fn hunt(options: &BTreeMap<String, String>) -> Result<()> {
     let mut driver = WorkerDriver::start(&mut client)?;
     if driver.game != game::Game::Crystal {
         return Err(format!(
-            "Worker reported {}; a grass hunt needs English Crystal 1.1",
+            "Worker reported {}; a hunt needs English Crystal 1.1",
             driver.game.id()
         )
         .into());
@@ -1298,7 +1343,7 @@ fn hunt(options: &BTreeMap<String, String>) -> Result<()> {
         && let (Some(species_index), Some(dvs)) = (reading.species_index, reading.dvs)
     {
         let claim = Claim {
-            method: "wild_grass".into(),
+            method: method.name().into(),
             target: target_label(target),
             map: trial.map.clone(),
             x: trial.x,

@@ -1,6 +1,8 @@
 use crate::Result;
 
 pub mod collection;
+mod method_tables;
+pub mod methods;
 pub mod observe;
 pub mod observe_crystal;
 mod tables;

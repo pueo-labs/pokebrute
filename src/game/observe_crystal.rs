@@ -7,6 +7,7 @@
 
 use super::{
     Dvs, gen2_shiny,
+    methods::FishSwarm,
     observe::{Snapshot, cursor_line, decode_text, screen_rows, stable},
     tables,
 };
@@ -57,6 +58,11 @@ const OBJECT_LENGTH: u16 = 0x28;
 const MAP_MUSIC: u16 = 0xc2c0;
 const PLAYER_STATE: u16 = 0xd95d;
 const SWARM_FLAGS: u16 = 0xdc20;
+const REGISTERED_ITEM: u16 = 0xd95c;
+const DAILY_FLAGS_1: u16 = 0xdc1e;
+/// `DAILYFLAGS1_FISH_SWARM_F` is bit 2 (pret constants/ram_constants.asm).
+const DAILYFLAGS1_FISH_SWARM: u8 = 1 << 2;
+const FISHING_SWARM_FLAG: u16 = 0xdfce;
 const YANMA_MAP: u16 = 0xdc5a;
 const DUNSPARCE_MAP: u16 = 0xdfcc;
 // pret constants/ram_constants.asm and constants/music_constants.asm at the
@@ -300,6 +306,21 @@ fn grass_swarm(memory: &Snapshot) -> Result<bool> {
         (flags & SWARMFLAGS_DUNSPARCE_SWARM != 0 && memory.slice(DUNSPARCE_MAP, 2) == here)
             || (flags & SWARMFLAGS_YANMA_SWARM != 0 && memory.slice(YANMA_MAP, 2) == here),
     )
+}
+
+/// pret engine/events/fish.asm, `GetFishGroupIndex`: a fishing swarm counts
+/// only while today's flag is set. The value is `FISHSWARM_*` from pret
+/// constants/script_constants.asm.
+fn fish_swarm(memory: &Snapshot) -> Result<FishSwarm> {
+    if memory.byte(DAILY_FLAGS_1) & DAILYFLAGS1_FISH_SWARM == 0 {
+        return Ok(FishSwarm::None);
+    }
+    match memory.byte(FISHING_SWARM_FLAG) {
+        0 => Ok(FishSwarm::None),
+        1 => Ok(FishSwarm::Qwilfish),
+        2 => Ok(FishSwarm::Remoraid),
+        _ => Err("fishing swarm is not a known Crystal value".into()),
+    }
 }
 
 /// pret `ApplyMusicEffectOnEncounterRate`: the rate is doubled or halved.
@@ -577,6 +598,18 @@ pub fn observe(
         rate_music(previous),
         rate_music(current),
     );
+    let registered_item = stable(
+        &mut unknown,
+        "registered_item",
+        Ok(previous.byte(REGISTERED_ITEM)),
+        Ok(current.byte(REGISTERED_ITEM)),
+    );
+    let fish_swarm = stable(
+        &mut unknown,
+        "fish_swarm",
+        fish_swarm(previous),
+        fish_swarm(current),
+    );
     let area = match (scene, rom) {
         (Scene::Overworld, Some(rom)) => area(current, rom),
         _ => None,
@@ -613,6 +646,8 @@ pub fn observe(
         grass_swarm,
         rate_music,
         towns_visited: None,
+        registered_item,
+        fish_swarm,
     }
 }
 

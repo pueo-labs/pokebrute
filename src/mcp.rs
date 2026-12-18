@@ -290,6 +290,8 @@ const SECONDS: &str =
     "Wall-clock budget in seconds. At the limit the command and its worker are stopped.";
 const STARTERS: [&str; 3] = ["chikorita", "cyndaquil", "totodile"];
 const WILD: [&str; 3] = ["fight", "flee", "catch"];
+/// The played hunt methods. The Odd Egg is not played, so it is not here.
+const HUNT_METHODS: [&str; 3] = ["grass", "fish", "headbutt"];
 
 fn tool(
     name: &str,
@@ -400,8 +402,8 @@ pub fn tools() -> Vec<Value> {
         ),
         tool(
             "hunt",
-            "Hunt Crystal grass on one map",
-            "Crystal 1.1 only. Walk visible grass on the named map, which the save must already be on, and return the trial log. A match stops before any further button and hands the battle back. Without catch nothing is saved and nothing is sealed. With catch, a match is followed by balls from the bag, an in-game save, and a keep record over the two revisions; it never chooses FIGHT or RUN. This plays the encounter. It is not a savestate frame search.",
+            "Hunt wild Pokemon on one Crystal map",
+            "Crystal 1.1 only. On the named map, which the save must already be on, walk visible grass, or with method fish cast the rod registered on SELECT at the water the player faces, or with method headbutt use Headbutt on the tree the player faces, and return the trial log with that method's own odds. fish and headbutt do not walk, and neither has been played on the commercial ROM yet. A match stops before any further button and hands the battle back. Without catch nothing is saved and nothing is sealed. With catch, a match is followed by balls from the bag, an in-game save, and a keep record over the two revisions; it never chooses FIGHT or RUN. This plays the encounter. It is not a savestate frame search.",
             false,
             &["session", "map", "frames"],
             |p| {
@@ -410,6 +412,12 @@ pub fn tools() -> Vec<Value> {
                     p,
                     "map",
                     "Map name as the observation prints it, such as ROUTE_29.",
+                );
+                choices(
+                    p,
+                    "method",
+                    "How to meet the Pokemon. Default: grass.",
+                    &HUNT_METHODS,
                 );
                 string(
                     p,
@@ -656,9 +664,20 @@ fn plan(name: &str, given: &Map<String, Value>) -> std::result::Result<Plan, Str
             (arguments.budget("max_seconds", 1, MAX_SECONDS)?, None)
         }
         "hunt" => {
-            arguments.only(&["session", "map", "target", "frames", "catch", "max_seconds"])?;
+            arguments.only(&[
+                "session",
+                "map",
+                "method",
+                "target",
+                "frames",
+                "catch",
+                "max_seconds",
+            ])?;
             push(&["hunt", "--session", arguments.required("session")?]);
             push(&["--map", arguments.required("map")?]);
+            if let Some(method) = arguments.choice("method", &HUNT_METHODS)? {
+                push(&["--method", method]);
+            }
             if let Some(wanted) = arguments.text("target")? {
                 push(&["--target", target(wanted)?]);
             }
@@ -1663,6 +1682,27 @@ mod tests {
                 "4"
             ]
         );
+        assert_eq!(
+            planned(
+                "hunt",
+                json!({ "session": "s", "map": "ROUTE_32", "method": "fish", "frames": 500 })
+            )
+            .unwrap(),
+            [
+                "hunt",
+                "--session",
+                "s",
+                "--map",
+                "ROUTE_32",
+                "--method",
+                "fish",
+                "--frames",
+                "500"
+            ]
+        );
+        // The Odd Egg is not played, so it is not a method of this tool.
+        let egg = json!({ "session": "s", "map": "M", "method": "odd-egg", "frames": 5 });
+        assert!(planned("hunt", egg).is_err());
         assert_eq!(planned("doctor", json!({})).unwrap(), ["doctor", "--json"]);
         assert_eq!(
             planned("export", json!({ "session": "s" })).unwrap(),

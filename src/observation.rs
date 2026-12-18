@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 /// Schema 2 adds stored stats and the visible menu cursor; schema 3 adds
 /// the walkable map view; schema 4 adds map groups and shininess.
 /// Later schema 4 fields (`held_item`, `time_of_day`, `repel_steps`, `area`,
-/// `bag`, `travel`, `grass_swarm`, `rate_music`, `towns_visited`) are optional and deserialize as absent when an older payload omits
+/// `bag`, `travel`, `grass_swarm`, `rate_music`, `towns_visited`, `registered_item`, `fish_swarm`) are optional and deserialize as absent when an older payload omits
 /// them.
 pub const SCHEMA_VERSION: u32 = 4;
 
@@ -276,6 +276,13 @@ pub struct Observation {
     /// Yellow only. Absence is unread.
     #[serde(default)]
     pub towns_visited: Option<u16>,
+    /// The item on SELECT, as the game's item id. `Some(0)` is nothing
+    /// registered. Absence is unread. Crystal only.
+    #[serde(default)]
+    pub registered_item: Option<u8>,
+    /// Today's fishing swarm. Absence is unread. Crystal only.
+    #[serde(default)]
+    pub fish_swarm: Option<crate::game::methods::FishSwarm>,
     /// Bag pockets when both frames agreed. Absence is unread, not empty.
     /// Crystal only.
     #[serde(default)]
