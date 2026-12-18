@@ -162,13 +162,38 @@ fn clear(driver: &mut impl Driver, budget: u64) -> Result<Observation> {
             // The rival in Cherrygrove may win: the game heals the party
             // and the story goes on. A blackout moves the player instead,
             // and the caller's map check reports that.
+            let wild = match observation.battle.as_ref() {
+                Some(battle) if battle.kind == BattleKind::Wild => Some(battle.opponent.shiny),
+                Some(_) => None,
+                None => Some(None),
+            };
+            match wild {
+                // The errand has no Poke Balls, so it cannot keep a shiny.
+                // It must not knock one out or run from it either.
+                Some(Some(true)) => {
+                    return Err(format!(
+                        "A shiny wild Pokemon appeared on the errand. The battle is open and \
+                         no button was pressed for it: {}",
+                        describe(&observation)
+                    )
+                    .into());
+                }
+                // Not read yet. Wait instead of pressing a button blind.
+                Some(None) => {
+                    observation = driver.run(&[Segment { keys: 0, frames: 8 }])?;
+                    continue;
+                }
+                Some(Some(false)) | None => {}
+            }
+            let left = limit.saturating_sub(driver.frames());
             if lead_is_low(&observation) {
-                observation = flee(driver, budget)?;
+                observation = flee(driver, left)?;
                 if observation.scene != Scene::Battle {
                     continue;
                 }
             }
-            observation = routine::fight(driver, budget)?.0;
+            let left = limit.saturating_sub(driver.frames());
+            observation = routine::fight(driver, left)?.0;
             continue;
         }
         if observation.scene == Scene::OutsideMap
@@ -459,6 +484,92 @@ mod tests {
             area: None,
             bag,
         }
+    }
+
+    /// A driver that shows one screen forever and records every button.
+    struct Still {
+        shown: Observation,
+        frames: u64,
+        presses: Vec<u8>,
+    }
+
+    impl Driver for Still {
+        fn run(&mut self, segments: &[Segment]) -> Result<Observation> {
+            for segment in segments {
+                self.frames += u64::from(segment.frames);
+                if segment.keys != 0 {
+                    self.presses.push(segment.keys);
+                }
+            }
+            Ok(self.shown.clone())
+        }
+
+        fn frames(&self) -> u64 {
+            self.frames
+        }
+    }
+
+    fn wild_battle(packed: Option<[u8; 2]>) -> Observation {
+        use crate::{
+            game::{Dvs, gen2_shiny},
+            observation::{Battle, Moves, Pokemon, Stats},
+        };
+        let mon = |dvs: Dvs, shiny: Option<bool>| Pokemon {
+            species_index: 16,
+            species: Some("Pidgey".into()),
+            nickname: None,
+            level: 3,
+            hp: 12,
+            max_hp: 12,
+            status: 0,
+            dvs,
+            moves: Moves {
+                ids: [33, 0, 0, 0],
+                pp: [35, 0, 0, 0],
+            },
+            stats: Stats {
+                attack: 6,
+                defense: 6,
+                speed: 6,
+                special: 6,
+            },
+            experience: None,
+            shiny,
+            held_item: None,
+        };
+        let plain = Dvs::from_packed([0x12, 0x34]);
+        let wild = packed.map_or(plain, Dvs::from_packed);
+        let mut shown = observation(None);
+        shown.scene = Scene::Battle;
+        shown.battle = Some(Battle {
+            kind: BattleKind::Wild,
+            player: mon(plain, Some(false)),
+            opponent: mon(wild, packed.map(|_| gen2_shiny(&wild))),
+        });
+        shown
+    }
+
+    #[test]
+    fn a_shiny_on_the_errand_stops_it_before_any_button() {
+        // Attack 10, Defense 10, Speed 10, Special 10 is the shiny spread.
+        let mut shiny = Still {
+            shown: wild_battle(Some([0xaa, 0xaa])),
+            frames: 0,
+            presses: Vec::new(),
+        };
+        let error = clear(&mut shiny, 2_000).unwrap_err().to_string();
+        assert!(error.contains("shiny"), "{error}");
+        assert!(shiny.presses.is_empty());
+
+        // An opponent that was not read is waited on, not fought blind.
+        let mut unread = Still {
+            shown: wild_battle(None),
+            frames: 0,
+            presses: Vec::new(),
+        };
+        let error = clear(&mut unread, 2_000).unwrap_err().to_string();
+        assert!(error.contains("Text did not end"), "{error}");
+        assert!(unread.presses.is_empty());
     }
 
     #[test]

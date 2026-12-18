@@ -173,8 +173,13 @@ fn a_wild_crystal_keep_is_caught_saved_and_sealed_from_a_blank_cartridge() {
             .all(|member| u64::from(member.species_index) != PIDGEY)
     );
 
-    // A second seal for the same later revision is refused, and the new-game
-    // working save and the ROM fixture are untouched.
+    // The fresh boot that checked the party published nothing, and the
+    // new-game working save and the ROM fixture are untouched.
+    assert!(
+        !directory
+            .join("revisions/revision-00000000000000000003")
+            .exists()
+    );
     assert_eq!(
         fs::read(directory.join("working.sav")).unwrap(),
         game::blank_save()

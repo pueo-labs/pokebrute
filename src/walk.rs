@@ -37,6 +37,10 @@ const GRASS_COST: u32 = 8;
 const REFUSE_AFTER: u8 = 3;
 /// Failed presses in a row before the walk gives up.
 const STALL_LIMIT: u32 = 40;
+/// Waits for a path to open before the walk fails. A person walking through
+/// a corridor closes it for a few steps and then moves on.
+const PATH_WAITS: u32 = 12;
+const PATH_WAIT_FRAMES: u16 = 32;
 
 const MOVES: [(i32, i32, u8); 4] = [(0, -1, UP), (0, 1, DOWN), (-1, 0, LEFT), (1, 0, RIGHT)];
 
@@ -67,7 +71,8 @@ fn size(area: &[String]) -> (i32, i32) {
 /// The first direction of the cheapest path from `from` to the goal.
 ///
 /// Steps stay inside the map and on land or grass. `blocked` tiles are never
-/// entered. An edge goal ends with one step from an edge tile onto a border
+/// entered, and that includes a border tile an edge goal would leave by. An
+/// edge goal ends with one step from an edge tile onto a border
 /// tile that is land or grass, which is where a connected map begins. None
 /// means there is no such path, or the player already stands on the goal.
 pub fn plan(area: &[String], from: (i32, i32), goal: Goal, blocked: &[(i32, i32)]) -> Option<u8> {
@@ -98,7 +103,7 @@ pub fn plan(area: &[String], from: (i32, i32), goal: Goal, blocked: &[(i32, i32)
             Goal::Edge(direction) => {
                 let (dx, dy) = delta(direction);
                 let (nx, ny) = (x + dx, y + dy);
-                if !inside(nx, ny) && open(nx, ny) {
+                if !inside(nx, ny) && open(nx, ny) && !blocked.contains(&(nx, ny)) {
                     return Some(if here == 0 { direction } else { here });
                 }
             }
@@ -157,8 +162,9 @@ fn settling(observation: &Observation) -> bool {
 /// Returns when the player stands on a tile goal, when the map changes, or
 /// when the scene is a battle, a script, or text. The caller decides what to
 /// do with those. `avoid` tiles are never entered, which is how a route keeps
-/// out of a trainer's line of sight. Fails when no path exists, when the
-/// player cannot move, or when the frame budget ends.
+/// out of a trainer's line of sight. Waits a short while when a person stands
+/// in the only way through. Fails when no path opens, when the player cannot
+/// move, or when the frame budget ends.
 pub fn walk(
     driver: &mut impl Driver,
     map: MapKey,
@@ -173,6 +179,7 @@ pub fn walk(
         .collect();
     let mut attempts: Vec<((i32, i32), u8, u8)> = Vec::new();
     let mut stalls = 0u32;
+    let mut waits = 0u32;
     let mut observation = driver.run(&[Segment { keys: 0, frames: 2 }])?;
     loop {
         if driver.frames() >= limit {
@@ -209,8 +216,17 @@ pub fn walk(
             continue;
         };
         let Some(direction) = plan(area, here, goal, &blocked) else {
-            return Err(format!("No path to {goal:?} on map {map:?} from {here:?}").into());
+            waits += 1;
+            if waits > PATH_WAITS {
+                return Err(format!("No path to {goal:?} on map {map:?} from {here:?}").into());
+            }
+            observation = driver.run(&[Segment {
+                keys: 0,
+                frames: PATH_WAIT_FRAMES,
+            }])?;
+            continue;
         };
+        waits = 0;
         let next = tap(driver, direction)?;
         let moved = next
             .location
@@ -313,10 +329,20 @@ mod tests {
         invisible: Vec<(i32, i32)>,
         frames: u64,
         taps: Vec<u8>,
+        /// A sprite tile that becomes land once this many frames have run.
+        clears_at: Option<((i32, i32), u64)>,
     }
 
     impl World {
-        fn observation(&self) -> Observation {
+        fn observation(&mut self) -> Observation {
+            if let Some(((x, y), at)) = self.clears_at
+                && self.frames >= at
+            {
+                let row = (y + AREA_BORDER) as usize;
+                let column = (x + AREA_BORDER) as usize;
+                self.area[row].replace_range(column..=column, ".");
+                self.clears_at = None;
+            }
             use crate::observation::{Location, Policy, SCHEMA_VERSION};
             Observation {
                 schema_version: SCHEMA_VERSION,
@@ -387,6 +413,7 @@ mod tests {
             invisible: Vec::new(),
             frames: 0,
             taps: Vec::new(),
+            clears_at: None,
         }
     }
 
@@ -418,6 +445,31 @@ mod tests {
         world.invisible = vec![(1, 1)];
         walk(&mut world, (Some(24), 3), Goal::Tile(2, 1), &[], 10_000).unwrap();
         assert_eq!(world.at, (2, 1));
+    }
+
+    #[test]
+    fn an_edge_exit_the_game_refuses_is_not_planned_again() {
+        let map = area(&["...", "..."], &[(0, -1, b'.'), (2, -1, b'.')]);
+        assert_eq!(plan(&map, (0, 0), Goal::Edge(UP), &[]), Some(UP));
+        assert_eq!(plan(&map, (0, 0), Goal::Edge(UP), &[(0, -1)]), Some(RIGHT));
+        assert_eq!(
+            plan(&map, (0, 0), Goal::Edge(UP), &[(0, -1), (2, -1)]),
+            None
+        );
+
+        // The nearer exit is open on the map and closed in the game.
+        let mut world = world(&["...", "..."], &[(0, -1, b'.'), (2, -1, b'.')], (0, 0));
+        world.invisible = vec![(0, -1)];
+        let end = walk(&mut world, (Some(24), 3), Goal::Edge(UP), &[], 10_000).unwrap();
+        assert_eq!(map_key(&end), Some((Some(24), 4)));
+    }
+
+    #[test]
+    fn a_walk_waits_for_a_person_to_leave_the_only_way_through() {
+        let mut world = world(&[".o."], &[], (0, 0));
+        world.clears_at = Some(((1, 0), 100));
+        walk(&mut world, (Some(24), 3), Goal::Tile(2, 0), &[], 10_000).unwrap();
+        assert_eq!(world.at, (2, 0));
     }
 
     #[test]

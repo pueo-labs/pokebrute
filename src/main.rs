@@ -979,6 +979,8 @@ struct Hunted {
     catch: Option<pokebrute::hunt::Catch>,
     /// True only when the catch was followed by an in-game save.
     saved: bool,
+    /// Why the in-game save after a catch did not finish.
+    save_error: Option<String>,
 }
 
 /// Frames a catch may take: five balls, the Pokedex page, and the nickname.
@@ -998,6 +1000,7 @@ fn hunt_once(
         played,
         catch: None,
         saved: false,
+        save_error: None,
     };
     let (true, Some(reading)) = (
         catch && hunted.played.stop == "match",
@@ -1008,20 +1011,24 @@ fn hunt_once(
     let (_, caught) = hunt::catch(driver, reading, CATCH_FRAMES)?;
     hunted.catch = Some(caught);
     if caught.end == CatchEnd::Caught {
-        pokebrute::search::save_in_game(driver)?;
-        hunted.saved = true;
+        // A failed save must not lose the report of what was caught.
+        match pokebrute::search::save_in_game(driver) {
+            Ok(_) => hunted.saved = true,
+            Err(error) => hunted.save_error = Some(error.to_string()),
+        }
     }
     Ok(hunted)
 }
 
 /// Boot the session's newest save in a new worker and say whether the party
-/// it loads holds a Pokemon with this species and these DVs.
+/// it loads holds a Pokemon with this species and these DVs. None means the
+/// party was not read, which is not the same as not holding it.
 fn fresh_boot_holds(
     directory: &Path,
     backend: &Path,
     species_index: u8,
     dvs: game::Dvs,
-) -> Result<bool> {
+) -> Result<Option<bool>> {
     use pokebrute::{client::Client, routine::WorkerDriver};
     let mut client = Client::spawn_headless(&std::env::current_exe()?, directory, backend)?;
     let observed = {
@@ -1029,7 +1036,7 @@ fn fresh_boot_holds(
         pokebrute::routine::continue_saved_game(&mut driver, 6000)
     };
     client.stop()?;
-    Ok(observed?.party.is_some_and(|party| {
+    Ok(observed?.party.map(|party| {
         party
             .iter()
             .any(|member| member.species_index == species_index && member.dvs == dvs)
@@ -1107,10 +1114,14 @@ fn hunt(options: &BTreeMap<String, String>) -> Result<()> {
             "balls_thrown": caught.thrown,
             "saved_in_game": hunted.saved,
         });
+        if let Some(error) = &hunted.save_error {
+            report["catch"]["save_error"] = serde_json::json!(error);
+        }
         report["note"] = serde_json::json!(
             "A match was followed by an explicit catch. It is a sealed keep only when sealed is true."
         );
     }
+    let mut failure: Option<String> = None;
     let kept = hunted
         .played
         .log
@@ -1121,8 +1132,7 @@ fn hunt(options: &BTreeMap<String, String>) -> Result<()> {
     if let (true, Some(reading), Some(trial)) = (hunted.saved, hunted.played.reading, kept)
         && let (Some(species_index), Some(dvs)) = (reading.species_index, reading.dvs)
     {
-        let open = session::Session::open(directory)?;
-        let (path, record) = open.seal_keep(&Claim {
+        let claim = Claim {
             method: "wild_grass".into(),
             target: target_label(target),
             map: trial.map.clone(),
@@ -1139,17 +1149,40 @@ fn hunt(options: &BTreeMap<String, String>) -> Result<()> {
             distinct_spreads: hunted.played.log.distinct_spreads(),
             repeats: hunted.played.log.repeats(),
             balls_thrown: hunted.catch.map_or(0, |caught| caught.thrown),
-        })?;
-        report["sealed"] = serde_json::json!(true);
-        report["keep"] = serde_json::to_value(&record)?;
-        report["keep_file"] = serde_json::json!(path.display().to_string());
-        // Release the writer lock, then boot the saved game in a new worker
-        // and look for the kept Pokemon in the party it loads.
-        drop(open);
-        report["fresh_boot_holds_it"] =
-            serde_json::json!(fresh_boot_holds(directory, &backend, species_index, dvs)?);
+        };
+        // The session is opened and dropped here, so the writer lock is free
+        // again before the fresh boot below.
+        let sealed = session::Session::open(directory).and_then(|open| open.seal_keep(&claim));
+        match sealed {
+            Ok((path, record)) => {
+                report["sealed"] = serde_json::json!(true);
+                report["keep"] = serde_json::to_value(&record)?;
+                report["keep_file"] = serde_json::json!(path.display().to_string());
+                // Boot the saved game in a new worker and look for the kept
+                // Pokemon in the party it loads. The keep is already
+                // sealed, so a failure here is reported, not raised.
+                match fresh_boot_holds(directory, &backend, species_index, dvs) {
+                    Ok(holds) => report["fresh_boot_holds_it"] = serde_json::json!(holds),
+                    Err(error) => {
+                        report["fresh_boot_holds_it"] = serde_json::Value::Null;
+                        report["fresh_boot_error"] = serde_json::json!(error.to_string());
+                    }
+                }
+            }
+            Err(error) => failure = Some(format!("The catch was saved but not sealed: {error}")),
+        }
+    }
+    if let Some(error) = &hunted.save_error {
+        failure = Some(format!("The catch was not saved in the game: {error}"));
+    }
+    if let Some(error) = &failure {
+        report["seal_error"] = serde_json::json!(error);
     }
     println!("{}", serde_json::to_string_pretty(&report)?);
+    // The report is printed first so a caught Pokemon is never lost with it.
+    if let Some(error) = failure {
+        return Err(error.into());
+    }
     Ok(())
 }
 

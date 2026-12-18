@@ -263,7 +263,7 @@ impl<D: Driver> Driver for Traced<'_, D> {
             eprintln!(
                 "trace {} keys={:?} {line}",
                 self.inner.frames(),
-                segments[0].keys
+                segments.first().map(|segment| segment.keys)
             );
             self.last = line;
         }
