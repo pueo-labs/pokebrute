@@ -612,6 +612,7 @@ pub fn observe(
         travel,
         grass_swarm,
         rate_music,
+        towns_visited: None,
     }
 }
 

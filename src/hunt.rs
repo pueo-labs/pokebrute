@@ -1364,6 +1364,7 @@ mod tests {
             travel: Some(crate::observation::Travel::OnFoot),
             grass_swarm: Some(false),
             rate_music: Some(crate::observation::RateMusic::Normal),
+            towns_visited: None,
         }
     }
 

@@ -1330,13 +1330,13 @@ mod tests {
                         title: "Co-player: grinding a level".into(),
                         text: "Grinding on Route 1. Pikachu Lv 9, HP 21/27.".into(),
                         facts: vec![
-                            "Goal: the lead reaches Lv 10 on Route 1, healing at home below 40% HP, within 30 battles.".into(),
+                            "Goal: the lead reaches Lv 10 on Route 1, healing below 40% HP, within 30 battles. It fights wild Pokemon.".into(),
                             "Battles won 3, lost 0. Heals 1.".into(),
                         ],
                         primary: "Take control".into(),
                         ..Activity::default()
                     };
-                    state.event("Healed at home");
+                    state.event("Healed");
                     state.event("Won against a wild Pidgey Lv 3");
                     state.event("Won against a wild Rattata Lv 2");
                 }),

@@ -373,6 +373,7 @@ mod tests {
                 travel: None,
                 grass_swarm: None,
                 rate_music: None,
+                towns_visited: None,
             }
         }
     }

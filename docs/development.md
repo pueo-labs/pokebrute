@@ -48,7 +48,8 @@ pokebrute prepare --rom FILE [--save FILE] --sessions DIRECTORY
 pokebrute doctor [--json] [--backend LIBRARY]
 pokebrute smoke --session DIRECTORY [--backend LIBRARY]
 pokebrute starter-search --session DIRECTORY [--backend LIBRARY] [--attempts N] [--target ATK,DEF,SPD,SPC|shiny] [--starter cyndaquil|totodile|chikorita] [--checkpoint ID [--delay N]] [--workers N [--admission measured|fixed]] [--save best]
-pokebrute grind --session DIRECTORY [--backend LIBRARY] --target-level N [--heal-below PERCENT] [--max-battles N] [--save]
+pokebrute grind --session DIRECTORY [--backend LIBRARY] --target-level N [--heal-below PERCENT] [--heal-at auto|home|center] [--wild fight|flee|catch] [--max-battles N] [--save]
+pokebrute travel --session DIRECTORY [--backend LIBRARY] --to viridian-city|center|route-1 [--wild fight|flee|catch] [--save] [--trace]
 pokebrute hunt --session DIRECTORY --map NAME [--backend LIBRARY] [--target shiny|perfect|species:N|item:N] [--frames N] [--catch] [--trace]
 pokebrute reach --session DIRECTORY [--backend LIBRARY] [--starter cyndaquil|totodile|chikorita] [--until grass|poke-balls] [--trace]
 pokebrute play --session DIRECTORY [--backend LIBRARY]
@@ -75,10 +76,11 @@ cargo test --locked --no-default-features --test native_recovery -- --ignored
 cargo test --locked --no-default-features --test native_checkpoints -- --ignored
 cargo test --locked --release --no-default-features --test native_starter -- --ignored
 cargo test --locked --release --no-default-features --test native_hunt -- --ignored
+cargo test --locked --release --no-default-features --test native_journey -- --ignored
 cargo test --locked --release --no-default-features --test bench_throughput -- --ignored --nocapture
 ```
 
-These portable Rust tests require user-owned `.local/fixtures/yellow/{yellow.gb,progress.sav,early.sav}`. `native_hunt` requires only `.local/fixtures/crystal/crystal.gbc`: it starts from blank SRAM. The native recovery test additionally requires the built bridge at the platform path above, or an explicit `POKEBRUTE_BACKEND` environment override. The storage test covers sixteen independent session directories, writer exclusion, latest-save reopen, exports, lock release, and unchanged fixtures. It does not run sixteen emulators or establish hunt throughput.
+These portable Rust tests require user-owned `.local/fixtures/yellow/{yellow.gb,progress.sav,early.sav}`. `native_hunt` requires only `.local/fixtures/crystal/crystal.gbc`: it starts from blank SRAM. `native_journey` and the `native_starter` grind test require only `.local/fixtures/yellow/yellow.gb` for the same reason. The native recovery test additionally requires the built bridge at the platform path above, or an explicit `POKEBRUTE_BACKEND` environment override. The storage test covers sixteen independent session directories, writer exclusion, latest-save reopen, exports, lock release, and unchanged fixtures. It does not run sixteen emulators or establish hunt throughput.
 
 The native recovery test forces a publication failure, checks pause and stale-control rejection, verifies that failed shutdown keeps the worker usable, retries successfully, terminates/reopens a worker, corrupts a revision outside the main checksum, and verifies explicit recovery plus source protection. All modifications occur in a newly created temporary session. No physical cartridge or original library file is written.
 
@@ -280,7 +282,25 @@ The same test then times a foreground takeover while two other probe workers are
 
 ### Local scripted co-play
 
-`grind` continues a session's saved game and walks to Route 1 from Red's house, Oak's lab, or Pallet Town, fighting any battle on the way. It then raises the party lead to `--target-level` (`src/grind.rs`). It paces through grass visible in the map view. Each encounter is fought with a local policy: the usable move with the best expected damage, computed from power, accuracy, a same-type bonus, and type effectiveness (`game::move_score`, with moves, types, and matchups generated from pinned pret data). It declines to replace moves on level-up. When the lead falls below `--heal-below` percent HP, it walks home and talks to Mom, which heals the party in these games, then returns.
+`grind` continues a session's saved game and walks to Route 1 from Red's house, Oak's lab, or Pallet Town, fighting any battle on the way. It then raises the party lead to `--target-level` (`src/grind.rs`). It paces through grass visible in the map view. Each encounter is fought with a local policy: the usable move with the best expected damage, computed from power, accuracy, a same-type bonus, and type effectiveness (`game::move_score`, with moves, types, and matchups generated from pinned pret data). It declines to replace moves on level-up. When the lead falls below `--heal-below` percent HP, it heals and returns to Route 1 grass. `--heal-at auto`, the default, uses the Viridian Pokemon Center once the save's own town flag says it has been to Viridian City, and Mom until then. An unread flag is not a visit.
+
+### Route 1 into Viridian
+
+The Yellow adapter now reads the whole current map (`area`, from `wOverworldMap` and the tileset's block data in the ROM, with the three-block border where a connected map shows), the bag's ball stacks, and the towns-visited flag. With the whole map, the planner in `src/walk.rs` gets north past Route 1's ledges, which the ten by nine view could not plan around. Sprites are marked only while they are on screen. `src/journey.rs` walks one segment: Route 1 north across the map edge into Viridian City, to the step below the Pokemon Center door at (23, 26), in, to (3, 3) in front of the nurse, A through the heal until the lead's HP is full, out by the mat at (3, 7), and back south to the nearest Route 1 grass. Each hop is chosen from the map the player is on. `travel --to viridian-city|center|route-1` runs one of those walks. It does not enter the gym, the mart, or the forest.
+
+A task names one wild policy before it starts, and the report's first event states it. `fight` uses the local move policy. `flee` chooses RUN (DOWN, RIGHT, A on Yellow's menu), reads the lead's HP before every button, and sees the result of each RUN before choosing another. After six failed tries a `grind` stops (`could not run from a wild battle`), and a `travel` walk fights that battle so the walk can go on. `catch` opens ITEM and throws a Poke Ball (`src/catch.rs`), and no other ball: Great, Ultra, Master, and Safari Balls are passed over and do not count as a ball to throw. It reads the bag and the party before every menu button, never chooses FIGHT or RUN, and counts a catch only when the party gains a Pokemon with the wild one's species and DVs. `grind` defaults to `fight` and `travel` to `flee`.
+
+The controller comes back, with the game left as it is, when the lead's HP reaches zero in a battle (`the lead fainted`, with the faint text still up), when the game says a Pokemon is trying to learn a move that does not fit (`a new move is offered`, before any answer), when the battle budget is hit, and when the catch policy has no Poke Ball, a full party, or an unread bag (before any button, with the wild battle open). A battle whose record is never read on a walk is handed back as `the battle was not read` and is not fought on a guess. The co-player does not learn the move itself. A handback during a heal trip, to Mom or to the Center, stops the task with the same reason. Battles on a heal trip are not counted in the report's `battles`, `won`, `fled`, or `caught`, and do not count against the battle limit. `to_route_1`, the walk the starter flow uses out of Oak's lab, still plays its battles to the end, because the rival battle there is part of the route. The Pikachu that follows the player is not marked as an obstacle in the map view or the area. Keyboard and gamepad takeover are unchanged. The grind report is schema 2: it adds `wild_policy`, `fled`, `caught`, and those stop reasons.
+
+Evidence on 2026-12-18 (Windows, release build, the commercial Yellow ROM with blank SRAM, no save fixture):
+
+- The private `native_journey` test took the starter, fought the rival, reached Route 1, and walked north into Viridian City at (21, 35) under the flee policy. The town flag for Viridian was clear before the walk and set after it.
+- A grind task set to heal after any damage then raised the lead three levels. It healed at the Viridian Pokemon Center, did not enter Red's house, needed no intervention, and ended on Route 1.
+- Under the flee policy three wild battles were run from and none was won. Under the catch policy with no Poke Ball, the first wild battle handed the controller back with both Pokemon standing and nothing chosen. The test passed in 16 s.
+- A CLI run on a saved Route 1 position healed a level 7 Pikachu from 14/22 to 22/22 at the Center (`travel --to center`), then `travel --to route-1` stopped on Route 1 grass at (10, 6). Both saved in the game.
+- The `native_starter` grind test still heals with Mom on a save that has not been to the city. It passed in 20 s.
+
+Not shown on the commercial ROM: a thrown ball and a catch, a fainted lead, and a move offer. Those have scripted-driver tests only (`src/catch.rs`, `src/grind.rs`, `src/journey.rs`). Yellow sells Poke Balls only after Oak's Parcel is delivered, and that errand is not automated. Viridian Forest, Brock, trainer battles on purpose, and Crystal co-play are not part of this.
 
 The task stops at the target level, `--max-battles`, its frame budget, a blackout, or when no grass is visible for eight readings. Stops that need the user are counted as interventions. The JSON report lists battles won, lost, and ended, heals, levels, frames, elapsed time, and a timeline of battle, level, heal, and stop events. `--save true` saves in game and exports afterward. No model, account, or network is involved.
 

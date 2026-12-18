@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 /// Schema 2 adds stored stats and the visible menu cursor; schema 3 adds
 /// the walkable map view; schema 4 adds map groups and shininess.
 /// Later schema 4 fields (`held_item`, `time_of_day`, `repel_steps`, `area`,
-/// `bag`, `travel`, `grass_swarm`, `rate_music`) are optional and deserialize as absent when an older payload omits
+/// `bag`, `travel`, `grass_swarm`, `rate_music`, `towns_visited`) are optional and deserialize as absent when an older payload omits
 /// them.
 pub const SCHEMA_VERSION: u32 = 4;
 
@@ -184,7 +184,8 @@ pub struct ItemCount {
 }
 
 /// Bag pockets the adapter reads. A pocket that failed its checks leaves the
-/// whole bag unread; an empty pocket is an empty list.
+/// whole bag unread; an empty pocket is an empty list. Yellow has one bag:
+/// its ball stacks are listed as `balls` and `key_items` stays empty.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Bag {
     /// The Balls pocket, in the order the game lists it.
@@ -253,7 +254,8 @@ pub struct Observation {
     pub bug_contest: Option<bool>,
     /// The whole current map while the player can move, with the same marks
     /// as `map_view` and no `@`. It carries `AREA_BORDER` steps of border on
-    /// every side, which is where a connected map shows. Crystal only.
+    /// every side, which is where a connected map shows. It needs the ROM.
+    /// Yellow marks only the sprites that are on screen.
     #[serde(default)]
     pub area: Option<Vec<String>>,
     /// How the player is moving when both frames agreed. Absence is unread.
@@ -269,6 +271,11 @@ pub struct Observation {
     /// leaves this empty.
     #[serde(default)]
     pub rate_music: Option<RateMusic>,
+    /// Towns the save has visited, as the game's own flag bits: bit n is
+    /// town map id n, so bit 0 is Pallet Town and bit 1 is Viridian City.
+    /// Yellow only. Absence is unread.
+    #[serde(default)]
+    pub towns_visited: Option<u16>,
     /// Bag pockets when both frames agreed. Absence is unread, not empty.
     /// Crystal only.
     #[serde(default)]

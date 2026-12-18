@@ -330,12 +330,17 @@ fn local_scripted_grind_raises_the_lead_on_route_1() {
     let start = routine::settle(&mut driver, 2000).unwrap();
     assert_eq!(routine::position(&start).map(|p| p.0), Some(grind::ROUTE_1));
     let level = start.party.as_ref().unwrap()[0].level;
+    // This save has not been to Viridian City, so Mom is the heal.
+    let at_home = |driver: &mut WorkerDriver| {
+        grind::heal(driver, grind::HealAt::Auto, pokebrute::journey::Wild::Fight)
+    };
     let goal = grind::Goal {
         target_level: level + 2,
         heal_below_percent: 40,
         max_battles: 40,
+        wild: pokebrute::journey::Wild::Fight,
     };
-    let report = grind::grind(&mut driver, goal, grind::heal_at_home, 400_000, |_| {}).unwrap();
+    let report = grind::grind(&mut driver, goal, at_home, 400_000, |_| {}).unwrap();
     println!("{}", serde_json::to_string_pretty(&report).unwrap());
     assert_eq!(report.stop_reason, "target level reached", "{report:?}");
     assert!(report.end_level >= level + 2);
@@ -343,12 +348,15 @@ fn local_scripted_grind_raises_the_lead_on_route_1() {
     assert_eq!(report.interventions_needed, 0);
 
     // Heal after any damage so the trip home to Mom and back is exercised.
+    // Three levels, because a faster lead can win several battles in a row
+    // without being hit.
     let eager = grind::Goal {
-        target_level: report.end_level + 1,
+        target_level: report.end_level + 3,
         heal_below_percent: 100,
-        max_battles: 40,
+        max_battles: 80,
+        wild: pokebrute::journey::Wild::Fight,
     };
-    let healed = grind::grind(&mut driver, eager, grind::heal_at_home, 600_000, |_| {}).unwrap();
+    let healed = grind::grind(&mut driver, eager, at_home, 600_000, |_| {}).unwrap();
     println!("{}", serde_json::to_string_pretty(&healed).unwrap());
     assert_eq!(healed.stop_reason, "target level reached", "{healed:?}");
     assert!(healed.heals >= 1, "{healed:?}");
