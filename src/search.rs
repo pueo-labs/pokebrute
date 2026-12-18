@@ -402,20 +402,184 @@ impl CrystalStarter {
 
 const NEW_BARK_TOWN: u8 = 4;
 const ELMS_LAB: u8 = 5;
+const PLAYERS_HOUSE_1F: u8 = 6;
+const PLAYERS_HOUSE_2F: u8 = 7;
 
-/// From a Crystal save in New Bark Town before the starter: enter Elm's lab,
-/// let the introduction play, step below the chosen ball, and stop at the
-/// "take this Pokemon?" YES/NO prompt, before the starter's DVs exist. Works
-/// from the title screen or with the player already in New Bark Town or
-/// Elm's lab.
+fn place(observation: &Observation) -> Option<(u8, u8, u8)> {
+    routine::position(observation)
+}
+
+/// One step. Crystal's first press in a direction only turns, so the caller
+/// repeats the step until the map changes or the attempt limit is hit.
+fn step(driver: &mut impl Driver, keys: u8) -> Result<Observation> {
+    driver.run(&[Segment { keys, frames: 16 }, Segment { keys: 0, frames: 8 }])
+}
+
+/// Tap a direction and let the resulting turn or step finish.
+///
+/// A walk step lasts 16 frames and updates the map coordinates at the end.
+/// Holding the direction for that whole step starts another step before those
+/// coordinates move, so the tap is short and the rest of the wait is idle.
+fn tap(driver: &mut impl Driver, keys: u8) -> Result<Observation> {
+    driver.run(&[
+        Segment { keys, frames: 4 },
+        Segment {
+            keys: 0,
+            frames: 32,
+        },
+    ])
+}
+
+/// A warp leaves the map engine for a fade and a load before the next map's
+/// coordinates exist. Idle until they do, without pressing anything.
+fn wait_out_transition(driver: &mut impl Driver) -> Result<Observation> {
+    let mut observation = driver.run(&[Segment {
+        keys: 0,
+        frames: 16,
+    }])?;
+    for _ in 0..24 {
+        if observation.scene != Scene::OutsideMap
+            && observation.scene != Scene::Unknown
+            && place(&observation).is_some()
+        {
+            return Ok(observation);
+        }
+        observation = driver.run(&[Segment {
+            keys: 0,
+            frames: 16,
+        }])?;
+    }
+    Ok(observation)
+}
+
+/// Stand on the tile south of Elm's door, then step north onto the warp.
+/// `navigate_to` can report the south tile while a step that carried the
+/// player past it is still finishing, so the first wait lets that step end.
+fn enter_elms_lab(driver: &mut impl Driver) -> Result<Observation> {
+    routine::navigate_to(driver, NEW_BARK_TOWN, 6, 4, 20_000)?;
+    let mut observation = driver.run(&[Segment {
+        keys: 0,
+        frames: 32,
+    }])?;
+    for _ in 0..8 {
+        if place(&observation).is_some_and(|p| p.0 == ELMS_LAB) {
+            return Ok(observation);
+        }
+        if observation.scene == Scene::OutsideMap
+            || observation.scene == Scene::Unknown
+            || place(&observation).is_none()
+        {
+            observation = wait_out_transition(driver)?;
+            continue;
+        }
+        let Some((map, x, _)) = place(&observation) else {
+            break;
+        };
+        if map != NEW_BARK_TOWN {
+            break;
+        }
+        // x lines up with the door: north both approaches it and steps through
+        // it. Otherwise correct the east-west miss left by a finished step.
+        let keys = if x > 6 {
+            routine::LEFT
+        } else if x < 6 {
+            routine::RIGHT
+        } else {
+            UP
+        };
+        observation = tap(driver, keys)?;
+    }
+    if place(&observation).is_some_and(|p| p.0 == ELMS_LAB) {
+        return Ok(observation);
+    }
+    Err(format!(
+        "Did not enter Elm's lab from {:?} scene {:?}",
+        place(&observation),
+        observation.scene
+    )
+    .into())
+}
+
+/// A new game wakes upstairs. Walk to the stairs, let Mom finish on the
+/// ground floor, and leave by the south door. A save already in town or in
+/// the lab is left where it is.
+fn leave_players_house(driver: &mut impl Driver, current: Observation) -> Result<Observation> {
+    let Some((map, _, _)) = place(&current) else {
+        return Ok(current);
+    };
+    let mut observation = current;
+    if map == PLAYERS_HOUSE_2F {
+        observation = routine::navigate_to(driver, PLAYERS_HOUSE_2F, 7, 1, 12_000)?;
+        for _ in 0..4 {
+            if place(&observation).is_some_and(|p| p.0 != PLAYERS_HOUSE_2F) {
+                break;
+            }
+            observation = step(driver, UP)?;
+        }
+        if place(&observation).is_some_and(|p| p.0 == PLAYERS_HOUSE_2F) {
+            return Err("The stairs out of the bedroom did not open".into());
+        }
+    }
+    if place(&observation).is_some_and(|p| p.0 == PLAYERS_HOUSE_1F) {
+        let above_mom = place(&observation).is_some_and(|(_, _, y)| y < 4);
+        if above_mom {
+            let arrived = routine::navigate_to(driver, PLAYERS_HOUSE_1F, 9, 3, 8_000)?;
+            observation = if place(&arrived).is_some_and(|(_, _, y)| y < 4) {
+                step(driver, DOWN)?
+            } else {
+                arrived
+            };
+        }
+        let mut saw_script = observation.scene == Scene::Scripted;
+        let mut quiet = 0u32;
+        observation = routine::advance_until(driver, 40_000, |o| {
+            if o.scene == Scene::Scripted {
+                saw_script = true;
+                quiet = 0;
+                return false;
+            }
+            let downstairs = place(o).is_some_and(|p| p.0 == PLAYERS_HOUSE_1F);
+            let left = place(o).is_some_and(|p| p.0 != PLAYERS_HOUSE_1F && p.0 != PLAYERS_HOUSE_2F);
+            if left {
+                return true;
+            }
+            if o.scene == Scene::Overworld && downstairs {
+                quiet += 1;
+                // Mom's script has finished, or this save never started it.
+                return saw_script || quiet >= 2;
+            }
+            false
+        })?;
+        if place(&observation).is_some_and(|p| p.0 == PLAYERS_HOUSE_1F) {
+            observation = routine::navigate_to(driver, PLAYERS_HOUSE_1F, 7, 6, 8_000)?;
+            for _ in 0..4 {
+                if place(&observation).is_some_and(|p| p.0 != PLAYERS_HOUSE_1F) {
+                    break;
+                }
+                observation = step(driver, DOWN)?;
+            }
+        }
+        if place(&observation).is_some_and(|p| p.0 == PLAYERS_HOUSE_1F) {
+            return Err("The front door did not open".into());
+        }
+    }
+    Ok(observation)
+}
+
+/// From a Crystal new game, or a save before the starter: leave the bedroom
+/// when the player is still at home, enter Elm's lab, let the introduction
+/// play, step below the chosen ball, and stop at the "take this Pokemon?"
+/// YES/NO prompt, before the starter's DVs exist. Also works when the player
+/// is already in New Bark Town or Elm's lab.
 pub fn route_to_crystal_starter(
     driver: &mut impl Driver,
     starter: CrystalStarter,
 ) -> Result<Observation> {
     let current = routine::continue_saved_game(driver, 8000)?;
     require_empty_party(&current)?;
+    let current = leave_players_house(driver, current)?;
     if routine::position(&current).map(|p| p.0) != Some(ELMS_LAB) {
-        routine::navigate_to(driver, NEW_BARK_TOWN, 6, 3, 20_000)?;
+        enter_elms_lab(driver)?;
         routine::advance_until(driver, 40_000, |o| {
             o.scene == Scene::Overworld && routine::position(o).is_some_and(|p| p.0 == ELMS_LAB)
         })?;
@@ -1626,6 +1790,142 @@ mod tests {
         assert!(Target::parse("16,0,0,0").is_err());
         assert_eq!(CrystalStarter::parse("totodile").unwrap().species(), 158);
         assert!(CrystalStarter::parse("pikachu").is_err());
+    }
+
+    /// A house whose stairs, Mom, and front door are the only special tiles.
+    struct House {
+        map: u8,
+        x: u8,
+        y: u8,
+        scene: Scene,
+        mom: u8,
+        frames: u64,
+    }
+
+    impl House {
+        fn new() -> Self {
+            Self {
+                map: PLAYERS_HOUSE_2F,
+                x: 3,
+                y: 3,
+                scene: Scene::Overworld,
+                mom: 0,
+                frames: 0,
+            }
+        }
+
+        fn observe(&self) -> Observation {
+            let mut rows = vec!["..........".to_owned(); 9];
+            rows[4].replace_range(4..5, "@");
+            Observation {
+                schema_version: crate::observation::SCHEMA_VERSION,
+                game_id: crate::game::Game::Crystal.id().into(),
+                policy: crate::observation::Policy::MemoryAssisted,
+                frame: self.frames,
+                scene: self.scene,
+                location: Some(crate::observation::Location {
+                    map_group: Some(24),
+                    map_id: self.map,
+                    map: None,
+                    x: self.x,
+                    y: self.y,
+                }),
+                player: None,
+                party: Some(Vec::new()),
+                battle: None,
+                screen_text: None,
+                menu: None,
+                map_view: Some(rows),
+                unknown: BTreeMap::new(),
+                time_of_day: None,
+                repel_steps: None,
+                encounter_kind: None,
+                bug_contest: None,
+            }
+        }
+
+        fn apply(&mut self, keys: u8) {
+            if self.scene == Scene::Scripted {
+                if keys == A {
+                    self.mom = self.mom.saturating_sub(1);
+                    if self.mom == 0 {
+                        self.scene = Scene::Overworld;
+                    }
+                }
+                return;
+            }
+            let (dx, dy) = match keys {
+                UP => (0, -1),
+                DOWN => (0, 1),
+                routine::LEFT => (-1, 0),
+                routine::RIGHT => (1, 0),
+                _ => return,
+            };
+            if self.map == PLAYERS_HOUSE_2F && self.x == 7 && self.y == 1 && keys == UP {
+                self.map = PLAYERS_HOUSE_1F;
+                self.x = 9;
+                self.y = 1;
+                return;
+            }
+            if self.map == PLAYERS_HOUSE_1F && self.x == 9 && self.y == 3 && keys == DOWN {
+                self.y = 4;
+                self.scene = Scene::Scripted;
+                self.mom = 3;
+                return;
+            }
+            if self.map == PLAYERS_HOUSE_1F && self.x == 7 && self.y == 6 && keys == DOWN {
+                self.map = NEW_BARK_TOWN;
+                self.x = 13;
+                self.y = 6;
+                return;
+            }
+            if self.map == NEW_BARK_TOWN && self.x == 6 && self.y == 4 && keys == UP {
+                self.map = ELMS_LAB;
+                self.x = 5;
+                self.y = 11;
+                return;
+            }
+            self.x = (i32::from(self.x) + dx).clamp(0, 255) as u8;
+            self.y = (i32::from(self.y) + dy).clamp(0, 255) as u8;
+        }
+    }
+
+    impl Driver for House {
+        fn run(&mut self, segments: &[Segment]) -> Result<Observation> {
+            assert!(Command::schedule_frames(segments).is_ok(), "{segments:?}");
+            for segment in segments {
+                self.frames += u64::from(segment.frames);
+                if segment.keys != 0 {
+                    self.apply(segment.keys);
+                }
+            }
+            Ok(self.observe())
+        }
+
+        fn frames(&self) -> u64 {
+            self.frames
+        }
+    }
+
+    #[test]
+    fn a_new_game_leaves_the_bedroom_before_new_bark() {
+        let mut house = House::new();
+        let start = house.observe();
+        let outside = leave_players_house(&mut house, start).unwrap();
+        let (map, _, _) = routine::position(&outside).unwrap();
+        assert_eq!(map, NEW_BARK_TOWN);
+        assert_eq!(house.mom, 0);
+        assert_eq!(house.scene, Scene::Overworld);
+    }
+
+    #[test]
+    fn a_settled_step_north_enters_the_lab() {
+        let mut house = House::new();
+        house.map = NEW_BARK_TOWN;
+        house.x = 13;
+        house.y = 6;
+        let entered = enter_elms_lab(&mut house).unwrap();
+        assert_eq!(routine::position(&entered).unwrap().0, ELMS_LAB);
     }
 
     /// Stand-in emulator that returns scripted packed DVs by delay and can
