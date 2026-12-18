@@ -51,6 +51,13 @@ check_tag "<!-- current:protocol -->" "$protocol" "worker protocol version"
 check_tag "<!-- current:observation_schema -->" "$schema" "observation schema version"
 check_tag "<!-- current:rust_toolchain -->" "$toolchain" "Rust toolchain"
 
+# The agent plugin manifest is JSON and cannot carry a marker comment.
+plugin=$(sed -n 's/^  "version": "\(.*\)",/\1/p' agent/.claude-plugin/plugin.json)
+if [ "$plugin" != "$version" ]; then
+    echo "error: agent/.claude-plugin/plugin.json has version '$plugin', expected '$version'" >&2
+    echo "1" >> "$tmp_err"
+fi
+
 if [ -s "$tmp_err" ]; then
     echo "Version constants and documentation markers disagree." >&2
     exit 1

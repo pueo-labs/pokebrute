@@ -7,6 +7,7 @@ use std::{
 pub(crate) mod desktop;
 mod doctor;
 mod hostmem;
+mod mcp;
 pub(crate) mod runtime;
 mod worker;
 
@@ -26,7 +27,7 @@ fn main() {
     }
     match command.as_str() {
         "inspect" | "prepare" | "worker" | "smoke" | "starter-search" | "grind" | "hunt"
-        | "reach" | "travel" | "doctor" | "library" => {}
+        | "reach" | "travel" | "doctor" | "library" | "export" | "mcp" => {}
         #[cfg(feature = "desktop")]
         "play" => {}
         #[cfg(not(feature = "desktop"))]
@@ -110,6 +111,31 @@ fn run(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
                 serde_json::to_string_pretty(&session::library::list(&root)?)?
             );
         }
+        "export" => {
+            // Opening takes the writer lock, so a session a window or a
+            // worker owns is refused instead of read mid-save.
+            let session = session::Session::open(Path::new(option("--session")?))?;
+            if session.revision() == 0 {
+                return Err(
+                    "Nothing has been saved in this session yet. Save inside the game first."
+                        .into(),
+                );
+            }
+            let path = session.export(&session.save)?;
+            let receipt: serde_json::Value = serde_json::from_slice(&game::read_bounded(
+                &path.with_file_name("receipt.json"),
+                65536,
+                "export receipt",
+            )?)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "export": path.display().to_string(),
+                    "receipt": receipt,
+                }))?
+            );
+        }
+        "mcp" => mcp::serve(options.get("--backend").map(PathBuf::from))?,
         "doctor" => {
             let code = doctor::run(&options)?;
             if code != 0 {
@@ -150,7 +176,11 @@ Co-play:
 Tools:
   library         List sessions and what each holds, as JSON (reads only)
   inspect         Read ROM and save files, emitting JSON summary
+  export          Write the newest saved revision as a labeled save file
   smoke           Exercise basic title, menu, and save cycles in a worker
+
+Agents:
+  mcp             Serve these commands to a local agent over stdin and stdout
 
 Options:
   --version       Print version, git commit, and engine revision
@@ -201,6 +231,16 @@ const COMMANDS: &[CommandSpec] = &[
         name: "library",
         usage: "Usage: pokebrute library [--sessions DIRECTORY]\n  --sessions DIRECTORY  Where the sessions are. Default: the app's sessions.\nList sessions, their saved revisions, and what each holds, as JSON.\nReads only: no session lock, no file written, no save edited.\nOnly an identified ROM is counted. An unread box leaves a count incomplete.",
         options: &[value("--sessions"), flag("--help"), flag("-h")],
+    },
+    CommandSpec {
+        name: "export",
+        usage: "Usage: pokebrute export --session DIRECTORY\n  --session DIRECTORY  Session to export. Required.\nWrite the newest saved revision as exports/NAME/save.sav with a receipt\nthat names the game, its 32768 bytes, and the clock handling, and print\nboth as JSON. Earlier exports are kept. Refused while a window or a\nworker owns the session, and when nothing has been saved yet.\nThis does not write a cartridge.",
+        options: &[value("--session"), flag("--help"), flag("-h")],
+    },
+    CommandSpec {
+        name: "mcp",
+        usage: "Usage: pokebrute mcp [--backend LIBRARY]\n  --backend LIBRARY  Native bridge for every tool. Default: as each command.\nServe the bounded commands to a local agent as Model Context Protocol\ntools, one JSON message a line on standard input and output.\nProtocol 2026-07-28, and the initialize handshake of 2025-11-25 and\n2025-06-18. No socket, no network call, no model, nothing collected.\nTools: doctor, library, session, inspect, prepare, reach, hunt, grind,\ntravel, starter_search, export. A played tool needs an explicit budget,\nruns as the command of the same name, and takes the session writer lock.\nThere is no tool that edits a save, a DV, an item, or memory, no button\nstream, and no cartridge write. A tool call cannot choose the bridge.\nA cancelled or timed out tool stops its command and worker.",
+        options: &[value("--backend"), flag("--help"), flag("-h")],
     },
     CommandSpec {
         name: "prepare",

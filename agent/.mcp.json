@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "pokebrute": {
+      "command": "pokebrute",
+      "args": ["mcp"]
+    }
+  }
+}

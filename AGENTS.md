@@ -15,6 +15,8 @@ dependency order, `docs/specification.md` for acceptance requirements, and
   lifetime contracts. Keep game rules and UI code safe Rust.
 - `src/protocol.rs`: bounded, versioned IPC contracts; `src/client.rs`: process
   supervision and watchdogs; `src/worker.rs`: owned game sessions.
+- `src/mcp.rs` and `agent/`: the local agent server, skill file, and plugin.
+  Tools are the bounded commands only: no save, memory, or button writes.
 - `src/desktop.rs` and `src/desktop/tasks.rs`: native presentation and
   background supervisor. Never hold a UI mutex during IPC, native execution,
   inference, or network waits.

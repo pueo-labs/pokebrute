@@ -1,0 +1,103 @@
+---
+name: pokebrute
+description: Drive PokeBrute, a local co-player for the user's own Pokemon Yellow or Crystal 1.1 ROM. Use when the user asks to check a PokeBrute install, list sessions or what a save holds, walk to a route, hunt wild Pokemon, grind a level, search starter DVs, or export a save file for a cartridge.
+---
+
+# PokeBrute
+
+PokeBrute plays a ROM the user owns in a local emulator worker. Everything
+runs on the user's machine. It makes no network call and needs no model.
+
+There are two ways in, and they run the same code:
+
+- The `pokebrute mcp` server, when its tools are listed (`doctor`, `library`,
+  `session`, `inspect`, `prepare`, `reach`, `hunt`, `grind`, `travel`,
+  `starter_search`, `export`).
+- The `pokebrute` command line. Every command prints JSON on standard
+  output and messages on standard error. `pokebrute <command> --help` lists
+  the options. The tool arguments below are the command options with
+  underscores (`max_battles` is `--max-battles`).
+
+## Order of work
+
+1. `doctor`. If `ok` is false, report the failed check and stop. Do not
+   try to play.
+2. `library` to see the sessions, or `prepare` with the user's ROM path
+   (and a save path, if they have one) to create one. Ask the user for the
+   paths. Never guess a ROM path and never download a ROM.
+3. Read `capabilities` on the session. It says what this build supports
+   and why not. Crystal has hunting and shiny Pokemon. Yellow has co-play
+   on Route 1 and no shiny Pokemon.
+4. Run one bounded step, read the whole result, then decide the next one.
+5. `export` when the user wants the save file.
+
+## What each step does
+
+- `reach` (Crystal): plays from a new game or the current save to Route 29
+  and saves in the game. `until: "poke-balls"` first runs the errand that
+  gives the first five Poke Balls.
+- `hunt` (Crystal): walks grass on the map the save is already on and
+  returns one entry per encounter in `trials`. A match stops before any
+  further button. With `catch: true` a match is followed by Poke Balls, an
+  in-game save, and a keep record. Ask the user before setting `catch`:
+  it spends their Poke Balls and saves their game.
+- `grind` (Yellow): battles on Route 1 until the lead reaches
+  `target_level`, healing on the way.
+- `travel` (Yellow): walks between Route 1, Viridian City, and its Pokemon
+  Center.
+- `starter_search`: tries starter timings in isolated copies. The user's
+  save changes only with `keep_best: true`. Ask first.
+- `export`: writes the newest saved revision as `save.sav` with a receipt.
+
+Every played step needs an explicit budget (`frames`, `max_battles`,
+`attempts`, or `max_seconds`). Start small. A run that hits its budget is
+a normal result.
+
+## Reading a stop
+
+A stop is a handback, not an error to retry in a loop. Read it and tell
+the user what happened.
+
+- `grind` `stop_reason`: `target level reached` is success. `battle budget
+  exhausted` and `frame budget exhausted` mean run again with a budget if
+  the user wants more. `the lead fainted`, `a new move is offered`, `no
+  Poke Balls for the catch policy`, `the party is full for the catch
+  policy`, `the bag was not read for the catch policy`, and `the battle was
+  not read` hand the game back: the user decides, in the window.
+- `travel`: `arrived` true is success. Otherwise `handback` names the
+  reason, with the same words.
+- `hunt` trial outcomes: `matched`, `fled_by_us`, `fled_by_pokemon`,
+  `fainted`, `unreadable`. With `catch`, the catch ends as `caught`, `no
+  balls`, `party full`, `gone`, `fainted`, `unreadable`, or `frame budget`.
+  `sealed` true is the only sign that a keep record was written.
+- "Session is already owned by another worker" means a window or another
+  command has the session. Do not work around it. Wait or ask the user.
+- A result marked as an error with "time budget" means the command and its
+  worker were stopped. Read the session again before doing anything else.
+
+## Unknown is not zero
+
+- `problem` on a session or a revision means it was not read. Nothing is
+  counted from it.
+- `dex.complete` false means a box was not read. A species missing from
+  `held` may still be held.
+- `dex.shiny_read` false means shininess is unknown, not that there are no
+  shiny Pokemon.
+- `dex.newer_unread` above zero means the counts are older than the newest
+  save.
+- Never fill an unread value with a guess, and never act on one.
+
+## What this does not do, and you must not offer
+
+- No save editor. Nothing here writes a stat, a DV, an item, a box, RNG, or
+  memory, and you must not edit a `.sav` file by other means either.
+- No savestate frame search. A hunt plays real encounters from a saved
+  game.
+- No cartridge upload. `export` writes a file. The user carries it to
+  their own dumper software, after backing up the cartridge's save there.
+- No claim that a kept Pokemon is legitimate or tournament legal. A keep
+  record says what was preserved and from which saves. Say only that.
+- No button stream. If a step you want has no command, say so. Do not
+  improvise one.
+- The user's original ROM and save are never changed. Sessions hold
+  copies. Never write into a session directory yourself.
