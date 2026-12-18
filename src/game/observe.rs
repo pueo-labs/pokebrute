@@ -470,6 +470,9 @@ pub fn observe(previous: &Snapshot, current: &Snapshot, frame: u64) -> Observati
         bug_contest: None,
         area: None,
         bag: None,
+        travel: None,
+        grass_swarm: None,
+        rate_music: None,
     }
 }
 

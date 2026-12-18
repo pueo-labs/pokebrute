@@ -1826,6 +1826,9 @@ mod tests {
             bug_contest: None,
             area: None,
             bag: None,
+            travel: None,
+            grass_swarm: None,
+            rate_music: None,
         }
     }
 
@@ -2190,6 +2193,9 @@ mod tests {
                 bug_contest: None,
                 area: None,
                 bag: None,
+                travel: None,
+                grass_swarm: None,
+                rate_music: None,
             }
         }
 
