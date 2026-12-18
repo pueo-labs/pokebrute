@@ -87,17 +87,17 @@ jobs:
       - name: Check version constants and documentation agree
         run: bash scripts/check-versions.sh
       - name: Check advisories, licenses, bans, and sources
-        # cargo-deny 0.20.2 is the binary from EmbarkStudios/cargo-deny-action v2.1.1.
+        # cargo-deny 0.22.3 is the release binary that EmbarkStudios/cargo-deny-action wraps.
         # The action's container downloads a musl toolchain for rust-toolchain.toml on
         # every run, and that download times out on the organization runner. This step
         # uses the toolchain installed above.
         run: |
-          version=0.20.2
+          version=0.22.3
           file="cargo-deny-${version}-x86_64-unknown-linux-musl.tar.gz"
           archive="${RUNNER_TEMP}/${file}"
           dir="${RUNNER_TEMP}/cargo-deny"
           curl -fsSL -o "$archive" "https://github.com/EmbarkStudios/cargo-deny/releases/download/${version}/${file}"
-          echo "9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f  $archive" | sha256sum -c -
+          echo "f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c  $archive" | sha256sum -c -
           rm -rf "$dir"
           mkdir -p "$dir"
           tar -xzf "$archive" -C "$dir"
@@ -131,7 +131,7 @@ jobs:
       - name: Install pinned Rust tools
         run: rustup toolchain install --no-self-update
       - name: Cache Cargo registry and targets
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           # On a persistent runner cache-bin deletes the shared rustup from ~/.cargo/bin when the job ends.

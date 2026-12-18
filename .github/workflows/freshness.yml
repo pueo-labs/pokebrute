@@ -29,12 +29,12 @@ jobs:
           if command -v gh >/dev/null 2>&1; then
             exit 0
           fi
-          version=2.103.3
+          version=2.108.0
           file="gh_${version}_linux_amd64.tar.gz"
           archive="${RUNNER_TEMP}/${file}"
           dir="${RUNNER_TEMP}/gh"
           curl -fsSL -o "$archive" "https://github.com/cli/cli/releases/download/v${version}/${file}"
-          echo "4c806978ffce1cec70853302a56d70ac6da4f19bae7adca4e1a8ab00633dd91d  $archive" | sha256sum -c -
+          echo "09e70fd99387e52be0194131aafbac111d3404970ccc0a936f77654bba5f691e  $archive" | sha256sum -c -
           rm -rf "$dir"
           mkdir -p "$dir"
           tar -xzf "$archive" -C "$dir"
