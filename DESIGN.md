@@ -64,7 +64,7 @@ At narrow widths the companion panel moves below the game or into a drawer; the 
 
 ### Other screens
 
-- **Library** (start screen): recent sessions as cards with game, player, location, team, and last played; Add a game identifies the build and lists what it supports (play, co-play, starter search, shiny hunt, export), with reasons for anything unavailable. A living dex and a shiny dex count species only from published revisions of identified builds. An unknown field is not counted as uncaught or as not shiny. The library does not edit a party, a DV, an item, or a box.
+- **Library** (start screen): recent sessions as cards with game, player, location, team, and last played; Add a game identifies the build and lists what it supports (play, co-play, starter search, shiny hunt, export), with reasons for anything unavailable. A living dex and a shiny dex count species only from published revisions of identified builds. An unknown field is not counted as uncaught or as not shiny. The library does not edit a party, a DV, an item, or a box. Built so far: the Library opens from More inside a session window, not as a start screen, and Add a game is still the `prepare` command.
 - **Saves**: in-game save history with time, location, and team; which save is current; export to a labeled file that names its length and clock handling; recovery notices. The steps for a cartridge name the destination and say that the upload replaces it. The application does not write the cartridge.
 - **Sessions** (hunting 1 to 16+): a grid of session tiles with state (running, paused, found, failed), counts, and rate. Background search workers without video show status only; selecting a tile makes it the main view without moving the controller.
 

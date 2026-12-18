@@ -163,7 +163,40 @@ impl Store {
     }
 }
 
-fn read_revision(
+/// The published revision directories under `root`, oldest first, and how
+/// many unfinished publications sit beside them. Reads only: a missing
+/// directory is an empty store, and nothing is created.
+pub(super) fn published(root: &Path) -> Result<(Vec<(u64, PathBuf)>, u32)> {
+    let mut entries = BTreeMap::new();
+    let mut unfinished = 0;
+    let listing = match fs::read_dir(root) {
+        Ok(listing) => listing,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((Vec::new(), 0));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    for entry in listing {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_str().ok_or("Non-UTF8 entry in revision store")?;
+        if name.starts_with(".pending-") {
+            unfinished += 1;
+            continue;
+        }
+        let sequence: u64 = name
+            .strip_prefix("revision-")
+            .ok_or("Unrecognized entry in revision store")?
+            .parse()?;
+        if sequence == 0 || name != format!("revision-{sequence:020}") {
+            return Err("Invalid revision directory name".into());
+        }
+        entries.insert(sequence, entry.path());
+    }
+    Ok((entries.into_iter().collect(), unfinished))
+}
+
+pub(super) fn read_revision(
     path: &Path,
     session_id: &str,
     game: Game,

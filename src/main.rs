@@ -26,7 +26,7 @@ fn main() {
     }
     match command.as_str() {
         "inspect" | "prepare" | "worker" | "smoke" | "starter-search" | "grind" | "hunt"
-        | "reach" | "travel" | "doctor" => {}
+        | "reach" | "travel" | "doctor" | "library" => {}
         #[cfg(feature = "desktop")]
         "play" => {}
         #[cfg(not(feature = "desktop"))]
@@ -101,6 +101,15 @@ fn run(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
         "travel" => travel(&options)?,
         #[cfg(feature = "desktop")]
         "play" => desktop::run(Path::new(option("--session")?), &backend(&options)?)?,
+        "library" => {
+            let root = options
+                .get("--sessions")
+                .map_or_else(doctor::session_root, PathBuf::from);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&session::library::list(&root)?)?
+            );
+        }
         "doctor" => {
             let code = doctor::run(&options)?;
             if code != 0 {
@@ -139,6 +148,7 @@ Co-play:
   travel          Walk Yellow between Route 1, Viridian City, and its Center
 
 Tools:
+  library         List sessions and what each holds, as JSON (reads only)
   inspect         Read ROM and save files, emitting JSON summary
   smoke           Exercise basic title, menu, and save cycles in a worker
 
@@ -186,6 +196,11 @@ const COMMANDS: &[CommandSpec] = &[
             flag("--help"),
             flag("-h"),
         ],
+    },
+    CommandSpec {
+        name: "library",
+        usage: "Usage: pokebrute library [--sessions DIRECTORY]\n  --sessions DIRECTORY  Where the sessions are. Default: the app's sessions.\nList sessions, their saved revisions, and what each holds, as JSON.\nReads only: no session lock, no file written, no save edited.\nOnly an identified ROM is counted. An unread box leaves a count incomplete.",
+        options: &[value("--sessions"), flag("--help"), flag("-h")],
     },
     CommandSpec {
         name: "prepare",

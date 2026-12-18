@@ -11,6 +11,7 @@ use std::{
 
 pub mod checkpoint;
 pub mod keep;
+pub mod library;
 pub mod starter_result;
 mod store;
 

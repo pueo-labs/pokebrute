@@ -54,6 +54,52 @@ fn missing_rom_names_the_path() {
 }
 
 #[test]
+fn library_lists_an_unidentified_session_without_writing_anything() {
+    let root = scratch();
+    // A manifest that names Crystal beside a file that is not that ROM.
+    let session = root.join("one");
+    fs::create_dir_all(&session).unwrap();
+    fs::write(
+        session.join("session.json"),
+        r#"{"schema_version":3,"session_id":"one","game_id":"crystal-en-1.1","rom_sha256":"fdcc3c8c43813cf8731fc037d2a6d191bac75439c34b24ba1c27526e6acdc8a2","source_save":null}"#,
+    )
+    .unwrap();
+    fs::write(session.join("game.gb"), [0u8; 512]).unwrap();
+    fs::create_dir_all(root.join("not-a-session")).unwrap();
+    let output = bin()
+        .args(["library", "--sessions", root.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let listed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(listed["schema_version"], 1);
+    let sessions = listed["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert!(sessions[0]["problem"].is_string());
+    assert!(sessions[0]["dex"].is_null());
+    assert_eq!(sessions[0]["revisions"].as_array().unwrap().len(), 0);
+    assert_eq!(sessions[0]["capabilities"].as_array().unwrap().len(), 0);
+    let mut names: Vec<_> = fs::read_dir(&session)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["game.gb", "session.json"]);
+
+    // A folder that does not exist is refused by name, and stays absent.
+    let missing = root.join("missing");
+    let output = bin()
+        .args(["library", "--sessions", missing.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(text(&output.stderr).contains("No sessions folder at"));
+    assert!(!missing.exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn smoke_on_an_ordinary_directory_does_not_write_a_lock() {
     let directory = scratch();
     let output = bin()
@@ -243,6 +289,7 @@ fn short_help_matches_long_help_and_names_defaults() {
         "starter-search",
         "hunt",
         "grind",
+        "library",
         "inspect",
         "smoke",
         "worker",

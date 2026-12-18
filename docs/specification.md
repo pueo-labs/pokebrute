@@ -56,6 +56,10 @@ For Gen1Recomp, test new-game and imported-save round trips in the matching orig
 
 The export receipt names the game, the byte length, and the clock handling. Crystal cartridge SRAM is 32,768 bytes. An imported clock footer stays on the source backup and is not written into the cartridge file. The application does not upload a save to a cartridge and does not autosave onto one. The owner applies the labeled file with their own tool, after their own backup. The on-screen steps say that an upload replaces the cartridge.
 
+### SAVE-03 Read-only library
+
+The library view and `pokebrute library` must take no session lock, write no file, and offer no action that changes a save or a Pokemon. A session is counted only when its ROM hashes to an identified build, and a revision only when its receipt and save fingerprint agree. Counts come from one session's newest readable revision and name that revision. Sessions are not added together. A box that fails its structure or checksum check is reported as unread and makes the count incomplete; it is never counted as empty. A game without a shiny rule reports shininess as not read, never as zero. The JSON carries `schema_version` 1 with `sessions`, each with `revisions`, `capabilities`, and `dex` (`revision`, `held`, `shiny`, `shiny_read`, `owned`, `eggs`, `boxes_unread`, `complete`, `unnamed`, `newer_unread`). A count taken from a revision older than an unreadable newer one must say so (`newer_unread`), and with a box unread the shiny count is as partial as the held count. A sessions folder that does not exist is an error, not an empty library.
+
 ## Observation and tasks
 
 ### OBS-01 Trustworthy local state
