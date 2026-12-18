@@ -226,7 +226,7 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "hunt",
-        usage: "Usage: pokebrute hunt --session DIRECTORY --map NAME [options]\n  --session DIRECTORY  English Crystal 1.1 session. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --map NAME  Observation map, such as ROUTE_29. Required.\n  --target SPEC  shiny, perfect, species:N, or item:N. Default: shiny.\n  --frames N  Frames after the continue screen. Default: 20000.\nWalk visible grass on that map and print each trial. A match stops\nbefore any further button. This does not save and does not seal.\nThe save must already be on that map. This is not a commercial-ROM run.",
+        usage: "Usage: pokebrute hunt --session DIRECTORY --map NAME [options]\n  --session DIRECTORY  English Crystal 1.1 session. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --map NAME  Observation map, such as ROUTE_29. Required.\n  --target SPEC  shiny, perfect, species:N, or item:N. Default: shiny.\n  --frames N  Frames after the continue screen. Default: 20000.\nWalk visible grass on that map and print each trial. A match stops\nbefore any further button. The report names the published save revision\nthe hunt started from. This does not save and does not seal.\nThe save must already be on that map. This is not a commercial-ROM run.",
         options: &[
             value("--session"),
             value("--backend"),
@@ -946,7 +946,8 @@ fn reach(options: &BTreeMap<String, String>) -> Result<()> {
 /// Walk grass on one Crystal map and print the trial log.
 ///
 /// The map string is kept for this process. The command runs one hunt.
-/// A match stops the walker. It does not save and does not seal.
+/// A match stops the walker. The report names the published revision the
+/// hunt started from. It does not save and does not seal.
 fn hunt(options: &BTreeMap<String, String>) -> Result<()> {
     use pokebrute::{
         client::Client,
@@ -968,6 +969,12 @@ fn hunt(options: &BTreeMap<String, String>) -> Result<()> {
     let map: &'static str = Box::leak(map_name.into_boxed_str());
     let method = Method::WildGrass { map };
     hunt::admit(game::Game::Crystal, method)?;
+    // Read the published head before the worker takes the writer lock.
+    // That number is the save from before any encounter this command plays.
+    let save_revision = {
+        let open = session::Session::open(directory)?;
+        open.revision()
+    };
     let backend = backend(options)?;
     let mut client = Client::spawn_headless(&std::env::current_exe()?, directory, &backend)?;
     let mut driver = WorkerDriver::start(&mut client)?;
@@ -981,7 +988,10 @@ fn hunt(options: &BTreeMap<String, String>) -> Result<()> {
     routine::continue_saved_game(&mut driver, 6000)?;
     let played = hunt::play(&mut driver, method, target, frames)?;
     client.stop()?;
-    println!("{}", serde_json::to_string_pretty(&hunt::report(&played))?);
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&hunt::report(&played, Some(save_revision)))?
+    );
     Ok(())
 }
 

@@ -290,8 +290,12 @@ pub fn preservation_note() -> &'static str {
 
 /// JSON for one played run. `sealed` is false: a match hands the controller
 /// back and this report is not the two-revision keep.
-pub fn report(played: &Played) -> serde_json::Value {
-    serde_json::json!({
+///
+/// `save_revision` is the published SRAM head when the hunt started. On a
+/// match that number is the revision from before the encounter. `None` omits
+/// the field. The report never names a revision from after an in-game save.
+pub fn report(played: &Played, save_revision: Option<u64>) -> serde_json::Value {
+    let mut value = serde_json::json!({
         "stop": played.stop,
         "odds": played.odds,
         "readable": played.log.readable(),
@@ -303,7 +307,11 @@ pub fn report(played: &Played) -> serde_json::Value {
         "sealed": false,
         "note": "A match hands the controller back. It is not a sealed keep.",
         "preservation": preservation_note(),
-    })
+    });
+    if let Some(revision) = save_revision {
+        value["save_revision"] = serde_json::json!(revision);
+    }
+    value
 }
 
 fn trial_value(trial: &Trial) -> serde_json::Value {
@@ -1630,9 +1638,18 @@ mod tests {
             played.log.trials()[0].encounter_kind,
             Some(EncounterKind::Normal)
         );
-        let report = report(&played);
+        let named = report(&played, Some(1));
+        assert_eq!(named["save_revision"], 1);
+        assert_eq!(named["sealed"], false);
+        assert!(named.get("after_revision").is_none());
+        let named_note = named["note"].as_str().unwrap();
+        assert!(named_note.contains("not a sealed keep"));
+        assert!(!named_note.to_lowercase().contains("legal"));
+        let report = report(&played, None);
         assert_eq!(report["stop"], "match");
         assert_eq!(report["sealed"], false);
+        assert!(report.get("save_revision").is_none());
+        assert!(report.get("after_revision").is_none());
         assert_eq!(report["trials"][0]["flee_risk"], "always");
         assert_eq!(report["trials"][0]["verdict"], "keep");
         let note = report["note"].as_str().unwrap();
