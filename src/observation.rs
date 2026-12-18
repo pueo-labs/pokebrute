@@ -93,6 +93,10 @@ pub struct Pokemon {
     /// Held item when the reader established it. Absence is unknown, not "no item".
     #[serde(default)]
     pub held_item: Option<u8>,
+    /// True for an unhatched Egg in the party. Its species and moves are
+    /// what will hatch, and it cannot battle or use a field move.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub egg: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,6 +148,35 @@ pub struct Battle {
     pub player: Pokemon,
     pub opponent: Pokemon,
 }
+
+/// The way the player faces on the overworld, from Crystal
+/// `wPlayerDirection`. A rod and Headbutt act on the tile in front.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Facing {
+    Down,
+    Up,
+    Left,
+    Right,
+}
+
+impl Facing {
+    /// One step in this direction, in map coordinates.
+    pub fn step(self) -> (i32, i32) {
+        match self {
+            Self::Down => (0, 1),
+            Self::Up => (0, -1),
+            Self::Left => (-1, 0),
+            Self::Right => (1, 0),
+        }
+    }
+}
+
+/// `Observation::area` mark for water, as the game's own permission table
+/// classes the tile.
+pub const AREA_WATER: u8 = b'~';
+/// `Observation::area` mark for a tree that Headbutt can shake.
+pub const AREA_HEADBUTT_TREE: u8 = b'T';
 
 /// How the player is moving, from Crystal `wPlayerState`. Wild Pokemon on
 /// water come from the water table, so a grass hunt needs this.
@@ -283,8 +316,28 @@ pub struct Observation {
     /// Today's fishing swarm. Absence is unread. Crystal only.
     #[serde(default)]
     pub fish_swarm: Option<crate::game::methods::FishSwarm>,
+    /// Which way the player faces. Crystal only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facing: Option<Facing>,
     /// Bag pockets when both frames agreed. Absence is unread, not empty.
     /// Crystal only.
     #[serde(default)]
     pub bag: Option<Bag>,
+}
+
+impl Observation {
+    /// The `area` mark of the tile in front of the player. None when the
+    /// place, the facing, or the map was not read.
+    pub fn ahead(&self) -> Option<u8> {
+        let location = self.location.as_ref()?;
+        let (dx, dy) = self.facing?.step();
+        let column = usize::try_from(i32::from(location.x) + dx + AREA_BORDER).ok()?;
+        let row = usize::try_from(i32::from(location.y) + dy + AREA_BORDER).ok()?;
+        self.area
+            .as_ref()?
+            .get(row)?
+            .as_bytes()
+            .get(column)
+            .copied()
+    }
 }

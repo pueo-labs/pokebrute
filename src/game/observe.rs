@@ -454,6 +454,7 @@ fn party(memory: &Snapshot) -> Result<Vec<Pokemon>> {
             experience: Some(u32::from_be_bytes([0, record[14], record[15], record[16]])),
             shiny: None,
             held_item: None,
+            egg: false,
         })?;
         // A torn or misread record rarely fits the stat formula.
         let (stat_exp, stored) = super::gen1_party_stats(record);
@@ -494,6 +495,7 @@ fn battle_mon(memory: &Snapshot, address: u16, nick: u16) -> Result<Pokemon> {
         experience: None,
         shiny: None,
         held_item: None,
+        egg: false,
     })
 }
 
@@ -611,6 +613,7 @@ pub fn observe(
         towns_visited,
         registered_item: None,
         fish_swarm: None,
+        facing: None,
     }
 }
 

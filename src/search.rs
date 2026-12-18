@@ -1805,6 +1805,7 @@ mod tests {
             experience: None,
             shiny: None,
             held_item: None,
+            egg: false,
         });
         Observation {
             schema_version: crate::observation::SCHEMA_VERSION,
@@ -1832,6 +1833,7 @@ mod tests {
             towns_visited: None,
             registered_item: None,
             fish_swarm: None,
+            facing: None,
         }
     }
 
@@ -2202,6 +2204,7 @@ mod tests {
                 towns_visited: None,
                 registered_item: None,
                 fish_swarm: None,
+                facing: None,
             }
         }
 

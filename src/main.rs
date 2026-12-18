@@ -291,7 +291,7 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "hunt",
-        usage: "Usage: pokebrute hunt --session DIRECTORY --map NAME [options]\n  --session DIRECTORY  English Crystal 1.1 session. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --map NAME  Observation map, such as ROUTE_29. Required, except odd-egg.\n  --method NAME  grass, fish, headbutt, or odd-egg. Default: grass.\n  --target SPEC  shiny, perfect, species:N, or item:N. Default: shiny.\n  --frames N  Frames after the continue screen. Default: 20000.\n  --catch  On a match, throw balls from the bag, save in the game, and seal.\n  --trace  Write scene, place, battle, and text changes to standard error.\nWalk visible grass on that map and print each trial. A match stops\nbefore any further button. The report names the published save revision\nthe hunt started from. Without --catch this does not save and does not seal.\nWith --catch a match is followed by balls from the Balls pocket. It never\nchooses FIGHT or RUN. A catch is saved in the game, and the keep record\nnames the revision before the encounter, the revision after that save,\nand the four DVs. A Pokemon that breaks out of every ball is not a keep.\nThe save must already be on that map.\nfish casts the rod registered on SELECT at the water the player faces.\nheadbutt answers YES at the tree the player faces. Neither walks, and\nneither has been played on the commercial ROM yet. What the player\nfaces is not read: the button is pressed at whatever is in front.\nodd-egg presses nothing: it prints the Odd Egg's odds and its fourteen eggs.",
+        usage: "Usage: pokebrute hunt --session DIRECTORY --map NAME [options]\n  --session DIRECTORY  English Crystal 1.1 session. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --map NAME  Observation map, such as ROUTE_29. Required, except odd-egg.\n  --method NAME  grass, fish, headbutt, or odd-egg. Default: grass.\n  --target SPEC  shiny, perfect, species:N, or item:N. Default: shiny.\n  --frames N  Frames after the continue screen. Default: 20000.\n  --catch  On a match, throw balls from the bag, save in the game, and seal.\n  --trace  Write scene, place, battle, and text changes to standard error.\nWalk visible grass on that map and print each trial. A match stops\nbefore any further button. The report names the published save revision\nthe hunt started from. Without --catch this does not save and does not seal.\nWith --catch a match is followed by balls from the Balls pocket. It never\nchooses FIGHT or RUN. A catch is saved in the game, and the keep record\nnames the revision before the encounter, the revision after that save,\nand the four DVs. A Pokemon that breaks out of every ball is not a keep.\nThe save must already be on that map.\nfish casts the rod registered on SELECT at the water the player faces.\nheadbutt answers YES at the tree the player faces. Neither walks, and\neach stops before a button unless the tile in front is water, or a\nheadbutt tree. Headbutt has not been played on the commercial ROM yet.\nThe reach command's old-rod stop is where a fish hunt starts.\nodd-egg presses nothing: it prints the Odd Egg's odds and its fourteen eggs.",
         options: &[
             value("--session"),
             value("--backend"),
@@ -307,7 +307,7 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "reach",
-        usage: "Usage: pokebrute reach --session DIRECTORY [options]\n  --session DIRECTORY  English Crystal 1.1 session. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --starter NAME  chikorita, cyndaquil, or totodile. Default: cyndaquil.\n  --until STOP  grass or poke-balls. Default: grass.\n  --trace  Write scene, place, battle, and text changes to standard error.\nPlay from a new game, or the current save, to Route 29.\nStop on land once grass is visible, then save in the game.\nWith poke-balls, first carry the Mystery Egg from Route 30 to Elm,\nwhich is how the game hands over its first five Poke Balls.\nThis does not hunt and does not seal a result.",
+        usage: "Usage: pokebrute reach --session DIRECTORY [options]\n  --session DIRECTORY  English Crystal 1.1 session. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --starter NAME  chikorita, cyndaquil, or totodile. Default: cyndaquil.\n  --until STOP  grass, poke-balls, or old-rod. Default: grass.\n  --trace  Write scene, place, battle, and text changes to standard error.\nPlay from a new game, or the current save, to Route 29.\nStop on land once grass is visible, then save in the game.\nWith poke-balls, first carry the Mystery Egg from Route 30 to Elm,\nwhich is how the game hands over its first five Poke Balls.\nWith old-rod, play on from there: train on Route 31, win Falkner's badge,\ntake the egg from Elm's aide, cross Route 32, accept the Old Rod, put it\non SELECT, and stop on Route 32 facing water. It fights trainers and wild\nPokemon with the local move policy and heals at the Pokemon Centers.\nThis does not hunt and does not seal a result.",
         options: &[
             value("--session"),
             value("--backend"),
@@ -1023,9 +1023,11 @@ fn hunt_frames(spec: Option<&str>) -> Result<u64> {
 fn reach_stop(
     driver: &mut impl pokebrute::routine::Driver,
     starter: pokebrute::search::CrystalStarter,
-    with_balls: bool,
+    until: &str,
 ) -> Result<pokebrute::observation::Observation> {
-    if with_balls {
+    if until == "old-rod" {
+        pokebrute::rod::reach_route_32_with_rod(driver, starter)
+    } else if until == "poke-balls" {
         pokebrute::errand::reach_route_29_with_poke_balls(driver, starter)
     } else {
         pokebrute::search::reach_route_29(driver, starter)
@@ -1049,12 +1051,18 @@ fn reach(options: &BTreeMap<String, String>) -> Result<()> {
         .map(search::CrystalStarter::parse)
         .transpose()?
         .unwrap_or(search::CrystalStarter::Cyndaquil);
-    let with_balls = match options.get("--until").map(String::as_str) {
-        None | Some("grass") => false,
-        Some("poke-balls") => true,
+    let until = match options.get("--until").map(String::as_str) {
+        None | Some("grass") => "grass",
+        Some("poke-balls") => "poke-balls",
+        Some("old-rod") => "old-rod",
         Some(other) => {
-            return Err(format!("--until takes grass or poke-balls, not {other}").into());
+            return Err(format!("--until takes grass, poke-balls, or old-rod, not {other}").into());
         }
+    };
+    let (stop_map, stop_key) = if until == "old-rod" {
+        ("ROUTE_32", game::methods::map_key("ROUTE_32"))
+    } else {
+        ("ROUTE_29", Some((24, 3)))
     };
     let backend = backend(options)?;
     let mut client = Client::spawn_headless(&std::env::current_exe()?, directory, &backend)?;
@@ -1068,25 +1076,33 @@ fn reach(options: &BTreeMap<String, String>) -> Result<()> {
     }
     let played = if options.contains_key("--trace") {
         let mut traced = pokebrute::routine::Traced::new(&mut driver);
-        reach_stop(&mut traced, starter, with_balls)
+        reach_stop(&mut traced, starter, until)
     } else {
-        reach_stop(&mut driver, starter, with_balls)
+        reach_stop(&mut driver, starter, until)
     };
     let standing = played?;
+    let on_stop_map = |observation: &pokebrute::observation::Observation| {
+        observation.location.as_ref().is_some_and(|location| {
+            location.map.as_deref() == Some(stop_map)
+                || location
+                    .map_group
+                    .is_some_and(|group| Some((group, location.map_id)) == stop_key)
+        })
+    };
     let grass = standing
         .map_view
         .as_ref()
         .is_some_and(|rows| rows.iter().any(|row| row.contains(',')));
-    let standing_at = standing.location.as_ref();
-    if !grass
-        || standing_at.is_none_or(|location| {
-            location.map.as_deref() != Some("ROUTE_29")
-                && !(location.map_id == 3 && location.map_group == Some(24))
-        })
-    {
+    let water_ahead = standing.ahead() == Some(pokebrute::observation::AREA_WATER);
+    let arrived = if until == "old-rod" {
+        water_ahead && standing.registered_item == Some(pokebrute::rod::OLD_ROD)
+    } else {
+        grass
+    };
+    if !arrived || !on_stop_map(&standing) {
         return Err(format!(
-            "Stopped before Route 29 grass was visible at {:?}",
-            standing_at.map(|location| {
+            "Stopped before the {until} stop on {stop_map} at {:?}",
+            standing.location.as_ref().map(|location| {
                 (
                     location.map.clone(),
                     location.map_group,
@@ -1101,10 +1117,8 @@ fn reach(options: &BTreeMap<String, String>) -> Result<()> {
     let saved = search::save_in_game(&mut driver)?;
     client.stop()?;
     let location = saved.location.as_ref().ok_or("No position after saving")?;
-    let on_route = location.map.as_deref() == Some("ROUTE_29")
-        || (location.map_id == 3 && location.map_group == Some(24));
-    if !on_route {
-        return Err(format!("Save did not finish on Route 29 ({:?})", location.map).into());
+    if !on_stop_map(&saved) {
+        return Err(format!("Save did not finish on {stop_map} ({:?})", location.map).into());
     }
     let party: Vec<_> = saved
         .party
@@ -1130,7 +1144,11 @@ fn reach(options: &BTreeMap<String, String>) -> Result<()> {
             "map_id": location.map_id,
             "x": location.x,
             "y": location.y,
-            "grass_visible": true,
+            "grass_visible": grass,
+            "water_ahead": water_ahead,
+            "registered_item": saved.registered_item,
+            "old_rod": pokebrute::rod::has_rod(&saved),
+            "badges": saved.player.as_ref().map(|player| player.badges),
             "saved": true,
             "poke_balls": pokebrute::errand::poke_balls(&saved),
             "party": party,

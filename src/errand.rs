@@ -47,9 +47,9 @@ const ROUTE_30_AVOID: &[(u8, u8)] = &[(1, 8), (1, 9), (1, 10)];
 /// One leg may cross a whole route with battles on the way.
 const LEG_BUDGET: u64 = 120_000;
 /// The scene in Mr. Pokemon's house, with Oak, is the longest text.
-const SCENE_BUDGET: u64 = 80_000;
+pub(crate) const SCENE_BUDGET: u64 = 80_000;
 
-fn press(keys: u8) -> [Segment; 2] {
+pub(crate) fn press(keys: u8) -> [Segment; 2] {
     [
         Segment { keys, frames: 4 },
         Segment {
@@ -59,14 +59,14 @@ fn press(keys: u8) -> [Segment; 2] {
     ]
 }
 
-fn shows(observation: &Observation, needle: &str) -> bool {
+pub(crate) fn shows(observation: &Observation, needle: &str) -> bool {
     observation
         .screen_text
         .as_ref()
         .is_some_and(|lines| lines.iter().any(|line| line.contains(needle)))
 }
 
-fn describe(observation: &Observation) -> String {
+pub(crate) fn describe(observation: &Observation) -> String {
     format!(
         "{:?} at {:?} text {:?}",
         observation.scene,
@@ -139,7 +139,17 @@ fn flee(driver: &mut impl Driver, budget: u64) -> Result<Observation> {
 /// with START and A, which keeps the game's default name. Every other text is
 /// advanced with B, which also answers NO to a question. Returns on the
 /// overworld.
-fn clear(driver: &mut impl Driver, budget: u64) -> Result<Observation> {
+pub(crate) fn clear(driver: &mut impl Driver, budget: u64) -> Result<Observation> {
+    clear_answering(driver, budget, false)
+}
+
+/// `clear`, answering YES to a question when `yes` is set. That is how the
+/// road accepts a heal, an egg, and a rod. Nothing else is confirmed with A.
+pub(crate) fn clear_answering(
+    driver: &mut impl Driver,
+    budget: u64,
+    yes: bool,
+) -> Result<Observation> {
     let limit = driver.frames().saturating_add(budget);
     let mut observation = driver.run(&[Segment { keys: 0, frames: 2 }])?;
     let mut quiet = 0u8;
@@ -205,10 +215,20 @@ fn clear(driver: &mut impl Driver, budget: u64) -> Result<Observation> {
         }
         observation = if naming_screen(&observation) {
             driver.run(&[press(START), press(A)].concat())?
+        } else if yes && yes_marked(&observation) {
+            driver.run(&press(A))?
         } else {
             driver.run(&press(B))?
         };
     }
+}
+
+/// The cursor of a YES/NO box rests on YES.
+fn yes_marked(observation: &Observation) -> bool {
+    observation
+        .menu
+        .as_ref()
+        .is_some_and(|menu| menu.cursor_line.contains("▶YES"))
 }
 
 /// The naming keyboard shows its END key. Dialogue never does.
@@ -218,7 +238,7 @@ fn naming_screen(observation: &Observation) -> bool {
 
 /// Walk one leg, clearing battles and text on the way, until the map changes
 /// or the tile is reached.
-fn leg(
+pub(crate) fn leg(
     driver: &mut impl Driver,
     map: MapKey,
     goal: Goal,
@@ -245,7 +265,7 @@ fn leg(
     }
 }
 
-fn expect(observation: &Observation, map: MapKey, what: &str) -> Result<()> {
+pub(crate) fn expect(observation: &Observation, map: MapKey, what: &str) -> Result<()> {
     if walk::map_key(observation) == Some(map) {
         return Ok(());
     }
@@ -253,7 +273,7 @@ fn expect(observation: &Observation, map: MapKey, what: &str) -> Result<()> {
 }
 
 /// Step onto a warp from the tile beside it, then wait for the next map.
-fn through(driver: &mut impl Driver, from: MapKey, keys: u8) -> Result<Observation> {
+pub(crate) fn through(driver: &mut impl Driver, from: MapKey, keys: u8) -> Result<Observation> {
     let mut observation = driver.run(&[Segment { keys: 0, frames: 2 }])?;
     for _ in 0..12 {
         if walk::map_key(&observation).is_some_and(|map| map != from)
@@ -489,6 +509,7 @@ mod tests {
             towns_visited: None,
             registered_item: None,
             fish_swarm: None,
+            facing: None,
         }
     }
 
@@ -542,6 +563,7 @@ mod tests {
             experience: None,
             shiny,
             held_item: None,
+            egg: false,
         };
         let plain = Dvs::from_packed([0x12, 0x34]);
         let wild = packed.map_or(plain, Dvs::from_packed);

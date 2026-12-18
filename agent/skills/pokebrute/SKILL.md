@@ -42,16 +42,17 @@ exists only on the server.
 
 - `reach` (Crystal): plays from a new game or the current save to Route 29
   and saves in the game. `until: "poke-balls"` first runs the errand that
-  gives the first five Poke Balls.
+  gives the first five Poke Balls. `until: "old-rod"` plays on through
+  the first badge to the Old Rod and stops on Route 32 facing water with
+  the rod on SELECT, ready for `hunt` with `method: "fish"`.
 - `hunt` (Crystal): walks grass on the map the save is already on and
   returns one entry per encounter in `trials`. A match stops before any
   further button. `method: "fish"` casts the rod registered on SELECT at
   the water the player already faces, and `method: "headbutt"` uses
-  Headbutt on the tree the player already faces. Neither walks, and
-  neither has been played on the commercial ROM yet, so say so when you
-  report a result. What the player faces is not read: the button is
-  pressed at whatever is in front, so confirm with the user that the
-  player faces water or a headbutt tree first. Quote the `odds` line of the report, never one in 8192
+  Headbutt on the tree the player already faces. Neither walks: the hunt
+  stops before any button unless the tile in front is water, or a
+  headbutt tree. Fishing has been played on the commercial ROM. Headbutt
+  has not, so say so when you report a headbutt result. Quote the `odds` line of the report, never one in 8192
   from memory: the Odd Egg, for one, is 14 in 100 and is not played. With `catch: true` a match is followed by Poke Balls, an
   in-game save, and a keep record. Ask the user before setting `catch`:
   it spends their Poke Balls and saves their game.

@@ -1,8 +1,10 @@
 //! The played Crystal wild hunt, end to end, on the private ROM.
 //!
-//! One test: a blank cartridge is played to Route 29 with Poke Balls in the
+//! The first test: a blank cartridge is played to Route 29 with Poke Balls in the
 //! bag, a wild Pokemon is matched and caught, the game is saved, and the keep
-//! is sealed against the save from before and the save after.
+//! is sealed against the save from before and the save after. The second
+//! plays a blank cartridge to an Old Rod on Route 32, fishes, and throws
+//! balls at a Magikarp, sealing it when one holds.
 
 use pokebrute::{game, session};
 use std::{
@@ -199,5 +201,131 @@ fn a_wild_crystal_keep_is_caught_saved_and_sealed_from_a_blank_cartridge() {
         fs::read(directory.join("working.sav")).unwrap(),
         game::blank_save()
     );
+    assert_eq!(fs::read(&rom).unwrap(), original_rom);
+}
+
+/// pret `MAGIKARP`, 85 in 100 of Route 32's Old Rod bites.
+const MAGIKARP: u64 = 129;
+
+#[test]
+#[ignore = "Requires the private Crystal ROM and built native bridge; see docs/development.md"]
+fn a_blank_cartridge_is_played_to_a_rod_and_fished() {
+    let project = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let rom = project.join(".local/fixtures/crystal/crystal.gbc");
+    let original_rom = fs::read(&rom).unwrap();
+    let scratch = Scratch::new();
+    let directory = session::prepare(&rom, None, &scratch.0).unwrap();
+    let session_path = directory.to_str().unwrap();
+    let backend = native_backend(&project);
+    let backend = backend.to_str().unwrap();
+
+    // The starter, the Mystery Egg errand, Falkner, the aide's egg, the
+    // Fishing Guru, the rod on SELECT, and a stop facing water.
+    let reached = run(&[
+        "reach",
+        "--session",
+        session_path,
+        "--backend",
+        backend,
+        "--until",
+        "old-rod",
+    ]);
+    assert_eq!(reached["map"], "ROUTE_32");
+    assert_eq!(reached["saved"], true);
+    assert_eq!(reached["old_rod"], true);
+    assert_eq!(reached["registered_item"], 0x3a);
+    assert_eq!(reached["water_ahead"], true);
+    assert_eq!(reached["badges"], 1);
+    assert_eq!(reached["poke_balls"], 5);
+
+    // Casts that only flee: every trial is a fishing battle from the table.
+    let fished = run(&[
+        "hunt",
+        "--session",
+        session_path,
+        "--backend",
+        backend,
+        "--map",
+        "ROUTE_32",
+        "--method",
+        "fish",
+        "--frames",
+        "12000",
+    ]);
+    assert_eq!(fished["method"], "fishing");
+    assert_eq!(fished["failures"], 0);
+    let trials = fished["trials"].as_array().unwrap();
+    assert!(!trials.is_empty());
+    assert_eq!(
+        fished["tries"].as_u64().unwrap(),
+        fished["misses"].as_u64().unwrap() + trials.len() as u64
+    );
+    for trial in trials {
+        assert_eq!(trial["encounter_kind"], "fish");
+        assert_eq!(trial["rod"], "old");
+        assert_eq!(trial["outcome"], "fled_by_us");
+        assert_eq!(trial["can_roll"]["rod"], "Old Rod");
+    }
+    assert_eq!(fished["sealed"], false);
+
+    // A species target, a ball, the in-game save, and the seal.
+    let target = format!("species:{MAGIKARP}");
+    let hunted = run(&[
+        "hunt",
+        "--session",
+        session_path,
+        "--backend",
+        backend,
+        "--map",
+        "ROUTE_32",
+        "--method",
+        "fish",
+        "--target",
+        &target,
+        "--frames",
+        "120000",
+        "--catch",
+    ]);
+    assert_eq!(hunted["stop"], "match");
+    assert_eq!(hunted["reading"]["species_index"], MAGIKARP);
+    // The catch never weakens the Pokemon, so a Magikarp at full HP can
+    // break out of all five balls. Both endings are checked. Neither may
+    // claim the other.
+    let end = hunted["catch"]["end"].as_str().unwrap();
+    if end == "no balls" {
+        assert_eq!(hunted["catch"]["balls_thrown"], 5);
+        assert_eq!(hunted["sealed"], false);
+        assert!(hunted["keep"].is_null());
+        assert!(
+            !directory
+                .join("keeps")
+                .join("keep-00000000000000000002")
+                .exists()
+        );
+        assert_eq!(fs::read(&rom).unwrap(), original_rom);
+        return;
+    }
+    assert_eq!(end, "caught");
+    assert_eq!(hunted["sealed"], true);
+    assert_eq!(hunted["fresh_boot_holds_it"], true);
+    let keep = &hunted["keep"];
+    assert_eq!(keep["method"], "fishing");
+    assert_eq!(keep["map"], "ROUTE_32");
+    assert_eq!(keep["species_index"], MAGIKARP);
+    assert_eq!(keep["before"]["revision"], 1);
+    assert_eq!(keep["after"]["revision"], 2);
+    let after =
+        fs::read(directory.join("revisions/revision-00000000000000000002/save.sav")).unwrap();
+    let summary = game::Game::Crystal.inspect_save(&after).unwrap();
+    let dvs = &keep["dvs"];
+    assert!(summary.party.iter().any(|member| {
+        u64::from(member.species_index) == MAGIKARP
+            && u64::from(member.dvs.attack) == dvs["attack"]
+            && u64::from(member.dvs.defense) == dvs["defense"]
+            && u64::from(member.dvs.speed) == dvs["speed"]
+            && u64::from(member.dvs.special) == dvs["special"]
+    }));
+    // The aide's Egg is in that save as an Egg.
+    assert!(summary.party.iter().any(|member| member.egg));
     assert_eq!(fs::read(&rom).unwrap(), original_rom);
 }

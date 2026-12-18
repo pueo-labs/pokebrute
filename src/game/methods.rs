@@ -140,6 +140,14 @@ pub(crate) fn maps_without_fish() -> Vec<&'static str> {
         .collect()
 }
 
+/// The group and number of a named Crystal map.
+pub fn map_key(map: &str) -> Option<(u8, u8)> {
+    tables::CRYSTAL_MAPS
+        .iter()
+        .find(|entry| entry.2 == map)
+        .map(|entry| (entry.0, entry.1))
+}
+
 /// The chance of a bite on one cast, out of 256. Every group in the pinned
 /// table uses the same threshold.
 pub fn bite_chance(group: u8) -> Option<u16> {

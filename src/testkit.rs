@@ -37,6 +37,7 @@ pub(crate) fn mon(species_index: u8, packed: [u8; 2], hp: u16) -> Pokemon {
         experience: None,
         shiny: None,
         held_item: None,
+        egg: false,
     }
 }
 
@@ -70,6 +71,7 @@ pub(crate) fn overworld(party: Vec<Pokemon>, poke_balls: u8) -> Observation {
         towns_visited: Some(0b11),
         registered_item: None,
         fish_swarm: None,
+        facing: None,
         bag: Some(Bag {
             balls: (poke_balls > 0)
                 .then_some(ItemCount {

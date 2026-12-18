@@ -14,9 +14,9 @@ use super::{
 use crate::{
     Result,
     observation::{
-        AREA_BORDER, Bag, Battle, BattleKind, EncounterKind, ItemCount, Location, Menu, Moves,
-        Observation, Player, Pokemon, Policy, RateMusic, SCHEMA_VERSION, Scene, Stats, TimeOfDay,
-        Travel,
+        AREA_BORDER, AREA_HEADBUTT_TREE, AREA_WATER, Bag, Battle, BattleKind, EncounterKind,
+        Facing, ItemCount, Location, Menu, Moves, Observation, Player, Pokemon, Policy, RateMusic,
+        SCHEMA_VERSION, Scene, Stats, TimeOfDay, Travel,
     },
 };
 use std::collections::BTreeMap;
@@ -88,6 +88,33 @@ const COLLISION_BANK: u16 = 0xd1df;
 const COLLISION_ADDRESS: u16 = 0xd1e0;
 const COLL_LONG_GRASS: u8 = 0x14;
 const COLL_TALL_GRASS: u8 = 0x18;
+/// pret `COLL_HEADBUTT_TREE`, the tile `CheckHeadbuttTreeTile` accepts.
+const COLL_HEADBUTT_TREE: u8 = 0x15;
+/// pret `wPlayerDirection`: the player object's direction byte.
+const PLAYER_DIRECTION: u16 = 0xd4de;
+
+/// `WATER_TILE` in pret `data/collision/collision_permissions.asm`: every id
+/// in 0x20..=0x3f and 0xc0..=0xcf except 0x23, 0x27, 0x2b, and 0x2f, which
+/// are land. A rod
+/// works on exactly these (`FishFunction`).
+fn water_tile(collision: u8) -> bool {
+    match collision {
+        0x23 | 0x27 | 0x2b | 0x2f => false,
+        0x20..=0x3f | 0xc0..=0xcf => true,
+        _ => false,
+    }
+}
+
+/// The facing bits of the direction byte: `OW_DOWN` 0, `OW_UP` 4, `OW_LEFT`
+/// 8, `OW_RIGHT` 12. The low two bits are the step frame.
+fn facing(memory: &Snapshot) -> Result<Facing> {
+    Ok(match memory.byte(PLAYER_DIRECTION) & 0x0c {
+        0 => Facing::Down,
+        4 => Facing::Up,
+        8 => Facing::Left,
+        _ => Facing::Right,
+    })
+}
 /// Map blocks carry a three-block border on each side (six steps).
 const BORDER_STEPS: i32 = AREA_BORDER;
 const NAME_BYTES: usize = 11;
@@ -163,7 +190,11 @@ fn party(memory: &Snapshot) -> Result<Vec<Pokemon>> {
     let mut party = Vec::with_capacity(count);
     for index in 0..count {
         let record = memory.slice(PARTY_MONS + (index * PARTY_MON) as u16, PARTY_MON);
-        if record[0] != memory.byte(PARTY_SPECIES + index as u16) {
+        // The species list names an Egg as `EGG`, and its record holds
+        // the species that will hatch.
+        let listed = memory.byte(PARTY_SPECIES + index as u16);
+        let egg = listed == crate::game::CRYSTAL_EGG;
+        if record[0] != listed && !egg {
             return Err(format!("party slot {} species list mismatch", index + 1).into());
         }
         let dvs = Dvs::from_packed([record[21], record[22]]);
@@ -187,6 +218,7 @@ fn party(memory: &Snapshot) -> Result<Vec<Pokemon>> {
             experience: Some(u32::from_be_bytes([0, record[8], record[9], record[10]])),
             shiny: Some(gen2_shiny(&dvs)),
             held_item: Some(record[1]),
+            egg,
         })?);
     }
     Ok(party)
@@ -217,6 +249,7 @@ fn battle_mon(memory: &Snapshot, address: u16) -> Result<Pokemon> {
         experience: None,
         shiny: Some(gen2_shiny(&dvs)),
         held_item: Some(record[1]),
+        egg: false,
     })
 }
 
@@ -464,6 +497,10 @@ fn area(memory: &Snapshot, rom: &[u8]) -> Option<Vec<String>> {
                 } else {
                     b'.'
                 };
+            } else if collision == COLL_HEADBUTT_TREE {
+                *cell = AREA_HEADBUTT_TREE;
+            } else if water_tile(collision) {
+                *cell = AREA_WATER;
             }
         }
     }
@@ -610,6 +647,7 @@ pub fn observe(
         fish_swarm(previous),
         fish_swarm(current),
     );
+    let facing = stable(&mut unknown, "facing", facing(previous), facing(current));
     let area = match (scene, rom) {
         (Scene::Overworld, Some(rom)) => area(current, rom),
         _ => None,
@@ -648,6 +686,7 @@ pub fn observe(
         towns_visited: None,
         registered_item,
         fish_swarm,
+        facing,
     }
 }
 
@@ -1050,5 +1089,78 @@ mod tests {
         // The border shows the connected strip above column 0 and wall elsewhere.
         assert_eq!(&area[border - 1][border..border + 4], ".,##");
         assert_eq!(&area[border][..border], "######");
+    }
+
+    #[test]
+    fn water_and_headbutt_trees_are_marked_and_the_facing_is_read() {
+        // Block 1: water, a headbutt tree, a wall, and one of the four ids
+        // in the water range that the permission table classes as land.
+        let mut rom = vec![0u8; 0x8000];
+        rom[0x4000..0x4004].copy_from_slice(&[0x07; 4]);
+        rom[0x4004..0x4008].copy_from_slice(&[0x29, COLL_HEADBUTT_TREE, 0x07, 0x23]);
+        let memory = snapshot(|set| {
+            set(MAP_HEIGHT, &[1]);
+            set(MAP_WIDTH, &[1]);
+            set(COLLISION_BANK, &[1]);
+            set(COLLISION_ADDRESS, &[0x00, 0x40]);
+            set(OVERWORLD_MAP_BLOCKS + 3 * 7 + 3, &[1]);
+        });
+        let area = area(&memory, &rom).unwrap();
+        let border = AREA_BORDER as usize;
+        assert_eq!(&area[border][border..border + 2], "~T");
+        assert_eq!(&area[border + 1][border..border + 2], "#.");
+        for id in 0u8..=255 {
+            // The table as pret lists it at the pin.
+            let listed = match id {
+                0x20..=0x2f => id & 3 != 3,
+                0x30..=0x3f | 0xc0..=0xcf => true,
+                _ => false,
+            };
+            assert_eq!(water_tile(id), listed, "{id:#x}");
+        }
+        // The facing bits, with the step frame in the low two bits.
+        for (byte, facing) in [
+            (0x00, Facing::Down),
+            (0x05, Facing::Up),
+            (0x0a, Facing::Left),
+            (0x0f, Facing::Right),
+        ] {
+            let memory = snapshot(|set| set(PLAYER_DIRECTION, &[byte]));
+            assert_eq!(observe(None, &memory, &memory, 1).facing, Some(facing));
+        }
+        // A turn between the two frames is unread, not either direction.
+        let down = snapshot(|set| set(PLAYER_DIRECTION, &[0]));
+        let up = snapshot(|set| set(PLAYER_DIRECTION, &[4]));
+        let turning = observe(None, &down, &up, 1);
+        assert_eq!(turning.facing, None);
+        assert!(turning.unknown.contains_key("facing"));
+    }
+
+    #[test]
+    fn an_egg_in_the_party_is_read_as_an_egg_and_the_party_stays_readable() {
+        let record = |species: u8, hp: u16| {
+            let mut record = [0u8; PARTY_MON];
+            record[0] = species;
+            record[31] = 5;
+            record[34..36].copy_from_slice(&hp.to_be_bytes());
+            record[36..38].copy_from_slice(&20u16.to_be_bytes());
+            record
+        };
+        // The list names the second slot EGG, and its record is a Togepi.
+        let carrying = snapshot(|set| {
+            set(PARTY_COUNT, &[2, 155, 0xfd, 0xff]);
+            set(PARTY_MONS, &record(155, 20));
+            set(PARTY_MONS + PARTY_MON as u16, &record(175, 0));
+        });
+        let party = observe(None, &carrying, &carrying, 1).party.unwrap();
+        assert_eq!((party[0].egg, party[1].egg), (false, true));
+        assert_eq!(party[1].species.as_deref(), Some("Togepi"));
+        // Any other disagreement between the list and a record is unread.
+        let torn = snapshot(|set| {
+            set(PARTY_COUNT, &[2, 155, 16, 0xff]);
+            set(PARTY_MONS, &record(155, 20));
+            set(PARTY_MONS + PARTY_MON as u16, &record(175, 20));
+        });
+        assert!(observe(None, &torn, &torn, 1).party.is_none());
     }
 }

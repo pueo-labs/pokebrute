@@ -12,6 +12,7 @@ pub mod journey;
 pub mod observation;
 pub mod probe;
 pub mod protocol;
+pub mod rod;
 pub mod routine;
 pub mod search;
 pub mod session;
