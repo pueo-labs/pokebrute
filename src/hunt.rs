@@ -17,7 +17,7 @@ use crate::game::{Dvs, Game, gen2_shiny};
 use crate::grind::grass_direction;
 use crate::observation::{BattleKind, EncounterKind, Observation, Pokemon, Scene, TimeOfDay};
 use crate::protocol::Segment;
-use crate::routine::{A, B, DOWN, Driver, RIGHT};
+use crate::routine::{A, B, DOWN, Driver, LEFT, RIGHT};
 
 /// A hunt method the platform can name. Only Crystal wild grass is admitted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -688,6 +688,267 @@ pub fn play(
     })
 }
 
+/// How an explicit catch ended. Only `Caught` can be sealed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CatchEnd {
+    /// The matched Pokemon is in the party, with the same species and DVs.
+    Caught,
+    /// The Balls pocket is empty. Nothing was pressed after that was read.
+    NoBalls,
+    /// The party has six. A catch would go to a box, which is not read yet.
+    PartyFull,
+    /// The battle ended and the matched Pokemon is not in the party.
+    Gone,
+    /// The lead has no HP left.
+    Fainted,
+    /// A field the catch needs was not read, or the pack was not understood.
+    Unreadable,
+    FrameBudget,
+}
+
+impl CatchEnd {
+    pub fn label(self) -> &'static str {
+        match self {
+            CatchEnd::Caught => "caught",
+            CatchEnd::NoBalls => "no balls",
+            CatchEnd::PartyFull => "party full",
+            CatchEnd::Gone => "gone",
+            CatchEnd::Fainted => "fainted",
+            CatchEnd::Unreadable => "unreadable",
+            CatchEnd::FrameBudget => "frame budget",
+        }
+    }
+}
+
+/// What the catch did. `thrown` counts balls that left the bag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Catch {
+    pub end: CatchEnd,
+    pub thrown: u8,
+}
+
+/// One button in the catch, decided from what is on screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CatchMove {
+    /// A direction on the battle menu toward PACK.
+    Toward(u8),
+    /// A on PACK, on a ball in the list, or on USE.
+    Confirm,
+    /// RIGHT in the pack: the next pocket.
+    NextPocket,
+    /// B: advance text, and answer NO to the nickname question.
+    Advance,
+}
+
+/// Ball names the Balls pocket can list. A name must match one of these in
+/// full, so SMOKE BALL, LIGHT BALL, and GS BALL in other pockets are never
+/// used. The accented letter in the plainest ball is not read, so that name
+/// is matched by its first three letters.
+const BALL_NAMES: [&str; 11] = [
+    "MASTER", "ULTRA", "GREAT", "POK", "HEAVY", "LEVEL", "LURE", "FAST", "FRIEND", "MOON", "LOVE",
+];
+
+fn is_ball(row: &str) -> bool {
+    let name = row.split('×').next().unwrap_or(row).trim();
+    let Some(kind) = name.strip_suffix("BALL") else {
+        return false;
+    };
+    let kind = kind.trim_end();
+    BALL_NAMES.iter().any(|ball| {
+        if *ball == "POK" {
+            kind.starts_with("POK") && kind.chars().count() <= 4
+        } else {
+            kind == *ball
+        }
+    })
+}
+
+fn marked(cursor_line: Option<&str>) -> Option<&str> {
+    cursor_line.and_then(|line| line.split('▶').nth(1))
+}
+
+/// Decide the next catch button from the cursor row and the screen.
+///
+/// The Crystal battle menu is FIGHT and PKMN above PACK and RUN. In the pack,
+/// the Balls pocket lists ball names, and choosing one offers USE with the
+/// chosen row marked by a hollow cursor. A cursor on any other row is treated
+/// as a pack pocket without a ball under it, whether or not CANCEL is in
+/// view, so a long pocket is paged past instead of read as text. The catch
+/// never chooses FIGHT or RUN, and it confirms USE only for a ball.
+pub fn catch_move(cursor_line: Option<&str>, screen: &[String]) -> CatchMove {
+    let Some(marked) = marked(cursor_line) else {
+        return CatchMove::Advance;
+    };
+    if marked.starts_with("USE") {
+        let chosen = screen
+            .iter()
+            .filter_map(|line| line.split('▷').nth(1))
+            .any(is_ball);
+        return if chosen {
+            CatchMove::Confirm
+        } else {
+            CatchMove::Advance
+        };
+    }
+    if marked.starts_with("PACK") {
+        CatchMove::Confirm
+    } else if marked.starts_with("FIGHT") {
+        CatchMove::Toward(DOWN)
+    } else if marked.starts_with("PKMN") || marked.starts_with("RUN") {
+        CatchMove::Toward(LEFT)
+    } else if ["YES", "NO", "QUIT"]
+        .iter()
+        .any(|entry| marked.trim_end() == *entry)
+    {
+        CatchMove::Advance
+    } else if is_ball(marked) {
+        CatchMove::Confirm
+    } else {
+        CatchMove::NextPocket
+    }
+}
+
+/// Pocket switches before the pack is called unreadable. The pack has four.
+const POCKET_LIMIT: u8 = 8;
+/// Samples outside the battle before the result is judged from the party.
+const AFTER_BATTLE_LIMIT: u32 = 400;
+
+fn battle_menu(cursor_line: Option<&str>) -> bool {
+    marked(cursor_line).is_some_and(|marked| {
+        ["FIGHT", "PKMN", "PACK", "RUN"]
+            .iter()
+            .any(|entry| marked.starts_with(entry))
+    })
+}
+
+fn ball_total(observation: &Observation) -> Option<u32> {
+    observation
+        .bag
+        .as_ref()
+        .map(|bag| bag.balls.iter().map(|stack| u32::from(stack.count)).sum())
+}
+
+fn holds(observation: &Observation, reading: Reading) -> Option<bool> {
+    let party = observation.party.as_ref()?;
+    Some(party.iter().any(|member| {
+        Some(member.species_index) == reading.species_index && Some(member.dvs) == reading.dvs
+    }))
+}
+
+/// Throw balls at the matched wild Pokemon until it is caught, the balls run
+/// out, or the battle ends.
+///
+/// This is the explicit action a match waits for. It is called only on a
+/// reading that `play` returned as a match, with that battle still open. It
+/// opens PACK, uses a ball from the Balls pocket, and repeats. It never
+/// chooses FIGHT or RUN, so it cannot knock the Pokemon out or flee. It
+/// declines the nickname. A catch counts only when the party then holds a
+/// Pokemon with the same species and the same four DVs. This does not save.
+pub fn catch(
+    driver: &mut impl Driver,
+    reading: Reading,
+    budget: u64,
+) -> crate::Result<(Observation, Catch)> {
+    let limit = driver.frames().saturating_add(budget);
+    let mut observation = driver.run(&[Segment { keys: 0, frames: 1 }])?;
+    let already = holds(&observation, reading);
+    let start_balls = ball_total(&observation);
+    let mut pockets = 0u8;
+    let mut after = 0u32;
+    let thrown = |now: &Observation| -> u8 {
+        match (start_balls, ball_total(now)) {
+            (Some(before), Some(left)) => {
+                u8::try_from(before.saturating_sub(left)).unwrap_or(u8::MAX)
+            }
+            _ => 0,
+        }
+    };
+    let end = loop {
+        if observation.game_id != Game::Crystal.id() || already != Some(false) {
+            // A wrong game, an unread party, or a party that already holds
+            // this exact Pokemon cannot prove a catch.
+            break CatchEnd::Unreadable;
+        }
+        if driver.frames() >= limit {
+            break CatchEnd::FrameBudget;
+        }
+        if observation.scene == Scene::Unknown {
+            observation = driver.run(&[Segment { keys: 0, frames: 8 }])?;
+            continue;
+        }
+        if observation.scene != Scene::Battle {
+            if observation.scene == Scene::Overworld {
+                match holds(&observation, reading) {
+                    Some(true) => break CatchEnd::Caught,
+                    Some(false) => break CatchEnd::Gone,
+                    None => {}
+                }
+            }
+            after += 1;
+            if after >= AFTER_BATTLE_LIMIT {
+                break CatchEnd::Unreadable;
+            }
+            // The Pokedex page and the nickname question follow a catch.
+            observation = if observation.scene == Scene::Overworld
+                || observation.scene == Scene::OutsideMap
+            {
+                driver.run(&[Segment { keys: 0, frames: 8 }])?
+            } else {
+                driver.run(&press(B))?
+            };
+            continue;
+        }
+        let Some(battle) = observation.battle.as_ref() else {
+            observation = driver.run(&[Segment { keys: 0, frames: 8 }])?;
+            continue;
+        };
+        if battle.kind != BattleKind::Wild {
+            break CatchEnd::Unreadable;
+        }
+        if battle.player.hp == 0 {
+            break CatchEnd::Fainted;
+        }
+        let cursor = observation
+            .menu
+            .as_ref()
+            .map(|menu| menu.cursor_line.as_str());
+        let screen = observation.screen_text.as_deref().unwrap_or(&[]);
+        let action = catch_move(cursor, screen);
+        if battle_menu(cursor) {
+            pockets = 0;
+        }
+        if battle_menu(cursor) || action == CatchMove::Confirm {
+            // Decide before every A, and before the first direction, so a
+            // ball is never spent on a bag or a party that was not read.
+            match ball_total(&observation) {
+                Some(0) => break CatchEnd::NoBalls,
+                Some(_) => {}
+                None => break CatchEnd::Unreadable,
+            }
+            match observation.party.as_ref().map(Vec::len) {
+                Some(count) if count >= 6 => break CatchEnd::PartyFull,
+                Some(_) => {}
+                None => break CatchEnd::Unreadable,
+            }
+        }
+        let keys = match action {
+            CatchMove::Toward(direction) => direction,
+            CatchMove::Confirm => A,
+            CatchMove::NextPocket => {
+                pockets += 1;
+                if pockets > POCKET_LIMIT {
+                    break CatchEnd::Unreadable;
+                }
+                RIGHT
+            }
+            CatchMove::Advance => B,
+        };
+        observation = driver.run(&press(keys))?;
+    };
+    let thrown = thrown(&observation);
+    Ok((observation, Catch { end, thrown }))
+}
+
 /// Map, coordinates, time, and Repel as read on the battle that was judged.
 struct Seen {
     map: Option<String>,
@@ -982,6 +1243,8 @@ mod tests {
             repel_steps: Some(0),
             encounter_kind: Some(EncounterKind::Normal),
             bug_contest: Some(false),
+            area: None,
+            bag: None,
         }
     }
 
@@ -1655,5 +1918,202 @@ mod tests {
         let note = report["note"].as_str().unwrap();
         assert!(note.contains("not a sealed keep"));
         assert!(!note.to_lowercase().contains("legal"));
+    }
+
+    fn bagged(mut observation: Observation, balls: u8, party: &[Dvs]) -> Observation {
+        use crate::observation::{Bag, ItemCount};
+
+        observation.bag = Some(Bag {
+            balls: (balls > 0)
+                .then_some(ItemCount {
+                    item: 5,
+                    count: balls,
+                })
+                .into_iter()
+                .collect(),
+            key_items: Vec::new(),
+        });
+        observation.party = Some(party.iter().map(|&spread| mon(spread, 0)).collect());
+        observation
+    }
+
+    fn pack(cursor: &str, balls: u8, party: &[Dvs], wild: Dvs) -> Observation {
+        let mut observation = bagged(battle(wild, cursor), balls, party);
+        observation.screen_text = Some(vec![cursor.into()]);
+        observation
+    }
+
+    /// The USE and QUIT box over the pack, with `chosen` as the hollow row.
+    fn use_box(chosen: &str, balls: u8, party: &[Dvs], wild: Dvs) -> Observation {
+        let mut observation = bagged(battle(wild, "▶USE"), balls, party);
+        observation.screen_text = Some(vec![chosen.into(), "▶USE".into(), "QUIT".into()]);
+        observation
+    }
+
+    fn battle_text(text: &str, balls: u8, party: &[Dvs], wild: Dvs) -> Observation {
+        let mut observation = bagged(battle(wild, ""), balls, party);
+        observation.menu = None;
+        observation.screen_text = Some(vec![text.into()]);
+        observation
+    }
+
+    #[test]
+    fn the_catch_menu_only_ever_heads_for_the_pack() {
+        let none: [String; 0] = [];
+        let go = |cursor: &str| catch_move(Some(cursor), &none);
+        assert_eq!(go("▶FIGHT PKMN"), CatchMove::Toward(DOWN));
+        assert_eq!(go("FIGHT▶PKMN"), CatchMove::Toward(LEFT));
+        assert_eq!(go("PACK ▶RUN"), CatchMove::Toward(LEFT));
+        assert_eq!(go("▶PACK  RUN"), CatchMove::Confirm);
+        // In the pack, a ball is used and anything else means another pocket.
+        // CANCEL does not have to be in view for that.
+        assert_eq!(go("▶POTION"), CatchMove::NextPocket);
+        assert_eq!(go("▶CANCEL"), CatchMove::NextPocket);
+        assert_eq!(go("▶POK  BALL"), CatchMove::Confirm);
+        assert_eq!(go("▶GREAT BALL ×3"), CatchMove::Confirm);
+        assert_eq!(go("▶FRIEND BALL"), CatchMove::Confirm);
+        // Items that only end in BALL are not thrown.
+        for other in ["▶SMOKE BALL", "▶LIGHT BALL", "▶GS BALL", "▶POKEDOLL BALL"] {
+            assert_eq!(go(other), CatchMove::NextPocket, "{other}");
+        }
+        // The nickname question and a backed-out box get B.
+        assert_eq!(go("▶YES"), CatchMove::Advance);
+        assert_eq!(go("▶NO"), CatchMove::Advance);
+        assert_eq!(go("▶QUIT"), CatchMove::Advance);
+        assert_eq!(go("Gotcha!"), CatchMove::Advance);
+        assert_eq!(catch_move(None, &none), CatchMove::Advance);
+        // USE is confirmed only with a ball on the hollow row.
+        let ball = ["▷POK  BALL".to_string(), "▶USE".to_string()];
+        assert_eq!(catch_move(Some("▶USE"), &ball), CatchMove::Confirm);
+        let potion = ["▷POTION".to_string(), "▶USE".to_string()];
+        assert_eq!(catch_move(Some("▶USE"), &potion), CatchMove::Advance);
+        assert_eq!(catch_move(Some("▶USE"), &none), CatchMove::Advance);
+    }
+
+    #[test]
+    fn a_catch_throws_again_after_a_break_out_and_counts_the_party() {
+        let starter = dvs(9, 3, 4, 11);
+        let wild = dvs(10, 11, 11, 9);
+        let before = [starter];
+        let after = [starter, wild];
+        let kept = Reading {
+            species_index: Some(155),
+            dvs: Some(wild),
+            held_item: Some(0),
+        };
+        let mut caught = bagged(overworld(), 3, &after);
+        caught.scene = crate::observation::Scene::Overworld;
+        let mut script = script_of([
+            bagged(battle(wild, "▶FIGHT PKMN"), 5, &before),
+            bagged(battle(wild, "▶PACK  RUN"), 5, &before),
+            pack("▶POTION", 5, &before, wild),
+            pack("▶POK  BALL", 5, &before, wild),
+            use_box("▷POK  BALL", 5, &before, wild),
+            battle_text("Aww! It appeared to be caught!▼", 4, &before, wild),
+            bagged(battle(wild, "▶FIGHT PKMN"), 4, &before),
+            bagged(battle(wild, "▶PACK  RUN"), 4, &before),
+            pack("▶POK  BALL", 4, &before, wild),
+            use_box("▷POK  BALL", 4, &before, wild),
+            battle_text("Gotcha! SENTRET was caught!", 3, &before, wild),
+            caught,
+        ]);
+        let (_, result) = catch(&mut script, kept, 10_000).unwrap();
+        assert_eq!(
+            result,
+            Catch {
+                end: CatchEnd::Caught,
+                thrown: 2
+            }
+        );
+        // DOWN to PACK, A, RIGHT to the Balls pocket, A, A on USE, B on the
+        // break-out text, then the second ball. No FIGHT and no RUN.
+        assert_eq!(
+            script.presses,
+            vec![DOWN, A, RIGHT, A, A, B, DOWN, A, A, A, B]
+        );
+    }
+
+    #[test]
+    fn a_catch_stops_before_a_button_without_balls_or_with_a_full_party() {
+        let wild = dvs(10, 11, 11, 9);
+        let kept = Reading {
+            species_index: Some(155),
+            dvs: Some(wild),
+            held_item: Some(0),
+        };
+        let one = [dvs(9, 3, 4, 11)];
+        let mut empty = script_of([
+            bagged(battle(wild, "▶FIGHT PKMN"), 0, &one),
+            bagged(battle(wild, "▶FIGHT PKMN"), 0, &one),
+        ]);
+        let (_, result) = catch(&mut empty, kept, 10_000).unwrap();
+        assert_eq!(result.end, CatchEnd::NoBalls);
+        assert!(empty.presses.is_empty());
+
+        let six = [dvs(1, 1, 1, 1); 6];
+        let mut full = script_of([
+            bagged(battle(wild, "▶FIGHT PKMN"), 5, &six),
+            bagged(battle(wild, "▶FIGHT PKMN"), 5, &six),
+        ]);
+        let (_, result) = catch(&mut full, kept, 10_000).unwrap();
+        assert_eq!(result.end, CatchEnd::PartyFull);
+        assert!(full.presses.is_empty());
+
+        // An unread bag is not an empty bag, and it is not a reason to throw.
+        let mut unread = script_of([battle(wild, "▶FIGHT PKMN"), battle(wild, "▶FIGHT PKMN")]);
+        let (_, result) = catch(&mut unread, kept, 10_000).unwrap();
+        assert_eq!(result.end, CatchEnd::Unreadable);
+        assert!(unread.presses.is_empty());
+    }
+
+    #[test]
+    fn a_ball_is_not_confirmed_when_the_bag_stops_reading_in_the_pack() {
+        let wild = dvs(10, 11, 11, 9);
+        let kept = Reading {
+            species_index: Some(155),
+            dvs: Some(wild),
+            held_item: Some(0),
+        };
+        let one = [dvs(9, 3, 4, 11)];
+        let mut unread_row = pack("▶POK  BALL", 5, &one, wild);
+        unread_row.bag = None;
+        let mut script = script_of([bagged(battle(wild, "▶PACK  RUN"), 5, &one), unread_row]);
+        let (_, result) = catch(&mut script, kept, 10_000).unwrap();
+        assert_eq!(result.end, CatchEnd::Unreadable);
+        // A on PACK only. The ball row was never confirmed.
+        assert_eq!(script.presses, vec![A]);
+
+        // A pocket whose rows never show a ball is given up on, not looped.
+        let mut lost =
+            script_of(std::iter::repeat_n(pack("▶TM01", 5, &one, wild), 40).collect::<Vec<_>>());
+        let (_, result) = catch(&mut lost, kept, 100_000).unwrap();
+        assert_eq!(result.end, CatchEnd::Unreadable);
+        assert!(lost.presses.iter().all(|key| *key == RIGHT));
+    }
+
+    #[test]
+    fn a_pokemon_that_leaves_is_gone_and_one_already_owned_proves_nothing() {
+        let starter = dvs(9, 3, 4, 11);
+        let wild = dvs(10, 11, 11, 9);
+        let kept = Reading {
+            species_index: Some(155),
+            dvs: Some(wild),
+            held_item: Some(0),
+        };
+        let mut fled = script_of([
+            bagged(battle(wild, "▶FIGHT PKMN"), 5, &[starter]),
+            bagged(battle(wild, "▶FIGHT PKMN"), 5, &[starter]),
+            bagged(overworld(), 5, &[starter]),
+        ]);
+        let (_, result) = catch(&mut fled, kept, 10_000).unwrap();
+        assert_eq!(result.end, CatchEnd::Gone);
+        assert_eq!(result.thrown, 0);
+
+        // The party already holds this species and spread, so a later party
+        // could not show that the wild one was caught.
+        let mut owned = script_of([bagged(battle(wild, "▶FIGHT PKMN"), 5, &[wild])]);
+        let (_, result) = catch(&mut owned, kept, 10_000).unwrap();
+        assert_eq!(result.end, CatchEnd::Unreadable);
+        assert!(owned.presses.is_empty());
     }
 }

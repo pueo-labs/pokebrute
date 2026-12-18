@@ -10,6 +10,7 @@ use std::{
 };
 
 pub mod checkpoint;
+pub mod keep;
 pub mod starter_result;
 mod store;
 
@@ -484,6 +485,73 @@ impl Session {
         )
     }
 
+    /// Seal a kept encounter.
+    ///
+    /// Reads the revision from before the encounter and the current head
+    /// (revision 0 is the save the session started from), checks that the
+    /// head is newer and that its party holds a new Pokemon
+    /// with the claimed species and DVs, and publishes an immutable record
+    /// under `keeps/`. A second seal for the same later revision is refused,
+    /// and so is a seal while a recovery notice is waiting to be read.
+    pub fn seal_keep(&self, claim: &keep::Claim) -> Result<(PathBuf, keep::KeepRecord)> {
+        if let Some(notice) = self.recovery() {
+            return Err(format!("A keep cannot be sealed until recovery is read: {notice}").into());
+        }
+        // Revision 0 is the save the session started from. `open` has
+        // already checked that file against the manifest.
+        let before_save = if claim.before_revision == 0 {
+            game::read_bounded(
+                &self.directory.join("working.sav"),
+                game::SAVE_SIZE,
+                "starting save",
+            )?
+        } else {
+            self.store.revision(claim.before_revision)?.1
+        };
+        let (after, after_save) = self.store.revision(self.revision())?;
+        let before_summary = self.game.inspect_save(&before_save)?;
+        let after_summary = self.game.inspect_save(&after_save)?;
+        let level = keep::verify(claim, &before_summary, after.sequence, &after_summary)?;
+        let record = keep::KeepRecord {
+            schema_version: keep::SCHEMA_VERSION,
+            session_id: self.manifest.session_id.clone(),
+            game_id: self.manifest.game_id.clone(),
+            rom_sha256: self.manifest.rom_sha256.clone(),
+            method: claim.method.clone(),
+            target: claim.target.clone(),
+            map: claim.map.clone(),
+            x: claim.x,
+            y: claim.y,
+            time_of_day: claim.time_of_day,
+            repel_steps: claim.repel_steps,
+            species_index: claim.species_index,
+            level,
+            dvs: claim.dvs,
+            held_item: claim.held_item,
+            shiny: (self.game == Game::Crystal).then(|| game::gen2_shiny(&claim.dvs)),
+            before: keep::RevisionRef {
+                revision: claim.before_revision,
+                save_sha256: before_summary.sha256,
+            },
+            after: keep::RevisionRef {
+                revision: after.sequence,
+                save_sha256: after.save_sha256,
+            },
+            readable: claim.readable,
+            failures: claim.failures,
+            distinct_spreads: claim.distinct_spreads,
+            repeats: claim.repeats,
+            balls_thrown: claim.balls_thrown,
+            note: keep::NOTE.into(),
+        };
+        let directory = store::publish(
+            &self.directory.join("keeps"),
+            &format!("keep-{:020}", after.sequence),
+            &[("keep.json", &serde_json::to_vec_pretty(&record)?)],
+        )?;
+        Ok((directory.join("keep.json"), record))
+    }
+
     /// Persist a candidate starter receipt into this session.
     pub fn save_starter_result(
         &self,
@@ -539,6 +607,145 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Crystal save that passes the save checks, with this party. Each
+    /// member is a species and its two packed DV bytes.
+    fn crystal_save(party: &[(u8, [u8; 2])]) -> Vec<u8> {
+        let at = |address: usize| 0x2000 + address - 0xa000;
+        let mut save = vec![0u8; game::SAVE_SIZE];
+        save[at(0xa008)] = 99;
+        save[at(0xad0f)] = 127;
+        let start = at(0xa865);
+        save[start] = party.len() as u8;
+        for (index, (species, dvs)) in party.iter().enumerate() {
+            save[start + 1 + index] = *species;
+            let record = start + 8 + index * 48;
+            save[record] = *species;
+            save[record + 21..record + 23].copy_from_slice(dvs);
+            save[record + 31] = 3;
+            save[record + 34..record + 36].copy_from_slice(&12u16.to_be_bytes());
+            save[record + 36..record + 38].copy_from_slice(&12u16.to_be_bytes());
+        }
+        save[start + 1 + party.len()] = 0xff;
+        let sum = save[at(0xa009)..at(0xab83)]
+            .iter()
+            .fold(0u16, |sum, byte| sum.wrapping_add(u16::from(*byte)));
+        save[at(0xad0d)..at(0xad0d) + 2].copy_from_slice(&sum.to_le_bytes());
+        save
+    }
+
+    /// A Crystal session on disk that started from `save`. Synthetic: no
+    /// emulator and no ROM are involved.
+    fn crystal_session(name: &str, save: &[u8]) -> Session {
+        let directory = std::env::temp_dir().join(format!(
+            "pokebrute-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut session = Session::mock(&directory).unwrap();
+        session.game = Game::Crystal;
+        session.manifest.game_id = Game::Crystal.id().into();
+        session.manifest.rom_sha256 = Game::Crystal.rom_sha256().into();
+        session.save = save.to_vec();
+        session.store = store::Store::open(
+            directory.join("revisions"),
+            &session.manifest.session_id,
+            Game::Crystal,
+            save.to_vec(),
+        )
+        .unwrap();
+        fs::write(directory.join("working.sav"), save).unwrap();
+        session
+    }
+
+    fn claim(species_index: u8, packed: [u8; 2], before_revision: u64) -> keep::Claim {
+        keep::Claim {
+            method: "grass".into(),
+            target: "species:16".into(),
+            map: Some("ROUTE_29".into()),
+            x: Some(51),
+            y: Some(13),
+            time_of_day: None,
+            repel_steps: Some(0),
+            species_index,
+            dvs: game::Dvs::from_packed(packed),
+            held_item: Some(0),
+            before_revision,
+            readable: 1,
+            failures: 0,
+            distinct_spreads: 1,
+            repeats: 0,
+            balls_thrown: 2,
+        }
+    }
+
+    #[test]
+    fn a_keep_is_sealed_once_and_only_for_a_newer_save_that_holds_it() {
+        let starter = (155, [0x93, 0x4b]);
+        let wild = (16, [0x28, 0x54]);
+        let before = crystal_save(&[starter]);
+        let after = crystal_save(&[starter, wild]);
+        let mut session = crystal_session("keep", &before);
+
+        // Nothing has been published: there is no later save to bind.
+        assert!(session.seal_keep(&claim(16, wild.1, 0)).is_err());
+        assert!(!session.directory.join("keeps").exists());
+
+        // A later save that does not hold the Pokemon cannot be sealed.
+        let other = crystal_save(&[starter, (19, [0x11, 0x22])]);
+        assert_eq!(session.persist(&other).unwrap(), 1);
+        assert!(session.seal_keep(&claim(16, wild.1, 0)).is_err());
+        assert!(!session.directory.join("keeps").exists());
+
+        assert_eq!(session.persist(&after).unwrap(), 2);
+        // Wrong DVs, a wrong species, and a before revision that is not
+        // older are all refused.
+        assert!(session.seal_keep(&claim(16, [0x28, 0x55], 0)).is_err());
+        assert!(session.seal_keep(&claim(19, wild.1, 0)).is_err());
+        assert!(session.seal_keep(&claim(16, wild.1, 2)).is_err());
+        assert!(!session.directory.join("keeps").exists());
+
+        // From a published revision. The starting save is the next test.
+        let (path, record) = session.seal_keep(&claim(16, wild.1, 1)).unwrap();
+        assert_eq!(record.before.revision, 1);
+        assert_eq!(record.before.save_sha256, game::sha256(&other));
+        assert_eq!(record.after.revision, 2);
+        assert_eq!(record.after.save_sha256, game::sha256(&after));
+        assert_eq!(record.level, 3);
+        assert_eq!(record.shiny, Some(false));
+        assert_eq!(record.balls_thrown, 2);
+        let stored: keep::KeepRecord = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(stored, record);
+
+        // The record is immutable: a second seal of the same save is refused
+        // and the first record is unchanged.
+        let first = fs::read(&path).unwrap();
+        assert!(session.seal_keep(&claim(16, wild.1, 0)).is_err());
+        assert_eq!(fs::read(&path).unwrap(), first);
+        let directory = session.directory.clone();
+        drop(session);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_keep_from_the_starting_save_names_revision_zero() {
+        let starter = (155, [0x93, 0x4b]);
+        let wild = (161, [0xab, 0xb9]);
+        let before = crystal_save(&[starter]);
+        let after = crystal_save(&[starter, wild]);
+        let mut session = crystal_session("keep-zero", &before);
+        assert_eq!(session.persist(&after).unwrap(), 1);
+        let (_, record) = session.seal_keep(&claim(161, wild.1, 0)).unwrap();
+        assert_eq!(record.before.revision, 0);
+        assert_eq!(record.before.save_sha256, game::sha256(&before));
+        assert_eq!(record.after.revision, 1);
+        let directory = session.directory.clone();
+        drop(session);
+        fs::remove_dir_all(directory).unwrap();
+    }
     #[test]
     fn publishing_cannot_overwrite_an_existing_result() {
         let path = std::env::temp_dir().join(format!(

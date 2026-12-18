@@ -208,6 +208,73 @@ impl Driver for WorkerDriver<'_> {
     }
 }
 
+/// Wraps a driver and writes one line to standard error whenever the scene,
+/// the place, the battle, or the text changes. For reading a run afterwards.
+pub struct Traced<'a, D: Driver> {
+    pub inner: &'a mut D,
+    last: String,
+}
+
+impl<'a, D: Driver> Traced<'a, D> {
+    pub fn new(inner: &'a mut D) -> Self {
+        Self {
+            inner,
+            last: String::new(),
+        }
+    }
+}
+
+impl<D: Driver> Driver for Traced<'_, D> {
+    fn run(&mut self, segments: &[Segment]) -> Result<Observation> {
+        let observation = self.inner.run(segments)?;
+        let place = observation.location.as_ref().map(|location| {
+            format!(
+                "{} {},{}",
+                location.map.as_deref().unwrap_or("?"),
+                location.x,
+                location.y
+            )
+        });
+        let battle = observation.battle.as_ref().map(|battle| {
+            format!(
+                "{:?} {}/{} vs {} L{} {}/{}",
+                battle.kind,
+                battle.player.hp,
+                battle.player.max_hp,
+                battle.opponent.species.as_deref().unwrap_or("?"),
+                battle.opponent.level,
+                battle.opponent.hp,
+                battle.opponent.max_hp
+            )
+        });
+        let text = observation.screen_text.as_ref().map(|lines| {
+            lines
+                .iter()
+                .map(|line| line.trim())
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join(" / ")
+        });
+        let line = format!(
+            "{:?} place={place:?} battle={battle:?} text={text:?}",
+            observation.scene
+        );
+        if line != self.last {
+            eprintln!(
+                "trace {} keys={:?} {line}",
+                self.inner.frames(),
+                segments.first().map(|segment| segment.keys)
+            );
+            self.last = line;
+        }
+        Ok(observation)
+    }
+
+    fn frames(&self) -> u64 {
+        self.inner.frames()
+    }
+}
+
 fn press(keys: u8, hold: u16, wait: u16) -> Vec<Segment> {
     vec![
         Segment { keys, frames: hold },

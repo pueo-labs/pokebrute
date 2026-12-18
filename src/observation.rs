@@ -7,8 +7,9 @@ use std::collections::BTreeMap;
 
 /// Schema 2 adds stored stats and the visible menu cursor; schema 3 adds
 /// the walkable map view; schema 4 adds map groups and shininess.
-/// Later schema 4 fields (`held_item`, `time_of_day`, `repel_steps`) are
-/// optional and deserialize as absent when an older payload omits them.
+/// Later schema 4 fields (`held_item`, `time_of_day`, `repel_steps`, `area`,
+/// `bag`) are optional and deserialize as absent when an older payload omits
+/// them.
 pub const SCHEMA_VERSION: u32 = 4;
 
 /// Crystal morning, day, or night. Darkness and any other value are unknown,
@@ -144,6 +145,42 @@ pub struct Battle {
     pub opponent: Pokemon,
 }
 
+/// Steps of border around `Observation::area`. Map coordinate (x, y) is at
+/// row `y + AREA_BORDER`, column `x + AREA_BORDER`.
+pub const AREA_BORDER: i32 = 6;
+
+/// One stack in a bag pocket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemCount {
+    pub item: u8,
+    pub count: u8,
+}
+
+/// Bag pockets the adapter reads. A pocket that failed its checks leaves the
+/// whole bag unread; an empty pocket is an empty list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Bag {
+    /// The Balls pocket, in the order the game lists it.
+    pub balls: Vec<ItemCount>,
+    /// The Key Items pocket, in the order the game lists it.
+    #[serde(default)]
+    pub key_items: Vec<u8>,
+}
+
+impl Bag {
+    /// How many of one ball the pocket holds. Zero when it is not listed.
+    pub fn balls_of(&self, item: u8) -> u8 {
+        self.balls
+            .iter()
+            .filter(|stack| stack.item == item)
+            .fold(0u8, |total, stack| total.saturating_add(stack.count))
+    }
+
+    pub fn has_key_item(&self, item: u8) -> bool {
+        self.key_items.contains(&item)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Observation {
@@ -187,4 +224,13 @@ pub struct Observation {
     /// Yellow leaves this empty.
     #[serde(default)]
     pub bug_contest: Option<bool>,
+    /// The whole current map while the player can move, with the same marks
+    /// as `map_view` and no `@`. It carries `AREA_BORDER` steps of border on
+    /// every side, which is where a connected map shows. Crystal only.
+    #[serde(default)]
+    pub area: Option<Vec<String>>,
+    /// Bag pockets when both frames agreed. Absence is unread, not empty.
+    /// Crystal only.
+    #[serde(default)]
+    pub bag: Option<Bag>,
 }

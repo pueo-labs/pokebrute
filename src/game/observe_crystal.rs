@@ -13,8 +13,8 @@ use super::{
 use crate::{
     Result,
     observation::{
-        Battle, BattleKind, EncounterKind, Location, Menu, Moves, Observation, Player, Pokemon,
-        Policy, SCHEMA_VERSION, Scene, Stats, TimeOfDay,
+        AREA_BORDER, Bag, Battle, BattleKind, EncounterKind, ItemCount, Location, Menu, Moves,
+        Observation, Player, Pokemon, Policy, SCHEMA_VERSION, Scene, Stats, TimeOfDay,
     },
 };
 use std::collections::BTreeMap;
@@ -53,13 +53,24 @@ const OVERWORLD_MAP_BLOCKS: u16 = 0xc800;
 const OVERWORLD_MAP_BLOCKS_END: u16 = 0xcd14;
 const OBJECT_STRUCTS: u16 = 0xd4d6;
 const OBJECT_LENGTH: u16 = 0x28;
+const MAP_HEIGHT: u16 = 0xd19e;
 const MAP_WIDTH: u16 = 0xd19f;
+/// `wNumBalls`, then `wBalls`: item and quantity pairs ended by 0xff.
+const NUM_BALLS: u16 = 0xd8d7;
+const BALLS: u16 = 0xd8d8;
+/// `MAX_BALLS` in pret constants/item_data_constants.asm at the tables pin.
+const MAX_BALLS: usize = 12;
+/// `wNumKeyItems`, then `wKeyItems`: one item per byte, ended by 0xff.
+const NUM_KEY_ITEMS: u16 = 0xd8bc;
+const KEY_ITEMS: u16 = 0xd8bd;
+/// `MAX_KEY_ITEMS` in the same file.
+const MAX_KEY_ITEMS: usize = 25;
 const COLLISION_BANK: u16 = 0xd1df;
 const COLLISION_ADDRESS: u16 = 0xd1e0;
 const COLL_LONG_GRASS: u8 = 0x14;
 const COLL_TALL_GRASS: u8 = 0x18;
 /// Map blocks carry a three-block border on each side (six steps).
-const BORDER_STEPS: i32 = 6;
+const BORDER_STEPS: i32 = AREA_BORDER;
 const NAME_BYTES: usize = 11;
 /// MAPSTATUS_HANDLE: the map engine is running the overworld.
 const MAP_HANDLE: u8 = 2;
@@ -346,6 +357,107 @@ fn map_view(memory: &Snapshot, rom: &[u8]) -> Option<Vec<String>> {
     )
 }
 
+/// The whole loaded map with its border, in the map view's marks. The game
+/// keeps every block of the current map in `wOverworldMapBlocks`, and a
+/// connected map's edge strip is loaded into the border.
+fn area(memory: &Snapshot, rom: &[u8]) -> Option<Vec<String>> {
+    let width = usize::from(memory.byte(MAP_WIDTH));
+    let height = usize::from(memory.byte(MAP_HEIGHT));
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let stride = width + 6;
+    let blocks = memory.slice(
+        OVERWORLD_MAP_BLOCKS,
+        usize::from(OVERWORLD_MAP_BLOCKS_END - OVERWORLD_MAP_BLOCKS),
+    );
+    if stride * (height + 6) > blocks.len() {
+        return None;
+    }
+    let bank = usize::from(memory.byte(COLLISION_BANK));
+    let address = usize::from(u16::from_le_bytes([
+        memory.byte(COLLISION_ADDRESS),
+        memory.byte(COLLISION_ADDRESS + 1),
+    ]));
+    if !(0x4000..0x8000).contains(&address) {
+        return None;
+    }
+    let table = bank * 0x4000 + address - 0x4000;
+    let (columns, rows) = (stride * 2, (height + 6) * 2);
+    let mut grid = vec![vec![b'#'; columns]; rows];
+    for (gy, cells) in grid.iter_mut().enumerate() {
+        for (gx, cell) in cells.iter_mut().enumerate() {
+            let block = blocks[(gy / 2) * stride + gx / 2];
+            let offset = table + usize::from(block) * 4 + (gy % 2) * 2 + gx % 2;
+            let Some(&collision) = rom.get(offset) else {
+                continue;
+            };
+            if tables::CRYSTAL_LAND[usize::from(collision)] {
+                *cell = if collision == COLL_LONG_GRASS || collision == COLL_TALL_GRASS {
+                    b','
+                } else {
+                    b'.'
+                };
+            }
+        }
+    }
+    for slot in 1..13u16 {
+        let object = memory.slice(OBJECT_STRUCTS + slot * OBJECT_LENGTH, 0x14);
+        if object[0] == 0 {
+            continue;
+        }
+        let column = i32::from(object[0x10]) - 4 + BORDER_STEPS;
+        let row = i32::from(object[0x11]) - 4 + BORDER_STEPS;
+        if (0..columns as i32).contains(&column) && (0..rows as i32).contains(&row) {
+            grid[row as usize][column as usize] = b'o';
+        }
+    }
+    Some(
+        grid.iter()
+            .map(|row| String::from_utf8_lossy(row).into_owned())
+            .collect(),
+    )
+}
+
+/// The Balls and Key Items pockets. In each, the count, every entry, and the
+/// 0xff terminator must fit.
+fn bag(memory: &Snapshot) -> Result<Bag> {
+    let count = usize::from(memory.byte(NUM_BALLS));
+    if count > MAX_BALLS {
+        return Err("ball pocket count is out of range".into());
+    }
+    let pocket = memory.slice(BALLS, MAX_BALLS * 2 + 1);
+    if pocket[count * 2] != 0xff {
+        return Err("ball pocket has no terminator after its count".into());
+    }
+    let mut balls = Vec::with_capacity(count);
+    for pair in pocket[..count * 2].as_chunks::<2>().0 {
+        if pair[0] == 0 || pair[0] == 0xff || pair[1] == 0 || pair[1] > 99 {
+            return Err("ball pocket entry is not an item and a quantity".into());
+        }
+        balls.push(ItemCount {
+            item: pair[0],
+            count: pair[1],
+        });
+    }
+    let count = usize::from(memory.byte(NUM_KEY_ITEMS));
+    if count > MAX_KEY_ITEMS {
+        return Err("key item pocket count is out of range".into());
+    }
+    let pocket = memory.slice(KEY_ITEMS, MAX_KEY_ITEMS + 1);
+    if pocket[count] != 0xff
+        || pocket[..count]
+            .iter()
+            .any(|&item| item == 0 || item == 0xff)
+    {
+        return Err("key item pocket does not end after its count".into());
+    }
+    Ok(Bag {
+        balls,
+        key_items: pocket[..count].to_vec(),
+    })
+}
+
 /// Build a Crystal observation from samples ending two consecutive frames.
 /// Without the ROM the map view is reported unknown.
 pub fn observe(
@@ -406,6 +518,11 @@ pub fn observe(
             current_item: current.byte(MENU_CURSOR_Y),
             max_item: 0,
         });
+    let bag = stable(&mut unknown, "bag", bag(previous), bag(current));
+    let area = match (scene, rom) {
+        (Scene::Overworld, Some(rom)) => area(current, rom),
+        _ => None,
+    };
     let map_view = match (scene, rom) {
         (Scene::Overworld, Some(rom)) => map_view(current, rom),
         (Scene::Overworld, None) => {
@@ -432,6 +549,8 @@ pub fn observe(
         repel_steps,
         encounter_kind,
         bug_contest,
+        area,
+        bag,
     }
 }
 
@@ -450,6 +569,8 @@ mod tests {
         set(MAP_GROUP, &[24, 5]);
         set(PLAYER_NAME, &[0x8f, 0xb4, 0xa4, 0xae, 0x50]);
         set(PARTY_SPECIES, &[0xff]);
+        set(BALLS, &[0xff]);
+        set(KEY_ITEMS, &[0xff]);
         edit(&mut set);
         Snapshot::new(bytes).unwrap()
     }
@@ -695,5 +816,73 @@ mod tests {
         let observation = observe(None, &running, &done, 7);
         assert!(observation.bug_contest.is_none());
         assert!(observation.unknown["bug_contest"].contains("changed"));
+    }
+
+    #[test]
+    fn the_ball_pocket_is_read_only_when_count_pairs_and_terminator_fit() {
+        let empty = snapshot(|_| {});
+        let observation = observe(None, &empty, &empty, 1);
+        assert_eq!(observation.bag.unwrap().balls, Vec::new());
+
+        let five = snapshot(|set| {
+            set(NUM_BALLS, &[2]);
+            set(BALLS, &[0x05, 5, 0x04, 1, 0xff]);
+        });
+        let bag = observe(None, &five, &five, 1).bag.unwrap();
+        assert!(!bag.has_key_item(0x45));
+        let egg = snapshot(|set| {
+            set(NUM_KEY_ITEMS, &[1]);
+            set(KEY_ITEMS, &[0x45, 0xff]);
+        });
+        assert!(observe(None, &egg, &egg, 1).bag.unwrap().has_key_item(0x45));
+        assert_eq!(bag.balls_of(0x05), 5);
+        assert_eq!(bag.balls_of(0x04), 1);
+        assert_eq!(bag.balls_of(0x01), 0);
+
+        // A count that disagrees with the terminator is unread, not empty.
+        let torn = snapshot(|set| {
+            set(NUM_BALLS, &[1]);
+            set(BALLS, &[0x05, 5, 0x04, 1, 0xff]);
+        });
+        let observation = observe(None, &torn, &torn, 1);
+        assert!(observation.bag.is_none());
+        assert!(observation.unknown.contains_key("bag"));
+
+        // A ball that left the bag between the two frames is unread too.
+        let observation = observe(None, &five, &empty, 1);
+        assert!(observation.bag.is_none());
+        assert!(observation.unknown.contains_key("bag"));
+    }
+
+    #[test]
+    fn the_area_covers_the_whole_map_and_its_border() {
+        // Collision table in bank 1 at 0x4000: block 0 is wall, block 1 is
+        // land with tall grass in its bottom-right step.
+        let mut rom = vec![0u8; 0x8000];
+        rom[0x4000..0x4004].copy_from_slice(&[0x07; 4]);
+        rom[0x4004..0x4008].copy_from_slice(&[0x00, 0x00, 0x00, COLL_TALL_GRASS]);
+        let memory = snapshot(|set| {
+            set(MAP_HEIGHT, &[1]);
+            set(MAP_WIDTH, &[2]);
+            set(COLLISION_BANK, &[1]);
+            set(COLLISION_ADDRESS, &[0x00, 0x40]);
+            // Stride is width plus six. The map row is the fourth block row.
+            let stride = 8u16;
+            set(OVERWORLD_MAP_BLOCKS + 3 * stride + 3, &[1, 1]);
+            // One land block in the border above the first map block.
+            set(OVERWORLD_MAP_BLOCKS + 2 * stride + 3, &[1]);
+            // An object standing at map (3, 1).
+            set(OBJECT_STRUCTS + OBJECT_LENGTH, &[1]);
+            set(OBJECT_STRUCTS + OBJECT_LENGTH + 0x10, &[7, 5]);
+        });
+        let area = area(&memory, &rom).unwrap();
+        assert_eq!((area.len(), area[0].len()), (14, 16));
+        let border = AREA_BORDER as usize;
+        // Map row 0 and row 1, columns 0 to 3.
+        assert_eq!(&area[border][border..border + 4], "....");
+        assert_eq!(&area[border + 1][border..border + 4], ".,.o");
+        // The border shows the connected strip above column 0 and wall elsewhere.
+        assert_eq!(&area[border - 1][border..border + 4], ".,##");
+        assert_eq!(&area[border][..border], "######");
     }
 }

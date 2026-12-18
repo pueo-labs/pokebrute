@@ -226,24 +226,28 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "hunt",
-        usage: "Usage: pokebrute hunt --session DIRECTORY --map NAME [options]\n  --session DIRECTORY  English Crystal 1.1 session. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --map NAME  Observation map, such as ROUTE_29. Required.\n  --target SPEC  shiny, perfect, species:N, or item:N. Default: shiny.\n  --frames N  Frames after the continue screen. Default: 20000.\nWalk visible grass on that map and print each trial. A match stops\nbefore any further button. The report names the published save revision\nthe hunt started from. This does not save and does not seal.\nThe save must already be on that map. This is not a commercial-ROM run.",
+        usage: "Usage: pokebrute hunt --session DIRECTORY --map NAME [options]\n  --session DIRECTORY  English Crystal 1.1 session. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --map NAME  Observation map, such as ROUTE_29. Required.\n  --target SPEC  shiny, perfect, species:N, or item:N. Default: shiny.\n  --frames N  Frames after the continue screen. Default: 20000.\n  --catch  On a match, throw balls from the bag, save in the game, and seal.\n  --trace  Write scene, place, battle, and text changes to standard error.\nWalk visible grass on that map and print each trial. A match stops\nbefore any further button. The report names the published save revision\nthe hunt started from. Without --catch this does not save and does not seal.\nWith --catch a match is followed by balls from the Balls pocket. It never\nchooses FIGHT or RUN. A catch is saved in the game, and the keep record\nnames the revision before the encounter, the revision after that save,\nand the four DVs. A Pokemon that breaks out of every ball is not a keep.\nThe save must already be on that map.",
         options: &[
             value("--session"),
             value("--backend"),
             value("--map"),
             value("--target"),
             value("--frames"),
+            flag("--catch"),
+            flag("--trace"),
             flag("--help"),
             flag("-h"),
         ],
     },
     CommandSpec {
         name: "reach",
-        usage: "Usage: pokebrute reach --session DIRECTORY [options]\n  --session DIRECTORY  English Crystal 1.1 session. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --starter NAME  chikorita, cyndaquil, or totodile. Default: cyndaquil.\nPlay from a new game, or the current save, to Route 29.\nStop on land once grass is visible, then save in the game.\nThis does not hunt and does not seal a result.",
+        usage: "Usage: pokebrute reach --session DIRECTORY [options]\n  --session DIRECTORY  English Crystal 1.1 session. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --starter NAME  chikorita, cyndaquil, or totodile. Default: cyndaquil.\n  --until STOP  grass or poke-balls. Default: grass.\n  --trace  Write scene, place, battle, and text changes to standard error.\nPlay from a new game, or the current save, to Route 29.\nStop on land once grass is visible, then save in the game.\nWith poke-balls, first carry the Mystery Egg from Route 30 to Elm,\nwhich is how the game hands over its first five Poke Balls.\nThis does not hunt and does not seal a result.",
         options: &[
             value("--session"),
             value("--backend"),
             value("--starter"),
+            value("--until"),
+            flag("--trace"),
             flag("--help"),
             flag("-h"),
         ],
@@ -850,6 +854,18 @@ fn hunt_frames(spec: Option<&str>) -> Result<u64> {
 
 /// Play a Crystal session to Route 29, stop where grass is visible, and
 /// save in the game. Does not hunt and does not seal a result.
+fn reach_stop(
+    driver: &mut impl pokebrute::routine::Driver,
+    starter: pokebrute::search::CrystalStarter,
+    with_balls: bool,
+) -> Result<pokebrute::observation::Observation> {
+    if with_balls {
+        pokebrute::errand::reach_route_29_with_poke_balls(driver, starter)
+    } else {
+        pokebrute::search::reach_route_29(driver, starter)
+    }
+}
+
 fn reach(options: &BTreeMap<String, String>) -> Result<()> {
     use pokebrute::{client::Client, routine::WorkerDriver, search};
     let directory = Path::new(options.get("--session").ok_or("Missing --session")?);
@@ -867,6 +883,13 @@ fn reach(options: &BTreeMap<String, String>) -> Result<()> {
         .map(search::CrystalStarter::parse)
         .transpose()?
         .unwrap_or(search::CrystalStarter::Cyndaquil);
+    let with_balls = match options.get("--until").map(String::as_str) {
+        None | Some("grass") => false,
+        Some("poke-balls") => true,
+        Some(other) => {
+            return Err(format!("--until takes grass or poke-balls, not {other}").into());
+        }
+    };
     let backend = backend(options)?;
     let mut client = Client::spawn_headless(&std::env::current_exe()?, directory, &backend)?;
     let mut driver = WorkerDriver::start(&mut client)?;
@@ -877,7 +900,13 @@ fn reach(options: &BTreeMap<String, String>) -> Result<()> {
         )
         .into());
     }
-    let standing = search::reach_route_29(&mut driver, starter)?;
+    let played = if options.contains_key("--trace") {
+        let mut traced = pokebrute::routine::Traced::new(&mut driver);
+        reach_stop(&mut traced, starter, with_balls)
+    } else {
+        reach_stop(&mut driver, starter, with_balls)
+    };
+    let standing = played?;
     let grass = standing
         .map_view
         .as_ref()
@@ -937,22 +966,106 @@ fn reach(options: &BTreeMap<String, String>) -> Result<()> {
             "y": location.y,
             "grass_visible": true,
             "saved": true,
+            "poke_balls": pokebrute::errand::poke_balls(&saved),
             "party": party,
         }))?
     );
     Ok(())
 }
 
+/// What one hunt process did after the continue screen.
+struct Hunted {
+    played: pokebrute::hunt::Played,
+    catch: Option<pokebrute::hunt::Catch>,
+    /// True only when the catch was followed by an in-game save.
+    saved: bool,
+    /// Why the in-game save after a catch did not finish.
+    save_error: Option<String>,
+}
+
+/// Frames a catch may take: five balls, the Pokedex page, and the nickname.
+const CATCH_FRAMES: u64 = 40_000;
+
+fn hunt_once(
+    driver: &mut impl pokebrute::routine::Driver,
+    method: pokebrute::hunt::Method,
+    target: pokebrute::hunt::Target,
+    frames: u64,
+    catch: bool,
+) -> Result<Hunted> {
+    use pokebrute::hunt::{self, CatchEnd};
+    pokebrute::routine::continue_saved_game(driver, 6000)?;
+    let played = hunt::play(driver, method, target, frames)?;
+    let mut hunted = Hunted {
+        played,
+        catch: None,
+        saved: false,
+        save_error: None,
+    };
+    let (true, Some(reading)) = (
+        catch && hunted.played.stop == "match",
+        hunted.played.reading,
+    ) else {
+        return Ok(hunted);
+    };
+    let (_, caught) = hunt::catch(driver, reading, CATCH_FRAMES)?;
+    hunted.catch = Some(caught);
+    if caught.end == CatchEnd::Caught {
+        // A failed save must not lose the report of what was caught.
+        match pokebrute::search::save_in_game(driver) {
+            Ok(_) => hunted.saved = true,
+            Err(error) => hunted.save_error = Some(error.to_string()),
+        }
+    }
+    Ok(hunted)
+}
+
+/// Boot the session's newest save in a new worker and say whether the party
+/// it loads holds a Pokemon with this species and these DVs. None means the
+/// party was not read, which is not the same as not holding it.
+fn fresh_boot_holds(
+    directory: &Path,
+    backend: &Path,
+    species_index: u8,
+    dvs: game::Dvs,
+) -> Result<Option<bool>> {
+    use pokebrute::{client::Client, routine::WorkerDriver};
+    let mut client = Client::spawn_headless(&std::env::current_exe()?, directory, backend)?;
+    let observed = {
+        let mut driver = WorkerDriver::start(&mut client)?;
+        pokebrute::routine::continue_saved_game(&mut driver, 6000)
+    };
+    client.stop()?;
+    Ok(observed?.party.map(|party| {
+        party
+            .iter()
+            .any(|member| member.species_index == species_index && member.dvs == dvs)
+    }))
+}
+
+fn target_label(target: pokebrute::hunt::Target) -> String {
+    use pokebrute::hunt::Target;
+    match target {
+        Target::Shiny => "shiny".into(),
+        Target::PerfectDvs => "perfect".into(),
+        Target::Species(index) => format!("species:{index}"),
+        Target::HeldItem(item) => format!("item:{item}"),
+    }
+}
+
 /// Walk grass on one Crystal map and print the trial log.
 ///
 /// The map string is kept for this process. The command runs one hunt.
 /// A match stops the walker. The report names the published revision the
-/// hunt started from. It does not save and does not seal.
+/// hunt started from. Without `--catch` it does not save and does not seal.
+/// With `--catch`, a caught match is saved in the game and sealed against
+/// the two revisions.
 fn hunt(options: &BTreeMap<String, String>) -> Result<()> {
     use pokebrute::{
         client::Client,
-        hunt::{self, Method},
-        routine::{self, WorkerDriver},
+        hunt::{self, Method, Verdict},
+        routine::{Traced, WorkerDriver},
+        session::keep::Claim,
     };
     let directory = Path::new(options.get("--session").ok_or("Missing --session")?);
     require_crystal(directory)?;
@@ -964,6 +1077,7 @@ fn hunt(options: &BTreeMap<String, String>) -> Result<()> {
             .unwrap_or("shiny"),
     )?;
     let frames = hunt_frames(options.get("--frames").map(String::as_str))?;
+    let catch = options.contains_key("--catch");
     // Method stores the map for the life of the process, and this command
     // hunts once.
     let map: &'static str = Box::leak(map_name.into_boxed_str());
@@ -985,13 +1099,90 @@ fn hunt(options: &BTreeMap<String, String>) -> Result<()> {
         )
         .into());
     }
-    routine::continue_saved_game(&mut driver, 6000)?;
-    let played = hunt::play(&mut driver, method, target, frames)?;
+    let hunted = if options.contains_key("--trace") {
+        hunt_once(&mut Traced::new(&mut driver), method, target, frames, catch)
+    } else {
+        hunt_once(&mut driver, method, target, frames, catch)
+    };
+    // Stop the worker first: that is when the in-game save is published.
     client.stop()?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&hunt::report(&played, Some(save_revision)))?
-    );
+    let hunted = hunted?;
+    let mut report = hunt::report(&hunted.played, Some(save_revision));
+    if let Some(caught) = hunted.catch {
+        report["catch"] = serde_json::json!({
+            "end": caught.end.label(),
+            "balls_thrown": caught.thrown,
+            "saved_in_game": hunted.saved,
+        });
+        if let Some(error) = &hunted.save_error {
+            report["catch"]["save_error"] = serde_json::json!(error);
+        }
+        report["note"] = serde_json::json!(
+            "A match was followed by an explicit catch. It is a sealed keep only when sealed is true."
+        );
+    }
+    let mut failure: Option<String> = None;
+    let kept = hunted
+        .played
+        .log
+        .trials()
+        .iter()
+        .rev()
+        .find(|trial| trial.verdict == Verdict::Keep);
+    if let (true, Some(reading), Some(trial)) = (hunted.saved, hunted.played.reading, kept)
+        && let (Some(species_index), Some(dvs)) = (reading.species_index, reading.dvs)
+    {
+        let claim = Claim {
+            method: "wild_grass".into(),
+            target: target_label(target),
+            map: trial.map.clone(),
+            x: trial.x,
+            y: trial.y,
+            time_of_day: trial.time_of_day,
+            repel_steps: trial.repel_steps,
+            species_index,
+            dvs,
+            held_item: reading.held_item,
+            before_revision: save_revision,
+            readable: hunted.played.log.readable(),
+            failures: hunted.played.log.failures(),
+            distinct_spreads: hunted.played.log.distinct_spreads(),
+            repeats: hunted.played.log.repeats(),
+            balls_thrown: hunted.catch.map_or(0, |caught| caught.thrown),
+        };
+        // The session is opened and dropped here, so the writer lock is free
+        // again before the fresh boot below.
+        let sealed = session::Session::open(directory).and_then(|open| open.seal_keep(&claim));
+        match sealed {
+            Ok((path, record)) => {
+                report["sealed"] = serde_json::json!(true);
+                report["keep"] = serde_json::to_value(&record)?;
+                report["keep_file"] = serde_json::json!(path.display().to_string());
+                // Boot the saved game in a new worker and look for the kept
+                // Pokemon in the party it loads. The keep is already
+                // sealed, so a failure here is reported, not raised.
+                match fresh_boot_holds(directory, &backend, species_index, dvs) {
+                    Ok(holds) => report["fresh_boot_holds_it"] = serde_json::json!(holds),
+                    Err(error) => {
+                        report["fresh_boot_holds_it"] = serde_json::Value::Null;
+                        report["fresh_boot_error"] = serde_json::json!(error.to_string());
+                    }
+                }
+            }
+            Err(error) => failure = Some(format!("The catch was saved but not sealed: {error}")),
+        }
+    }
+    if let Some(error) = &hunted.save_error {
+        failure = Some(format!("The catch was not saved in the game: {error}"));
+    }
+    if let Some(error) = &failure {
+        report["seal_error"] = serde_json::json!(error);
+    }
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    // The report is printed first so a caught Pokemon is never lost with it.
+    if let Some(error) = failure {
+        return Err(error.into());
+    }
     Ok(())
 }
 
@@ -1167,6 +1358,20 @@ mod tests {
         .unwrap();
         assert_eq!(options.get("--map").map(String::as_str), Some("ROUTE_29"));
         assert!(parse_options("hunt", ["--bogus"].into_iter().map(str::to_string)).is_err());
+        let catching = parse_options(
+            "hunt",
+            ["--session", "S", "--map", "ROUTE_29", "--catch"]
+                .into_iter()
+                .map(str::to_string),
+        )
+        .unwrap();
+        assert!(catching.contains_key("--catch"));
+        assert!(command_help("hunt").contains("never\nchooses FIGHT or RUN"));
+        assert_eq!(
+            target_label(hunt_target("species:161").unwrap()),
+            "species:161"
+        );
+        assert_eq!(target_label(hunt_target("shiny").unwrap()), "shiny");
     }
 
     #[test]
@@ -1184,5 +1389,15 @@ mod tests {
             Some("totodile")
         );
         assert!(parse_options("reach", ["--bogus"].into_iter().map(str::to_string)).is_err());
+        let until = parse_options(
+            "reach",
+            ["--session", "S", "--until", "poke-balls", "--trace"]
+                .into_iter()
+                .map(str::to_string),
+        )
+        .unwrap();
+        assert_eq!(until.get("--until").map(String::as_str), Some("poke-balls"));
+        assert!(until.contains_key("--trace"));
+        assert!(command_help("reach").contains("poke-balls"));
     }
 }
