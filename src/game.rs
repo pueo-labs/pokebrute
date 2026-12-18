@@ -1,5 +1,6 @@
 use crate::Result;
 
+pub mod collection;
 pub mod observe;
 pub mod observe_crystal;
 mod tables;
@@ -87,6 +88,46 @@ impl Game {
             })
     }
 
+    /// What this build can do here, and why not for what it cannot. A
+    /// build that is not identified has no list at all.
+    pub fn capabilities(self) -> [Capability; 5] {
+        let can = |name, note| Capability {
+            name,
+            available: true,
+            note,
+        };
+        let cannot = |name, note| Capability {
+            name,
+            available: false,
+            note,
+        };
+        match self {
+            Game::Yellow => [
+                can(
+                    "play",
+                    "Keyboard or gamepad, with in-game saves kept as revisions.",
+                ),
+                can("co-play", "Route 1, Viridian City, and its Pokemon Center."),
+                can("starter search", "Pikachu's DVs."),
+                cannot("shiny hunt", "Yellow has no shiny Pokemon."),
+                can("export", "A 32,768-byte cartridge save with a receipt."),
+            ],
+            Game::Crystal => [
+                can(
+                    "play",
+                    "Keyboard or gamepad, with in-game saves kept as revisions.",
+                ),
+                cannot("co-play", "Co-play routes are written for Yellow so far."),
+                can("starter search", "The starter's DVs in Elm's lab."),
+                can(
+                    "shiny hunt",
+                    "The starter in Elm's lab, and wild grass on Route 29.",
+                ),
+                can("export", "A 32,768-byte cartridge save with a receipt."),
+            ],
+        }
+    }
+
     /// Validate cartridge SRAM for this game.
     pub fn inspect_save(self, save: &[u8]) -> Result<SaveSummary> {
         match self {
@@ -94,6 +135,15 @@ impl Game {
             Game::Crystal => inspect_crystal_save(save),
         }
     }
+}
+
+/// One thing a build can or cannot do here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Capability {
+    pub name: &'static str,
+    pub available: bool,
+    /// What it covers, or why it is not available.
+    pub note: &'static str,
 }
 
 /// Decode an observation from two consecutive memory samples of `game`.

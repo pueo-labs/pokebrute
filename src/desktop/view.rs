@@ -33,6 +33,7 @@ slint::slint! {
     export struct TeamMember { name: string, level: int, hp: int, max-hp: int, note: string }
     export struct StatBar { label: string, value: int, maximum: int }
     export struct TaskOption { title: string, detail: string, available: bool }
+    export struct SaveRow { title: string, detail: string }
 
     component Caption inherits Text {
         color: Theme.text-dim; font-size: 11px; letter-spacing: 1px;
@@ -108,6 +109,10 @@ slint::slint! {
         in property <string> primary-text: "Take control";
         in property <[TaskOption]> tasks;
         in property <[string]> events;
+        in-out property <bool> library-open: false;
+        in property <[string]> library-dex: ["Reading the saved revisions."];
+        in property <[SaveRow]> library-saves;
+        in property <[string]> library-cartridge;
 
         in property <string> theme-name: "Night";
         in property <bool> theme-dark: true;
@@ -124,6 +129,7 @@ slint::slint! {
         callback focus-game();
         callback toggle-pause();
         callback export-save();
+        callback open-library();
         callback force-close();
         callback cycle-speed();
         callback cycle-theme();
@@ -136,6 +142,9 @@ slint::slint! {
 
         focus-game => { game-input.focus(); }
         init => { Palette.color-scheme = root.theme-dark ? ColorScheme.dark : ColorScheme.light; }
+        // The widgets take their colours from the palette, so it follows
+        // the theme whenever the theme changes, not only at start.
+        changed theme-dark => { Palette.color-scheme = root.theme-dark ? ColorScheme.dark : ColorScheme.light; }
 
         function key-code(text: string) -> int {
             if text == Key.UpArrow { return 64; }
@@ -156,9 +165,10 @@ slint::slint! {
                 VerticalLayout {
                     padding: 8px; spacing: 6px;
                     Button { text: "Theme: " + root.theme-name; clicked => { root.cycle-theme(); } }
+                    Button { text: "Library and saves"; accessible-label: "Library: what your saved games hold, read only"; clicked => { root.help-open = false; root.library-open = true; root.open-library(); } }
                     Button { text: "Export saved progress"; enabled: !root.failed && !root.closing && !root.recovering; clicked => { root.export-save(); } }
                     Button { text: root.details-open ? "Hide details" : "Show details"; clicked => { root.details-open = !root.details-open; } }
-                    Button { text: "Controls help"; clicked => { root.help-open = true; } }
+                    Button { text: "Controls help"; clicked => { root.library-open = false; root.help-open = true; } }
                 }
             }
         }
@@ -201,7 +211,7 @@ slint::slint! {
                     enabled: !root.failed && !root.closing;
                     clicked => { root.cycle-speed(); root.focus-game(); }
                 }
-                Button { text: "More"; width: 76px; accessible-label: "More: theme, export, details, controls help"; clicked => { more-menu.show(); } }
+                Button { text: "More"; width: 76px; accessible-label: "More: theme, library, export, details, controls help"; clicked => { more-menu.show(); } }
             }
 
             HorizontalLayout {
@@ -247,8 +257,47 @@ slint::slint! {
                                 HorizontalLayout { alignment: start; Button { text: "Got it"; width: 120px; clicked => { root.help-open = false; root.focus-game(); } } }
                             }
                         }
+                        if root.library-open: Rectangle {
+                            background: Theme.background; border-radius: 10px;
+                            accessible-role: groupbox;
+                            accessible-label: "Library. Read only.";
+                            VerticalLayout {
+                                padding: 24px; spacing: 12px;
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1; spacing: 2px;
+                                        Text { text: "Library"; color: Theme.text; font-size: 22px; font-weight: 600; }
+                                        Body { text: "Read only. Nothing here changes a save, a Pokémon, or a cartridge."; color: Theme.text-dim; font-size: 12px; }
+                                    }
+                                    VerticalLayout {
+                                        alignment: start;
+                                        Button { text: "Close"; width: 92px; accessible-label: "Close the library"; clicked => { root.library-open = false; root.focus-game(); } }
+                                    }
+                                }
+                                Flickable {
+                                    vertical-stretch: 1;
+                                    content-height: library-content.preferred-height;
+                                    library-content := VerticalLayout {
+                                        width: parent.width; spacing: 8px; alignment: start;
+                                        Caption { text: "THIS GAME"; }
+                                        for line in root.library-dex: Body { text: line; }
+                                        Rectangle { height: 6px; }
+                                        Caption { text: "SAVED GAMES"; }
+                                        for save in root.library-saves: VerticalLayout {
+                                            spacing: 2px;
+                                            Text { text: save.title; color: Theme.text; font-size: 14px; font-weight: 600; overflow: elide; }
+                                            Body { text: save.detail; font-size: 12px; }
+                                        }
+                                        Rectangle { height: 6px; }
+                                        Caption { text: "TAKING A SAVE TO A CARTRIDGE"; }
+                                        for line in root.library-cartridge: Body { text: line; font-size: 12px; }
+                                    }
+                                }
+                            }
+                        }
                     }
-                    if root.show-hint && !root.help-open: Text {
+                    if root.show-hint && !root.help-open && !root.library-open: Text {
                         text: "Arrow keys move. Z is A, X is B, Enter is Start, Space is Select. Click the game to play.";
                         color: Theme.text-muted; font-size: 12px; horizontal-alignment: center;
                     }

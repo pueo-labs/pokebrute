@@ -1,0 +1,412 @@
+//! The words on the Library screen. It shows what the published revisions
+//! hold and how to take a save to a cartridge. It offers nothing that
+//! changes a save.
+
+use pokebrute::session::library::{Dex, Library, SessionView, age};
+use std::{path::Path, time::SystemTime};
+
+/// What the Library screen shows: lines about this game, then one titled
+/// row for every session in the folder.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Shown {
+    pub dex: Vec<String>,
+    pub saves: Vec<(String, String)>,
+}
+
+/// How a save gets to a cartridge. The application takes no part in the
+/// transfer itself.
+pub const CARTRIDGE: [&str; 5] = [
+    "PokéBrute does not write to a cartridge and never saves onto one. You carry the file yourself.",
+    "1. In your dumper's own software, back up the save that is on the cartridge now. For a GB Operator that is Epilogue Playback.",
+    "2. Choose Export saved progress in More. The export is a save.sav with a receipt that names the game, its 32,768 bytes, and what happened to any clock data. Clock data from an imported save stays on the source backup and is left out of this file.",
+    "3. In the dumper's software, upload that save.sav. The upload replaces the save on the cartridge.",
+    "A checkpoint is the emulator's state, not a cartridge save. It is never the file to upload.",
+];
+
+fn list(numbers: &[u8], noun: &str) -> String {
+    let names: Vec<String> = numbers
+        .iter()
+        .map(|number| format!("{noun} {number}"))
+        .collect();
+    match names.as_slice() {
+        [] => String::new(),
+        [one] => one.clone(),
+        [first, second] => format!("{first} and {second}"),
+        [rest @ .., last] => format!("{}, and {last}", rest.join(", ")),
+    }
+}
+
+/// "This build supports play and export. Not here: co-play (reason)."
+fn build_line(session: &SessionView) -> Option<String> {
+    let names = |available: bool| -> Vec<String> {
+        session
+            .capabilities
+            .iter()
+            .filter(|entry| entry.available == available)
+            .map(|entry| {
+                if available {
+                    entry.name.to_owned()
+                } else {
+                    format!("{} ({})", entry.name, entry.note.trim_end_matches('.'))
+                }
+            })
+            .collect()
+    };
+    let (can, cannot) = (names(true), names(false));
+    if can.is_empty() && cannot.is_empty() {
+        return None;
+    }
+    let mut line = format!("This build supports {}.", can.join(", "));
+    if !cannot.is_empty() {
+        line.push_str(&format!(" Not here: {}.", cannot.join("; ")));
+    }
+    Some(line)
+}
+
+fn dex_lines(game: &str, dex: &Dex, written: Option<u64>, now: SystemTime) -> Vec<String> {
+    let mut lines = vec![format!(
+        "Held now: {} of {} species{}.",
+        dex.held.len(),
+        dex.species_total,
+        if dex.complete {
+            ""
+        } else {
+            ", in the boxes that were read"
+        }
+    )];
+    lines.push(if dex.shiny_read {
+        format!("Shiny species held: {}.", dex.shiny.len())
+    } else if dex.held.is_empty() {
+        "Shiny species held: none to read yet.".into()
+    } else {
+        format!("{game} has no shiny Pokémon, so none is counted and none is ruled out.")
+    });
+    lines.push(format!(
+        "The game's own Pokédex marks {} owned.",
+        dex.owned.len()
+    ));
+    if dex.eggs > 0 {
+        lines.push(format!(
+            "{} {}, not counted as a species.",
+            dex.eggs,
+            if dex.eggs == 1 { "egg" } else { "eggs" }
+        ));
+    }
+    if !dex.complete {
+        let unread = if dex.boxes_unread.len() > 4 {
+            format!("{} boxes", dex.boxes_unread.len())
+        } else {
+            let text = list(&dex.boxes_unread, "box");
+            let mut letters = text.chars();
+            letters
+                .next()
+                .map(|first| first.to_uppercase().chain(letters).collect())
+                .unwrap_or_default()
+        };
+        lines.push(format!(
+            "{unread} could not be read. A species missing here may still be held."
+        ));
+    }
+    lines.push(format!(
+        "Counted from saved revision {}, {}.",
+        dex.revision,
+        age(written, now)
+    ));
+    lines
+}
+
+fn row(
+    session: &SessionView,
+    mine: bool,
+    now: SystemTime,
+    place: fn(&str) -> String,
+) -> (String, String) {
+    let folder = Path::new(&session.directory)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let newest = session
+        .revisions
+        .iter()
+        .rev()
+        .find(|revision| revision.problem.is_none());
+    let mut title: Vec<String> = vec![session.game.clone().unwrap_or(folder)];
+    if let Some(revision) = newest {
+        title.extend(revision.player.clone());
+        title.extend(revision.location.as_deref().map(place));
+    }
+    let mut title = title.join("  \u{b7}  ");
+    if mine {
+        title.push_str("  (this game)");
+    }
+    let detail = match (&session.problem, newest) {
+        (Some(problem), _) => format!("Not counted: {problem}"),
+        (None, None) if session.revisions.is_empty() => {
+            "No saved revision yet. Save inside the game and it is listed here.".into()
+        }
+        (None, None) => "No saved revision could be read, so nothing is counted.".into(),
+        (None, Some(revision)) => {
+            let team: Vec<String> = revision
+                .party
+                .iter()
+                .map(|member| {
+                    format!(
+                        "{}{} Lv {}",
+                        if member.shiny == Some(true) {
+                            "Shiny "
+                        } else {
+                            ""
+                        },
+                        member.species,
+                        member.level
+                    )
+                })
+                .collect();
+            let unread = session.revisions.len()
+                - session
+                    .revisions
+                    .iter()
+                    .filter(|revision| revision.problem.is_none())
+                    .count();
+            format!(
+                "{}. Saved revision {}, {}.{}",
+                if team.is_empty() {
+                    "No Pokémon in the party".to_owned()
+                } else {
+                    team.join(", ")
+                },
+                revision.sequence,
+                age(revision.written_unix, now),
+                match unread {
+                    0 => String::new(),
+                    1 => " 1 other revision could not be read.".into(),
+                    count => format!(" {count} other revisions could not be read."),
+                }
+            )
+        }
+    };
+    (title, detail)
+}
+
+/// The screen's text for `library`, with `current` the directory of the
+/// session this window plays.
+pub fn shown(
+    library: &Library,
+    current: &Path,
+    now: SystemTime,
+    place: fn(&str) -> String,
+) -> Shown {
+    let is_mine = |session: &SessionView| Path::new(&session.directory) == current;
+    let mine = library.sessions.iter().find(|session| is_mine(session));
+    let mut dex = match mine {
+        None => vec!["This game's folder was not found among the saved games.".into()],
+        Some(session) => match (&session.problem, &session.dex) {
+            (Some(problem), _) => vec![format!("Not counted: {problem}")],
+            (None, None) => vec![
+                "No saved revision yet. Save inside the game, and what it holds is counted here."
+                    .into(),
+            ],
+            (None, Some(dex)) => dex_lines(
+                session.game.as_deref().unwrap_or("This game"),
+                dex,
+                session
+                    .revisions
+                    .iter()
+                    .find(|revision| revision.sequence == dex.revision)
+                    .and_then(|revision| revision.written_unix),
+                now,
+            ),
+        },
+    };
+    dex.extend(mine.and_then(build_line));
+    let mut sessions: Vec<&SessionView> = library.sessions.iter().collect();
+    // This game first, then the rest in folder order.
+    sessions.sort_by_key(|session| !is_mine(session));
+    Shown {
+        dex,
+        saves: sessions
+            .into_iter()
+            .map(|session| row(session, is_mine(session), now, place))
+            .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pokebrute::{
+        game::{
+            Dvs,
+            collection::{Held, Place},
+        },
+        session::library::{RevisionView, SCHEMA_VERSION},
+    };
+    use std::time::{Duration, UNIX_EPOCH};
+
+    fn held(dex: u8, species: &str, shiny: Option<bool>) -> Held {
+        Held {
+            dex,
+            species: species.into(),
+            level: 8,
+            dvs: Dvs::from_packed([0x11, 0x11]),
+            shiny,
+            place: Place::Party,
+        }
+    }
+
+    fn session(directory: &str, game: &str) -> SessionView {
+        SessionView {
+            directory: directory.into(),
+            session_id: Some(directory.into()),
+            game_id: None,
+            game: Some(game.into()),
+            capabilities: Vec::new(),
+            parent_session_id: None,
+            problem: None,
+            unfinished: 0,
+            revisions: Vec::new(),
+            dex: None,
+        }
+    }
+
+    fn revision(sequence: u64, party: Vec<Held>) -> RevisionView {
+        RevisionView {
+            sequence,
+            written_unix: Some(1_000_000 - 7200),
+            save_sha256: None,
+            player: Some("GOLD".into()),
+            location: Some("ROUTE_29".into()),
+            party,
+            problem: None,
+        }
+    }
+
+    fn upper(map: &str) -> String {
+        map.replace('_', " ")
+    }
+
+    const NOW: Duration = Duration::from_secs(1_000_000);
+
+    #[test]
+    fn the_screen_counts_this_game_and_says_which_revision() {
+        let mut crystal = session("s/crystal", "Crystal");
+        crystal.capabilities = pokebrute::game::Game::Crystal.capabilities().to_vec();
+        crystal.revisions = vec![revision(
+            2,
+            vec![
+                held(155, "Cyndaquil", Some(true)),
+                held(161, "Sentret", Some(false)),
+            ],
+        )];
+        crystal.dex = Some(Dex {
+            revision: 2,
+            species_total: 251,
+            held: vec![16, 155, 161],
+            shiny: vec![155],
+            shiny_read: true,
+            owned: vec![155, 161],
+            eggs: 1,
+            boxes_unread: Vec::new(),
+            complete: true,
+        });
+        let other = session("s/yellow", "Yellow");
+        let library = Library {
+            schema_version: SCHEMA_VERSION,
+            root: "s".into(),
+            sessions: vec![other, crystal],
+        };
+        let shown = shown(&library, Path::new("s/crystal"), UNIX_EPOCH + NOW, upper);
+        assert_eq!(
+            shown.dex,
+            vec![
+                "Held now: 3 of 251 species.",
+                "Shiny species held: 1.",
+                "The game's own Pokédex marks 2 owned.",
+                "1 egg, not counted as a species.",
+                "Counted from saved revision 2, 2 hours ago.",
+                "This build supports play, starter search, shiny hunt, export. Not here: co-play (Co-play routes are written for Yellow so far).",
+            ]
+        );
+        // This game is listed first.
+        assert_eq!(
+            shown.saves[0],
+            (
+                "Crystal  \u{b7}  GOLD  \u{b7}  ROUTE 29  (this game)".into(),
+                "Shiny Cyndaquil Lv 8, Sentret Lv 8. Saved revision 2, 2 hours ago.".into()
+            )
+        );
+        assert_eq!(
+            shown.saves[1],
+            (
+                "Yellow".into(),
+                "No saved revision yet. Save inside the game and it is listed here.".into()
+            )
+        );
+    }
+
+    #[test]
+    fn unknown_is_never_shown_as_none() {
+        let mut yellow = session("s/yellow", "Yellow");
+        yellow.revisions = vec![revision(1, vec![held(25, "Pikachu", None)])];
+        yellow.dex = Some(Dex {
+            revision: 1,
+            species_total: 151,
+            held: vec![25],
+            shiny: Vec::new(),
+            shiny_read: false,
+            owned: vec![25],
+            eggs: 0,
+            boxes_unread: vec![3, 9],
+            complete: false,
+        });
+        let mut broken = session("s/broken", "Crystal");
+        broken.problem = Some("Session ROM differs from its manifest".into());
+        let mut unreadable = session("s/unreadable", "Crystal");
+        unreadable.revisions = vec![RevisionView {
+            problem: Some("Revision fingerprint does not match its receipt".into()),
+            ..revision(1, Vec::new())
+        }];
+        let library = Library {
+            schema_version: SCHEMA_VERSION,
+            root: "s".into(),
+            sessions: vec![broken, unreadable, yellow],
+        };
+        let shown = shown(&library, Path::new("s/yellow"), UNIX_EPOCH + NOW, upper);
+        assert_eq!(
+            shown.dex,
+            vec![
+                "Held now: 1 of 151 species, in the boxes that were read.",
+                "Yellow has no shiny Pokémon, so none is counted and none is ruled out.",
+                "The game's own Pokédex marks 1 owned.",
+                "Box 3 and box 9 could not be read. A species missing here may still be held.",
+                "Counted from saved revision 1, 2 hours ago.",
+            ]
+        );
+        assert_eq!(
+            shown.saves[1].1,
+            "Not counted: Session ROM differs from its manifest"
+        );
+        assert_eq!(
+            shown.saves[2].1,
+            "No saved revision could be read, so nothing is counted."
+        );
+        // A window whose session is not in the folder says so.
+        let lost = super::shown(&library, Path::new("elsewhere"), UNIX_EPOCH + NOW, upper);
+        assert_eq!(lost.dex.len(), 1);
+    }
+
+    #[test]
+    fn the_cartridge_steps_say_what_the_issue_requires() {
+        let text = CARTRIDGE.join(" ");
+        for needed in [
+            "does not write to a cartridge",
+            "back up",
+            "32,768 bytes",
+            "left out",
+            "replaces the save on the cartridge",
+            "never the file to upload",
+        ] {
+            assert!(text.contains(needed), "{needed}");
+        }
+    }
+}

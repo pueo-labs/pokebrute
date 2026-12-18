@@ -270,7 +270,9 @@ fn sessions_check() -> Check {
     Check::ok("sessions", format!("{prefix} {free} writable"))
 }
 
-fn session_root() -> PathBuf {
+/// Where sessions live: `POKEBRUTE_SESSIONS`, or the application's data
+/// directory.
+pub(crate) fn session_root() -> PathBuf {
     if let Some(path) = std::env::var_os("POKEBRUTE_SESSIONS")
         && !path.is_empty()
     {

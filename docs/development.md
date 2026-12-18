@@ -44,6 +44,7 @@ Toolchain, crates, lockfile, actions, runner images, and pinned native sources a
 
 ```text
 pokebrute inspect --rom FILE --save FILE
+pokebrute library [--sessions DIRECTORY]
 pokebrute prepare --rom FILE [--save FILE] --sessions DIRECTORY
 pokebrute doctor [--json] [--backend LIBRARY]
 pokebrute smoke --session DIRECTORY [--backend LIBRARY]
@@ -263,6 +264,25 @@ Evidence on 2026-09-25 (Windows, release build, a Yellow Route 1 save, screen lo
 - One run's window exited during co-play without any error output; three later runs of the same flow did not reproduce it. It remains an open issue.
 
 Still open: naming opponents in battle events, the Library, Saves, and Sessions screens, screen-reader and text-scaling checks, and rendered screenshots at 200% scale with an unlocked display.
+
+### Library and saved revisions
+
+`pokebrute library` and the Library screen (More, then Library and saves) are one read-only view of the sessions in a folder (`src/session/library.rs`, `src/game/collection.rs`). The reader takes no writer lock, creates no file, and edits nothing. That is safe beside a running session, because a revision directory appears by one rename and is never rewritten. There is no action in the view that changes a party, a DV, an item, a box, or a nickname, and nothing generates or converts a Pokemon.
+
+A session is listed with its game, and its revisions are read only when the manifest names an identified build and `game.gb` hashes to that build. Any other session is listed with the reason and is not counted. Each revision is read only when its receipt and its save fingerprint agree, the same check the store makes on open. A revision shows the player's name, the map, the party, and the modification time of its receipt file. That time is the file's own, so a copied session shows the time of the copy. The identified build also lists what it supports here, with a reason for what it does not: Yellow has no shiny hunt because Yellow has no shiny Pokemon, and Crystal has no co-play because the routes are written for Yellow.
+
+The counts come from the newest readable revision of one session, and the output names that revision. Sessions are never added together. `held` is the species in the party and the PC boxes. `shiny` is the species held with shiny DVs, which only Crystal can show. Yellow reports `shiny_read` false, which means unknown and not zero. `owned` is the game's own Pokedex flags. Eggs are counted as eggs and not as a species. A box is read only when its count, its terminator, every listed species, and every level pass. Crystal's open box is read from its place in bank 1, because its numbered slot is stale until the player changes boxes. Yellow's other boxes are empty until the game first formats them (bit 7 of the current box number), and after that each needs its own checksum. A box that fails is listed in `boxes_unread`, `complete` is false, and the screen says a species missing from the count may still be held. Addresses are from the pinned pret symbol files. The Yellow Pokedex numbers are from pret/pokeyellow commit `f8a7ac34b90acb71122d71c89aa8e95b4346cf20`.
+
+The Library screen also carries the cartridge steps: back up the cartridge's save in the dumper's own software (Epilogue Playback for a GB Operator), export here, then upload the exported `save.sav`, which replaces the save on the cartridge. The application does not write a cartridge and never saves onto one. A runtime checkpoint is not offered as that file.
+
+Evidence on 2026-12-18 (Windows, release build):
+
+- `library --sessions .local/sessions` read sessions written by the commercial ROMs. A Crystal session's revision 1 read player `A` on `ROUTE_29` with a level 8 Cyndaquil and a level 3 Sentret, held species 155 and 161, no shiny, Pokedex owned 155 and 161, and all 14 boxes read. A Yellow session's revision 4 read player `YELLOW` on `ROUTE_1` with a level 7 Pikachu, held species 25, shiny not readable, and all 12 boxes read. Sessions with no saved revision were listed as such.
+- Boxes with Pokemon in them, eggs, a failed box, and a shiny in a box are covered by synthetic saves only (`src/game/collection.rs`). No save on this machine has a boxed Pokemon.
+- The offscreen render test drew the Library screen in Night, Light, and Green Screen, and the images were looked at. The same test clicks More, then Library and saves, and then Close, and checks that the screen opens, asks for one reading, and closes. This is the software renderer without a display, not a session on a real window.
+- That render showed the Light theme's buttons as white text on a light fill: the widget colour scheme was set once at start and did not follow a theme change. It now follows the theme, and the render waits for the widgets' fade before it captures.
+
+Not built: a start screen with session cards and Add a game, a per-session list of every revision on screen (the command prints all of them), and a physical cartridge restore.
 
 ### Desktop co-play and takeover
 

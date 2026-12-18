@@ -1,5 +1,6 @@
 mod audio;
 mod gamepad;
+mod library;
 mod tasks;
 mod theme;
 mod view;
@@ -27,7 +28,7 @@ use std::{
     time::{Duration, Instant},
 };
 use theme::ThemeKind;
-use view::{App, StatBar, TaskOption, TeamMember};
+use view::{App, SaveRow, StatBar, TaskOption, TeamMember};
 
 /// What the companion panel says about the current activity.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -148,6 +149,10 @@ struct State {
     coplay: bool,
     theme: ThemeKind,
     saved_starter: Option<StarterResultReceipt>,
+    /// A library reading is in progress on its own thread.
+    library_loading: bool,
+    /// A finished library reading the window has not shown yet.
+    library: Option<library::Shown>,
 }
 
 const PLAYING: &str =
@@ -193,6 +198,8 @@ impl State {
             coplay: false,
             theme: ThemeKind::Night,
             saved_starter: None,
+            library_loading: false,
+            library: None,
         }
     }
 
@@ -393,7 +400,7 @@ pub fn gamepad_names() -> Result<Vec<String>> {
 }
 
 pub fn run(session: &Path, backend: &Path) -> Result<()> {
-    pokebrute::session::require_session(session)?;
+    let session = &pokebrute::session::require_session(session)?;
     // Select the only renderer in this experimental build explicitly.
     slint::BackendSelector::new()
         .backend_name("winit".into())
@@ -422,7 +429,7 @@ pub fn run(session: &Path, backend: &Path) -> Result<()> {
             (None, None)
         }
     };
-    connect(&app, &state, game);
+    connect(&app, &state, game, session);
     let supervisor = {
         let state = Arc::clone(&state);
         let session = session.to_owned();
@@ -473,7 +480,7 @@ pub fn run(session: &Path, backend: &Path) -> Result<()> {
 }
 
 /// Wire window callbacks to the shared state.
-fn connect(app: &App, state: &Arc<Mutex<State>>, game: Game) {
+fn connect(app: &App, state: &Arc<Mutex<State>>, game: Game, session: &Path) {
     let shared = |f: fn(&mut State)| {
         let state = Arc::clone(state);
         move || f(&mut state.lock().unwrap())
@@ -513,6 +520,44 @@ fn connect(app: &App, state: &Arc<Mutex<State>>, game: Game) {
     }));
     app.on_release_keys(shared(|state| state.keys = 0));
     app.on_export_save(shared(|state| state.export = true));
+    app.set_library_cartridge(ModelRc::new(VecModel::from(
+        library::CARTRIDGE
+            .iter()
+            .map(|line| SharedString::from(*line))
+            .collect::<Vec<_>>(),
+    )));
+    {
+        let state = Arc::clone(state);
+        let session = session.to_owned();
+        app.on_open_library(move || {
+            {
+                let mut state = state.lock().unwrap();
+                if state.library_loading {
+                    return;
+                }
+                state.library_loading = true;
+            }
+            // Reading and hashing the saved revisions happens off the
+            // window thread and without the state lock.
+            let state = Arc::clone(&state);
+            let session = session.clone();
+            thread::spawn(move || {
+                let root = session.parent().unwrap_or(&session);
+                let shown = match pokebrute::session::library::list(root) {
+                    Ok(listed) => {
+                        library::shown(&listed, &session, std::time::SystemTime::now(), place)
+                    }
+                    Err(error) => library::Shown {
+                        dex: vec![format!("The saved games could not be listed: {error}")],
+                        saves: Vec::new(),
+                    },
+                };
+                let mut state = state.lock().unwrap();
+                state.library = Some(shown);
+                state.library_loading = false;
+            });
+        });
+    }
     {
         let state = Arc::clone(state);
         app.on_key_input(move |keys, down| {
@@ -785,6 +830,25 @@ fn render(app: &App, state: &mut State, game: Game, shown: &mut Shown) {
     }
     if let Some(panel) = state.panel.take() {
         app.set_panel(panel.into());
+    }
+    if let Some(shown) = state.library.take() {
+        app.set_library_dex(ModelRc::new(VecModel::from(
+            shown
+                .dex
+                .into_iter()
+                .map(SharedString::from)
+                .collect::<Vec<_>>(),
+        )));
+        app.set_library_saves(ModelRc::new(VecModel::from(
+            shown
+                .saves
+                .into_iter()
+                .map(|(title, detail)| SaveRow {
+                    title: title.into(),
+                    detail: detail.into(),
+                })
+                .collect::<Vec<_>>(),
+        )));
     }
     let mut line = vec![game.name().to_owned()];
     line.extend(state.player.clone());
@@ -1415,6 +1479,39 @@ mod tests {
                     };
                 }),
             ),
+            (
+                "library-crystal",
+                Game::Crystal,
+                Box::new(|state: &mut State| {
+                    state.team = Some(vec![cyndaquil.clone()]);
+                    state.player = Some("GOLD".into());
+                    state.location = Some("Route 29".into());
+                    state.panel = Some("play");
+                    state.library = Some(library::Shown {
+                        dex: vec![
+                            "Held now: 3 of 251 species, in the boxes that were read.".into(),
+                            "Shiny species held: 1.".into(),
+                            "The game's own Pokédex marks 4 owned.".into(),
+                            "Box 3 and box 9 could not be read. A species missing here may still be held.".into(),
+                            "Counted from saved revision 2, 2 hours ago.".into(),
+                        ],
+                        saves: vec![
+                            (
+                                "Crystal  \u{b7}  GOLD  \u{b7}  Route 29  (this game)".into(),
+                                "Shiny Cyndaquil Lv 8, Sentret Lv 3. Saved revision 2, 2 hours ago.".into(),
+                            ),
+                            (
+                                "Yellow  \u{b7}  ASH  \u{b7}  Viridian City".into(),
+                                "Pikachu Lv 7. Saved revision 4, 3 days ago.".into(),
+                            ),
+                            (
+                                "Crystal".into(),
+                                "Not counted: Session ROM differs from its manifest".into(),
+                            ),
+                        ],
+                    });
+                }),
+            ),
         ];
         for (name, game, setup) in scenarios {
             for theme_kind in ThemeKind::ALL {
@@ -1427,6 +1524,17 @@ mod tests {
                 app.set_shiny_supported(game == Game::Crystal);
                 app.set_choose_starter(game == Game::Crystal);
                 render(&app, &mut state, game, &mut Shown::default());
+                app.set_library_open(name.starts_with("library"));
+                app.set_library_cartridge(ModelRc::new(VecModel::from(
+                    library::CARTRIDGE
+                        .iter()
+                        .map(|line| SharedString::from(*line))
+                        .collect::<Vec<_>>(),
+                )));
+                slint::platform::update_timers_and_animations();
+                // Widgets fade to a new colour scheme. Let that finish, so
+                // the image is the settled screen and not the first frame.
+                std::thread::sleep(Duration::from_millis(400));
                 slint::platform::update_timers_and_animations();
                 window.request_redraw();
                 let mut buffer = vec![PremultipliedRgbaColor::default(); (width * height) as usize];
@@ -1448,6 +1556,39 @@ mod tests {
                 std::fs::write(&path, ppm).unwrap();
             }
         }
+
+        // Input: More, then Library and saves, opens the library and asks
+        // for one reading. Close shuts it again.
+        use slint::platform::{PointerEventButton, WindowEvent};
+        let asked = Rc::new(std::cell::Cell::new(0));
+        app.on_open_library({
+            let asked = asked.clone();
+            move || asked.set(asked.get() + 1)
+        });
+        app.set_library_open(false);
+        let click = |x: f32, y: f32| {
+            let position = slint::LogicalPosition::new(x, y);
+            let button = PointerEventButton::Left;
+            for event in [
+                WindowEvent::PointerMoved { position },
+                WindowEvent::PointerPressed { position, button },
+                WindowEvent::PointerReleased { position, button },
+            ] {
+                window.window().dispatch_event(event);
+            }
+            slint::platform::update_timers_and_animations();
+        };
+        click(1066.0, 39.0);
+        assert!(!app.get_library_open(), "More alone opens nothing");
+        click(974.0, 126.0);
+        assert!(
+            app.get_library_open(),
+            "Library and saves opens the library"
+        );
+        assert_eq!(asked.get(), 1);
+        click(678.0, 115.0);
+        assert!(!app.get_library_open(), "Close shuts the library");
+        assert_eq!(asked.get(), 1);
     }
 
     /// Attempts that produced no readable DVs still count as finished. With
