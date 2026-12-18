@@ -1,6 +1,6 @@
 # Development and current integration
 
-Updated: 2026-12-18. Version 0.2.0 is a source-only development preview: <!-- current:version --> build it from this guide. There are no binary packages and no supported release. Source is hosted in the [private repository](https://github.com/pueo-labs/pokebrute). The active checkout is under `C:\GitHub\pokebrute`; the earlier OneDrive project is a retained backup.
+Updated: 2026-12-18. Version 0.3.0 is a source-only development preview: <!-- current:version --> build it from this guide. There are no binary packages and no supported release. Source is hosted in the [private repository](https://github.com/pueo-labs/pokebrute). The active checkout is under `C:\GitHub\pokebrute`; the earlier OneDrive project is a retained backup.
 
 ## What works now
 
