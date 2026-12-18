@@ -26,7 +26,7 @@ fn main() {
     }
     match command.as_str() {
         "inspect" | "prepare" | "worker" | "smoke" | "starter-search" | "grind" | "hunt"
-        | "doctor" => {}
+        | "reach" | "doctor" => {}
         #[cfg(feature = "desktop")]
         "play" => {}
         #[cfg(not(feature = "desktop"))]
@@ -97,6 +97,7 @@ fn run(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
         "starter-search" => starter_search(&options)?,
         "grind" => grind(&options)?,
         "hunt" => hunt(&options)?,
+        "reach" => reach(&options)?,
         #[cfg(feature = "desktop")]
         "play" => desktop::run(Path::new(option("--session")?), &backend(&options)?)?,
         "doctor" => {
@@ -130,6 +131,7 @@ Start here:
 Search:
   starter-search  Search starter DVs across parallel worker sessions
   hunt            Walk Crystal grass on one map and print the trial log
+  reach           Walk Crystal to Route 29 grass and save there
 
 Co-play:
   grind           Local scripted co-player raising the party lead on Route 1
@@ -224,13 +226,24 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "hunt",
-        usage: "Usage: pokebrute hunt --session DIRECTORY --map NAME [options]\n  --session DIRECTORY  English Crystal 1.1 session. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --map NAME  Observation map, such as ROUTE_29. Required.\n  --target SPEC  shiny, perfect, species:N, or item:N. Default: shiny.\n  --frames N  Frames after the continue screen. Default: 20000.\nWalk visible grass on that map and print each trial. A match stops\nbefore any further button. This does not save and does not seal.\nThe save must already be on that map. This is not a commercial-ROM run.",
+        usage: "Usage: pokebrute hunt --session DIRECTORY --map NAME [options]\n  --session DIRECTORY  English Crystal 1.1 session. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --map NAME  Observation map, such as ROUTE_29. Required.\n  --target SPEC  shiny, perfect, species:N, or item:N. Default: shiny.\n  --frames N  Frames after the continue screen. Default: 20000.\nWalk visible grass on that map and print each trial. A match stops\nbefore any further button. The report names the published save revision\nthe hunt started from. This does not save and does not seal.\nThe save must already be on that map. This is not a commercial-ROM run.",
         options: &[
             value("--session"),
             value("--backend"),
             value("--map"),
             value("--target"),
             value("--frames"),
+            flag("--help"),
+            flag("-h"),
+        ],
+    },
+    CommandSpec {
+        name: "reach",
+        usage: "Usage: pokebrute reach --session DIRECTORY [options]\n  --session DIRECTORY  English Crystal 1.1 session. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --starter NAME  chikorita, cyndaquil, or totodile. Default: cyndaquil.\nPlay from a new game, or the current save, to Route 29.\nStop on land once grass is visible, then save in the game.\nThis does not hunt and does not seal a result.",
+        options: &[
+            value("--session"),
+            value("--backend"),
+            value("--starter"),
             flag("--help"),
             flag("-h"),
         ],
@@ -835,10 +848,106 @@ fn hunt_frames(spec: Option<&str>) -> Result<u64> {
     }
 }
 
+/// Play a Crystal session to Route 29, stop where grass is visible, and
+/// save in the game. Does not hunt and does not seal a result.
+fn reach(options: &BTreeMap<String, String>) -> Result<()> {
+    use pokebrute::{client::Client, routine::WorkerDriver, search};
+    let directory = Path::new(options.get("--session").ok_or("Missing --session")?);
+    let game = session_game(directory)?;
+    if game != game::Game::Crystal {
+        return Err(format!(
+            "reach plays English Crystal 1.1 out to Route 29; this session is {}",
+            game.id()
+        )
+        .into());
+    }
+    let starter = options
+        .get("--starter")
+        .map(String::as_str)
+        .map(search::CrystalStarter::parse)
+        .transpose()?
+        .unwrap_or(search::CrystalStarter::Cyndaquil);
+    let backend = backend(options)?;
+    let mut client = Client::spawn_headless(&std::env::current_exe()?, directory, &backend)?;
+    let mut driver = WorkerDriver::start(&mut client)?;
+    if driver.game != game::Game::Crystal {
+        return Err(format!(
+            "Worker reported {}; reach needs English Crystal 1.1",
+            driver.game.id()
+        )
+        .into());
+    }
+    let standing = search::reach_route_29(&mut driver, starter)?;
+    let grass = standing
+        .map_view
+        .as_ref()
+        .is_some_and(|rows| rows.iter().any(|row| row.contains(',')));
+    let standing_at = standing.location.as_ref();
+    if !grass
+        || standing_at.is_none_or(|location| {
+            location.map.as_deref() != Some("ROUTE_29")
+                && !(location.map_id == 3 && location.map_group == Some(24))
+        })
+    {
+        return Err(format!(
+            "Stopped before Route 29 grass was visible at {:?}",
+            standing_at.map(|location| {
+                (
+                    location.map.clone(),
+                    location.map_group,
+                    location.map_id,
+                    location.x,
+                    location.y,
+                )
+            })
+        )
+        .into());
+    }
+    let saved = search::save_in_game(&mut driver)?;
+    client.stop()?;
+    let location = saved.location.as_ref().ok_or("No position after saving")?;
+    let on_route = location.map.as_deref() == Some("ROUTE_29")
+        || (location.map_id == 3 && location.map_group == Some(24));
+    if !on_route {
+        return Err(format!("Save did not finish on Route 29 ({:?})", location.map).into());
+    }
+    let party: Vec<_> = saved
+        .party
+        .iter()
+        .flatten()
+        .map(|member| {
+            serde_json::json!({
+                "species_index": member.species_index,
+                "level": member.level,
+                "attack": member.dvs.attack,
+                "defense": member.dvs.defense,
+                "speed": member.dvs.speed,
+                "special": member.dvs.special,
+            })
+        })
+        .collect();
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "game_id": saved.game_id,
+            "map": location.map,
+            "map_group": location.map_group,
+            "map_id": location.map_id,
+            "x": location.x,
+            "y": location.y,
+            "grass_visible": true,
+            "saved": true,
+            "party": party,
+        }))?
+    );
+    Ok(())
+}
+
 /// Walk grass on one Crystal map and print the trial log.
 ///
 /// The map string is kept for this process. The command runs one hunt.
-/// A match stops the walker. It does not save and does not seal.
+/// A match stops the walker. The report names the published revision the
+/// hunt started from. It does not save and does not seal.
 fn hunt(options: &BTreeMap<String, String>) -> Result<()> {
     use pokebrute::{
         client::Client,
@@ -860,6 +969,12 @@ fn hunt(options: &BTreeMap<String, String>) -> Result<()> {
     let map: &'static str = Box::leak(map_name.into_boxed_str());
     let method = Method::WildGrass { map };
     hunt::admit(game::Game::Crystal, method)?;
+    // Read the published head before the worker takes the writer lock.
+    // That number is the save from before any encounter this command plays.
+    let save_revision = {
+        let open = session::Session::open(directory)?;
+        open.revision()
+    };
     let backend = backend(options)?;
     let mut client = Client::spawn_headless(&std::env::current_exe()?, directory, &backend)?;
     let mut driver = WorkerDriver::start(&mut client)?;
@@ -873,7 +988,10 @@ fn hunt(options: &BTreeMap<String, String>) -> Result<()> {
     routine::continue_saved_game(&mut driver, 6000)?;
     let played = hunt::play(&mut driver, method, target, frames)?;
     client.stop()?;
-    println!("{}", serde_json::to_string_pretty(&hunt::report(&played))?);
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&hunt::report(&played, Some(save_revision)))?
+    );
     Ok(())
 }
 
@@ -1049,5 +1167,22 @@ mod tests {
         .unwrap();
         assert_eq!(options.get("--map").map(String::as_str), Some("ROUTE_29"));
         assert!(parse_options("hunt", ["--bogus"].into_iter().map(str::to_string)).is_err());
+    }
+
+    #[test]
+    fn reach_options_name_a_crystal_session_and_a_starter() {
+        let options = parse_options(
+            "reach",
+            ["--session", "s", "--starter", "totodile"]
+                .into_iter()
+                .map(str::to_string),
+        )
+        .unwrap();
+        assert_eq!(options.get("--session").map(String::as_str), Some("s"));
+        assert_eq!(
+            options.get("--starter").map(String::as_str),
+            Some("totodile")
+        );
+        assert!(parse_options("reach", ["--bogus"].into_iter().map(str::to_string)).is_err());
     }
 }

@@ -37,6 +37,27 @@ pub struct Parent {
 }
 
 pub const SCHEMA_VERSION: u32 = 3;
+/// Export receipt. Schema 1 named the session and the save summary.
+/// Schema 2 also names the game, the cartridge length, and clock handling.
+const EXPORT_RECEIPT_SCHEMA: u32 = 2;
+
+/// What happened to an emulator clock footer. The cartridge file is SRAM only.
+fn clock_note(directory: &Path) -> Result<&'static str> {
+    let path = directory.join("source.sav");
+    if !path.is_file() {
+        return Ok("No imported save. There is no clock footer on this export.");
+    }
+    let len = fs::metadata(&path)?.len();
+    if len == game::SAVE_SIZE as u64 {
+        Ok("The imported save had no clock footer. This file is the 32768-byte cartridge SRAM.")
+    } else if len == game::MAX_IMPORTED_SAVE as u64 {
+        Ok(
+            "The imported save had a 48-byte clock footer. That footer stays on source.sav and is not in this file.",
+        )
+    } else {
+        Err("Imported save length is not 32768 bytes or 32768 plus a 48-byte clock footer".into())
+    }
+}
 
 /// The game a manifest names, if its identity and ROM hash agree.
 fn manifest_game(manifest: &Manifest) -> Result<Game> {
@@ -391,13 +412,24 @@ impl Session {
     }
 
     /// Export an immutable result; never replace the input or last successful result.
+    ///
+    /// The receipt names the game, the cartridge byte length, and the clock
+    /// handling. Schema 1 receipts omitted those fields. This does not write
+    /// the file to a cartridge.
     pub fn export(&self, save: &[u8]) -> Result<PathBuf> {
         let summary = self.game.inspect_save(save)?;
         let directory = self.directory.join("exports");
         let receipt = serde_json::to_vec_pretty(&serde_json::json!({
-            "schema_version": 1, "session_id": self.manifest.session_id,
-            "rom_sha256": self.manifest.rom_sha256, "revision": self.revision(),
-            "save": summary, "kind": "cartridge_sram"
+            "schema_version": EXPORT_RECEIPT_SCHEMA,
+            "session_id": self.manifest.session_id,
+            "game_id": self.manifest.game_id,
+            "rom_sha256": self.manifest.rom_sha256,
+            "revision": self.revision(),
+            "bytes": save.len(),
+            "clock": clock_note(&self.directory)?,
+            "save": summary,
+            "kind": "cartridge_sram",
+            "note": "This file is cartridge SRAM. The application does not write it to a cartridge.",
         }))?;
         Ok(store::publish(
             &directory,
@@ -634,5 +666,67 @@ mod tests {
         assert!(corrupt.join("session.json").exists());
 
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn export_receipt_names_the_game_length_and_clock_footer() {
+        let directory = std::env::temp_dir().join(format!(
+            "pokebrute-export-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let session = Session::mock(&directory).unwrap();
+        let save = game::make_valid_yellow_save();
+        let exported = session.export(&save).unwrap();
+        let receipt: serde_json::Value = serde_json::from_slice(
+            &fs::read(exported.parent().unwrap().join("receipt.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(receipt["schema_version"], EXPORT_RECEIPT_SCHEMA);
+        assert_eq!(receipt["game_id"], "yellow-en-canonical");
+        assert_eq!(receipt["bytes"], game::SAVE_SIZE);
+        assert_eq!(receipt["kind"], "cartridge_sram");
+        assert_eq!(
+            receipt["clock"],
+            "No imported save. There is no clock footer on this export."
+        );
+        let note = receipt["note"].as_str().unwrap();
+        assert!(note.contains("does not write it to a cartridge"));
+        assert!(!note.to_lowercase().contains("legal"));
+        assert_eq!(fs::read(&exported).unwrap().len(), game::SAVE_SIZE);
+
+        fs::write(directory.join("source.sav"), vec![0u8; game::SAVE_SIZE]).unwrap();
+        let plain = session.export(&save).unwrap();
+        let plain_receipt: serde_json::Value = serde_json::from_slice(
+            &fs::read(plain.parent().unwrap().join("receipt.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            plain_receipt["clock"],
+            "The imported save had no clock footer. This file is the 32768-byte cartridge SRAM."
+        );
+
+        let mut imported = vec![0u8; game::MAX_IMPORTED_SAVE];
+        imported[game::SAVE_SIZE] = 0xab;
+        fs::write(directory.join("source.sav"), &imported).unwrap();
+        let again = session.export(&save).unwrap();
+        let labeled: serde_json::Value = serde_json::from_slice(
+            &fs::read(again.parent().unwrap().join("receipt.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            labeled["clock"],
+            "The imported save had a 48-byte clock footer. That footer stays on source.sav and is not in this file."
+        );
+        assert_eq!(fs::read(&again).unwrap().len(), game::SAVE_SIZE);
+        assert_eq!(
+            fs::read(directory.join("source.sav")).unwrap()[game::SAVE_SIZE],
+            0xab
+        );
+        drop(session);
+        fs::remove_dir_all(&directory).unwrap();
     }
 }

@@ -199,9 +199,21 @@ fn battle(memory: &Snapshot) -> Result<Option<Battle>> {
     };
     Ok(Some(Battle {
         kind,
-        player: battle_mon(memory, BATTLE_MON)?,
+        player: player_side(memory)?,
         opponent: battle_mon(memory, ENEMY_MON)?,
     }))
+}
+
+/// The battle struct's player side is copied when the lead is sent out.
+/// Until that byte is filled, the party lead is the Pokemon that will fight.
+fn player_side(memory: &Snapshot) -> Result<Pokemon> {
+    if memory.byte(BATTLE_MON) == 0 {
+        return party(memory)?
+            .into_iter()
+            .next()
+            .ok_or("no party lead to send out".into());
+    }
+    battle_mon(memory, BATTLE_MON)
 }
 
 fn player(memory: &Snapshot) -> Result<Player> {
@@ -490,6 +502,35 @@ mod tests {
         let opponent = observe(None, &wild, &wild, 3).battle.unwrap().opponent;
         assert_eq!(opponent.held_item, Some(0x20));
         assert_eq!(opponent.shiny, Some(true));
+
+        // The wild text is on screen before the lead is copied into the
+        // battle struct. The party lead stands in for that side.
+        let opening = snapshot(|set| {
+            set(BATTLE_MODE, &[1]);
+            set(PARTY_COUNT, &[1, 155, 0xff]);
+            let mut lead = [0u8; PARTY_MON];
+            lead[0] = 155;
+            lead[31] = 5;
+            lead[34..36].copy_from_slice(&20u16.to_be_bytes());
+            lead[36..38].copy_from_slice(&20u16.to_be_bytes());
+            set(PARTY_MONS, &lead);
+            let mut enemy = [0u8; 30];
+            enemy[0] = 161;
+            enemy[6] = 0xf7;
+            enemy[7] = 0xa7;
+            enemy[13] = 2;
+            enemy[16..18].copy_from_slice(&13u16.to_be_bytes());
+            enemy[18..20].copy_from_slice(&13u16.to_be_bytes());
+            set(ENEMY_MON, &enemy);
+        });
+        let battle = observe(None, &opening, &opening, 4).battle.unwrap();
+        assert_eq!(battle.opponent.species.as_deref(), Some("Sentret"));
+        assert_eq!(battle.opponent.level, 2);
+        assert_eq!(battle.opponent.dvs.attack, 15);
+        assert_eq!(battle.opponent.dvs.defense, 7);
+        assert_eq!(battle.player.species.as_deref(), Some("Cyndaquil"));
+        assert_eq!(battle.player.level, 5);
+        assert_eq!(battle.player.hp, 20);
     }
 
     #[test]

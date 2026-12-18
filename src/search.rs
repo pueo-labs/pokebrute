@@ -400,10 +400,13 @@ impl CrystalStarter {
     }
 }
 
+const ROUTE_29: u8 = 3;
 const NEW_BARK_TOWN: u8 = 4;
 const ELMS_LAB: u8 = 5;
 const PLAYERS_HOUSE_1F: u8 = 6;
 const PLAYERS_HOUSE_2F: u8 = 7;
+/// pret map group for Johto. Route 29 is number 3 in that group.
+const JOHTO_GROUP: u8 = 24;
 
 fn place(observation: &Observation) -> Option<(u8, u8, u8)> {
     routine::position(observation)
@@ -577,6 +580,16 @@ pub fn route_to_crystal_starter(
 ) -> Result<Observation> {
     let current = routine::continue_saved_game(driver, 8000)?;
     require_empty_party(&current)?;
+    to_starter_prompt(driver, current, starter)
+}
+
+/// The lab half of `route_to_crystal_starter`, after the title has already
+/// been passed. Stops at the YES/NO prompt with an empty party.
+fn to_starter_prompt(
+    driver: &mut impl Driver,
+    current: Observation,
+    starter: CrystalStarter,
+) -> Result<Observation> {
     let current = leave_players_house(driver, current)?;
     if routine::position(&current).map(|p| p.0) != Some(ELMS_LAB) {
         enter_elms_lab(driver)?;
@@ -604,6 +617,332 @@ pub fn route_to_crystal_starter(
         return Err("Route did not end at the starter prompt with an empty party".into());
     }
     Ok(prompt)
+}
+
+fn on_route_29(observation: &Observation) -> bool {
+    observation.location.as_ref().is_some_and(|location| {
+        location.map_id == ROUTE_29 && location.map_group.is_none_or(|group| group == JOHTO_GROUP)
+    })
+}
+
+fn fading(observation: &Observation) -> bool {
+    observation.scene == Scene::OutsideMap
+        || observation.scene == Scene::Unknown
+        || place(observation).is_none()
+}
+
+fn grass_visible(view: &[String]) -> bool {
+    view.iter().any(|row| row.as_bytes().contains(&b','))
+}
+
+fn view_cell(view: &[String], x: usize, y: usize) -> Option<u8> {
+    view.get(y)?.as_bytes().get(x).copied()
+}
+
+/// Next step west along land. The player is at view column 4, row 4.
+///
+/// None means stop: grass is already in view, or the tiles left, above, and
+/// below are not open land. Grass is never chosen, so the walk does not
+/// enter a tile that can start a wild battle.
+fn next_path_step(view: &[String]) -> Option<u8> {
+    if grass_visible(view) {
+        return None;
+    }
+    if view_cell(view, 3, 4) == Some(b'.') {
+        return Some(routine::LEFT);
+    }
+    if view_cell(view, 4, 3) == Some(b'.') {
+        return Some(UP);
+    }
+    if view_cell(view, 4, 5) == Some(b'.') {
+        return Some(DOWN);
+    }
+    None
+}
+
+/// Press B through leftover text until the player can walk.
+///
+/// B declines a nickname and advances Elm's directions. A would accept the
+/// nickname and open the naming keyboard. A warp fade is waited out with no
+/// button.
+fn dismiss_until_overworld(driver: &mut impl Driver, budget: u64) -> Result<Observation> {
+    let limit = driver.frames() + budget;
+    let mut observation = driver.run(&[Segment { keys: 0, frames: 2 }])?;
+    loop {
+        if observation.scene == Scene::Overworld && place(&observation).is_some() {
+            return Ok(observation);
+        }
+        if driver.frames() >= limit {
+            return Err(format!(
+                "Dialogue did not return to the map from scene {:?}",
+                observation.scene
+            )
+            .into());
+        }
+        if observation.scene == Scene::Battle {
+            let (next, outcome) = routine::fight(driver, budget)?;
+            if outcome == routine::BattleOutcome::Lost {
+                return Err("The party fainted before Route 29 grass was visible".into());
+            }
+            observation = next;
+            continue;
+        }
+        if fading(&observation) {
+            observation = wait_out_transition(driver)?;
+            continue;
+        }
+        observation = driver.run(&[
+            Segment { keys: B, frames: 4 },
+            Segment {
+                keys: 0,
+                frames: 12,
+            },
+        ])?;
+    }
+}
+
+/// Leave Elm's lab after the starter. The aide's Potion line is y=8; the
+/// door warps are y=11. `navigate_to` does not press buttons during a
+/// script, so the aide is stepped onto from the tile above, then the text
+/// is dismissed, then the door is stepped onto from the north.
+fn exit_elms_lab(driver: &mut impl Driver, current: Observation) -> Result<Observation> {
+    if place(&current).is_none() {
+        return Err("No position before leaving Elm's lab".into());
+    }
+    if place(&current).is_some_and(|p| p.0 != ELMS_LAB) {
+        return Ok(current);
+    }
+    let mut observation = current;
+    if place(&observation).is_some_and(|(_, _, y)| y < 8) {
+        // y=6 is above the aide. One extra chained step still lands on y=7.
+        observation = routine::navigate_to(driver, ELMS_LAB, 5, 6, 20_000)?;
+        for _ in 0..8 {
+            if place(&observation).is_some_and(|p| p.0 != ELMS_LAB) {
+                break;
+            }
+            if observation.scene == Scene::Scripted || observation.scene == Scene::TextOrMenu {
+                observation = dismiss_until_overworld(driver, 40_000)?;
+                break;
+            }
+            if fading(&observation) {
+                observation = wait_out_transition(driver)?;
+                continue;
+            }
+            let Some((_, x, y)) = place(&observation) else {
+                break;
+            };
+            if y >= 8 {
+                break;
+            }
+            let keys = if x > 5 {
+                routine::LEFT
+            } else if x < 5 {
+                routine::RIGHT
+            } else {
+                DOWN
+            };
+            observation = tap(driver, keys)?;
+        }
+        if observation.scene == Scene::Scripted || observation.scene == Scene::TextOrMenu {
+            observation = dismiss_until_overworld(driver, 40_000)?;
+        }
+    }
+    if place(&observation).is_some_and(|p| p.0 == ELMS_LAB) {
+        if place(&observation).is_some_and(|(_, _, y)| y < 10) {
+            observation = routine::navigate_to(driver, ELMS_LAB, 5, 10, 12_000)?;
+        }
+        for _ in 0..8 {
+            if place(&observation).is_some_and(|p| p.0 != ELMS_LAB) {
+                break;
+            }
+            if fading(&observation) {
+                observation = wait_out_transition(driver)?;
+                continue;
+            }
+            if observation.scene != Scene::Overworld {
+                observation = dismiss_until_overworld(driver, 20_000)?;
+                continue;
+            }
+            let Some((_, x, _)) = place(&observation) else {
+                break;
+            };
+            let keys = if x > 5 {
+                routine::LEFT
+            } else if x < 5 {
+                routine::RIGHT
+            } else {
+                DOWN
+            };
+            observation = tap(driver, keys)?;
+        }
+    }
+    if fading(&observation) {
+        observation = wait_out_transition(driver)?;
+    }
+    if place(&observation).is_some_and(|p| p.0 == NEW_BARK_TOWN) || on_route_29(&observation) {
+        return Ok(observation);
+    }
+    Err(format!(
+        "Did not leave Elm's lab from {:?} scene {:?}",
+        place(&observation),
+        observation.scene
+    )
+    .into())
+}
+
+/// Walk to the west side of New Bark and step onto Route 29.
+/// The teacher no longer blocks that edge once Elm has given a Pokemon.
+fn exit_new_bark_west(driver: &mut impl Driver, current: Observation) -> Result<Observation> {
+    if on_route_29(&current) {
+        return Ok(current);
+    }
+    let Some((map, _, _)) = place(&current) else {
+        return Err("No position before leaving New Bark".into());
+    };
+    if map != NEW_BARK_TOWN {
+        return Err(format!("Cannot reach Route 29 from map {map}").into());
+    }
+    // x=2 stays inside town even if one step chains past the target.
+    let mut observation = routine::navigate_to(driver, NEW_BARK_TOWN, 2, 8, 20_000)?;
+    let mut left_again = false;
+    for _ in 0..16 {
+        if on_route_29(&observation) {
+            return Ok(observation);
+        }
+        if fading(&observation) {
+            observation = wait_out_transition(driver)?;
+            continue;
+        }
+        if observation.scene == Scene::Scripted || observation.scene == Scene::TextOrMenu {
+            observation = dismiss_until_overworld(driver, 20_000)?;
+            continue;
+        }
+        let Some((here, _, y)) = place(&observation) else {
+            observation = wait_out_transition(driver)?;
+            continue;
+        };
+        if here == ELMS_LAB {
+            if left_again {
+                break;
+            }
+            left_again = true;
+            observation = exit_elms_lab(driver, observation)?;
+            continue;
+        }
+        if here != NEW_BARK_TOWN {
+            break;
+        }
+        let keys = if y > 8 {
+            UP
+        } else if y < 8 {
+            DOWN
+        } else {
+            routine::LEFT
+        };
+        observation = tap(driver, keys)?;
+    }
+    if fading(&observation) {
+        observation = wait_out_transition(driver)?;
+    }
+    if on_route_29(&observation) {
+        return Ok(observation);
+    }
+    Err(format!(
+        "Did not reach Route 29 from {:?} scene {:?}",
+        place(&observation),
+        observation.scene
+    )
+    .into())
+}
+
+/// On Route 29, step west on land until grass is visible, then stop.
+fn walk_route_29_to_grass(
+    driver: &mut impl Driver,
+    mut observation: Observation,
+) -> Result<Observation> {
+    let mut stuck = 0u8;
+    for _ in 0..80 {
+        if observation.scene == Scene::Battle
+            || observation.scene == Scene::Scripted
+            || observation.scene == Scene::TextOrMenu
+        {
+            observation = dismiss_until_overworld(driver, 30_000)?;
+            continue;
+        }
+        if fading(&observation) {
+            observation = wait_out_transition(driver)?;
+            continue;
+        }
+        if !on_route_29(&observation) {
+            return Err(format!(
+                "Expected Route 29, at {:?} scene {:?}",
+                place(&observation),
+                observation.scene
+            )
+            .into());
+        }
+        if observation.scene != Scene::Overworld {
+            observation = dismiss_until_overworld(driver, 20_000)?;
+            continue;
+        }
+        let Some(view) = observation.map_view.clone() else {
+            observation = routine::settle(driver, 2000)?;
+            if observation.map_view.is_none() {
+                return Err("Route 29 map view was not read".into());
+            }
+            continue;
+        };
+        if grass_visible(&view) {
+            return Ok(observation);
+        }
+        let Some(keys) = next_path_step(&view) else {
+            return Err(format!(
+                "Route 29 path is blocked at {:?} before grass is visible",
+                place(&observation)
+            )
+            .into());
+        };
+        let before = place(&observation);
+        observation = tap(driver, keys)?;
+        if observation.scene == Scene::Overworld && place(&observation) == before {
+            stuck += 1;
+            if stuck >= 6 {
+                return Err(format!("Route 29 walk stalled at {before:?}").into());
+            }
+        } else {
+            stuck = 0;
+        }
+    }
+    Err("Did not see Route 29 grass".into())
+}
+
+/// From a Crystal new game, or a save already in the house, Elm's lab, New
+/// Bark, or Route 29: take Elm's starter when the party is empty, leave the
+/// lab, and stop on Route 29 land once grass is in view. Does not save.
+pub fn reach_route_29(driver: &mut impl Driver, starter: CrystalStarter) -> Result<Observation> {
+    let current = routine::continue_saved_game(driver, 8000)?;
+    let party = current
+        .party
+        .as_ref()
+        .ok_or("Party was not read after continue")?;
+    let mut observation = if party.is_empty() {
+        to_starter_prompt(driver, current, starter)?;
+        obtain(driver, &mut None)?;
+        dismiss_until_overworld(driver, 40_000)?
+    } else {
+        current
+    };
+    if observation
+        .party
+        .as_ref()
+        .is_none_or(|party| party.is_empty())
+    {
+        return Err("Route 29 needs a Pokemon from Elm before leaving New Bark".into());
+    }
+    observation = leave_players_house(driver, observation)?;
+    observation = exit_elms_lab(driver, observation)?;
+    observation = exit_new_bark_west(driver, observation)?;
+    walk_route_29_to_grass(driver, observation)
 }
 
 /// One press and release: 16 frames.
@@ -1926,6 +2265,86 @@ mod tests {
         house.y = 6;
         let entered = enter_elms_lab(&mut house).unwrap();
         assert_eq!(routine::position(&entered).unwrap().0, ELMS_LAB);
+    }
+
+    fn grid(rows: &[&str]) -> Vec<String> {
+        rows.iter().map(|row| (*row).to_owned()).collect()
+    }
+
+    #[test]
+    fn route_29_path_stops_for_grass_and_otherwise_stays_on_land() {
+        let open = grid(&[
+            "##########",
+            "##########",
+            "##########",
+            "##########",
+            "###.@#####",
+            "##########",
+            "##########",
+            "##########",
+            "##########",
+        ]);
+        assert!(!grass_visible(&open));
+        assert_eq!(next_path_step(&open), Some(routine::LEFT));
+
+        let mut grass = open.clone();
+        grass[0].replace_range(0..1, ",");
+        assert!(grass_visible(&grass));
+        assert_eq!(next_path_step(&grass), None);
+
+        let grass_ahead = grid(&[
+            "##########",
+            "##########",
+            "##########",
+            "##########",
+            "###,@#####",
+            "##########",
+            "##########",
+            "##########",
+            "##########",
+        ]);
+        assert_eq!(next_path_step(&grass_ahead), None);
+
+        let up = grid(&[
+            "##########",
+            "##########",
+            "##########",
+            "####.#####",
+            "####@#####",
+            "####.#####",
+            "##########",
+            "##########",
+            "##########",
+        ]);
+        assert_eq!(next_path_step(&up), Some(UP));
+
+        let down = grid(&[
+            "##########",
+            "##########",
+            "##########",
+            "##########",
+            "####@#####",
+            "####.#####",
+            "##########",
+            "##########",
+            "##########",
+        ]);
+        assert_eq!(next_path_step(&down), Some(DOWN));
+
+        let blocked = grid(&[
+            "##########",
+            "##########",
+            "##########",
+            "##########",
+            "####@#####",
+            "##########",
+            "##########",
+            "##########",
+            "##########",
+        ]);
+        assert_eq!(next_path_step(&blocked), None);
+        assert_eq!(next_path_step(&[]), None);
+        assert_eq!(next_path_step(&["..".to_owned()]), None);
     }
 
     /// Stand-in emulator that returns scripted packed DVs by delay and can

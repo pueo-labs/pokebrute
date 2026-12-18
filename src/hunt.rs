@@ -290,8 +290,12 @@ pub fn preservation_note() -> &'static str {
 
 /// JSON for one played run. `sealed` is false: a match hands the controller
 /// back and this report is not the two-revision keep.
-pub fn report(played: &Played) -> serde_json::Value {
-    serde_json::json!({
+///
+/// `save_revision` is the published SRAM head when the hunt started. On a
+/// match that number is the revision from before the encounter. `None` omits
+/// the field. The report never names a revision from after an in-game save.
+pub fn report(played: &Played, save_revision: Option<u64>) -> serde_json::Value {
+    let mut value = serde_json::json!({
         "stop": played.stop,
         "odds": played.odds,
         "readable": played.log.readable(),
@@ -303,7 +307,11 @@ pub fn report(played: &Played) -> serde_json::Value {
         "sealed": false,
         "note": "A match hands the controller back. It is not a sealed keep.",
         "preservation": preservation_note(),
-    })
+    });
+    if let Some(revision) = save_revision {
+        value["save_revision"] = serde_json::json!(revision);
+    }
+    value
 }
 
 fn trial_value(trial: &Trial) -> serde_json::Value {
@@ -400,6 +408,18 @@ const BLIND_GRASS_LIMIT: u8 = 8;
 /// as the same scene, so a wild-battle intro has to be able to finish, and a
 /// story that never returns control has to stop.
 const SCRIPT_WAIT_LIMIT: u32 = 80;
+/// Overworld samples with no location. A step can commit its tile between
+/// the two frames, so one disagreement is not another map.
+const UNREAD_PLACE_LIMIT: u8 = 8;
+/// Battle scenes whose monster record is not ready. Crystal can report the
+/// battle mode before the species, level, and HP checks pass.
+const BATTLE_OPEN_LIMIT: u32 = 40;
+/// Fade frames after a battle. The map engine drops out, then the named map
+/// should return. A fade that does not return is not another map.
+const OUTSIDE_MAP_LIMIT: u8 = 20;
+/// Samples whose two frames disagreed on the scene. One transition is not a
+/// failed read.
+const UNREAD_SCENE_LIMIT: u8 = 8;
 
 /// Walk grass on the named map until the target matches, a reading fails, or
 /// the frame budget ends. A match stops the hunt. It is not a sealed keep.
@@ -426,18 +446,29 @@ pub fn play(
     let mut matched = None;
     let mut blind = 0u8;
     let mut script_waits = 0u32;
+    let mut unread_place = 0u8;
+    let mut battle_waits = 0u32;
+    let mut outside = 0u8;
+    let mut unread_scene = 0u8;
     let mut odds_repel = None;
     let stop = loop {
         if observation.game_id != Game::Crystal.id() {
             break "wrong game";
         }
-        if observation.scene == Scene::Unknown || observation.unknown.contains_key("battle") {
+        if observation.scene != Scene::Unknown {
+            unread_scene = 0;
+        }
+        if observation.scene != Scene::Battle
+            && observation.scene != Scene::Unknown
+            && observation.unknown.contains_key("battle")
+        {
             log.record(Verdict::Unreadable, None);
             break "unreadable";
         }
         if let Some(battle) = observation.battle.clone() {
             blind = 0;
             script_waits = 0;
+            battle_waits = 0;
             if battle.kind != BattleKind::Wild {
                 break "trainer battle";
             }
@@ -544,11 +575,23 @@ pub fn play(
         match observation.scene {
             Scene::Overworld => {
                 script_waits = 0;
-                let here = observation
-                    .location
-                    .as_ref()
-                    .and_then(|location| location.map.as_deref());
-                if here != Some(map) {
+                let Some(here) = observation.location.as_ref() else {
+                    // The two samples disagreed. Wait. Do not step, and do
+                    // not call an unread tile a different map.
+                    unread_place += 1;
+                    if unread_place >= UNREAD_PLACE_LIMIT {
+                        log.record(Verdict::Unreadable, None);
+                        break "unreadable";
+                    }
+                    if driver.frames() >= limit {
+                        break "frame budget";
+                    }
+                    observation = driver.run(&[Segment { keys: 0, frames: 8 }])?;
+                    continue;
+                };
+                unread_place = 0;
+                outside = 0;
+                if here.map.as_deref() != Some(map) {
                     break "wrong map";
                 }
                 if let Some(direction) = observation.map_view.as_deref().and_then(grass_direction) {
@@ -597,11 +640,43 @@ pub fn play(
                 };
             }
             Scene::Battle => {
-                log.record(Verdict::Unreadable, None);
-                break "unreadable";
+                // The mode bit flips before the player is sent out. The wild
+                // text waits on a button, and the record is not valid yet.
+                battle_waits += 1;
+                if battle_waits >= BATTLE_OPEN_LIMIT {
+                    log.record(Verdict::Unreadable, None);
+                    break "unreadable";
+                }
+                if driver.frames() >= limit {
+                    break "frame budget";
+                }
+                observation = if waiting_for_button(&observation) {
+                    driver.run(&press(B))?
+                } else {
+                    driver.run(&[Segment { keys: 0, frames: 8 }])?
+                };
             }
-            Scene::OutsideMap => break "outside map",
-            Scene::Unknown => break "unreadable",
+            Scene::OutsideMap => {
+                outside += 1;
+                if outside >= OUTSIDE_MAP_LIMIT {
+                    break "outside map";
+                }
+                if driver.frames() >= limit {
+                    break "frame budget";
+                }
+                observation = driver.run(&[Segment { keys: 0, frames: 8 }])?;
+            }
+            Scene::Unknown => {
+                unread_scene += 1;
+                if unread_scene >= UNREAD_SCENE_LIMIT {
+                    log.record(Verdict::Unreadable, None);
+                    break "unreadable";
+                }
+                if driver.frames() >= limit {
+                    break "frame budget";
+                }
+                observation = driver.run(&[Segment { keys: 0, frames: 8 }])?;
+            }
         }
     };
     Ok(Played {
@@ -926,6 +1001,17 @@ mod tests {
         observation
     }
 
+    fn outside_map() -> Observation {
+        let mut observation = overworld();
+        observation.scene = Scene::OutsideMap;
+        observation.location = None;
+        observation.map_view = None;
+        observation
+            .unknown
+            .insert("location".into(), "map engine is not active".into());
+        observation
+    }
+
     fn battle(spread: Dvs, cursor: &str) -> Observation {
         use crate::observation::{Battle, BattleKind, Menu, Scene};
 
@@ -985,6 +1071,7 @@ mod tests {
             battle(ordinary, "▶PACK   RUN"),
             battle(ordinary, " PACK  ▶RUN"),
             got_away(),
+            outside_map(),
             overworld(),
             battle(shiny, "▶FIGHT  PKMN"),
         ]);
@@ -1120,7 +1207,22 @@ mod tests {
 
         let mut unread = overworld();
         unread.scene = Scene::Unknown;
-        let mut driver = script_of([unread]);
+        let shiny = dvs(10, 10, 10, 10);
+        let mut driver = script_of([unread, battle(shiny, "▶FIGHT  PKMN")]);
+        let recovered = play(
+            &mut driver,
+            Method::WildGrass { map: "ROUTE_29" },
+            Target::Shiny,
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(recovered.stop, "match");
+        assert_eq!(recovered.log.failures(), 0);
+        assert!(driver.presses.is_empty());
+
+        let mut stuck = overworld();
+        stuck.scene = Scene::Unknown;
+        let mut driver = script_of(vec![stuck; usize::from(super::UNREAD_SCENE_LIMIT)]);
         let failed = play(
             &mut driver,
             Method::WildGrass { map: "ROUTE_29" },
@@ -1226,6 +1328,132 @@ mod tests {
         )
         .unwrap();
         assert_eq!(played.stop, "scripted");
+        assert!(driver.presses.is_empty());
+    }
+
+    #[test]
+    fn a_step_that_splits_the_two_samples_is_not_another_map() {
+        let shiny = dvs(10, 10, 10, 10);
+        let mut split = overworld();
+        split.location = None;
+        split.unknown.insert(
+            "location".into(),
+            "changed between consecutive frames".into(),
+        );
+        let mut driver = script_of([split, overworld(), battle(shiny, "▶FIGHT  PKMN")]);
+        let played = play(
+            &mut driver,
+            Method::WildGrass { map: "ROUTE_29" },
+            Target::Shiny,
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(played.stop, "match");
+        assert_eq!(played.log.failures(), 0);
+        assert_eq!(played.log.readable(), 1);
+        assert_eq!(driver.presses, vec![crate::routine::RIGHT]);
+
+        let mut stuck = overworld();
+        stuck.location = None;
+        stuck.unknown.insert(
+            "location".into(),
+            "changed between consecutive frames".into(),
+        );
+        let mut driver = script_of(vec![stuck; usize::from(super::UNREAD_PLACE_LIMIT)]);
+        let played = play(
+            &mut driver,
+            Method::WildGrass { map: "ROUTE_29" },
+            Target::Shiny,
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(played.stop, "unreadable");
+        assert_eq!(played.log.failures(), 1);
+        assert!(played.log.trials().is_empty());
+        assert!(driver.presses.is_empty());
+    }
+
+    #[test]
+    fn a_battle_record_that_is_still_loading_is_waited_out() {
+        let shiny = dvs(10, 10, 10, 10);
+        let mut opening = overworld();
+        opening.scene = Scene::Battle;
+        opening.map_view = None;
+        opening.battle = None;
+        opening.unknown.insert(
+            "battle".into(),
+            "record fails species, level, or HP checks".into(),
+        );
+        let mut driver = script_of([opening, battle(shiny, "▶FIGHT  PKMN")]);
+        let played = play(
+            &mut driver,
+            Method::WildGrass { map: "ROUTE_29" },
+            Target::Shiny,
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(played.stop, "match");
+        assert_eq!(played.log.failures(), 0);
+        assert_eq!(played.log.readable(), 1);
+        assert!(driver.presses.is_empty());
+
+        let mut prompt = overworld();
+        prompt.scene = Scene::Battle;
+        prompt.map_view = None;
+        prompt.battle = None;
+        prompt.unknown.insert(
+            "battle".into(),
+            "record fails species, level, or HP checks".into(),
+        );
+        prompt.screen_text = Some(vec!["Wild SENTRET appeared!▼".into()]);
+        let mut driver = script_of([prompt, battle(shiny, "▶FIGHT  PKMN")]);
+        let played = play(
+            &mut driver,
+            Method::WildGrass { map: "ROUTE_29" },
+            Target::Shiny,
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(played.stop, "match");
+        assert_eq!(driver.presses, vec![B]);
+
+        let mut stuck = overworld();
+        stuck.scene = Scene::Battle;
+        stuck.map_view = None;
+        stuck.battle = None;
+        stuck.unknown.insert(
+            "battle".into(),
+            "record fails species, level, or HP checks".into(),
+        );
+        let mut driver = script_of(vec![
+            stuck;
+            usize::try_from(super::BATTLE_OPEN_LIMIT).unwrap()
+        ]);
+        let played = play(
+            &mut driver,
+            Method::WildGrass { map: "ROUTE_29" },
+            Target::Shiny,
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(played.stop, "unreadable");
+        assert_eq!(played.log.failures(), 1);
+        assert!(played.log.trials().is_empty());
+        assert!(driver.presses.is_empty());
+    }
+
+    #[test]
+    fn a_fade_after_a_flee_is_waited_out() {
+        let mut driver = script_of(vec![outside_map(); usize::from(super::OUTSIDE_MAP_LIMIT)]);
+        let played = play(
+            &mut driver,
+            Method::WildGrass { map: "ROUTE_29" },
+            Target::Shiny,
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(played.stop, "outside map");
+        assert_eq!(played.log.readable(), 0);
         assert!(driver.presses.is_empty());
     }
 
@@ -1410,9 +1638,18 @@ mod tests {
             played.log.trials()[0].encounter_kind,
             Some(EncounterKind::Normal)
         );
-        let report = report(&played);
+        let named = report(&played, Some(1));
+        assert_eq!(named["save_revision"], 1);
+        assert_eq!(named["sealed"], false);
+        assert!(named.get("after_revision").is_none());
+        let named_note = named["note"].as_str().unwrap();
+        assert!(named_note.contains("not a sealed keep"));
+        assert!(!named_note.to_lowercase().contains("legal"));
+        let report = report(&played, None);
         assert_eq!(report["stop"], "match");
         assert_eq!(report["sealed"], false);
+        assert!(report.get("save_revision").is_none());
+        assert!(report.get("after_revision").is_none());
         assert_eq!(report["trials"][0]["flee_risk"], "always");
         assert_eq!(report["trials"][0]["verdict"], "keep");
         let note = report["note"].as_str().unwrap();
