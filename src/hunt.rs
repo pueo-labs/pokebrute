@@ -4,10 +4,12 @@
 //! failure. `play` walks toward visible grass on one named Crystal map,
 //! reads each wild encounter once, and flees when the reading is not a keep.
 //! A counted trial names the map, the coordinates, the time of day, the Repel
-//! counter, the battle type, and whether the contest timer was running. A
-//! species on pret's flee list is named on that trial. A caller does not
-//! supply those.
-//! A flee is counted only after RUN is confirmed and the battle ends. Each
+//! counter, the battle type, whether the contest timer was running, how the
+//! player was moving, whether a swarm replaced the grass table, and what the
+//! music did to the encounter rate. A species on pret's flee list is named on
+//! that trial. A caller does not supply those.
+//! Each trial also says how it ended: matched, fled by us after RUN was
+//! confirmed, fled by the Pokemon, fainted, or unreadable. Each
 //! worker keeps its own log. Nothing here multiplies one worker's odds by
 //! the number of workers. This does not save and does not write DVs.
 
@@ -15,7 +17,9 @@ use std::collections::BTreeSet;
 
 use crate::game::{Dvs, Game, gen2_shiny};
 use crate::grind::grass_direction;
-use crate::observation::{BattleKind, EncounterKind, Observation, Pokemon, Scene, TimeOfDay};
+use crate::observation::{
+    BattleKind, EncounterKind, Observation, Pokemon, RateMusic, Scene, TimeOfDay, Travel,
+};
 use crate::protocol::Segment;
 use crate::routine::{A, B, DOWN, Driver, LEFT, RIGHT};
 
@@ -65,9 +69,44 @@ pub struct Trial {
     pub repel_steps: Option<u8>,
     pub encounter_kind: Option<EncounterKind>,
     pub bug_contest: Option<bool>,
+    /// How the player was moving. Surfing is the water table, not grass.
+    pub travel: Option<Travel>,
+    /// True when a swarm table replaced this map's grass table.
+    pub grass_swarm: Option<bool>,
+    /// What the music did to the encounter rate. It does not change slots.
+    pub rate_music: Option<RateMusic>,
     /// Set when the species is on pret's flee list. Absence means it is not.
     pub flee_risk: Option<FleeRisk>,
     pub verdict: Verdict,
+    pub outcome: Outcome,
+}
+
+/// How a judged wild battle ended for the hunt. A match is handed back with
+/// the battle open, so what happens to it next is not in the trial.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// The target matched and the controller went back with the battle open.
+    Matched,
+    /// RUN was confirmed and the battle ended.
+    FledByUs,
+    /// The battle ended with both Pokemon standing and without our RUN.
+    FledByPokemon,
+    /// The wild Pokemon fainted. The hunt never attacks, so this stops it.
+    Fainted,
+    /// A field the decision needs was not read.
+    Unreadable,
+}
+
+impl Outcome {
+    pub fn label(self) -> &'static str {
+        match self {
+            Outcome::Matched => "matched",
+            Outcome::FledByUs => "fled_by_us",
+            Outcome::FledByPokemon => "fled_by_pokemon",
+            Outcome::Fainted => "fainted",
+            Outcome::Unreadable => "unreadable",
+        }
+    }
 }
 
 /// How readily this species leaves on its own. From pret `data/wild/flee_mons.asm`
@@ -323,6 +362,10 @@ fn trial_value(trial: &Trial) -> serde_json::Value {
         "repel_steps": trial.repel_steps,
         "encounter_kind": trial.encounter_kind,
         "bug_contest": trial.bug_contest,
+        "travel": trial.travel,
+        "grass_swarm": trial.grass_swarm,
+        "rate_music": trial.rate_music,
+        "outcome": trial.outcome.label(),
         "flee_risk": trial.flee_risk.map(|risk| match risk {
             FleeRisk::Sometimes => "sometimes",
             FleeRisk::Often => "often",
@@ -490,7 +533,8 @@ pub fn play(
                 // trial. A DV match is handed back. Anything else stops
                 // without a button, and it is not counted as a non-match.
                 let grass_table = observation.encounter_kind == Some(EncounterKind::Normal)
-                    && observation.bug_contest == Some(false);
+                    && observation.bug_contest == Some(false)
+                    && observation.travel.is_some();
                 if !grass_table {
                     if !matches!(target, Target::Species(_))
                         && judge(target, reading) == Verdict::Keep
@@ -505,8 +549,9 @@ pub fn play(
                     log.note(seen.trial(Verdict::Unreadable, reading.species_index), None);
                     break "unreadable";
                 }
-                // The species table is the map and the time column. A shiny
-                // target still uses the DV rule when the time was not read.
+                // The species table is the map, the time column, and whether
+                // a swarm replaced it. A shiny target still uses the DV rule
+                // when the time or the swarm was not read.
                 if matches!(target, Target::Species(_)) && !species_table_known(&observation, here)
                 {
                     log.note(seen.trial(Verdict::Unreadable, reading.species_index), None);
@@ -533,12 +578,19 @@ pub fn play(
             if battle.player.hp == 0 {
                 break "fainted";
             }
-            if battle.opponent.hp == 0 || cannot_escape(&observation) {
-                break if cannot_escape(&observation) {
-                    "cannot escape"
-                } else {
-                    "battle ended"
-                };
+            if cannot_escape(&observation) {
+                break "cannot escape";
+            }
+            if battle.opponent.hp == 0 {
+                // The hunt never attacks, so this is recoil or a move of
+                // the wild Pokemon's own. The reading still counts once.
+                if let Some((reading, seen)) = pending.take() {
+                    log.note(
+                        seen.ended(Verdict::Flee, Outcome::Fainted, reading.species_index),
+                        reading.dvs,
+                    );
+                }
+                break "battle ended";
             }
             let motion = flee_menu(
                 observation
@@ -559,15 +611,19 @@ pub fn play(
             break "cannot escape";
         }
         if let Some((reading, seen)) = pending.take() {
-            if confirmed_run {
-                log.note(
-                    seen.trial(Verdict::Flee, reading.species_index),
-                    reading.dvs,
-                );
-                confirmed_run = false;
+            // Both Pokemon were standing on the last battle sample. Without
+            // our RUN, the wild Pokemon left on its own, and the hunt goes
+            // on. Either way the reading is one finished trial.
+            let fled = if confirmed_run {
+                Outcome::FledByUs
             } else {
-                break "battle ended";
-            }
+                Outcome::FledByPokemon
+            };
+            log.note(
+                seen.ended(Verdict::Flee, fled, reading.species_index),
+                reading.dvs,
+            );
+            confirmed_run = false;
         }
         if let Some(stop) = grass_refusal(&observation) {
             break stop;
@@ -575,9 +631,11 @@ pub fn play(
         match observation.scene {
             Scene::Overworld => {
                 script_waits = 0;
-                let Some(here) = observation.location.as_ref() else {
-                    // The two samples disagreed. Wait. Do not step, and do
-                    // not call an unread tile a different map.
+                let (Some(here), Some(_)) = (observation.location.as_ref(), observation.travel)
+                else {
+                    // The two samples disagreed, or how the player is moving
+                    // was not read. Wait. Do not step, and do not call an
+                    // unread tile a different map or an unread player grass.
                     unread_place += 1;
                     if unread_place >= UNREAD_PLACE_LIMIT {
                         log.record(Verdict::Unreadable, None);
@@ -958,6 +1016,9 @@ struct Seen {
     repel_steps: Option<u8>,
     encounter_kind: Option<EncounterKind>,
     bug_contest: Option<bool>,
+    travel: Option<Travel>,
+    grass_swarm: Option<bool>,
+    rate_music: Option<RateMusic>,
 }
 
 impl Seen {
@@ -971,10 +1032,19 @@ impl Seen {
             repel_steps: observation.repel_steps,
             encounter_kind: observation.encounter_kind,
             bug_contest: observation.bug_contest,
+            travel: observation.travel,
+            grass_swarm: observation.grass_swarm,
+            rate_music: observation.rate_music,
         }
     }
 
+    /// A keep is a match, an unreadable reading is unreadable, and a flee
+    /// ended the way `fled` says.
     fn trial(self, verdict: Verdict, species_index: Option<u8>) -> Trial {
+        self.ended(verdict, Outcome::FledByUs, species_index)
+    }
+
+    fn ended(self, verdict: Verdict, fled: Outcome, species_index: Option<u8>) -> Trial {
         Trial {
             map: self.map,
             x: self.x,
@@ -983,8 +1053,16 @@ impl Seen {
             repel_steps: self.repel_steps,
             encounter_kind: self.encounter_kind,
             bug_contest: self.bug_contest,
+            travel: self.travel,
+            grass_swarm: self.grass_swarm,
+            rate_music: self.rate_music,
             flee_risk: species_index.and_then(flee_risk),
             verdict,
+            outcome: match verdict {
+                Verdict::Keep => Outcome::Matched,
+                Verdict::Unreadable => Outcome::Unreadable,
+                Verdict::Flee => fled,
+            },
         }
     }
 }
@@ -997,6 +1075,10 @@ impl Seen {
 fn grass_refusal(observation: &Observation) -> Option<&'static str> {
     if observation.bug_contest == Some(true) {
         return Some("bug contest");
+    }
+    // On water the game uses the water table and its own slot odds.
+    if observation.travel == Some(Travel::Surf) {
+        return Some("surfing");
     }
     if observation.battle.is_none() && observation.scene == Scene::Overworld {
         return None;
@@ -1016,6 +1098,11 @@ fn species_table_known(observation: &Observation, map: Option<&str>) -> bool {
         && map.is_some()
         && observation.encounter_kind == Some(EncounterKind::Normal)
         && observation.bug_contest == Some(false)
+        && observation.grass_swarm.is_some()
+        && matches!(
+            observation.travel,
+            Some(Travel::OnFoot | Travel::Bike | Travel::Other)
+        )
 }
 
 fn cannot_escape(observation: &Observation) -> bool {
@@ -1245,6 +1332,9 @@ mod tests {
             bug_contest: Some(false),
             area: None,
             bag: None,
+            travel: Some(crate::observation::Travel::OnFoot),
+            grass_swarm: Some(false),
+            rate_music: Some(crate::observation::RateMusic::Normal),
         }
     }
 
@@ -1872,6 +1962,199 @@ mod tests {
         assert_eq!(played.stop, "fishing");
         assert!(driver.presses.is_empty());
         assert!(played.log.trials().is_empty());
+    }
+
+    #[test]
+    fn surfing_and_an_unread_player_stop_a_grass_hunt_before_input() {
+        use crate::observation::Travel;
+
+        let mut surfing = overworld();
+        surfing.travel = Some(Travel::Surf);
+        let mut driver = script_of([surfing]);
+        let played = play(
+            &mut driver,
+            Method::WildGrass { map: "ROUTE_29" },
+            Target::Shiny,
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(played.stop, "surfing");
+        assert!(driver.presses.is_empty());
+        assert!(played.log.trials().is_empty());
+
+        // A wild battle met on water is the water table, whatever its DVs.
+        let mut water = battle(dvs(10, 10, 10, 10), "▶FIGHT  PKMN");
+        water.travel = Some(Travel::Surf);
+        let mut driver = script_of([water]);
+        let played = play(
+            &mut driver,
+            Method::WildGrass { map: "ROUTE_29" },
+            Target::Shiny,
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(played.stop, "surfing");
+        assert!(driver.presses.is_empty());
+        assert!(played.reading.is_none());
+
+        // An unread player is not a player on foot: wait, then fail.
+        let mut unread = overworld();
+        unread.travel = None;
+        let mut driver = script_of(std::iter::repeat_n(unread, 20).collect::<Vec<_>>());
+        let played = play(
+            &mut driver,
+            Method::WildGrass { map: "ROUTE_29" },
+            Target::Shiny,
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(played.stop, "unreadable");
+        assert!(driver.presses.is_empty());
+        assert_eq!(played.log.failures(), 1);
+
+        // A bike is still grass.
+        let mut biking = overworld();
+        biking.travel = Some(Travel::Bike);
+        let mut ridden = battle(dvs(10, 10, 10, 10), "▶FIGHT  PKMN");
+        ridden.travel = Some(Travel::Bike);
+        let played = play(
+            &mut script_of([biking, ridden]),
+            Method::WildGrass { map: "ROUTE_29" },
+            Target::Shiny,
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(played.stop, "match");
+        assert_eq!(played.log.trials()[0].travel, Some(Travel::Bike));
+    }
+
+    #[test]
+    fn a_trial_says_how_it_ended() {
+        let ordinary = dvs(1, 1, 1, 1);
+        let other = dvs(2, 2, 2, 2);
+        let shiny = dvs(10, 10, 10, 10);
+        let mut script = script_of([
+            overworld(),
+            // We run from the first.
+            battle(ordinary, "▶FIGHT  PKMN"),
+            battle(ordinary, "▶PACK   RUN"),
+            battle(ordinary, " PACK  ▶RUN"),
+            got_away(),
+            overworld(),
+            // The second leaves before RUN is reached.
+            battle(other, "▶FIGHT  PKMN"),
+            overworld(),
+            battle(shiny, "▶FIGHT  PKMN"),
+        ]);
+        let played = play(
+            &mut script,
+            Method::WildGrass { map: "ROUTE_29" },
+            Target::Shiny,
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(played.stop, "match");
+        let outcomes: Vec<_> = played
+            .log
+            .trials()
+            .iter()
+            .map(|trial| trial.outcome)
+            .collect();
+        assert_eq!(
+            outcomes,
+            vec![Outcome::FledByUs, Outcome::FledByPokemon, Outcome::Matched]
+        );
+        assert_eq!(played.log.readable(), 3);
+        assert_eq!(played.log.failures(), 0);
+        let printed = report(&played, None);
+        assert_eq!(printed["trials"][0]["outcome"], "fled_by_us");
+        assert_eq!(printed["trials"][1]["outcome"], "fled_by_pokemon");
+        assert_eq!(printed["trials"][2]["outcome"], "matched");
+        assert_eq!(printed["trials"][2]["travel"], "on_foot");
+
+        // A wild Pokemon that faints is one counted reading, and the hunt
+        // stops because it did not cause that.
+        let mut down = battle(ordinary, "▶FIGHT  PKMN");
+        down.battle.as_mut().unwrap().opponent.hp = 0;
+        let mut script = script_of([overworld(), battle(ordinary, "▶FIGHT  PKMN"), down]);
+        let played = play(
+            &mut script,
+            Method::WildGrass { map: "ROUTE_29" },
+            Target::Shiny,
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(played.stop, "battle ended");
+        assert_eq!(played.log.trials().len(), 1);
+        assert_eq!(played.log.trials()[0].outcome, Outcome::Fainted);
+        assert_eq!(played.log.readable(), 1);
+
+        // An unreadable reading says so in both fields.
+        let mut blank = battle(ordinary, "▶FIGHT  PKMN");
+        blank.encounter_kind = None;
+        let played = play(
+            &mut script_of([blank]),
+            Method::WildGrass { map: "ROUTE_29" },
+            Target::Shiny,
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(played.log.trials()[0].outcome, Outcome::Unreadable);
+        assert_eq!(played.log.failures(), 1);
+    }
+
+    #[test]
+    fn a_swarm_and_the_radio_are_named_and_an_unread_swarm_fails_a_species_target() {
+        use crate::observation::RateMusic;
+
+        let wild = dvs(1, 2, 3, 4);
+        let mut swarm = battle(wild, "▶FIGHT  PKMN");
+        swarm.grass_swarm = Some(true);
+        swarm.rate_music = Some(RateMusic::Doubled);
+        let played = play(
+            &mut script_of([swarm]),
+            Method::WildGrass { map: "ROUTE_29" },
+            Target::Species(155),
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(played.stop, "match");
+        let printed = report(&played, None);
+        assert_eq!(printed["trials"][0]["grass_swarm"], true);
+        assert_eq!(printed["trials"][0]["rate_music"], "doubled");
+
+        // Whether a swarm replaced the table was not read, so the species
+        // table is not known. Nothing is pressed.
+        let mut unread = battle(wild, "▶FIGHT  PKMN");
+        unread.grass_swarm = None;
+        let mut driver = script_of([unread.clone()]);
+        let played = play(
+            &mut driver,
+            Method::WildGrass { map: "ROUTE_29" },
+            Target::Species(155),
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(played.stop, "unreadable");
+        assert!(driver.presses.is_empty());
+        assert_eq!(played.log.failures(), 1);
+
+        // The DV rule does not need the table, and an unread radio only
+        // leaves the rate unnamed.
+        let mut shiny = battle(dvs(10, 10, 10, 10), "▶FIGHT  PKMN");
+        shiny.grass_swarm = None;
+        shiny.rate_music = None;
+        let played = play(
+            &mut script_of([shiny]),
+            Method::WildGrass { map: "ROUTE_29" },
+            Target::Shiny,
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(played.stop, "match");
+        let printed = report(&played, None);
+        assert!(printed["trials"][0]["grass_swarm"].is_null());
+        assert!(printed["trials"][0]["rate_music"].is_null());
     }
 
     #[test]

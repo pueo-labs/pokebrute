@@ -128,6 +128,21 @@ fn a_wild_crystal_keep_is_caught_saved_and_sealed_from_a_blank_cartridge() {
     );
     assert_eq!(hunted["sealed"], true);
     assert_eq!(hunted["fresh_boot_holds_it"], true);
+    // Every trial names the table it came from and how it ended. Route 29
+    // on foot, with no swarm and the route music, is the plain grass table.
+    let trials = hunted["trials"].as_array().unwrap();
+    assert!(!trials.is_empty());
+    for trial in trials {
+        assert_eq!(trial["travel"], "on_foot");
+        assert_eq!(trial["grass_swarm"], false);
+        assert_eq!(trial["rate_music"], "normal");
+        assert_eq!(trial["encounter_kind"], "normal");
+        assert!(
+            ["fled_by_us", "fled_by_pokemon", "matched"]
+                .contains(&trial["outcome"].as_str().unwrap())
+        );
+    }
+    assert_eq!(trials.last().unwrap()["outcome"], "matched");
     let keep = &hunted["keep"];
     assert_eq!(keep["before"]["revision"], 1);
     assert_eq!(keep["after"]["revision"], 2);

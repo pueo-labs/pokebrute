@@ -483,6 +483,9 @@ mod tests {
             bug_contest: None,
             area: None,
             bag,
+            travel: None,
+            grass_swarm: None,
+            rate_music: None,
         }
     }
 

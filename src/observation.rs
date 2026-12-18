@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 /// Schema 2 adds stored stats and the visible menu cursor; schema 3 adds
 /// the walkable map view; schema 4 adds map groups and shininess.
 /// Later schema 4 fields (`held_item`, `time_of_day`, `repel_steps`, `area`,
-/// `bag`) are optional and deserialize as absent when an older payload omits
+/// `bag`, `travel`, `grass_swarm`, `rate_music`) are optional and deserialize as absent when an older payload omits
 /// them.
 pub const SCHEMA_VERSION: u32 = 4;
 
@@ -145,6 +145,33 @@ pub struct Battle {
     pub opponent: Pokemon,
 }
 
+/// How the player is moving, from Crystal `wPlayerState`. Wild Pokemon on
+/// water come from the water table, so a grass hunt needs this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Travel {
+    /// `PLAYER_NORMAL` (0).
+    OnFoot,
+    /// `PLAYER_BIKE` (1).
+    Bike,
+    /// `PLAYER_SURF` (4) and `PLAYER_SURF_PIKA` (8).
+    Surf,
+    /// `PLAYER_SKATE` (2), which the game never sets.
+    Other,
+}
+
+/// What the music does to the chance of a wild battle on each step. The
+/// species slots are not changed by it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RateMusic {
+    Normal,
+    /// Pokemon March or the Ruins of Alph radio signal is playing.
+    Doubled,
+    /// Pokemon Lullaby is playing.
+    Halved,
+}
+
 /// Steps of border around `Observation::area`. Map coordinate (x, y) is at
 /// row `y + AREA_BORDER`, column `x + AREA_BORDER`.
 pub const AREA_BORDER: i32 = 6;
@@ -229,6 +256,19 @@ pub struct Observation {
     /// every side, which is where a connected map shows. Crystal only.
     #[serde(default)]
     pub area: Option<Vec<String>>,
+    /// How the player is moving when both frames agreed. Absence is unread.
+    /// Yellow leaves this empty.
+    #[serde(default)]
+    pub travel: Option<Travel>,
+    /// `Some(true)` when a swarm replaces the grass table of the current
+    /// map: the Dunsparce or Yanma swarm flag is set and its map is this one.
+    /// Absence is unread. Yellow leaves this empty.
+    #[serde(default)]
+    pub grass_swarm: Option<bool>,
+    /// The music's effect on the encounter rate. Absence is unread. Yellow
+    /// leaves this empty.
+    #[serde(default)]
+    pub rate_music: Option<RateMusic>,
     /// Bag pockets when both frames agreed. Absence is unread, not empty.
     /// Crystal only.
     #[serde(default)]

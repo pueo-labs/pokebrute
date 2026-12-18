@@ -14,7 +14,8 @@ use crate::{
     Result,
     observation::{
         AREA_BORDER, Bag, Battle, BattleKind, EncounterKind, ItemCount, Location, Menu, Moves,
-        Observation, Player, Pokemon, Policy, SCHEMA_VERSION, Scene, Stats, TimeOfDay,
+        Observation, Player, Pokemon, Policy, RateMusic, SCHEMA_VERSION, Scene, Stats, TimeOfDay,
+        Travel,
     },
 };
 use std::collections::BTreeMap;
@@ -53,6 +54,18 @@ const OVERWORLD_MAP_BLOCKS: u16 = 0xc800;
 const OVERWORLD_MAP_BLOCKS_END: u16 = 0xcd14;
 const OBJECT_STRUCTS: u16 = 0xd4d6;
 const OBJECT_LENGTH: u16 = 0x28;
+const MAP_MUSIC: u16 = 0xc2c0;
+const PLAYER_STATE: u16 = 0xd95d;
+const SWARM_FLAGS: u16 = 0xdc20;
+const YANMA_MAP: u16 = 0xdc5a;
+const DUNSPARCE_MAP: u16 = 0xdfcc;
+// pret constants/ram_constants.asm and constants/music_constants.asm at the
+// tables pin.
+const SWARMFLAGS_DUNSPARCE_SWARM: u8 = 1 << 2;
+const SWARMFLAGS_YANMA_SWARM: u8 = 1 << 3;
+const MUSIC_RUINS_OF_ALPH_RADIO: u8 = 0x4b;
+const MUSIC_POKEMON_LULLABY: u8 = 0x50;
+const MUSIC_POKEMON_MARCH: u8 = 0x51;
 const MAP_HEIGHT: u16 = 0xd19e;
 const MAP_WIDTH: u16 = 0xd19f;
 /// `wNumBalls`, then `wBalls`: item and quantity pairs ended by 0xff.
@@ -264,6 +277,38 @@ fn encounter_kind(memory: &Snapshot) -> Result<EncounterKind> {
         1 | 2 | 3 | 7 | 9 | 10 | 11 | 12 => Ok(EncounterKind::Other),
         _ => Err("battle type is not a known Crystal kind".into()),
     }
+}
+
+fn travel(memory: &Snapshot) -> Result<Travel> {
+    match memory.byte(PLAYER_STATE) {
+        0 => Ok(Travel::OnFoot),
+        1 => Ok(Travel::Bike),
+        2 => Ok(Travel::Other),
+        4 | 8 => Ok(Travel::Surf),
+        _ => Err("player state is not a known Crystal value".into()),
+    }
+}
+
+/// pret engine/overworld/wildmons.asm, `_SwarmWildmonCheck`: a swarm table
+/// is used when its flag is set and its stored map is the current map. The
+/// game also needs that map in the swarm table. A phone call sets the map,
+/// and only to the two maps that table lists.
+fn grass_swarm(memory: &Snapshot) -> Result<bool> {
+    let here = memory.slice(MAP_GROUP, 2);
+    let flags = memory.byte(SWARM_FLAGS);
+    Ok(
+        (flags & SWARMFLAGS_DUNSPARCE_SWARM != 0 && memory.slice(DUNSPARCE_MAP, 2) == here)
+            || (flags & SWARMFLAGS_YANMA_SWARM != 0 && memory.slice(YANMA_MAP, 2) == here),
+    )
+}
+
+/// pret `ApplyMusicEffectOnEncounterRate`: the rate is doubled or halved.
+fn rate_music(memory: &Snapshot) -> Result<RateMusic> {
+    Ok(match memory.byte(MAP_MUSIC) {
+        MUSIC_POKEMON_MARCH | MUSIC_RUINS_OF_ALPH_RADIO => RateMusic::Doubled,
+        MUSIC_POKEMON_LULLABY => RateMusic::Halved,
+        _ => RateMusic::Normal,
+    })
 }
 
 fn bug_contest(memory: &Snapshot) -> Result<bool> {
@@ -519,6 +564,19 @@ pub fn observe(
             max_item: 0,
         });
     let bag = stable(&mut unknown, "bag", bag(previous), bag(current));
+    let travel = stable(&mut unknown, "travel", travel(previous), travel(current));
+    let grass_swarm = stable(
+        &mut unknown,
+        "grass_swarm",
+        grass_swarm(previous),
+        grass_swarm(current),
+    );
+    let rate_music = stable(
+        &mut unknown,
+        "rate_music",
+        rate_music(previous),
+        rate_music(current),
+    );
     let area = match (scene, rom) {
         (Scene::Overworld, Some(rom)) => area(current, rom),
         _ => None,
@@ -551,6 +609,9 @@ pub fn observe(
         bug_contest,
         area,
         bag,
+        travel,
+        grass_swarm,
+        rate_music,
     }
 }
 
@@ -573,6 +634,75 @@ mod tests {
         set(KEY_ITEMS, &[0xff]);
         edit(&mut set);
         Snapshot::new(bytes).unwrap()
+    }
+
+    #[test]
+    fn reads_travel_swarm_and_the_music_rate() {
+        let read = |edit: &dyn Fn(&mut dyn FnMut(u16, &[u8]))| {
+            let memory = snapshot(edit);
+            observe(None, &memory, &memory, 1)
+        };
+        let plain = read(&|_| {});
+        assert_eq!(plain.travel, Some(Travel::OnFoot));
+        assert_eq!(plain.grass_swarm, Some(false));
+        assert_eq!(plain.rate_music, Some(RateMusic::Normal));
+
+        for (state, travel) in [
+            (1u8, Travel::Bike),
+            (2, Travel::Other),
+            (4, Travel::Surf),
+            (8, Travel::Surf),
+        ] {
+            let seen = read(&|set| set(PLAYER_STATE, &[state]));
+            assert_eq!(seen.travel, Some(travel), "state {state}");
+        }
+        let odd = read(&|set| set(PLAYER_STATE, &[3]));
+        assert_eq!(odd.travel, None);
+        assert!(odd.unknown.contains_key("travel"));
+
+        // The test map is group 24, number 5. A swarm counts only with its
+        // flag set and its stored map equal to the current one.
+        let dunsparce = read(&|set| {
+            set(SWARM_FLAGS, &[SWARMFLAGS_DUNSPARCE_SWARM]);
+            set(DUNSPARCE_MAP, &[24, 5]);
+        });
+        assert_eq!(dunsparce.grass_swarm, Some(true));
+        let yanma = read(&|set| {
+            set(SWARM_FLAGS, &[SWARMFLAGS_YANMA_SWARM]);
+            set(YANMA_MAP, &[24, 5]);
+        });
+        assert_eq!(yanma.grass_swarm, Some(true));
+        let elsewhere = read(&|set| {
+            set(
+                SWARM_FLAGS,
+                &[SWARMFLAGS_DUNSPARCE_SWARM | SWARMFLAGS_YANMA_SWARM],
+            );
+            set(DUNSPARCE_MAP, &[24, 6]);
+            set(YANMA_MAP, &[10, 5]);
+        });
+        assert_eq!(elsewhere.grass_swarm, Some(false));
+        let no_flag = read(&|set| {
+            set(SWARM_FLAGS, &[0b0001_0011]);
+            set(DUNSPARCE_MAP, &[24, 5]);
+            set(YANMA_MAP, &[24, 5]);
+        });
+        assert_eq!(no_flag.grass_swarm, Some(false));
+
+        for (music, rate) in [
+            (MUSIC_POKEMON_MARCH, RateMusic::Doubled),
+            (MUSIC_RUINS_OF_ALPH_RADIO, RateMusic::Doubled),
+            (MUSIC_POKEMON_LULLABY, RateMusic::Halved),
+            (0x26, RateMusic::Normal),
+        ] {
+            let seen = read(&|set| set(MAP_MUSIC, &[music]));
+            assert_eq!(seen.rate_music, Some(rate), "music {music:#x}");
+        }
+
+        // Two frames that disagree leave the field unread.
+        let before = snapshot(|_| {});
+        let after = snapshot(|set| set(PLAYER_STATE, &[4]));
+        let split = observe(None, &before, &after, 1);
+        assert_eq!(split.travel, None);
     }
 
     #[test]
