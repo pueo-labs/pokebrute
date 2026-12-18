@@ -624,6 +624,11 @@ pub fn play(
     let mut misses = 0u32;
     let mut idle_tries = 0u8;
     let mut miss_counted = false;
+    // A press is a try only once the game answers it with this method's own
+    // text or a battle.
+    let mut awaiting = false;
+    // True from the end of this hunt's own battle until the next try.
+    let mut left_battle = false;
     let mut log = WorkerLog::new();
     let started = driver.frames();
     let mut observation = driver.run(&[Segment { keys: 0, frames: 1 }])?;
@@ -671,6 +676,10 @@ pub fn play(
                 break "wrong map";
             }
             idle_tries = 0;
+            if awaiting {
+                tries += 1;
+                awaiting = false;
+            }
             if let Some(stop) = method_refusal(method, &observation) {
                 break stop;
             }
@@ -681,8 +690,7 @@ pub fn play(
                 // An unread battle type or contest timer is not a grass
                 // trial. A DV match is handed back. Anything else stops
                 // without a button, and it is not counted as a non-match.
-                // Fishing and headbutt have their own battle type, and a
-                // surfing player can fish.
+                // Fishing and headbutt have their own battle type.
                 let own_table = observation.encounter_kind == method.encounter()
                     && observation.bug_contest == Some(false)
                     && (!grass || observation.travel.is_some());
@@ -782,6 +790,7 @@ pub fn play(
             log.note(seen.fled(fled, reading.species_index), reading.dvs);
             confirmed_run = false;
             wild_fled = false;
+            left_battle = true;
         }
         if let Some(stop) = method_refusal(method, &observation) {
             break stop;
@@ -820,7 +829,8 @@ pub fn play(
                     break "frame budget";
                 }
                 idle_tries += 1;
-                tries += 1;
+                awaiting = true;
+                left_battle = false;
                 miss_counted = false;
                 let key = if matches!(method, Method::Fishing { .. }) {
                     SELECT
@@ -840,7 +850,23 @@ pub fn play(
             }
             Scene::TextOrMenu | Scene::Scripted if !grass => {
                 idle_tries = 0;
-                let said = method_text(method, &observation);
+                let said = method_text(method, &observation, left_battle);
+                if awaiting && said != Said::Other {
+                    tries += 1;
+                    awaiting = false;
+                }
+                // The game writes the fishing battle type before it says
+                // there is a bite (pret `FishFunction.TryFish`).
+                if said == Said::Bite {
+                    match observation.encounter_kind {
+                        Some(EncounterKind::Fish) => {}
+                        None => {
+                            log.record(Verdict::Unreadable, None);
+                            break "unreadable";
+                        }
+                        Some(_) => break "not a fishing bite",
+                    }
+                }
                 if choice_prompt(&observation) {
                     // The only question this method answers is the game's
                     // own "Want to HEADBUTT it?". YES is under the cursor.
@@ -1008,6 +1034,8 @@ const HEADBUTT: u8 = 0x1d;
 enum Said {
     /// The method's own line: a bite, or the Pokemon using Headbutt.
     Own,
+    /// "Oh! A bite!"
+    Bite,
     /// The game said there was nothing: no nibble, or an empty tree.
     Miss,
     /// The game asks whether to headbutt the tree.
@@ -1018,23 +1046,34 @@ enum Said {
 /// Classify the screen by the game's own words (pret data/text/common_2.asm:
 /// "Oh! A bite!", "Not even a nibble!", "A POKeMON could be in this tree.
 /// Want to HEADBUTT it?", "did a HEADBUTT!", "Nope. Nothing...").
-fn method_text(method: Method, observation: &Observation) -> Said {
+fn method_text(method: Method, observation: &Observation, left_battle: bool) -> Said {
+    // The screen is eighteen rows with the box border as spaces, and one
+    // sentence can span two rows with a blank row between them.
     let text = observation
         .screen_text
         .as_ref()
-        .map(|lines| lines.join(" "))
+        .map(|lines| {
+            lines
+                .iter()
+                .flat_map(|line| line.split_whitespace())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
         .unwrap_or_default();
     // The words that end this hunt's own battle may still be up after the
-    // battle scene is gone: our RUN, or the wild Pokemon's flee.
-    if text.contains("Got away safely!") || text.contains("fled") {
+    // battle scene is gone: our RUN, or the wild Pokemon's flee. They are
+    // this hunt's text only until the next try.
+    if left_battle && (text.contains("Got away safely!") || text.contains("fled")) {
         return Said::Own;
     }
     match method {
-        Method::Fishing { .. } if text.contains("nibble") => Said::Miss,
-        Method::Fishing { .. } if text.contains("A bite!") => Said::Own,
+        Method::Fishing { .. } if text.contains("Not even a nibble!") => Said::Miss,
+        Method::Fishing { .. } if text.contains("Oh! A bite!") => Said::Bite,
         Method::Headbutt { .. } if text.contains("Nope. Nothing") => Said::Miss,
-        Method::Headbutt { .. } if text.contains("HEADBUTT it?") => Said::Asks,
-        Method::Headbutt { .. } if text.contains("in this tree") || text.contains("HEADBUTT!") => {
+        Method::Headbutt { .. } if text.contains("Want to HEADBUTT it?") => Said::Asks,
+        Method::Headbutt { .. }
+            if text.contains("could be in this tree.") || text.contains("did a HEADBUTT!") =>
+        {
             Said::Own
         }
         _ => Said::Other,
@@ -1045,6 +1084,8 @@ fn method_text(method: Method, observation: &Observation) -> Said {
 /// SELECT, and the move must be in the party, as the game itself checks.
 fn try_refusal(method: Method, observation: &Observation) -> Option<&'static str> {
     match method {
+        // The game refuses a rod while surfing (pret `FishFunction.TryFish`).
+        Method::Fishing { .. } if observation.travel == Some(Travel::Surf) => Some("surfing"),
         Method::Fishing { .. } => match observation.registered_item {
             None => Some("rod not read"),
             Some(item) if Rod::from_item(item).is_none() => Some("no rod on select"),
@@ -1073,8 +1114,10 @@ fn method_refusal(method: Method, observation: &Observation) -> Option<&'static 
     if observation.bug_contest == Some(true) {
         return Some("bug contest");
     }
-    // The battle type is written when the battle starts. Before that, under
-    // this method's own text, it still holds the last battle's value.
+    // The game clears the battle type after every battle and writes this
+    // method's value during its script (pret `CleanUpBattleRAM`,
+    // `FishFunction.TryFish`, `TreeMonEncounter`). Outside a battle the
+    // text decides, and a bite is checked against the type where it is read.
     if observation.battle.is_none() && observation.scene != Scene::Battle {
         return None;
     }
@@ -2910,7 +2953,21 @@ mod tests {
         let mut observation = by_water(Some(0x3a));
         observation.scene = Scene::TextOrMenu;
         observation.map_view = None;
-        observation.screen_text = Some(lines.iter().map(|line| (*line).to_owned()).collect());
+        // Rows as the adapter reads them: the border column is a space,
+        // and a blank row sits between two lines of one page.
+        let mut rows = vec![String::new(); 13];
+        for line in lines {
+            rows.push(format!(" {line}"));
+            rows.push(String::new());
+        }
+        observation.screen_text = Some(rows);
+        observation
+    }
+
+    /// The fishing script has already written its battle type.
+    fn bite() -> Observation {
+        let mut observation = says(&["Oh!", "A bite!▼"]);
+        observation.encounter_kind = Some(EncounterKind::Fish);
         observation
     }
 
@@ -2930,7 +2987,16 @@ mod tests {
         assert!(admit(Game::Crystal, FISHING).is_ok());
         assert!(admit(Game::Crystal, HEADBUTTING).is_ok());
         assert!(admit(Game::Crystal, Method::OddEgg).is_ok());
-        // New Bark Town's trees hold nothing, and this is not a map.
+        // A map the game gives no fish group is refused, as is a name that
+        // is not a map. New Bark Town's trees hold nothing.
+        let dry = crate::game::methods::maps_without_fish();
+        assert!(!dry.is_empty());
+        for map in dry {
+            assert!(
+                admit(Game::Crystal, Method::Fishing { map }).is_err(),
+                "{map}"
+            );
+        }
         let empty = admit(
             Game::Crystal,
             Method::Headbutt {
@@ -3008,14 +3074,14 @@ mod tests {
             says(&["Not even a nibble!▼"]),
             by_water(Some(0x3a)),
             // The second: a bite, a plain Pokemon, and RUN.
-            says(&["Oh!", "A bite!▼"]),
+            bite(),
             hooked(plain, "▶FIGHT  PKMN", EncounterKind::Fish),
             hooked(plain, "▶PACK   RUN", EncounterKind::Fish),
             hooked(plain, " PACK  ▶RUN", EncounterKind::Fish),
             got_away(),
             by_water(Some(0x3a)),
             // The third: a shiny, handed back with no button.
-            says(&["Oh!", "A bite!▼"]),
+            bite(),
             hooked(shiny, "▶FIGHT  PKMN", EncounterKind::Fish),
         ]);
         let played = play(&mut script, FISHING, Target::Shiny, 100_000).unwrap();
@@ -3083,10 +3149,37 @@ mod tests {
         assert_eq!(played.stop, "prompt");
         assert_eq!(script.presses, vec![crate::routine::SELECT]);
         // Three presses with neither text nor a battle: not facing water.
+        // A press the game did not answer is not a cast.
         let mut script = script_of(vec![by_water(Some(0x3a)); 6]);
         let played = play(&mut script, FISHING, Target::Shiny, 10_000).unwrap();
         assert_eq!(played.stop, "nothing happened");
         assert_eq!(script.presses.len(), 3);
+        assert_eq!(played.tries, 0);
+        // The battle's leaving words are this hunt's own only after its
+        // own battle. Met cold, they stay on screen.
+        for line in ["Got away safely!▼", "The cards have been shuffled.▼"] {
+            let mut script = script_of([by_water(Some(0x3a)), says(&[line])]);
+            let played = play(&mut script, FISHING, Target::Shiny, 10_000).unwrap();
+            assert_eq!(played.stop, "unexpected text", "{line}");
+            assert_eq!(script.presses, vec![crate::routine::SELECT]);
+        }
+        // A bite without the fishing battle type is not dismissed.
+        let mut script = script_of([by_water(Some(0x3a)), says(&["Oh!", "A bite!▼"])]);
+        let played = play(&mut script, FISHING, Target::Shiny, 10_000).unwrap();
+        assert_eq!(played.stop, "not a fishing bite");
+        let mut unread = bite();
+        unread.encounter_kind = None;
+        let mut script = script_of([by_water(Some(0x3a)), unread]);
+        let played = play(&mut script, FISHING, Target::Shiny, 10_000).unwrap();
+        assert_eq!(played.stop, "unreadable");
+        assert_eq!(script.presses, vec![crate::routine::SELECT]);
+        // The game refuses a rod while surfing, so nothing is pressed.
+        let mut surfing = by_water(Some(0x3a));
+        surfing.travel = Some(Travel::Surf);
+        let mut script = script_of([surfing]);
+        let played = play(&mut script, FISHING, Target::Shiny, 10_000).unwrap();
+        assert_eq!(played.stop, "surfing");
+        assert!(script.presses.is_empty());
     }
 
     #[test]
@@ -3115,6 +3208,15 @@ mod tests {
         let mut script = script_of([by_water(Some(0x3a)), no_swarm]);
         let played = play(&mut script, FISHING, Target::Species(129), 10_000).unwrap();
         assert_eq!(played.stop, "unreadable");
+        let mut no_time = hooked(plain, "▶FIGHT  PKMN", EncounterKind::Fish);
+        no_time.time_of_day = None;
+        let mut no_rod = hooked(plain, "▶FIGHT  PKMN", EncounterKind::Fish);
+        no_rod.registered_item = None;
+        for unread in [no_time, no_rod] {
+            let mut script = script_of([by_water(Some(0x3a)), unread]);
+            let played = play(&mut script, FISHING, Target::Species(129), 10_000).unwrap();
+            assert_eq!(played.stop, "unreadable");
+        }
         // The grass hunt still refuses a fishing battle.
         let mut script = script_of([
             overworld(),
@@ -3172,6 +3274,18 @@ mod tests {
         assert!(rolled["common"].as_str().unwrap().contains("Lv 10"));
         assert!(rolled["note"].as_str().unwrap().contains("not read"));
         assert!(report["trials"][0]["rod"].is_null());
+        // Another question at the tree is not answered.
+        let mut other = says(&["Want to use", "CUT?"]);
+        other.menu = Some(Menu {
+            cursor_line: "▶YES".into(),
+            current_item: 1,
+            max_item: 0,
+        });
+        let mut script = script_of([tree(), other]);
+        let played = play(&mut script, HEADBUTTING, Target::Shiny, 10_000).unwrap();
+        assert_eq!(played.stop, "prompt");
+        assert_eq!(script.presses, vec![A]);
+        assert_eq!(played.tries, 0);
     }
 
     #[test]

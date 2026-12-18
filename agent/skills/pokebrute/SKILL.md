@@ -49,7 +49,9 @@ exists only on the server.
   the water the player already faces, and `method: "headbutt"` uses
   Headbutt on the tree the player already faces. Neither walks, and
   neither has been played on the commercial ROM yet, so say so when you
-  report a result. Quote the `odds` line of the report, never one in 8192
+  report a result. What the player faces is not read: the button is
+  pressed at whatever is in front, so confirm with the user that the
+  player faces water or a headbutt tree first. Quote the `odds` line of the report, never one in 8192
   from memory: the Odd Egg, for one, is 14 in 100 and is not played. With `catch: true` a match is followed by Poke Balls, an
   in-game save, and a keep record. Ask the user before setting `catch`:
   it spends their Poke Balls and saves their game.

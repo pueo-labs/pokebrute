@@ -119,11 +119,25 @@ pub fn fish_group(map: &str, swarm: FishSwarm) -> Option<u8> {
         .iter()
         .find(|entry| entry.0 == *group && entry.1 == *number)?
         .2;
+    // `FISHGROUP_NONE`: the game has no fish there.
+    if own == 0 {
+        return None;
+    }
     Some(match (own, swarm) {
         (FISHGROUP_QWILFISH, FishSwarm::Qwilfish) => FISHGROUP_QWILFISH_SWARM,
         (FISHGROUP_REMORAID, FishSwarm::Remoraid) => FISHGROUP_REMORAID_SWARM,
         _ => own,
     })
+}
+
+/// Named maps the pinned table gives no fish group.
+#[cfg(test)]
+pub(crate) fn maps_without_fish() -> Vec<&'static str> {
+    tables::CRYSTAL_MAPS
+        .iter()
+        .filter(|entry| fish_group(entry.2, FishSwarm::None).is_none())
+        .map(|entry| entry.2)
+        .collect()
 }
 
 /// The chance of a bite on one cast, out of 256. Every group in the pinned
