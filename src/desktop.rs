@@ -400,7 +400,10 @@ pub fn gamepad_names() -> Result<Vec<String>> {
 }
 
 pub fn run(session: &Path, backend: &Path) -> Result<()> {
-    let session = &pokebrute::session::require_session(session)?;
+    // The worker and the supervisor keep the path as it was given. Only the
+    // library compares it with the folders it lists, so only that gets the
+    // canonical form.
+    let listed_as = &pokebrute::session::require_session(session)?;
     // Select the only renderer in this experimental build explicitly.
     slint::BackendSelector::new()
         .backend_name("winit".into())
@@ -429,7 +432,7 @@ pub fn run(session: &Path, backend: &Path) -> Result<()> {
             (None, None)
         }
     };
-    connect(&app, &state, game, session);
+    connect(&app, &state, game, listed_as);
     let supervisor = {
         let state = Arc::clone(&state);
         let session = session.to_owned();
@@ -480,6 +483,53 @@ pub fn run(session: &Path, backend: &Path) -> Result<()> {
 }
 
 /// Wire window callbacks to the shared state.
+/// Clears the reading flag when the reading thread ends, however it ends,
+/// so one failed reading does not block every later one.
+struct LibraryReading(Arc<Mutex<State>>);
+
+impl Drop for LibraryReading {
+    fn drop(&mut self) {
+        // A poisoned lock still holds the flag.
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.library_loading = false;
+    }
+}
+
+/// Start one reading of the saved games for the Library screen, unless one
+/// is already running. What was shown before is replaced at once by a
+/// reading line, so an earlier count is never shown as the current one.
+fn read_library(state: &Arc<Mutex<State>>, session: &Path) -> Option<thread::JoinHandle<()>> {
+    {
+        let mut state = state.lock().unwrap();
+        if state.library_loading {
+            return None;
+        }
+        state.library_loading = true;
+        state.library = Some(library::Shown {
+            dex: vec!["Reading the saved revisions.".into()],
+            saves: Vec::new(),
+        });
+    }
+    // Reading and hashing the saved revisions happens off the window
+    // thread and without the state lock.
+    let reading = LibraryReading(Arc::clone(state));
+    let session = session.to_owned();
+    Some(thread::spawn(move || {
+        let root = session.parent().unwrap_or(&session);
+        let shown = match pokebrute::session::library::list(root) {
+            Ok(listed) => library::shown(&listed, &session, std::time::SystemTime::now(), place),
+            Err(error) => library::Shown {
+                dex: vec![format!("The saved games could not be listed: {error}")],
+                saves: Vec::new(),
+            },
+        };
+        reading.0.lock().unwrap().library = Some(shown);
+    }))
+}
+
 fn connect(app: &App, state: &Arc<Mutex<State>>, game: Game, session: &Path) {
     let shared = |f: fn(&mut State)| {
         let state = Arc::clone(state);
@@ -530,32 +580,7 @@ fn connect(app: &App, state: &Arc<Mutex<State>>, game: Game, session: &Path) {
         let state = Arc::clone(state);
         let session = session.to_owned();
         app.on_open_library(move || {
-            {
-                let mut state = state.lock().unwrap();
-                if state.library_loading {
-                    return;
-                }
-                state.library_loading = true;
-            }
-            // Reading and hashing the saved revisions happens off the
-            // window thread and without the state lock.
-            let state = Arc::clone(&state);
-            let session = session.clone();
-            thread::spawn(move || {
-                let root = session.parent().unwrap_or(&session);
-                let shown = match pokebrute::session::library::list(root) {
-                    Ok(listed) => {
-                        library::shown(&listed, &session, std::time::SystemTime::now(), place)
-                    }
-                    Err(error) => library::Shown {
-                        dex: vec![format!("The saved games could not be listed: {error}")],
-                        saves: Vec::new(),
-                    },
-                };
-                let mut state = state.lock().unwrap();
-                state.library = Some(shown);
-                state.library_loading = false;
-            });
+            read_library(&state, &session);
         });
     }
     {
@@ -1252,6 +1277,42 @@ fn frame_period(audio: Option<&(u32, audio::Sink)>, audio_rate: u32) -> Duration
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The real Library reading: one at a time, a reading line at once,
+    /// and the flag cleared when the thread ends.
+    #[test]
+    fn a_library_reading_replaces_what_was_shown_and_clears_its_flag() {
+        let state = Arc::new(Mutex::new(State::new()));
+        let root = std::env::temp_dir().join(format!("pokebrute-reading-{}", std::process::id()));
+        let session = root.join("one");
+        std::fs::create_dir_all(&session).unwrap();
+        // A reading already running is not started twice.
+        state.lock().unwrap().library_loading = true;
+        assert!(read_library(&state, &session).is_none());
+        assert!(state.lock().unwrap().library.is_none());
+        state.lock().unwrap().library_loading = false;
+        let reading = read_library(&state, &session).unwrap();
+        reading.join().unwrap();
+        let mut held = state.lock().unwrap();
+        assert!(!held.library_loading);
+        // `one` has no manifest, so it is not among the saved games.
+        assert_eq!(
+            held.library.take().unwrap().dex,
+            vec!["This game's folder was not found among the saved games."]
+        );
+        drop(held);
+        // A folder that cannot be listed is reported, and the flag clears.
+        let reading = read_library(&state, &root.join("gone/one")).unwrap();
+        reading.join().unwrap();
+        let held = state.lock().unwrap();
+        assert!(!held.library_loading);
+        assert!(
+            held.library.as_ref().unwrap().dex[0]
+                .starts_with("The saved games could not be listed")
+        );
+        drop(held);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn map_names_read_as_places() {

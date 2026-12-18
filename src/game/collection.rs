@@ -10,7 +10,7 @@
 //! come from pret/pokeyellow symbols (symbols branch
 //! 573535d742a347c6b20ab74f962df4c9820a0bbb).
 
-use super::{Game, SAVE_SIZE, gen2_shiny, observe::decode_text, tables};
+use super::{CRYSTAL_EGG as GEN2_EGG, Game, SAVE_SIZE, gen2_shiny, observe::decode_text, tables};
 use crate::{Result, game::Dvs};
 use serde::{Deserialize, Serialize};
 
@@ -26,7 +26,9 @@ pub enum Place {
 /// One Pokemon the save holds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Held {
-    /// National Pokedex number.
+    /// National Pokedex number. 0 for a party member whose species index
+    /// the game has no Pokedex entry for: it is listed and never counted
+    /// as a species.
     pub dex: u8,
     pub species: String,
     pub level: u8,
@@ -69,7 +71,6 @@ const fn bank1(address: usize) -> usize {
 }
 
 const BOX_CAPACITY: usize = 20;
-const GEN2_EGG: u8 = 0xfd;
 
 fn flags(bytes: &[u8], total: u16) -> Vec<u8> {
     (1..=total)
@@ -270,16 +271,18 @@ fn yellow(save: &[u8]) -> Collection {
     for index in 0..count {
         let start = PARTY + 8 + index * 44;
         let record = &save[start..start + 44];
-        if let Some((dex, species, _)) = yellow_species(record[0]) {
-            held.push(Held {
-                dex,
-                species,
-                level: record[33],
-                dvs: Dvs::from_packed([record[27], record[28]]),
-                shiny: None,
-                place: Place::Party,
-            });
-        }
+        // The save check allows any index from 1 to 190, and some of those
+        // have no Pokedex entry. Such a member is still listed.
+        let (dex, species, _) = yellow_species(record[0])
+            .unwrap_or_else(|| (0, format!("Species index {}", record[0]), false));
+        held.push(Held {
+            dex,
+            species,
+            level: record[33],
+            dvs: Dvs::from_packed([record[27], record[28]]),
+            shiny: None,
+            place: Place::Party,
+        });
     }
     let current = save[CURRENT_BOX] & 0x7f;
     // The game formats the other boxes the first time the player changes
@@ -452,6 +455,35 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_crystal_party_egg_is_read_and_counted_as_an_egg() {
+        let mut save = crystal_save(&[(155, PLAIN), (175, SHINY)], &[]);
+        save[bank1(0xa865) + 2] = GEN2_EGG;
+        let sum = save[bank1(0xa009)..bank1(0xab83)]
+            .iter()
+            .fold(0u16, |sum, byte| sum.wrapping_add(u16::from(*byte)));
+        save[bank1(0xad0d)..bank1(0xad0d) + 2].copy_from_slice(&sum.to_le_bytes());
+        let seen = Game::Crystal.collection(&save).unwrap();
+        assert_eq!(seen.eggs, 1);
+        let held: Vec<u8> = seen.held.iter().map(|held| held.dex).collect();
+        assert_eq!(held, vec![155]);
+    }
+
+    #[test]
+    fn a_yellow_party_member_without_a_pokedex_number_is_still_listed() {
+        let mut save = make_valid_yellow_save();
+        // Index 0x1f has no Pokedex entry. The save check allows it.
+        assert_eq!(tables::DEX_NUMBER[0x1f], 0);
+        save[0x2f2d] = 0x1f;
+        save[0x2f2c + 8] = 0x1f;
+        save[0x30c0 + 1] = 0xff;
+        reseal_yellow(&mut save);
+        let seen = Game::Yellow.collection(&save).unwrap();
+        assert_eq!(seen.held.len(), 1);
+        assert_eq!(seen.held[0].dex, 0);
+        assert_eq!(seen.held[0].species, "Species index 31");
+    }
+
+    #[test]
     fn a_box_that_fails_its_structure_is_unread_and_not_empty() {
         let mut save = crystal_save(&[(155, PLAIN)], &[(16, PLAIN)]);
         // Box 3 loses its terminator, and box 9 claims 21 Pokemon.
@@ -534,7 +566,8 @@ pub(crate) mod tests {
         save[0x284c] = 0x80;
         save[0x30c0 + 1] = 0xff;
         reseal_yellow(&mut save);
-        // Formatted, but banks 2 and 3 are still zero: no terminators.
+        // Formatted, but banks 2 and 3 are still zero: the complemented
+        // checksum of an all-zero box is 0xff, and zero is stored.
         let seen = Game::Yellow.collection(&save).unwrap();
         assert_eq!(seen.boxes_read, vec![1]);
         assert_eq!(seen.boxes_unread.len(), 11);
@@ -549,6 +582,26 @@ pub(crate) mod tests {
         assert_eq!(seen.held.last().unwrap().species, "Rattata");
         // One changed byte and the box is unread again.
         save[start + 30] ^= 1;
+        let seen = Game::Yellow.collection(&save).unwrap();
+        assert_eq!(seen.boxes_read, vec![1]);
+        // Box 9 is the third box of the second bank. With a good checksum
+        // it is read, and with a good checksum over a list that has no
+        // terminator it is not.
+        let seal = |save: &mut Vec<u8>, bank: usize, slot: usize| {
+            let start = bank + slot * 0x462;
+            save[bank + 0x1a4d + slot] = !save[start..start + 0x462]
+                .iter()
+                .fold(0u8, |sum, byte| sum.wrapping_add(*byte));
+        };
+        let ninth = 0x6000 + 2 * 0x462;
+        write_box(&mut save, ninth, 33, 3, 27, &[(0x24, PLAIN)]);
+        seal(&mut save, 0x6000, 2);
+        let seen = Game::Yellow.collection(&save).unwrap();
+        assert_eq!(seen.boxes_read, vec![1, 9]);
+        assert_eq!(seen.held.last().unwrap().place, Place::Box(9));
+        assert_eq!(seen.held.last().unwrap().dex, 16);
+        save[ninth + 2] = 0;
+        seal(&mut save, 0x6000, 2);
         let seen = Game::Yellow.collection(&save).unwrap();
         assert_eq!(seen.boxes_read, vec![1]);
     }

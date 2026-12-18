@@ -51,7 +51,8 @@ pub struct Dex {
     /// Species held as a shiny. Empty with `shiny_read` false means
     /// unknown, not none.
     pub shiny: Vec<u8>,
-    /// Whether this game has a shiny rule the save can show.
+    /// Whether shininess was read for what is held. False in a game
+    /// without shiny Pokemon, and false when nothing is held.
     pub shiny_read: bool,
     /// Species the game's own Pokedex marks as owned.
     pub owned: Vec<u8>,
@@ -59,7 +60,15 @@ pub struct Dex {
     /// Boxes that were not read. With any, a species missing from `held`
     /// is unknown, not absent.
     pub boxes_unread: Vec<u8>,
+    /// False when a box was not read. Then `held` and `shiny` cover only
+    /// the boxes that were.
     pub complete: bool,
+    /// Party members whose species index has no Pokedex entry. They are
+    /// listed in the party and counted in no species list.
+    pub unnamed: u32,
+    /// Revisions newer than `revision` that could not be read. With any,
+    /// these numbers are older than the session's newest save.
+    pub newer_unread: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -89,10 +98,9 @@ pub struct Library {
 }
 
 fn dex(sequence: u64, collection: &Collection) -> Dex {
-    let held: BTreeSet<u8> = collection.held.iter().map(|held| held.dex).collect();
-    let shiny: BTreeSet<u8> = collection
-        .held
-        .iter()
+    let named = || collection.held.iter().filter(|held| held.dex != 0);
+    let held: BTreeSet<u8> = named().map(|held| held.dex).collect();
+    let shiny: BTreeSet<u8> = named()
         .filter(|held| held.shiny == Some(true))
         .map(|held| held.dex)
         .collect();
@@ -107,6 +115,8 @@ fn dex(sequence: u64, collection: &Collection) -> Dex {
         eggs: collection.eggs,
         boxes_unread: collection.boxes_unread.clone(),
         complete: collection.complete(),
+        unnamed: (collection.held.len() - named().count()) as u32,
+        newer_unread: 0,
     }
 }
 
@@ -202,22 +212,35 @@ fn fill(view: &mut SessionView, directory: &Path, manifest: &Manifest, game: Gam
                 // revision is what the session holds now.
                 view.dex = Some(dex(sequence, &collection));
             }
-            Err(error) => revision.problem = Some(error.to_string()),
+            Err(error) => {
+                revision.problem = Some(error.to_string());
+                // An unreadable revision after the counted one means the
+                // count is not the newest save.
+                if let Some(dex) = &mut view.dex {
+                    dex.newer_unread += 1;
+                }
+            }
         }
         view.revisions.push(revision);
     }
 }
 
 /// Every session directory directly under `root`, by name. A directory
-/// without `session.json` is not a session and is left out.
+/// without `session.json` is not a session and is left out. A `root` that
+/// is not a directory is an error: a mistyped path is not an empty library.
 pub fn list(root: &Path) -> Result<Library> {
+    if !root.is_dir() {
+        return Err(format!(
+            "No sessions folder at {}; create a session with `pokebrute prepare`",
+            root.display()
+        )
+        .into());
+    }
     let mut directories = Vec::new();
-    if root.is_dir() {
-        for entry in fs::read_dir(root)? {
-            let path = entry?.path();
-            if path.join("session.json").is_file() {
-                directories.push(path);
-            }
+    for entry in fs::read_dir(root)? {
+        let path = entry?.path();
+        if path.join("session.json").is_file() {
+            directories.push(path);
         }
     }
     directories.sort();
@@ -356,7 +379,11 @@ mod tests {
         let library = list(&root.0).unwrap();
         assert_eq!(library.sessions.len(), 1);
         assert_eq!(library.schema_version, SCHEMA_VERSION);
-        assert!(list(&root.0.join("missing")).unwrap().sessions.is_empty());
+        // A folder that is not there, or a file, is not an empty library.
+        let missing = list(&root.0.join("missing")).unwrap_err().to_string();
+        assert!(missing.starts_with("No sessions folder at"), "{missing}");
+        assert!(list(&directory.join("session.json")).is_err());
+        assert!(!root.0.join("missing").exists());
     }
 
     #[test]
@@ -376,6 +403,7 @@ mod tests {
         assert_eq!(dex.held, vec![16, 19, 155]);
         assert_eq!(dex.shiny, vec![16]);
         assert!(dex.shiny_read && dex.complete);
+        assert_eq!((dex.unnamed, dex.newer_unread), (0, 0));
         assert_eq!(dex.owned, vec![155]);
         assert_eq!(view.revisions[1].player.as_deref(), Some("GOLD"));
         assert!(view.revisions[1].written_unix.is_some());
@@ -402,7 +430,9 @@ mod tests {
         .unwrap();
         fs::create_dir_all(directory.join("revisions/.pending-x")).unwrap();
         let view = read(&directory);
-        assert_eq!(view.dex.unwrap().revision, 2);
+        let dex = view.dex.unwrap();
+        assert_eq!(dex.revision, 2);
+        assert_eq!(dex.newer_unread, 1, "the count is marked as behind");
         assert!(view.revisions[2].problem.is_some());
         assert_eq!(view.unfinished, 1);
     }
@@ -425,10 +455,17 @@ mod tests {
         let root = scratch("untouched");
         let directory = session_with(&root.0, "one", &[crystal_save(&[(155, PLAIN)], &[])]);
         fs::write(directory.join("game.gb"), vec![0u8; 1024]).unwrap();
-        fn names(path: &Path, into: &mut Vec<String>) {
+        // Every path with its modification time and, for a file, its
+        // bytes.
+        type Entry = (String, Option<SystemTime>, Option<Vec<u8>>);
+        fn names(path: &Path, into: &mut Vec<Entry>) {
             for entry in fs::read_dir(path).unwrap() {
                 let entry = entry.unwrap().path();
-                into.push(entry.display().to_string());
+                into.push((
+                    entry.display().to_string(),
+                    fs::metadata(&entry).unwrap().modified().ok(),
+                    entry.is_file().then(|| fs::read(&entry).unwrap()),
+                ));
                 if entry.is_dir() {
                     names(&entry, into);
                 }

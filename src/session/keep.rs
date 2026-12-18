@@ -135,6 +135,7 @@ mod tests {
                     max_hp: 12,
                     dvs,
                     shiny: Some(false),
+                    egg: false,
                 })
                 .collect(),
             validation_scope: "test".into(),

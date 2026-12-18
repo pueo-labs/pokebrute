@@ -64,18 +64,33 @@ fn build_line(session: &SessionView) -> Option<String> {
 }
 
 fn dex_lines(game: &str, dex: &Dex, written: Option<u64>, now: SystemTime) -> Vec<String> {
-    let mut lines = vec![format!(
-        "Held now: {} of {} species{}.",
+    let partial = if dex.complete {
+        ""
+    } else {
+        ", in the boxes that were read"
+    };
+    let mut lines = Vec::new();
+    if dex.newer_unread > 0 {
+        lines.push(format!(
+            "{} could not be read, so these counts are older than the newest save.",
+            match dex.newer_unread {
+                1 => "The newest saved revision".to_owned(),
+                count => format!("The {count} newest saved revisions"),
+            }
+        ));
+    }
+    lines.push(format!(
+        "Held {}: {} of {} species{partial}.",
+        if dex.newer_unread > 0 {
+            format!("at revision {}", dex.revision)
+        } else {
+            "now".to_owned()
+        },
         dex.held.len(),
         dex.species_total,
-        if dex.complete {
-            ""
-        } else {
-            ", in the boxes that were read"
-        }
-    )];
+    ));
     lines.push(if dex.shiny_read {
-        format!("Shiny species held: {}.", dex.shiny.len())
+        format!("Shiny species held: {}{partial}.", dex.shiny.len())
     } else if dex.held.is_empty() {
         "Shiny species held: none to read yet.".into()
     } else {
@@ -90,6 +105,13 @@ fn dex_lines(game: &str, dex: &Dex, written: Option<u64>, now: SystemTime) -> Ve
             "{} {}, not counted as a species.",
             dex.eggs,
             if dex.eggs == 1 { "egg" } else { "eggs" }
+        ));
+    }
+    if dex.unnamed > 0 {
+        lines.push(format!(
+            "{} in the party {} no Pokédex entry and is not counted as a species.",
+            dex.unnamed,
+            if dex.unnamed == 1 { "has" } else { "have" }
         ));
     }
     if !dex.complete {
@@ -162,14 +184,22 @@ fn row(
                     )
                 })
                 .collect();
-            let unread = session.revisions.len()
-                - session
+            let unread = |newer: bool| {
+                session
                     .revisions
                     .iter()
-                    .filter(|revision| revision.problem.is_none())
-                    .count();
+                    .filter(|other| {
+                        other.problem.is_some() && (other.sequence > revision.sequence) == newer
+                    })
+                    .count()
+            };
+            let note = |count: usize, kind: &str| match count {
+                0 => String::new(),
+                1 => format!(" 1 {kind} revision could not be read."),
+                count => format!(" {count} {kind} revisions could not be read."),
+            };
             format!(
-                "{}. Saved revision {}, {}.{}",
+                "{}. Saved revision {}, {}.{}{}",
                 if team.is_empty() {
                     "No Pokémon in the party".to_owned()
                 } else {
@@ -177,11 +207,8 @@ fn row(
                 },
                 revision.sequence,
                 age(revision.written_unix, now),
-                match unread {
-                    0 => String::new(),
-                    1 => " 1 other revision could not be read.".into(),
-                    count => format!(" {count} other revisions could not be read."),
-                }
+                note(unread(true), "newer"),
+                note(unread(false), "older"),
             )
         }
     };
@@ -202,8 +229,12 @@ pub fn shown(
         None => vec!["This game's folder was not found among the saved games.".into()],
         Some(session) => match (&session.problem, &session.dex) {
             (Some(problem), _) => vec![format!("Not counted: {problem}")],
-            (None, None) => vec![
+            (None, None) if session.revisions.is_empty() => vec![
                 "No saved revision yet. Save inside the game, and what it holds is counted here."
+                    .into(),
+            ],
+            (None, None) => vec![
+                "No saved revision could be read, so nothing is counted. That is unknown, not empty."
                     .into(),
             ],
             (None, Some(dex)) => dex_lines(
@@ -308,6 +339,8 @@ mod tests {
             eggs: 1,
             boxes_unread: Vec::new(),
             complete: true,
+            unnamed: 0,
+            newer_unread: 0,
         });
         let other = session("s/yellow", "Yellow");
         let library = Library {
@@ -358,6 +391,8 @@ mod tests {
             eggs: 0,
             boxes_unread: vec![3, 9],
             complete: false,
+            unnamed: 0,
+            newer_unread: 0,
         });
         let mut broken = session("s/broken", "Crystal");
         broken.problem = Some("Session ROM differs from its manifest".into());
@@ -393,6 +428,65 @@ mod tests {
         // A window whose session is not in the folder says so.
         let lost = super::shown(&library, Path::new("elsewhere"), UNIX_EPOCH + NOW, upper);
         assert_eq!(lost.dex.len(), 1);
+        // This game with revisions that could not be read is not "none yet".
+        let mine = super::shown(&library, Path::new("s/unreadable"), UNIX_EPOCH + NOW, upper);
+        assert_eq!(
+            mine.dex,
+            vec![
+                "No saved revision could be read, so nothing is counted. That is unknown, not empty."
+            ]
+        );
+    }
+
+    #[test]
+    fn a_count_behind_the_newest_save_or_short_of_a_box_says_so() {
+        let mut crystal = session("s/crystal", "Crystal");
+        crystal.revisions = vec![
+            RevisionView {
+                problem: Some("Revision fingerprint does not match its receipt".into()),
+                ..revision(1, Vec::new())
+            },
+            revision(2, vec![held(155, "Cyndaquil", Some(false))]),
+            RevisionView {
+                problem: Some("Invalid Crystal party record 1".into()),
+                ..revision(3, Vec::new())
+            },
+        ];
+        crystal.dex = Some(Dex {
+            revision: 2,
+            species_total: 251,
+            held: vec![155],
+            shiny: Vec::new(),
+            shiny_read: true,
+            owned: vec![155],
+            eggs: 0,
+            boxes_unread: vec![3],
+            complete: false,
+            unnamed: 1,
+            newer_unread: 1,
+        });
+        let library = Library {
+            schema_version: SCHEMA_VERSION,
+            root: "s".into(),
+            sessions: vec![crystal],
+        };
+        let shown = shown(&library, Path::new("s/crystal"), UNIX_EPOCH + NOW, upper);
+        assert_eq!(
+            shown.dex,
+            vec![
+                "The newest saved revision could not be read, so these counts are older than the newest save.",
+                "Held at revision 2: 1 of 251 species, in the boxes that were read.",
+                "Shiny species held: 0, in the boxes that were read.",
+                "The game's own Pokédex marks 1 owned.",
+                "1 in the party has no Pokédex entry and is not counted as a species.",
+                "Box 3 could not be read. A species missing here may still be held.",
+                "Counted from saved revision 2, 2 hours ago.",
+            ]
+        );
+        assert_eq!(
+            shown.saves[0].1,
+            "Cyndaquil Lv 8. Saved revision 2, 2 hours ago. 1 newer revision could not be read. 1 older revision could not be read."
+        );
     }
 
     #[test]

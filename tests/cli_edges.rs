@@ -86,15 +86,15 @@ fn library_lists_an_unidentified_session_without_writing_anything() {
     names.sort();
     assert_eq!(names, ["game.gb", "session.json"]);
 
-    // A folder that does not exist is an empty library, and stays absent.
+    // A folder that does not exist is refused by name, and stays absent.
     let missing = root.join("missing");
     let output = bin()
         .args(["library", "--sessions", missing.to_str().unwrap()])
         .output()
         .unwrap();
-    assert!(output.status.success());
-    let listed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(listed["sessions"].as_array().unwrap().len(), 0);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(text(&output.stderr).contains("No sessions folder at"));
     assert!(!missing.exists());
     fs::remove_dir_all(root).unwrap();
 }

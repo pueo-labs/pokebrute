@@ -267,6 +267,9 @@ pub struct PartyMember {
     /// Gen 2 shininess from DVs; absent for games without shiny Pokemon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shiny: Option<bool>,
+    /// An unhatched Gen 2 egg. The species and DVs are what will hatch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub egg: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -317,6 +320,7 @@ pub fn inspect_yellow_save(save: &[u8]) -> Result<SaveSummary> {
             max_hp,
             dvs: Dvs::from_packed([record[27], record[28]]),
             shiny: None,
+            egg: false,
         });
     }
     Ok(SaveSummary {
@@ -371,6 +375,9 @@ const fn bank1(address: usize) -> usize {
 /// Checks Crystal 1.1's check values, main checksum, and party records, not
 /// every stored box or flag. Addresses are from pret/pokecrystal symbols
 /// (pokecrystal11.sym, symbols branch cc6fc04f19c645f5c40f64f8d88b2ab42c7bdde8).
+/// How Crystal lists an egg in a party or box species list.
+pub(crate) const CRYSTAL_EGG: u8 = 0xfd;
+
 pub fn inspect_crystal_save(save: &[u8]) -> Result<SaveSummary> {
     const CHECK_VALUE_1: usize = bank1(0xa008);
     const GAME_DATA: usize = bank1(0xa009);
@@ -403,8 +410,11 @@ pub fn inspect_crystal_save(save: &[u8]) -> Result<SaveSummary> {
         let hp = u16::from_be_bytes([record[34], record[35]]);
         let max_hp = u16::from_be_bytes([record[36], record[37]]);
         let level = record[31];
+        // The game lists an egg as 0xfd and keeps the species that will
+        // hatch in the record.
+        let egg = listed == CRYSTAL_EGG;
         if !(1..=251).contains(&record[0])
-            || record[0] != listed
+            || (record[0] != listed && !egg)
             || !(1..=100).contains(&level)
             || hp > max_hp
             || max_hp == 0
@@ -419,6 +429,7 @@ pub fn inspect_crystal_save(save: &[u8]) -> Result<SaveSummary> {
             max_hp,
             shiny: Some(gen2_shiny(&dvs)),
             dvs,
+            egg,
         });
     }
     Ok(SaveSummary {
@@ -728,6 +739,21 @@ mod tests {
             inspect_crystal_save(&save).unwrap().party[0].shiny,
             Some(false)
         );
+        // An egg is listed as 0xfd over the species that will hatch, with
+        // no HP yet. The save is valid and the member is marked as an egg.
+        save[party + 1] = CRYSTAL_EGG;
+        save[record + 34..record + 36].copy_from_slice(&0u16.to_be_bytes());
+        fix(&mut save);
+        let summary = inspect_crystal_save(&save).unwrap();
+        assert!(summary.party[0].egg);
+        assert_eq!(summary.party[0].species_index, 152);
+        // Any other listed species that differs from the record is refused.
+        save[party + 1] = 153;
+        fix(&mut save);
+        assert!(inspect_crystal_save(&save).is_err());
+        save[party + 1] = 152;
+        fix(&mut save);
+        assert!(!inspect_crystal_save(&save).unwrap().party[0].egg);
         save[record + 30] ^= 1; // game data changed without updating the checksum
         assert!(inspect_crystal_save(&save).is_err());
         fix(&mut save);
