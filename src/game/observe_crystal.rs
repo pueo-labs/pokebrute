@@ -638,11 +638,11 @@ mod tests {
 
     #[test]
     fn reads_travel_swarm_and_the_music_rate() {
-        let read = |edit: &dyn Fn(&mut dyn FnMut(u16, &[u8]))| {
+        fn read(edit: impl Fn(&mut dyn FnMut(u16, &[u8]))) -> Observation {
             let memory = snapshot(edit);
             observe(None, &memory, &memory, 1)
-        };
-        let plain = read(&|_| {});
+        }
+        let plain = read(|_| {});
         assert_eq!(plain.travel, Some(Travel::OnFoot));
         assert_eq!(plain.grass_swarm, Some(false));
         assert_eq!(plain.rate_music, Some(RateMusic::Normal));
@@ -653,26 +653,26 @@ mod tests {
             (4, Travel::Surf),
             (8, Travel::Surf),
         ] {
-            let seen = read(&|set| set(PLAYER_STATE, &[state]));
+            let seen = read(|set| set(PLAYER_STATE, &[state]));
             assert_eq!(seen.travel, Some(travel), "state {state}");
         }
-        let odd = read(&|set| set(PLAYER_STATE, &[3]));
+        let odd = read(|set| set(PLAYER_STATE, &[3]));
         assert_eq!(odd.travel, None);
         assert!(odd.unknown.contains_key("travel"));
 
         // The test map is group 24, number 5. A swarm counts only with its
         // flag set and its stored map equal to the current one.
-        let dunsparce = read(&|set| {
+        let dunsparce = read(|set| {
             set(SWARM_FLAGS, &[SWARMFLAGS_DUNSPARCE_SWARM]);
             set(DUNSPARCE_MAP, &[24, 5]);
         });
         assert_eq!(dunsparce.grass_swarm, Some(true));
-        let yanma = read(&|set| {
+        let yanma = read(|set| {
             set(SWARM_FLAGS, &[SWARMFLAGS_YANMA_SWARM]);
             set(YANMA_MAP, &[24, 5]);
         });
         assert_eq!(yanma.grass_swarm, Some(true));
-        let elsewhere = read(&|set| {
+        let elsewhere = read(|set| {
             set(
                 SWARM_FLAGS,
                 &[SWARMFLAGS_DUNSPARCE_SWARM | SWARMFLAGS_YANMA_SWARM],
@@ -681,7 +681,7 @@ mod tests {
             set(YANMA_MAP, &[10, 5]);
         });
         assert_eq!(elsewhere.grass_swarm, Some(false));
-        let no_flag = read(&|set| {
+        let no_flag = read(|set| {
             set(SWARM_FLAGS, &[0b0001_0011]);
             set(DUNSPARCE_MAP, &[24, 5]);
             set(YANMA_MAP, &[24, 5]);
@@ -694,7 +694,7 @@ mod tests {
             (MUSIC_POKEMON_LULLABY, RateMusic::Halved),
             (0x26, RateMusic::Normal),
         ] {
-            let seen = read(&|set| set(MAP_MUSIC, &[music]));
+            let seen = read(|set| set(MAP_MUSIC, &[music]));
             assert_eq!(seen.rate_music, Some(rate), "music {music:#x}");
         }
 
