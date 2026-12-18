@@ -80,8 +80,10 @@ pub fn heal(driver: &mut impl Driver, at: HealAt, wild: Wild) -> Result<Option<S
     let observation = routine::settle(driver, 2000)?;
     let center = heals_at_center(at, &observation);
     if !center {
-        heal_at_home(driver)?;
-        return Ok(None);
+        return Ok(match heal_at_home(driver)? {
+            Walked::Arrived(_) => None,
+            Walked::HandedBack(why, _) => Some(why.reason().into()),
+        });
     }
     if let Walked::HandedBack(why, _) = journey::heal_at_center(driver, wild)? {
         return Ok(Some(why.reason().into()));
@@ -106,6 +108,8 @@ pub struct Report {
     pub goal: Goal,
     pub start_level: u8,
     pub end_level: u8,
+    /// Battles met while grinding. Battles on a heal trip are not counted
+    /// here or in the outcome counts below.
     pub battles: u32,
     pub won: u32,
     pub lost: u32,
@@ -161,9 +165,60 @@ fn lead(observation: &Observation) -> Option<(u8, u16, u16)> {
     Some((lead.level, lead.hp, lead.max_hp))
 }
 
+/// The observation a trip step arrived with, or the handback passed up.
+macro_rules! arrive {
+    ($walk:expr) => {
+        match $walk {
+            Walked::Arrived(observation) => observation,
+            back => return Ok(back),
+        }
+    };
+}
+
+/// Fight the battle a trip ran into. `Some` is a handback, with the battle
+/// or the prompt left open; it happens only when `returns` asks for it.
+/// With `battled_on`, a loss that moves the player off that map is an error.
+fn trip_battle(
+    driver: &mut impl Driver,
+    returns: Returns,
+    battled_on: Option<Option<u8>>,
+) -> Result<Option<(journey::Handback, Observation)>> {
+    let (after, outcome) = routine::fight_with(driver, 60_000, returns)?;
+    match outcome {
+        BattleOutcome::LeadFainted => Ok(Some((journey::Handback::LeadFainted, after))),
+        BattleOutcome::NewMove => Ok(Some((journey::Handback::NewMove, after))),
+        BattleOutcome::Lost => {
+            if let Some(map) = battled_on {
+                blacked_out(driver, map)?;
+            }
+            Ok(None)
+        }
+        BattleOutcome::Won | BattleOutcome::Ended => Ok(None),
+    }
+}
+
 /// Navigate like `routine::navigate_to`, fighting any battle that starts on
 /// the way. Bounded by `budget` frames.
 pub fn travel(driver: &mut impl Driver, map: u8, x: u8, y: u8, budget: u64) -> Result<Observation> {
+    played_through(travel_with(driver, map, x, y, budget, Returns::NEVER)?)
+}
+
+/// A trip made with `Returns::NEVER` has no handback.
+fn played_through(walked: Walked) -> Result<Observation> {
+    match walked {
+        Walked::Arrived(observation) => Ok(observation),
+        Walked::HandedBack(why, _) => Err(format!("Unexpected stop: {}", why.reason()).into()),
+    }
+}
+
+fn travel_with(
+    driver: &mut impl Driver,
+    map: u8,
+    x: u8,
+    y: u8,
+    budget: u64,
+    returns: Returns,
+) -> Result<Walked> {
     let limit = driver.frames() + budget;
     loop {
         let remaining = limit.saturating_sub(driver.frames());
@@ -172,12 +227,11 @@ pub fn travel(driver: &mut impl Driver, map: u8, x: u8, y: u8, budget: u64) -> R
         }
         let observation = routine::navigate_to(driver, map, x, y, remaining)?;
         if observation.scene != Scene::Battle {
-            return Ok(observation);
+            return Ok(Walked::Arrived(observation));
         }
         let battled_on = routine::position(&observation).map(|p| p.0);
-        let (_, outcome) = routine::fight(driver, 60_000)?;
-        if outcome == BattleOutcome::Lost {
-            blacked_out(driver, battled_on)?;
+        if let Some((why, at)) = trip_battle(driver, returns, Some(battled_on))? {
+            return Ok(Walked::HandedBack(why, at));
         }
     }
 }
@@ -201,17 +255,31 @@ pub fn leave_map(
     direction: u8,
     max_steps: u32,
 ) -> Result<Observation> {
+    played_through(leave_map_with(
+        driver,
+        map,
+        direction,
+        max_steps,
+        Returns::NEVER,
+    )?)
+}
+
+fn leave_map_with(
+    driver: &mut impl Driver,
+    map: u8,
+    direction: u8,
+    max_steps: u32,
+    returns: Returns,
+) -> Result<Walked> {
     let mut observation = routine::settle(driver, 2000)?;
     for _ in 0..max_steps {
         if routine::position(&observation).is_some_and(|p| p.0 != map) {
-            return routine::settle(driver, 2000);
+            return Ok(Walked::Arrived(routine::settle(driver, 2000)?));
         }
         if observation.scene == Scene::Battle {
             let battled_on = routine::position(&observation).map(|p| p.0);
-            let (_, outcome) = routine::fight(driver, 60_000)?;
-            if outcome == BattleOutcome::Lost {
-                observation = blacked_out(driver, battled_on)?;
-                continue;
+            if let Some((why, at)) = trip_battle(driver, returns, Some(battled_on))? {
+                return Ok(Walked::HandedBack(why, at));
             }
             observation = routine::settle(driver, 2000)?;
             continue;
@@ -228,16 +296,32 @@ pub fn leave_map(
 }
 
 /// Heal with Mom in Red's house from Route 1 or Pallet Town, then return to
-/// Route 1. Specific to the early Yellow maps.
-pub fn heal_at_home(driver: &mut impl Driver) -> Result<()> {
+/// Route 1. Specific to the early Yellow maps. A fainted lead or a move
+/// offer on the way hands the controller back with the game as it is.
+pub fn heal_at_home(driver: &mut impl Driver) -> Result<Walked> {
+    let returns = Returns::TO_PLAYER;
     let observation = routine::settle(driver, 2000)?;
     if routine::position(&observation).is_some_and(|p| p.0 == ROUTE_1) {
-        travel(driver, ROUTE_1, 10, 35, 20_000)?;
-        leave_map(driver, ROUTE_1, DOWN, 8)?;
+        arrive!(travel_with(driver, ROUTE_1, 10, 35, 20_000, returns)?);
+        arrive!(leave_map_with(driver, ROUTE_1, DOWN, 8, returns)?);
     }
-    travel(driver, routine::PALLET_TOWN, 5, 5, 20_000)?;
+    arrive!(travel_with(
+        driver,
+        routine::PALLET_TOWN,
+        5,
+        5,
+        20_000,
+        returns
+    )?);
     // Mom sits at (5, 4) facing the table on her left; talk to her from below.
-    travel(driver, routine::REDS_HOUSE_1F, 5, 5, 8000)?;
+    arrive!(travel_with(
+        driver,
+        routine::REDS_HOUSE_1F,
+        5,
+        5,
+        8000,
+        returns
+    )?);
     driver.run(&[
         Segment {
             keys: UP,
@@ -258,16 +342,23 @@ pub fn heal_at_home(driver: &mut impl Driver) -> Result<()> {
     if routine::position(&healed).map(|p| p.0) != Some(routine::REDS_HOUSE_1F) {
         return Err("Healing left the house unexpectedly".into());
     }
-    to_route_1(driver).map(|_| ())
+    to_route_1_with(driver, returns)
 }
 
 /// Walk from Red's house, Oak's lab, or Pallet Town onto Route 1, fighting
-/// any battle on the way (the rival challenges when leaving the lab).
+/// any battle on the way to its end (the rival challenges when leaving the
+/// lab).
 pub fn to_route_1(driver: &mut impl Driver) -> Result<Observation> {
+    played_through(to_route_1_with(driver, Returns::NEVER)?)
+}
+
+fn to_route_1_with(driver: &mut impl Driver, returns: Returns) -> Result<Walked> {
     for _ in 0..12 {
         let observation = routine::settle(driver, 2000)?;
         if observation.scene == Scene::Battle {
-            routine::fight(driver, 60_000)?;
+            if let Some((why, at)) = trip_battle(driver, returns, None)? {
+                return Ok(Walked::HandedBack(why, at));
+            }
             continue;
         }
         let Some((map, _, _)) = routine::position(&observation) else {
@@ -277,23 +368,26 @@ pub fn to_route_1(driver: &mut impl Driver) -> Result<Observation> {
             }])?;
             continue;
         };
-        let arrived = match map {
-            ROUTE_1 => return Ok(observation),
-            routine::REDS_HOUSE_2F => travel(driver, map, 7, 1, 8000)?,
-            routine::REDS_HOUSE_1F => travel(driver, map, 3, 8, 8000)?,
-            routine::OAKS_LAB => travel(driver, map, 5, 12, 20_000)?,
+        match map {
+            ROUTE_1 => return Ok(Walked::Arrived(observation)),
+            routine::REDS_HOUSE_2F => {
+                arrive!(travel_with(driver, map, 7, 1, 8000, returns)?);
+            }
+            routine::REDS_HOUSE_1F => {
+                arrive!(travel_with(driver, map, 3, 8, 8000, returns)?);
+            }
+            routine::OAKS_LAB => {
+                arrive!(travel_with(driver, map, 5, 12, 20_000, returns)?);
+            }
             routine::PALLET_TOWN => {
-                travel(driver, map, 10, 0, 20_000)?;
-                leave_map(driver, map, UP, 4)?
+                arrive!(travel_with(driver, map, 10, 0, 20_000, returns)?);
+                arrive!(leave_map_with(driver, map, UP, 4, returns)?);
             }
             _ => {
                 return Err(
                     "Route 1 is reachable only from Pallet Town, Red's house, or Oak's lab".into(),
                 );
             }
-        };
-        if arrived.scene == Scene::Battle {
-            routine::fight(driver, 60_000)?;
         }
     }
     Err("Did not reach Route 1".into())
@@ -402,17 +496,27 @@ pub fn grind<D: Driver>(
                 }
                 let named = opponent.clone().unwrap_or_else(|| " a battle".into());
                 if is_wild && goal.wild == Wild::Flee {
-                    let after = journey::flee(driver, 60_000)?;
+                    let (after, fled) = journey::flee(driver, 60_000)?;
                     report.battles += 1;
-                    if after.scene == Scene::Battle {
-                        report.interventions_needed += 1;
-                        event(
-                            &mut report,
-                            after.frame,
-                            "stop",
-                            format!("Could not run{named}"),
-                        );
-                        break "could not run from a wild battle".into();
+                    match fled {
+                        journey::Fled::Away => {}
+                        journey::Fled::StillInBattle => {
+                            report.interventions_needed += 1;
+                            event(
+                                &mut report,
+                                after.frame,
+                                "stop",
+                                format!("Could not run{named}"),
+                            );
+                            break "could not run from a wild battle".into();
+                        }
+                        journey::Fled::LeadFainted => {
+                            report.lost += 1;
+                            report.interventions_needed += 1;
+                            let why = journey::Handback::LeadFainted.reason();
+                            event(&mut report, after.frame, "stop", format!("{why}{named}"));
+                            break why.into();
+                        }
                     }
                     report.fled += 1;
                     event(&mut report, after.frame, "battle", format!("Ran{named}"));
@@ -448,29 +552,40 @@ pub fn grind<D: Driver>(
                 }
                 let (after, outcome) = routine::fight_with(driver, 60_000, Returns::TO_PLAYER)?;
                 report.battles += 1;
-                let detail = match opponent {
-                    Some(opponent) => format!("{outcome:?}{opponent}"),
-                    None => format!("{outcome:?} a battle"),
-                };
-                match outcome {
-                    BattleOutcome::Won => report.won += 1,
-                    BattleOutcome::Lost => report.lost += 1,
-                    BattleOutcome::Ended => report.ended += 1,
-                    BattleOutcome::LeadFainted | BattleOutcome::NewMove => {}
+                if let Some((after_level, _, _)) = lead(&after) {
+                    report.end_level = after_level;
                 }
-                event(&mut report, after.frame, "battle", detail);
                 // Both leave the game where it is: the faint text or the
                 // move offer is still on screen for the player.
                 if outcome == BattleOutcome::LeadFainted {
                     report.lost += 1;
                     report.interventions_needed += 1;
-                    break journey::Handback::LeadFainted.reason().into();
+                    let why = journey::Handback::LeadFainted.reason();
+                    event(&mut report, after.frame, "stop", format!("{why}{named}"));
+                    break why.into();
                 }
                 if outcome == BattleOutcome::NewMove {
-                    report.won += 1;
+                    // A wild Pokemon is down by the time a move is offered.
+                    // A trainer may have more, so that battle is not a win.
+                    if is_wild {
+                        report.won += 1;
+                    }
                     report.interventions_needed += 1;
-                    break journey::Handback::NewMove.reason().into();
+                    let why = journey::Handback::NewMove.reason();
+                    event(&mut report, after.frame, "stop", format!("{why}{named}"));
+                    break why.into();
                 }
+                match outcome {
+                    BattleOutcome::Won => report.won += 1,
+                    BattleOutcome::Lost => report.lost += 1,
+                    _ => report.ended += 1,
+                }
+                event(
+                    &mut report,
+                    after.frame,
+                    "battle",
+                    format!("{outcome:?}{named}"),
+                );
                 if let Some((after_level, _, _)) = lead(&after)
                     && after_level > level
                 {

@@ -44,10 +44,11 @@ pub enum Wild {
     /// Fight with the local move policy. This is how the lead gains levels.
     #[default]
     Fight,
-    /// Choose RUN. If RUN keeps failing, fight.
+    /// Choose RUN. When RUN keeps failing, a walk fights the battle so it
+    /// can go on, and a grind stops.
     Flee,
-    /// Throw a Poke Ball from the bag. Without one, or with a full party,
-    /// the controller goes back before any button.
+    /// Throw a Poke Ball from the bag, and no other ball. Without one, or
+    /// with a full party, the controller goes back before any button.
     Catch,
 }
 
@@ -79,6 +80,7 @@ pub enum Handback {
     NoPokeBalls,
     PartyFull,
     BagUnread,
+    BattleUnread,
 }
 
 impl Handback {
@@ -89,6 +91,7 @@ impl Handback {
             Handback::NoPokeBalls => "no Poke Balls for the catch policy",
             Handback::PartyFull => "the party is full for the catch policy",
             Handback::BagUnread => "the bag was not read for the catch policy",
+            Handback::BattleUnread => "the battle was not read",
         }
     }
 }
@@ -143,9 +146,21 @@ pub fn poke_balls(observation: &Observation) -> Option<u8> {
     observation.bag.as_ref().map(|bag| bag.balls_of(POKE_BALL))
 }
 
-/// Run from a wild battle. Returns once the battle is over, or once RUN has
-/// been confirmed `FLEE_TRIES` times without ending it.
-pub fn flee(driver: &mut impl Driver, budget: u64) -> Result<Observation> {
+/// How a flee ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fled {
+    /// The battle is over.
+    Away,
+    /// RUN was confirmed `FLEE_TRIES` times, or the frames ran out, and the
+    /// battle is still open on its menu.
+    StillInBattle,
+    /// The lead has no HP left. Nothing was pressed after that was read.
+    LeadFainted,
+}
+
+/// Run from a wild battle. The lead's HP is read before every button, and
+/// the result of every RUN is seen before another is chosen.
+pub fn flee(driver: &mut impl Driver, budget: u64) -> Result<(Observation, Fled)> {
     let limit = driver.frames().saturating_add(budget);
     let mut observation = driver.run(&[Segment { keys: 0, frames: 2 }])?;
     let mut confirmed = 0u8;
@@ -157,11 +172,19 @@ pub fn flee(driver: &mut impl Driver, budget: u64) -> Result<Observation> {
             // The battle byte clears before its closing text finishes.
             quiet += 1;
             if quiet >= 3 {
-                return routine::settle(driver, 4000);
+                return Ok((routine::settle(driver, 4000)?, Fled::Away));
             }
         }
-        if driver.frames() >= limit || confirmed >= FLEE_TRIES {
-            return Ok(observation);
+        if observation.scene == Scene::Battle
+            && observation
+                .battle
+                .as_ref()
+                .is_some_and(|battle| battle.player.hp == 0)
+        {
+            return Ok((observation, Fled::LeadFainted));
+        }
+        if driver.frames() >= limit {
+            return Ok((observation, Fled::StillInBattle));
         }
         let keys = if observation.scene == Scene::Battle {
             flee_key(
@@ -173,8 +196,11 @@ pub fn flee(driver: &mut impl Driver, budget: u64) -> Result<Observation> {
         } else {
             B
         };
-        let on_run = observation.scene == Scene::Battle && keys == A;
-        if on_run {
+        if observation.scene == Scene::Battle && keys == A {
+            // Back on RUN: every earlier try has been seen to fail.
+            if confirmed >= FLEE_TRIES {
+                return Ok((observation, Fled::StillInBattle));
+            }
             confirmed += 1;
         }
         observation = driver.run(&press(keys))?;
@@ -188,18 +214,30 @@ fn battle(driver: &mut impl Driver, wild: Wild) -> Result<Option<(Handback, Obse
     // opening text and chooses nothing.
     let mut observation = driver.run(&[Segment { keys: 0, frames: 2 }])?;
     let mut waits = 0u32;
-    while observation.scene == Scene::Battle && observation.battle.is_none() && waits < 80 {
-        observation = driver.run(&press(B))?;
+    while waits < 80
+        && (observation.scene == Scene::Unknown
+            || (observation.scene == Scene::Battle && observation.battle.is_none()))
+    {
+        observation = if observation.scene == Scene::Unknown {
+            driver.run(&[Segment { keys: 0, frames: 8 }])?
+        } else {
+            driver.run(&press(B))?
+        };
         waits += 1;
     }
-    let is_wild = observation
-        .battle
-        .as_ref()
-        .is_some_and(|battle| battle.kind == BattleKind::Wild);
+    if observation.scene != Scene::Battle && observation.scene != Scene::Unknown {
+        return Ok(None);
+    }
+    let Some(kind) = observation.battle.as_ref().map(|battle| battle.kind) else {
+        // A battle that was not read is not fought on a guess.
+        return Ok(Some((Handback::BattleUnread, observation)));
+    };
+    let is_wild = kind == BattleKind::Wild;
     if is_wild && wild == Wild::Flee {
-        let after = flee(driver, BATTLE_BUDGET)?;
-        if after.scene != Scene::Battle {
-            return Ok(None);
+        match flee(driver, BATTLE_BUDGET)? {
+            (_, Fled::Away) => return Ok(None),
+            (after, Fled::LeadFainted) => return Ok(Some((Handback::LeadFainted, after))),
+            (_, Fled::StillInBattle) => {}
         }
     }
     if is_wild && wild == Wild::Catch {
@@ -286,7 +324,9 @@ pub fn to_viridian(driver: &mut impl Driver, wild: Wild) -> Result<Walked> {
                 }
             }
             VIRIDIAN_POKECENTER => {
-                leave_center(driver)?;
+                if let Walked::HandedBack(why, at) = leave_center(driver)? {
+                    return Ok(Walked::HandedBack(why, at));
+                }
             }
             _ => {
                 return Err(
@@ -298,10 +338,14 @@ pub fn to_viridian(driver: &mut impl Driver, wild: Wild) -> Result<Walked> {
     Err("Did not reach Viridian City".into())
 }
 
-fn leave_center(driver: &mut impl Driver) -> Result<Observation> {
+fn leave_center(driver: &mut impl Driver) -> Result<Walked> {
     let (x, y) = CENTER_MAT;
-    leg(driver, VIRIDIAN_POKECENTER, Goal::Tile(x, y), Wild::Fight)?;
-    through(driver, VIRIDIAN_POKECENTER, DOWN)
+    if let Walked::HandedBack(why, at) =
+        leg(driver, VIRIDIAN_POKECENTER, Goal::Tile(x, y), Wild::Fight)?
+    {
+        return Ok(Walked::HandedBack(why, at));
+    }
+    Ok(Walked::Arrived(through(driver, VIRIDIAN_POKECENTER, DOWN)?))
 }
 
 fn lead_is_full(observation: &Observation) -> bool {
@@ -325,12 +369,20 @@ pub fn heal_at_center(driver: &mut impl Driver, wild: Wild) -> Result<Walked> {
             }
             VIRIDIAN_CITY => {
                 let (x, y) = CENTER_DOORSTEP;
-                leg(driver, VIRIDIAN_CITY, Goal::Tile(x, y), wild)?;
+                if let Walked::HandedBack(why, at) =
+                    leg(driver, VIRIDIAN_CITY, Goal::Tile(x, y), wild)?
+                {
+                    return Ok(Walked::HandedBack(why, at));
+                }
                 through(driver, VIRIDIAN_CITY, UP)?;
             }
             VIRIDIAN_POKECENTER => {
                 let (x, y) = NURSE_SPOT;
-                leg(driver, VIRIDIAN_POKECENTER, Goal::Tile(x, y), wild)?;
+                if let Walked::HandedBack(why, at) =
+                    leg(driver, VIRIDIAN_POKECENTER, Goal::Tile(x, y), wild)?
+                {
+                    return Ok(Walked::HandedBack(why, at));
+                }
                 // Face the counter, then talk. A accepts HEAL, the first
                 // choice, and advances the rest.
                 walk::tap(driver, UP)?;
@@ -341,7 +393,7 @@ pub fn heal_at_center(driver: &mut impl Driver, wild: Wild) -> Result<Walked> {
                 if routine::position(&healed).map(|place| place.0) != Some(VIRIDIAN_POKECENTER) {
                     return Err("Healing left the Pokemon Center unexpectedly".into());
                 }
-                return Ok(Walked::Arrived(leave_center(driver)?));
+                return leave_center(driver);
             }
             _ => {
                 return Err(
@@ -401,7 +453,9 @@ pub fn to_route_1_grass(driver: &mut impl Driver, wild: Wild) -> Result<Walked> 
                 }
             }
             VIRIDIAN_POKECENTER => {
-                leave_center(driver)?;
+                if let Walked::HandedBack(why, at) = leave_center(driver)? {
+                    return Ok(Walked::HandedBack(why, at));
+                }
             }
             _ => return Err("Route 1 grass is reachable only from Viridian City".into()),
         }
@@ -441,7 +495,8 @@ mod tests {
             ],
             base.clone(),
         );
-        let after = flee(&mut script, 10_000).unwrap();
+        let (after, fled) = flee(&mut script, 10_000).unwrap();
+        assert_eq!(fled, Fled::Away);
         assert_eq!(after.scene, Scene::Overworld);
         let chosen: Vec<u8> = script
             .presses
@@ -459,9 +514,65 @@ mod tests {
         let base = overworld(vec![lead], 0);
         let stuck = battle(&base, wild, &["FIGHT PKMN", "ITEM ▶RUN"]);
         let mut script = Script::new([stuck.clone()], stuck);
-        let after = flee(&mut script, 100_000).unwrap();
+        let (after, fled) = flee(&mut script, 100_000).unwrap();
+        assert_eq!(fled, Fled::StillInBattle);
         assert_eq!(after.scene, Scene::Battle);
         assert_eq!(script.presses, vec![A; usize::from(FLEE_TRIES)]);
+    }
+
+    #[test]
+    fn the_last_run_is_seen_before_the_flee_gives_up() {
+        let lead = mon(25, [0x11, 0x11], 20);
+        let wild = mon(16, [0x28, 0x54], 12);
+        let base = overworld(vec![lead], 0);
+        let on_run = battle(&base, wild.clone(), &["FIGHT PKMN", "ITEM ▶RUN"]);
+        let mut frames = vec![on_run; usize::from(FLEE_TRIES)];
+        // The sixth RUN works.
+        frames.push(battle(&base, wild, &["Got away safely!"]));
+        let mut script = Script::new(frames, base);
+        let (after, fled) = flee(&mut script, 100_000).unwrap();
+        assert_eq!(fled, Fled::Away);
+        assert_eq!(after.scene, Scene::Overworld);
+    }
+
+    #[test]
+    fn a_flee_presses_nothing_once_the_lead_has_fainted() {
+        let lead = mon(25, [0x11, 0x11], 20);
+        let wild = mon(16, [0x28, 0x54], 12);
+        let base = overworld(vec![lead], 0);
+        let mut down = battle(&base, wild.clone(), &["PIKACHU", "fainted!"]);
+        down.battle.as_mut().unwrap().player.hp = 0;
+        let mut script = Script::new(
+            [
+                battle(&base, wild.clone(), &["FIGHT PKMN", "ITEM ▶RUN"]),
+                battle(&base, wild, &["Can't escape!"]),
+                down.clone(),
+            ],
+            down,
+        );
+        let (after, fled) = flee(&mut script, 100_000).unwrap();
+        assert_eq!(fled, Fled::LeadFainted);
+        assert_eq!(after.scene, Scene::Battle);
+        assert_eq!(script.presses, vec![A, B]);
+    }
+
+    #[test]
+    fn a_battle_that_is_never_read_is_handed_back_not_fought() {
+        let lead = mon(25, [0x11, 0x11], 20);
+        let base = overworld(vec![lead], 3);
+        let mut unread = base.clone();
+        unread.scene = Scene::Battle;
+        for wild in [Wild::Fight, Wild::Flee, Wild::Catch] {
+            let mut script = Script::new([unread.clone()], unread.clone());
+            let (why, left) = battle_handback(&mut script, wild);
+            assert_eq!(why, Handback::BattleUnread);
+            assert_eq!(left.scene, Scene::Battle);
+            assert!(script.presses.iter().all(|key| *key == B), "{wild:?}");
+        }
+    }
+
+    fn battle_handback(script: &mut Script, wild: Wild) -> (Handback, Observation) {
+        super::battle(script, wild).unwrap().unwrap()
     }
 
     #[test]

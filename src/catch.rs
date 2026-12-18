@@ -1,9 +1,10 @@
 //! Throwing Poke Balls in a Yellow wild battle.
 //!
 //! This is the co-player's catch policy: open ITEM, choose a Poke Ball, and
-//! repeat until the Pokemon is caught, the balls run out, or the battle
-//! ends. It never chooses FIGHT or RUN. The bag and the party are read
-//! before every A, and an unread bag is not a reason to throw.
+//! repeat until the Pokemon is caught, the Poke Balls run out, or the battle
+//! ends. It never chooses FIGHT or RUN, and it never throws a Great, Ultra,
+//! Master, or Safari Ball. The bag and the party are read before every
+//! button on a menu, and an unread bag is not a reason to throw.
 
 use crate::{
     Result,
@@ -33,22 +34,23 @@ pub enum End {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Move {
     Press(u8),
-    /// A on ITEM or on a ball row. The bag and party are checked first.
-    Confirm,
+    /// A on ITEM.
+    OpenItems,
+    /// A on the Poke Ball row.
+    Throw,
     /// DOWN in the item list: the next row.
     NextRow,
 }
 
-/// Ball names Yellow's bag can list. The accented letter is not read, so
-/// the plainest ball is matched by its first three letters.
-fn is_ball(row: &str) -> bool {
+/// The Poke Ball row. The accented letter is not read, so the name is
+/// matched by its first three letters. No other ball is thrown.
+fn is_poke_ball(row: &str) -> bool {
     let name = row.split('×').next().unwrap_or(row).trim();
     let Some(kind) = name.strip_suffix("BALL") else {
         return false;
     };
     let kind = kind.trim_end();
-    ["MASTER", "ULTRA", "GREAT"].contains(&kind)
-        || (kind.starts_with("POK") && kind.chars().count() <= 4)
+    kind.starts_with("POK") && kind.chars().count() <= 4
 }
 
 /// Decide the next button from the cursor row. Yellow's battle menu is
@@ -60,7 +62,7 @@ pub fn next_move(cursor_line: Option<&str>) -> Move {
     };
     let on_top_row = cursor_line.is_some_and(|line| line.contains("FIGHT"));
     if marked.starts_with("ITEM") {
-        Move::Confirm
+        Move::OpenItems
     } else if marked.starts_with("FIGHT") {
         Move::Press(DOWN)
     } else if marked.starts_with("RUN") || on_top_row {
@@ -71,8 +73,8 @@ pub fn next_move(cursor_line: Option<&str>) -> Move {
     {
         // The nickname question. B answers NO.
         Move::Press(B)
-    } else if is_ball(marked) {
-        Move::Confirm
+    } else if is_poke_ball(marked) {
+        Move::Throw
     } else if marked.starts_with("CANCEL") {
         Move::Press(B)
     } else {
@@ -83,6 +85,9 @@ pub fn next_move(cursor_line: Option<&str>) -> Move {
 /// Rows to pass in the item list before it is called unreadable. The bag
 /// holds twenty stacks.
 const ROW_LIMIT: u8 = 24;
+/// Times ITEM is opened without a throw before the list is called
+/// unreadable.
+const OPEN_LIMIT: u8 = 3;
 const AFTER_BATTLE_LIMIT: u32 = 400;
 
 fn press(keys: u8) -> [Segment; 2] {
@@ -95,11 +100,18 @@ fn press(keys: u8) -> [Segment; 2] {
     ]
 }
 
-fn balls(observation: &Observation) -> Option<u32> {
-    observation
-        .bag
-        .as_ref()
-        .map(|bag| bag.balls.iter().map(|stack| u32::from(stack.count)).sum())
+/// Why the next menu button must not be pressed, if anything says so.
+fn refusal(observation: &Observation) -> Option<End> {
+    match crate::journey::poke_balls(observation) {
+        Some(0) => return Some(End::NoBalls),
+        Some(_) => {}
+        None => return Some(End::Unreadable),
+    }
+    match observation.party.as_ref().map(Vec::len) {
+        Some(count) if count >= 6 => Some(End::PartyFull),
+        Some(_) => None,
+        None => Some(End::Unreadable),
+    }
 }
 
 /// Throw balls at the wild Pokemon in the open battle. Fails only when the
@@ -110,6 +122,7 @@ pub fn throw(driver: &mut impl Driver, budget: u64) -> Result<(Observation, End)
     let mut wanted = None;
     let mut before = None;
     let mut rows = 0u8;
+    let mut opens = 0u8;
     let mut after = 0u32;
     loop {
         if driver.frames() >= limit {
@@ -120,6 +133,10 @@ pub fn throw(driver: &mut impl Driver, budget: u64) -> Result<(Observation, End)
             continue;
         }
         if observation.scene != Scene::Battle {
+            if observation.scene == Scene::Overworld && before.is_none() {
+                // No ball was thrown, so nothing was caught.
+                return Ok((observation, End::Gone));
+            }
             if observation.scene == Scene::Overworld
                 && let (Some(party), Some((species, dvs)), Some(count)) =
                     (observation.party.as_ref(), wanted, before)
@@ -154,30 +171,38 @@ pub fn throw(driver: &mut impl Driver, budget: u64) -> Result<(Observation, End)
         }
         if wanted.is_none() {
             wanted = Some((battle.opponent.species_index, battle.opponent.dvs));
-            before = observation.party.as_ref().map(Vec::len);
         }
         let cursor = observation
             .menu
             .as_ref()
             .map(|menu| menu.cursor_line.as_str());
-        let keys = match next_move(cursor) {
+        let next = next_move(cursor);
+        // B only advances text or backs out. Every other button is a menu
+        // choice, and the bag and the party are read before each one. The
+        // check is not made on text, where a ball may still be in the air.
+        if next != Move::Press(B)
+            && let Some(end) = refusal(&observation)
+        {
+            return Ok((observation, end));
+        }
+        let keys = match next {
             Move::Press(keys) => {
                 if keys != B {
                     rows = 0;
                 }
                 keys
             }
-            Move::Confirm => {
-                match balls(&observation) {
-                    Some(0) => return Ok((observation, End::NoBalls)),
-                    Some(_) => {}
-                    None => return Ok((observation, End::Unreadable)),
+            Move::OpenItems => {
+                opens += 1;
+                if opens > OPEN_LIMIT {
+                    return Ok((observation, End::Unreadable));
                 }
-                match observation.party.as_ref().map(Vec::len) {
-                    Some(count) if count >= 6 => return Ok((observation, End::PartyFull)),
-                    Some(_) => {}
-                    None => return Ok((observation, End::Unreadable)),
-                }
+                A
+            }
+            Move::Throw => {
+                opens = 0;
+                // The party as it is before this ball.
+                before = observation.party.as_ref().map(Vec::len);
                 A
             }
             Move::NextRow => {
@@ -257,14 +282,70 @@ mod tests {
             ),
         ];
         for (base, expected) in cases {
-            let open = battle(&base, wild.clone(), &ON_ITEM);
-            let mut script = Script::new([open.clone()], open);
-            let (left, end) = throw(&mut script, 10_000).unwrap();
-            assert_eq!(end, expected);
-            assert!(script.presses.is_empty(), "{expected:?}");
-            // The battle is still open for the player.
-            assert_eq!(left.scene, Scene::Battle);
+            // From the first menu, from ITEM, and from the ball row.
+            for menu in [&MENU[..], &ON_ITEM[..], &[" POTION", "▶POK  BALL"][..]] {
+                let open = battle(&base, wild.clone(), menu);
+                let mut script = Script::new([open.clone()], open);
+                let (left, end) = throw(&mut script, 10_000).unwrap();
+                assert_eq!(end, expected);
+                assert!(script.presses.is_empty(), "{expected:?} on {menu:?}");
+                // The battle is still open for the player.
+                assert_eq!(left.scene, Scene::Battle);
+            }
         }
+    }
+
+    #[test]
+    fn only_a_poke_ball_is_thrown() {
+        let lead = mon(25, [0x11, 0x11], 20);
+        let wild = mon(16, [0x28, 0x54], 12);
+        // A Master Ball and no Poke Ball: nothing is pressed.
+        let mut base = overworld(vec![lead.clone()], 0);
+        base.bag.as_mut().unwrap().balls =
+            vec![crate::observation::ItemCount { item: 1, count: 1 }];
+        let open = battle(&base, wild.clone(), &MENU);
+        let mut script = Script::new([open.clone()], open);
+        assert_eq!(throw(&mut script, 10_000).unwrap().1, End::NoBalls);
+        assert!(script.presses.is_empty());
+
+        // A Master Ball above the Poke Ball is passed with DOWN.
+        let mut base = overworld(vec![lead], 2);
+        base.bag
+            .as_mut()
+            .unwrap()
+            .balls
+            .insert(0, crate::observation::ItemCount { item: 1, count: 1 });
+        let mut script = Script::new(
+            [
+                battle(&base, wild.clone(), &ON_ITEM),
+                battle(&base, wild.clone(), &["▶MASTER BALL", " POK  BALL"]),
+                battle(&base, wild.clone(), &[" MASTER BALL", "▶POK  BALL"]),
+            ],
+            base.clone(),
+        );
+        assert_eq!(throw(&mut script, 10_000).unwrap().1, End::Gone);
+        assert_eq!(script.presses[..3], [A, DOWN, A]);
+    }
+
+    #[test]
+    fn a_list_that_keeps_closing_is_given_up_on() {
+        let lead = mon(25, [0x11, 0x11], 20);
+        let wild = mon(16, [0x28, 0x54], 12);
+        let base = overworld(vec![lead], 2);
+        let mut frames = Vec::new();
+        for _ in 0..8 {
+            frames.push(battle(&base, wild.clone(), &ON_ITEM));
+            frames.push(battle(&base, wild.clone(), &["▶CANCEL"]));
+        }
+        let last = battle(&base, wild, &ON_ITEM);
+        let mut script = Script::new(frames, last);
+        let (left, end) = throw(&mut script, 100_000).unwrap();
+        assert_eq!(end, End::Unreadable);
+        assert_eq!(left.scene, Scene::Battle);
+        assert_eq!(
+            script.presses.iter().filter(|key| **key == A).count(),
+            usize::from(OPEN_LIMIT)
+        );
     }
 
     #[test]
@@ -295,9 +376,10 @@ mod tests {
         assert_eq!(go("▶FIGHT PKMN"), Move::Press(DOWN));
         assert_eq!(go("FIGHT▶PKMN"), Move::Press(LEFT));
         assert_eq!(go("ITEM ▶RUN"), Move::Press(LEFT));
-        assert_eq!(go("▶ITEM  RUN"), Move::Confirm);
-        assert_eq!(go("▶POK  BALL ×5"), Move::Confirm);
-        assert_eq!(go("▶GREAT BALL"), Move::Confirm);
+        assert_eq!(go("▶ITEM  RUN"), Move::OpenItems);
+        assert_eq!(go("▶POK  BALL ×5"), Move::Throw);
+        assert_eq!(go("▶GREAT BALL"), Move::NextRow);
+        assert_eq!(go("▶MASTER BALL"), Move::NextRow);
         assert_eq!(go("▶POTION"), Move::NextRow);
         assert_eq!(go("▶SAFARI BALL"), Move::NextRow);
         assert_eq!(go("▶CANCEL"), Move::Press(B));

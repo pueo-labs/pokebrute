@@ -248,10 +248,12 @@ pub const VIEW_PLAYER: (usize, usize) = (4, 4);
 
 /// View cells, as (row, column), touched by a sprite other than the player.
 /// Sprite 0 is the player; others block the steps they touch. Moving sprites
-/// can straddle two steps, so both are returned.
+/// can straddle two steps, so both are returned. Sprite 15 is the Pikachu
+/// that follows the player. It gives way when walked into, so it is not an
+/// obstacle and is left out.
 fn sprite_cells(memory: &Snapshot) -> Vec<(usize, usize)> {
     let mut cells = Vec::new();
-    for sprite in 1..16u16 {
+    for sprite in 1..15u16 {
         let data = memory.slice(SPRITE_STATE_1 + sprite * 16, 16);
         if data[0] == 0 || data[2] == 0xff {
             continue;
@@ -731,9 +733,41 @@ pub(crate) mod tests {
         assert_eq!(&area[5][6..10], "..##");
         assert_eq!(&area[8][6..10], "####");
         assert_eq!(&area[6][..6], "######");
-        // Without the ROM, or with a block pointer outside the bank, the
-        // area is absent, not guessed.
+        // Without the ROM the area is absent, not guessed.
         assert!(observe(None, &memory, &memory, 1).area.is_none());
+        // So it is with a block pointer outside the switchable bank, and
+        // with block data that runs past the end of the ROM.
+        let with = |address: u16, values: &[u8]| {
+            let mut bytes = memory.as_bytes().to_vec();
+            let offset = usize::from(address - WRAM_START);
+            bytes[offset..offset + values.len()].copy_from_slice(values);
+            Snapshot::new(bytes).unwrap()
+        };
+        for pointer in [0x3fffu16, 0x8000] {
+            let bad = with(TILESET_BLOCKS, &pointer.to_le_bytes());
+            assert!(observe(Some(&rom), &bad, &bad, 1).area.is_none());
+        }
+        let past = with(TILESET_BANK, &[4]);
+        assert!(observe(Some(&rom), &past, &past, 1).area.is_none());
+    }
+
+    #[test]
+    fn the_following_pikachu_is_not_an_obstacle() {
+        let mut bytes = blank();
+        let mut sprite = |slot: u16, y: u8, x: u8| {
+            let offset = usize::from(SPRITE_STATE_1 + slot * 16 - WRAM_START);
+            bytes[offset] = 1;
+            bytes[offset + 2] = 0;
+            bytes[offset + 4] = y;
+            bytes[offset + 6] = x;
+        };
+        // A person one step right of the player, Pikachu one step left.
+        sprite(1, 60, 80);
+        sprite(15, 60, 48);
+        let memory = Snapshot::new(bytes).unwrap();
+        let cells = sprite_cells(&memory);
+        assert!(!cells.is_empty());
+        assert!(cells.iter().all(|cell| *cell == (4, 5)), "{cells:?}");
     }
 
     #[test]
