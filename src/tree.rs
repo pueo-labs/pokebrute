@@ -26,11 +26,11 @@ use crate::{
 /// pret `CUT` and `HEADBUTT` in `constants/move_constants.asm`.
 pub const CUT: u8 = 0x0f;
 pub const HEADBUTT: u8 = 0x1d;
-/// The moves the game does not let a Pokemon forget: Cut, Fly, Surf,
-/// Strength, Flash, Whirlpool, and Waterfall (pret `HMMoves`).
 /// Presses up a pocket before it is read downward. The TM pocket holds at
 /// most 57 machines.
 const RISE: u8 = 60;
+/// The moves the game does not let a Pokemon forget: Cut, Fly, Surf,
+/// Strength, Flash, Whirlpool, and Waterfall (pret `HMMoves`).
 const HM_MOVES: [u8; 7] = [0x0f, 0x13, 0x39, 0x46, 0x94, 0xfa, 0x7f];
 /// pret `HIVEBADGE` is bit 1 of `wJohtoBadges`. Cut needs it outside battle.
 const HIVE_BADGE: u8 = 2;
@@ -128,10 +128,23 @@ impl Road {
 /// The game puts a party that whited out on the tile outside the last
 /// Pokemon Center it used, healed, with half its money (pret
 /// `data/maps/spawn_points.asm`: Route 32 at (11, 74) and Azalea Town at
-/// (15, 10)). No walk on this road ends on those tiles except the way out
-/// of that Center, and the road buys nothing, so the money never falls
-/// otherwise.
+/// (15, 10)). The road buys nothing, so money that fell over a hop is a
+/// blackout wherever the hop ended: a walk that loses on its own map is
+/// put back on that map and walks on. A party with no money to lose is
+/// read from the place instead: no walk on this road ends on those tiles
+/// except the way out of that Center.
+///
+/// Limits: two blackouts in one hop count as one, a hop that won more
+/// prize money than the blackout took is not read as one, and a party with
+/// no money that loses on the spawn map itself is not either.
 fn whited_out(maps: &Maps, here: MapKey, money: Option<u32>, after: &Observation) -> bool {
+    let poorer = match (money, after.player.as_ref()) {
+        (Some(before), Some(player)) => player.money < before,
+        _ => false,
+    };
+    if poorer {
+        return true;
+    }
     let now = walk::map_key(after);
     let (spawn, center) = if now == Some(maps.azalea) {
         ((15, 10), maps.azalea_center)
@@ -143,11 +156,7 @@ fn whited_out(maps: &Maps, here: MapKey, money: Option<u32>, after: &Observation
     if at(after) != Some(spawn) {
         return false;
     }
-    let poorer = match (money, after.player.as_ref()) {
-        (Some(before), Some(player)) => player.money < before,
-        _ => false,
-    };
-    poorer || (now != Some(here) && here != center && !hurt(after))
+    now != Some(here) && here != center && !hurt(after)
 }
 
 /// Where to go next in Azalea Town.
@@ -1157,10 +1166,16 @@ mod tests {
         assert!(!whited_out(&maps, maps.azalea, Some(1000), &left));
         let paid = rich(crystal("AZALEA_TOWN", 15, 10), 1400);
         assert!(!whited_out(&maps, maps.azalea, Some(1000), &paid));
-        // Any other tile or map is not a spawn point.
-        let elsewhere = rich(crystal("AZALEA_TOWN", 9, 6), 500);
+        // A walk that lost to the rival on its own map was put back and
+        // walked on into the gate: the money still says so.
+        let gate = rich(crystal("ILEX_FOREST_AZALEA_GATE", 9, 4), 500);
+        assert!(whited_out(&maps, maps.azalea, Some(1000), &gate));
+        // With the money unchanged or unread, another tile or map is not
+        // a spawn point.
+        let elsewhere = rich(crystal("AZALEA_TOWN", 9, 6), 1000);
         assert!(!whited_out(&maps, maps.gym, Some(1000), &elsewhere));
-        let cave = rich(crystal("UNION_CAVE_1F", 15, 10), 500);
+        assert!(!whited_out(&maps, maps.gym, None, &elsewhere));
+        let cave = rich(crystal("UNION_CAVE_1F", 15, 10), 1000);
         assert!(!whited_out(&maps, maps.route_32, Some(1000), &cave));
         // Union Cave returns to Route 32 once its Center was visited.
         let route = rich(crystal("ROUTE_32", 11, 74), 500);

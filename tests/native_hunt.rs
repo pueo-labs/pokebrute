@@ -18,13 +18,17 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new() -> Self {
+        // Tests in this file start together, and two of them can read
+        // the same clock value, so each directory also takes a number.
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let root = std::env::temp_dir().join(format!(
-            "pokebrute-native-hunt-{}-{}",
+            "pokebrute-native-hunt-{}-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         fs::create_dir(&root).unwrap();
         Self(fs::canonicalize(root).unwrap())

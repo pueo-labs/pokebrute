@@ -68,13 +68,6 @@ fn size(area: &[String]) -> (i32, i32) {
     (columns.max(0), rows.max(0))
 }
 
-/// The first direction of the cheapest path from `from` to the goal.
-///
-/// Steps stay inside the map and on land or grass. `blocked` tiles are never
-/// entered, and that includes a border tile an edge goal would leave by. An
-/// edge goal ends with one step from an edge tile onto a border
-/// tile that is land or grass, which is where a connected map begins. None
-/// means there is no such path, or the player already stands on the goal.
 /// The first step toward `goal` that keeps off `blocked` and the people
 /// remembered. When memory closes every way, the walk goes to look again
 /// without it: the person may have moved on.
@@ -89,6 +82,13 @@ fn plan_around(
     plan(area, from, goal, &closed).or_else(|| plan(area, from, goal, blocked))
 }
 
+/// The first direction of the cheapest path from `from` to the goal.
+///
+/// Steps stay inside the map and on land or grass. `blocked` tiles are never
+/// entered, and that includes a border tile an edge goal would leave by. An
+/// edge goal ends with one step from an edge tile onto a border
+/// tile that is land or grass, which is where a connected map begins. None
+/// means there is no such path, or the player already stands on the goal.
 pub fn plan(area: &[String], from: (i32, i32), goal: Goal, blocked: &[(i32, i32)]) -> Option<u8> {
     let (width, height) = size(area);
     if width == 0 || height == 0 {
