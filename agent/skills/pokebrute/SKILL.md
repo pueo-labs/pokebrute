@@ -45,14 +45,22 @@ exists only on the server.
   gives the first five Poke Balls. `until: "old-rod"` plays on through
   the first badge to the Old Rod and stops on Route 32 facing water with
   the rod on SELECT, ready for `hunt` with `method: "fish"`.
+  `until: "headbutt"` plays on through the second badge and Ilex Forest
+  and stops facing a tree, ready for `hunt` with `method: "headbutt"`.
+  Tell the user first that it changes the lead's moves for good. For Cut
+  and then for Headbutt the lead forgets a move: its first with no power,
+  or else its weakest damaging move. The game does not let Cut be
+  forgotten.
 - `hunt` (Crystal): walks grass on the map the save is already on and
   returns one entry per encounter in `trials`. A match stops before any
   further button. `method: "fish"` casts the rod registered on SELECT at
   the water the player already faces, and `method: "headbutt"` uses
   Headbutt on the tree the player already faces. Neither walks: the hunt
   stops before any button unless the tile in front is water, or a
-  headbutt tree. Fishing has been played on the commercial ROM. Headbutt
-  has not, so say so when you report a headbutt result. Quote the `odds` line of the report, never one in 8192
+  headbutt tree. Both have been played on the commercial ROM. A headbutt
+  trial names `tree_score` (bad, good, or rare), `battles_in_ten`, and the
+  `table` that tree uses: tell the user when the tree they face is a bad
+  one. Quote the `odds` line of the report, never one in 8192
   from memory: the Odd Egg, for one, is 14 in 100 and is not played. With `catch: true` a match is followed by Poke Balls, an
   in-game save, and a keep record. Ask the user before setting `catch`:
   it spends their Poke Balls and saves their game.

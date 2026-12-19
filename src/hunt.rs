@@ -120,6 +120,9 @@ pub struct Trial {
     pub rod: Option<Rod>,
     /// Today's fishing swarm. Absence is unread.
     pub fish_swarm: Option<FishSwarm>,
+    /// What the shaken tree is to this trainer. Absence means the place,
+    /// the facing, or the trainer ID was not read, or no tree was shaken.
+    pub tree_score: Option<methods::TreeScore>,
     /// Set when the species is on pret's flee list. Absence means it is not.
     pub flee_risk: Option<FleeRisk>,
     pub verdict: Verdict,
@@ -468,12 +471,28 @@ fn can_roll(trial: &Trial, method: Method) -> serde_json::Value {
                 })
         }
         Method::Headbutt { .. } => methods::trees(map).map_or(serde_json::Value::Null, |trees| {
-            serde_json::json!({
+            let mut rolled = serde_json::json!({
                 "tree_set": trees.set,
                 "common": trees.common.describe(),
                 "rare": trees.rare.describe(),
-                "note": "Which table a tree uses is set by its position and the trainer ID. That was not read.",
-            })
+            });
+            match trial.tree_score {
+                Some(score) => {
+                    rolled["tree_score"] = serde_json::json!(score.name());
+                    rolled["battles_in_ten"] = serde_json::json!(score.battles_in_ten());
+                    rolled["table"] =
+                        serde_json::json!(if score.rare_table() { "rare" } else { "common" });
+                    rolled["note"] = serde_json::json!(
+                        "This tree's score comes from its position and the trainer ID. It does not change."
+                    );
+                }
+                None => {
+                    rolled["note"] = serde_json::json!(
+                        "Which table a tree uses is set by its position and the trainer ID. That was not read."
+                    );
+                }
+            }
+            rolled
         }),
         Method::WildGrass { .. } | Method::OddEgg => serde_json::Value::Null,
     }
@@ -1425,6 +1444,18 @@ struct Seen {
     rate_music: Option<RateMusic>,
     rod: Option<Rod>,
     fish_swarm: Option<FishSwarm>,
+    tree_score: Option<methods::TreeScore>,
+}
+
+/// The score of the tree in front of the player, from the place, the
+/// facing, and the trainer ID. None when any of them was not read.
+fn tree_ahead_score(observation: &Observation) -> Option<methods::TreeScore> {
+    let location = observation.location.as_ref()?;
+    let (dx, dy) = observation.facing?.step();
+    let x = u8::try_from(i32::from(location.x) + dx).ok()?;
+    let y = u8::try_from(i32::from(location.y) + dy).ok()?;
+    let trainer_id = observation.player.as_ref()?.trainer_id;
+    Some(methods::tree_score(x, y, trainer_id))
 }
 
 impl Seen {
@@ -1446,6 +1477,9 @@ impl Seen {
                 .then(|| observation.registered_item.and_then(Rod::from_item))
                 .flatten(),
             fish_swarm: observation.fish_swarm,
+            tree_score: matches!(method, Method::Headbutt { .. })
+                .then(|| tree_ahead_score(observation))
+                .flatten(),
         }
     }
 
@@ -1476,6 +1510,7 @@ impl Seen {
             rate_music: self.rate_music,
             rod: self.rod,
             fish_swarm: self.fish_swarm,
+            tree_score: self.tree_score,
             flee_risk: species_index.and_then(flee_risk),
             verdict,
             outcome,

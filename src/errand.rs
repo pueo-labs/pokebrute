@@ -189,6 +189,14 @@ pub(crate) fn clear_answering(
                     )
                     .into());
                 }
+                // A trainer's first Pokemon is not in the battle record
+                // until it is sent out, and after a fresh boot that record
+                // is empty. The trainer's own line says which battle this
+                // is, and a trainer's Pokemon cannot be caught.
+                Some(None) if shows(&observation, "wants to battle!") => {
+                    observation = driver.run(&press(A))?;
+                    continue;
+                }
                 // Not read yet. Wait instead of pressing a button blind.
                 Some(None) => {
                     observation = driver.run(&[Segment { keys: 0, frames: 8 }])?;
@@ -676,6 +684,25 @@ mod tests {
             y: 1,
         });
         shown
+    }
+
+    #[test]
+    fn a_trainers_challenge_is_answered_before_its_pokemon_is_read() {
+        use crate::testkit::Script;
+
+        // After a fresh boot the battle record is empty until the trainer
+        // sends out a Pokemon, so the battle is unread at this line.
+        let mut challenge = settled();
+        challenge.scene = Scene::Battle;
+        challenge.screen_text = Some(vec!["YOUNGSTER GORDON".into(), "wants to battle!".into()]);
+        let mut script = Script::new([challenge.clone()], settled());
+        clear(&mut script, 10_000).unwrap();
+        assert_eq!(script.presses, vec![A]);
+        // Any other unread battle is waited on, never pressed through.
+        challenge.screen_text = Some(vec!["Wild".into()]);
+        let mut script = Script::new([challenge], settled());
+        clear(&mut script, 10_000).unwrap();
+        assert!(script.presses.is_empty());
     }
 
     #[test]

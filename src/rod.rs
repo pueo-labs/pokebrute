@@ -34,7 +34,7 @@ const GYM_TRIES: u8 = 5;
 /// every training trip adds four.
 const HOP_LIMIT: u32 = 400;
 
-fn key(name: &str) -> Result<MapKey> {
+pub(crate) fn key(name: &str) -> Result<MapKey> {
     methods::map_key(name)
         .map(|(group, number)| (Some(group), number))
         .ok_or_else(|| format!("{name} is not a map of English Crystal 1.1").into())
@@ -93,35 +93,35 @@ fn has_badge(observation: &Observation) -> Option<bool> {
         .map(|player| player.badges & ZEPHYR_BADGE != 0)
 }
 
-fn lead(observation: &Observation) -> Option<&crate::observation::Pokemon> {
+pub(crate) fn lead(observation: &Observation) -> Option<&crate::observation::Pokemon> {
     observation
         .party
         .as_ref()
         .and_then(|party| party.iter().find(|member| !member.egg))
 }
 
-fn lead_level(observation: &Observation) -> Option<u8> {
+pub(crate) fn lead_level(observation: &Observation) -> Option<u8> {
     lead(observation).map(|lead| lead.level)
 }
 
 /// The lead has lost HP. A full heal also restores PP.
-fn hurt(observation: &Observation) -> bool {
+pub(crate) fn hurt(observation: &Observation) -> bool {
     lead(observation).is_none_or(|lead| lead.hp < lead.max_hp)
 }
 
-fn worn(observation: &Observation) -> bool {
+pub(crate) fn worn(observation: &Observation) -> bool {
     lead(observation)
         .is_none_or(|lead| u32::from(lead.hp) * 100 < u32::from(lead.max_hp) * HEAL_BELOW_PERCENT)
 }
 
-fn at(observation: &Observation) -> Option<(i32, i32)> {
+pub(crate) fn at(observation: &Observation) -> Option<(i32, i32)> {
     observation
         .location
         .as_ref()
         .map(|location| (i32::from(location.x), i32::from(location.y)))
 }
 
-fn mark(area: &[String], x: i32, y: i32) -> u8 {
+pub(crate) fn mark(area: &[String], x: i32, y: i32) -> u8 {
     let (column, row) = (x + AREA_BORDER, y + AREA_BORDER);
     if column < 0 || row < 0 {
         return b'#';
@@ -142,7 +142,7 @@ const GURU_ASKS: &[&str] = &["Would you like one of my RODS?"];
 /// Stand on `tile`, face `toward`, and talk, answering YES only to
 /// `questions`. The first press of a direction can only turn the player,
 /// which is what faces a person across a counter.
-fn talk(
+pub(crate) fn talk(
     driver: &mut impl Driver,
     map: MapKey,
     tile: (u8, u8),
@@ -163,7 +163,7 @@ fn talk(
 
 /// Heal at a Pokemon Center counter. The nurse stands at (3, 1) behind the
 /// counter in every Center of the pinned build, and asks one question.
-fn heal(driver: &mut impl Driver, center: MapKey) -> Result<Observation> {
+pub(crate) fn heal(driver: &mut impl Driver, center: MapKey) -> Result<Observation> {
     let after = talk(driver, center, (3, 3), UP, NURSE_ASKS)?;
     if walk::map_key(&after) == Some(center) && hurt(&after) {
         return Err(format!("The nurse did not heal the party: {}", describe(&after)).into());
@@ -172,7 +172,7 @@ fn heal(driver: &mut impl Driver, center: MapKey) -> Result<Observation> {
 }
 
 /// Leave a Pokemon Center by its mat at (3, 7).
-fn leave_center(driver: &mut impl Driver, center: MapKey) -> Result<Observation> {
+pub(crate) fn leave_center(driver: &mut impl Driver, center: MapKey) -> Result<Observation> {
     let mat = leg(driver, center, Goal::Tile(3, 7), &[])?;
     if walk::map_key(&mat) != Some(center) {
         return Ok(mat);
@@ -185,7 +185,7 @@ type Pair = ((i32, i32), (i32, i32));
 
 /// The nearest grass tile of the current map, and a grass tile beside it to
 /// pace onto.
-fn training_pair(observation: &Observation) -> Option<((u8, u8), (u8, u8))> {
+pub(crate) fn training_pair(observation: &Observation) -> Option<((u8, u8), (u8, u8))> {
     let area = observation.area.as_ref()?;
     let here = at(observation)?;
     let width = area.first()?.len() as i32 - 2 * AREA_BORDER;
@@ -214,14 +214,14 @@ fn training_pair(observation: &Observation) -> Option<((u8, u8), (u8, u8))> {
     })
 }
 
-/// Pace between two grass tiles of Route 31 until the lead is at the gym
-/// level or needs the nurse. `leg` fights what it meets, and runs when the
+/// Pace between two grass tiles of the map while `wanted` holds: on Route
+/// 31, until the lead is at the gym level or needs the nurse. `leg` fights what it meets, and runs when the
 /// lead is low. Route 32 has no grass north of the man who closes it.
-fn train(
+pub(crate) fn train(
     driver: &mut impl Driver,
     map: MapKey,
     current: Observation,
-    level: u8,
+    wanted: impl Fn(&Observation) -> bool,
 ) -> Result<Observation> {
     let Some((first, second)) = training_pair(&current) else {
         return Err(format!("No grass to train in: {}", describe(&current)).into());
@@ -229,7 +229,7 @@ fn train(
     let mut observation = current;
     let mut blocked = 0u8;
     for step in 0..2000u32 {
-        if walk::map_key(&observation) != Some(map) || !wants_training(&observation, level) {
+        if walk::map_key(&observation) != Some(map) || !wanted(&observation) {
             return Ok(observation);
         }
         let tile = if step % 2 == 0 { first } else { second };
@@ -355,7 +355,10 @@ fn hop(
     }
     if here == maps.route_31 {
         if wants_training(&current, road.gym_level()) {
-            return train(driver, here, current, road.gym_level());
+            let level = road.gym_level();
+            return train(driver, here, current, |observation| {
+                wants_training(observation, level)
+            });
         }
         // The gate's doors are at (4, 6) and (4, 7), entered from the east.
         let beside = leg(driver, here, Goal::Tile(5, 6), &[])?;
@@ -490,10 +493,12 @@ fn aide_stands(observation: &Observation) -> bool {
 /// Route 32 Pokemon Center.
 pub fn fetch_old_rod(driver: &mut impl Driver) -> Result<Observation> {
     let maps = Maps::new()?;
-    let mut observation = clear(driver, SCENE_BUDGET)?;
-    if observation.game_id != Game::Crystal.id() {
+    // The game is checked on a sample that presses nothing.
+    let first = driver.run(&[Segment { keys: 0, frames: 2 }])?;
+    if first.game_id != Game::Crystal.id() {
         return Err("The road to the Old Rod is English Crystal 1.1 only".into());
     }
+    let mut observation = clear(driver, SCENE_BUDGET)?;
     if observation
         .party
         .as_ref()
@@ -579,7 +584,7 @@ fn register_move(observation: &Observation) -> Register {
     }
 }
 
-fn marked_row(observation: &Observation) -> Option<String> {
+pub(crate) fn marked_row(observation: &Observation) -> Option<String> {
     observation
         .menu
         .as_ref()
@@ -643,9 +648,9 @@ pub fn register_rod(driver: &mut impl Driver) -> Result<Observation> {
     Err(format!("The rod was not registered: {}", describe(&observation)).into())
 }
 
-/// Land tiles of the current map that touch water, nearest first, each with
-/// the direction of its water.
-fn shores(observation: &Observation) -> Vec<((u8, u8), u8)> {
+/// Land tiles of the current map that touch a tile marked `wanted`, nearest
+/// first, each with the direction of that tile.
+pub(crate) fn beside(observation: &Observation, wanted: u8) -> Vec<((u8, u8), u8)> {
     let (Some(area), Some(here)) = (observation.area.as_ref(), at(observation)) else {
         return Vec::new();
     };
@@ -659,7 +664,7 @@ fn shores(observation: &Observation) -> Vec<((u8, u8), u8)> {
             }
             let water = [(0, 1, DOWN), (0, -1, UP), (-1, 0, LEFT), (1, 0, RIGHT)]
                 .into_iter()
-                .find(|&(dx, dy, _)| mark(area, x + dx, y + dy) == AREA_WATER);
+                .find(|&(dx, dy, _)| mark(area, x + dx, y + dy) == wanted);
             if let Some((_, _, toward)) = water {
                 let distance = (x - here.0).abs() + (y - here.1).abs();
                 found.push((distance, ((x as u8, y as u8), toward)));
@@ -673,28 +678,37 @@ fn shores(observation: &Observation) -> Vec<((u8, u8), u8)> {
 /// Walk to the nearest shore of `map` that can be reached and face its
 /// water. Ends on the overworld with water in front of the player.
 pub fn face_water(driver: &mut impl Driver, map: MapKey) -> Result<Observation> {
+    face_mark(driver, map, AREA_WATER)
+}
+
+/// Walk to the nearest land tile of `map` beside a tile marked `wanted`
+/// that can be reached, and face that tile.
+pub(crate) fn face_mark(driver: &mut impl Driver, map: MapKey, wanted: u8) -> Result<Observation> {
     let mut observation = clear(driver, SCENE_BUDGET)?;
-    for (tile, toward) in shores(&observation).into_iter().take(12) {
+    for (tile, toward) in beside(&observation, wanted).into_iter().take(12) {
         let Ok(standing) = leg(driver, map, Goal::Tile(tile.0, tile.1), &[]) else {
             observation = clear(driver, SCENE_BUDGET)?;
             continue;
         };
         if walk::map_key(&standing) != Some(map) {
-            return Err(
-                format!("Left the map on the way to water: {}", describe(&standing)).into(),
-            );
+            return Err(format!("Left the map on the way: {}", describe(&standing)).into());
         }
         observation = walk::tap(driver, toward)?;
         if observation.scene != Scene::Overworld {
             observation = clear(driver, SCENE_BUDGET)?;
         }
         if at(&observation) == Some((i32::from(tile.0), i32::from(tile.1)))
-            && observation.ahead() == Some(AREA_WATER)
+            && observation.ahead() == Some(wanted)
         {
             return Ok(observation);
         }
     }
-    Err(format!("No shore could be reached: {}", describe(&observation)).into())
+    Err(format!(
+        "No tile beside a '{}' could be reached: {}",
+        char::from(wanted),
+        describe(&observation)
+    )
+    .into())
 }
 
 /// The Mystery Egg errand is still ahead: there is no Pokemon yet, or the
@@ -878,11 +892,11 @@ mod tests {
         // (1, 0) is land with water to its right. (1, 1) is grass, (3, 2)
         // has water above and below, and a person or a tree is not a place to stand.
         assert_eq!(
-            shores(&observation),
+            beside(&observation, AREA_WATER),
             vec![((2, 2), UP), ((1, 0), RIGHT), ((3, 2), DOWN)]
         );
         observation.area = None;
-        assert!(shores(&observation).is_empty());
+        assert!(beside(&observation, AREA_WATER).is_empty());
     }
 
     #[test]

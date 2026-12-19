@@ -291,7 +291,7 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "hunt",
-        usage: "Usage: pokebrute hunt --session DIRECTORY --map NAME [options]\n  --session DIRECTORY  English Crystal 1.1 session. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --map NAME  Observation map, such as ROUTE_29. Required, except odd-egg.\n  --method NAME  grass, fish, headbutt, or odd-egg. Default: grass.\n  --target SPEC  shiny, perfect, species:N, or item:N. Default: shiny.\n  --frames N  Frames after the continue screen. Default: 20000.\n  --catch  On a match, throw balls from the bag, save in the game, and seal.\n  --trace  Write scene, place, battle, and text changes to standard error.\nWalk visible grass on that map and print each trial. A match stops\nbefore any further button. The report names the published save revision\nthe hunt started from. Without --catch this does not save and does not seal.\nWith --catch a match is followed by balls from the Balls pocket. It never\nchooses FIGHT or RUN. A catch is saved in the game, and the keep record\nnames the revision before the encounter, the revision after that save,\nand the four DVs. A Pokemon that breaks out of every ball is not a keep.\nThe save must already be on that map.\nfish casts the rod registered on SELECT at the water the player faces.\nheadbutt answers YES at the tree the player faces. Neither walks, and\neach stops before a button unless the tile in front is water, or a\nheadbutt tree. Headbutt has not been played on the commercial ROM yet.\nThe reach command's old-rod stop is where a fish hunt starts.\nodd-egg presses nothing: it prints the Odd Egg's odds and its fourteen eggs.",
+        usage: "Usage: pokebrute hunt --session DIRECTORY --map NAME [options]\n  --session DIRECTORY  English Crystal 1.1 session. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --map NAME  Observation map, such as ROUTE_29. Required, except odd-egg.\n  --method NAME  grass, fish, headbutt, or odd-egg. Default: grass.\n  --target SPEC  shiny, perfect, species:N, or item:N. Default: shiny.\n  --frames N  Frames after the continue screen. Default: 20000.\n  --catch  On a match, throw balls from the bag, save in the game, and seal.\n  --trace  Write scene, place, battle, and text changes to standard error.\nWalk visible grass on that map and print each trial. A match stops\nbefore any further button. The report names the published save revision\nthe hunt started from. Without --catch this does not save and does not seal.\nWith --catch a match is followed by balls from the Balls pocket. It never\nchooses FIGHT or RUN. A catch is saved in the game, and the keep record\nnames the revision before the encounter, the revision after that save,\nand the four DVs. A Pokemon that breaks out of every ball is not a keep.\nThe save must already be on that map.\nfish casts the rod registered on SELECT at the water the player faces.\nheadbutt answers YES at the tree the player faces. Neither walks, and\neach stops before a button unless the tile in front is water, or a\nheadbutt tree. A headbutt trial names the tree's score and its table.\nThe reach command's old-rod and headbutt stops are where they start.\nodd-egg presses nothing: it prints the Odd Egg's odds and its fourteen eggs.",
         options: &[
             value("--session"),
             value("--backend"),
@@ -307,7 +307,7 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "reach",
-        usage: "Usage: pokebrute reach --session DIRECTORY [options]\n  --session DIRECTORY  English Crystal 1.1 session. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --starter NAME  chikorita, cyndaquil, or totodile. Default: cyndaquil.\n  --until STOP  grass, poke-balls, or old-rod. Default: grass.\n  --trace  Write scene, place, battle, and text changes to standard error.\nPlay from a new game, or the current save, to Route 29.\nStop on land once grass is visible, then save in the game.\nWith poke-balls, first carry the Mystery Egg from Route 30 to Elm,\nwhich is how the game hands over its first five Poke Balls.\nWith old-rod, play on from there: train on Route 31, win Falkner's badge,\ntake the egg from Elm's aide, cross Route 32, accept the Old Rod, put it\non SELECT, and stop on Route 32 facing water. It fights trainers and wild\nPokemon with the local move policy and heals at the Pokemon Centers.\nThis does not hunt and does not seal a result.",
+        usage: "Usage: pokebrute reach --session DIRECTORY [options]\n  --session DIRECTORY  English Crystal 1.1 session. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --starter NAME  chikorita, cyndaquil, or totodile. Default: cyndaquil.\n  --until STOP  grass, poke-balls, old-rod, or headbutt. Default: grass.\n  --trace  Write scene, place, battle, and text changes to standard error.\nPlay from a new game, or the current save, to Route 29.\nStop on land once grass is visible, then save in the game.\nWith poke-balls, first carry the Mystery Egg from Route 30 to Elm,\nwhich is how the game hands over its first five Poke Balls.\nWith old-rod, play on from there: train on Route 31, win Falkner's badge,\ntake the egg from Elm's aide, cross Route 32, accept the Old Rod, put it\non SELECT, and stop on Route 32 facing water. It fights trainers and wild\nPokemon with the local move policy and heals at the Pokemon Centers.\nWith headbutt, play on again: Union Cave, Azalea Town, Kurt and the\nSlowpoke Well, Bugsy's badge, the rival, the Farfetch'd in Ilex Forest,\nHM01, and TM02. For Cut and then for Headbutt the lead forgets a move:\nits first with no power, or else its weakest. The game does not let\nCut be forgotten. The stop is in Ilex Forest facing a tree.\nThis does not hunt and does not seal a result.",
         options: &[
             value("--session"),
             value("--backend"),
@@ -1025,7 +1025,9 @@ fn reach_stop(
     starter: pokebrute::search::CrystalStarter,
     until: &str,
 ) -> Result<pokebrute::observation::Observation> {
-    if until == "old-rod" {
+    if until == "headbutt" {
+        pokebrute::tree::reach_ilex_forest_with_headbutt(driver, starter)
+    } else if until == "old-rod" {
         pokebrute::rod::reach_route_32_with_rod(driver, starter)
     } else if until == "poke-balls" {
         pokebrute::errand::reach_route_29_with_poke_balls(driver, starter)
@@ -1055,11 +1057,17 @@ fn reach(options: &BTreeMap<String, String>) -> Result<()> {
         None | Some("grass") => "grass",
         Some("poke-balls") => "poke-balls",
         Some("old-rod") => "old-rod",
+        Some("headbutt") => "headbutt",
         Some(other) => {
-            return Err(format!("--until takes grass, poke-balls, or old-rod, not {other}").into());
+            return Err(format!(
+                "--until takes grass, poke-balls, old-rod, or headbutt, not {other}"
+            )
+            .into());
         }
     };
-    let (stop_map, stop_key) = if until == "old-rod" {
+    let (stop_map, stop_key) = if until == "headbutt" {
+        ("ILEX_FOREST", game::methods::map_key("ILEX_FOREST"))
+    } else if until == "old-rod" {
         ("ROUTE_32", game::methods::map_key("ROUTE_32"))
     } else {
         ("ROUTE_29", Some((24, 3)))
@@ -1094,7 +1102,10 @@ fn reach(options: &BTreeMap<String, String>) -> Result<()> {
         .as_ref()
         .is_some_and(|rows| rows.iter().any(|row| row.contains(',')));
     let water_ahead = standing.ahead() == Some(pokebrute::observation::AREA_WATER);
-    let arrived = if until == "old-rod" {
+    let tree_ahead = standing.ahead() == Some(pokebrute::observation::AREA_HEADBUTT_TREE);
+    let arrived = if until == "headbutt" {
+        tree_ahead && pokebrute::tree::knows(&standing, pokebrute::tree::HEADBUTT) == Some(true)
+    } else if until == "old-rod" {
         water_ahead && standing.registered_item == Some(pokebrute::rod::OLD_ROD)
     } else {
         grass
@@ -1146,6 +1157,8 @@ fn reach(options: &BTreeMap<String, String>) -> Result<()> {
             "y": location.y,
             "grass_visible": grass,
             "water_ahead": water_ahead,
+            "tree_ahead": tree_ahead,
+            "knows_headbutt": pokebrute::tree::knows(&saved, pokebrute::tree::HEADBUTT),
             "registered_item": saved.registered_item,
             "old_rod": pokebrute::rod::has_rod(&saved),
             "badges": saved.player.as_ref().map(|player| player.badges),

@@ -18,6 +18,7 @@ pub mod search;
 pub mod session;
 #[cfg(test)]
 mod testkit;
+pub mod tree;
 pub mod walk;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;

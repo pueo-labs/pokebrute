@@ -1,5 +1,6 @@
 use crate::Result;
 
+mod battle_tables;
 pub mod collection;
 mod method_tables;
 pub mod methods;
@@ -487,7 +488,7 @@ pub fn gen1_party_stats(record: &[u8]) -> ([u16; 5], [u16; 5]) {
     )
 }
 
-/// A move from the pinned move table.
+/// A move from the pinned move table of its game.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MoveData {
     pub name: &'static str,
@@ -498,9 +499,16 @@ pub struct MoveData {
     pub pp: u8,
 }
 
-pub fn move_data(id: u8) -> Option<MoveData> {
+/// Move ids, species indexes, and the type chart differ between the two
+/// games: Crystal adds moves, species, and the Dark and Steel types, and it
+/// numbers species by Pokedex where Yellow uses its internal order.
+pub fn move_data(game: Game, id: u8) -> Option<MoveData> {
+    let table: &[Option<tables::MoveRow>] = match game {
+        Game::Yellow => &tables::MOVES,
+        Game::Crystal => &battle_tables::CRYSTAL_MOVES,
+    };
     let (name, effect, power, kind, accuracy, pp) =
-        tables::MOVES.get(usize::from(id)).copied().flatten()?;
+        table.get(usize::from(id)).copied().flatten()?;
     Some(MoveData {
         name,
         effect,
@@ -511,18 +519,23 @@ pub fn move_data(id: u8) -> Option<MoveData> {
     })
 }
 
-pub fn species_types(species: u8) -> Option<[u8; 2]> {
-    tables::SPECIES_TYPES
-        .get(usize::from(species))
-        .copied()
-        .flatten()
+pub fn species_types(game: Game, species: u8) -> Option<[u8; 2]> {
+    let table: &[Option<[u8; 2]>] = match game {
+        Game::Yellow => &tables::SPECIES_TYPES,
+        Game::Crystal => &battle_tables::CRYSTAL_SPECIES_TYPES,
+    };
+    table.get(usize::from(species)).copied().flatten()
 }
 
 /// Type effectiveness in tenths (10 neutral) of `kind` against both of the
 /// defender's types; a single-type defender lists its type twice.
-pub fn effectiveness(kind: u8, defender: [u8; 2]) -> u32 {
+pub fn effectiveness(game: Game, kind: u8, defender: [u8; 2]) -> u32 {
+    let chart: &[(u8, u8, u8)] = match game {
+        Game::Yellow => &tables::TYPE_MATCHUPS,
+        Game::Crystal => &battle_tables::CRYSTAL_TYPE_MATCHUPS,
+    };
     let one = |target: u8| {
-        tables::TYPE_MATCHUPS
+        chart
             .iter()
             .find(|(attacker, defending, _)| *attacker == kind && *defending == target)
             .map_or(10, |(_, _, multiplier)| u32::from(*multiplier))
@@ -535,18 +548,40 @@ pub fn effectiveness(kind: u8, defender: [u8; 2]) -> u32 {
     }
 }
 
+/// Effects whose move the policy never picks: it faints the user, rarely
+/// hits, or needs a state the policy does not set up.
+const UNHELPFUL: [&str; 8] = [
+    "EXPLODE_EFFECT",
+    "OHKO_EFFECT",
+    "EFFECT_SELFDESTRUCT",
+    "EFFECT_OHKO",
+    "EFFECT_COUNTER",
+    "EFFECT_MIRROR_COAT",
+    "EFFECT_DREAM_EATER",
+    // It leaves the opponent at 1 HP, so it can never end a battle.
+    "EFFECT_FALSE_SWIPE",
+];
+
 /// Expected-damage preference for choosing a move, in arbitrary units:
 /// power times accuracy, 1.5x for a type the attacker shares, times type
-/// effectiveness. Status moves, self-destructing moves, and one-hit KO moves
-/// score 0; fixed-damage moves count as power 40.
-pub fn move_score(id: u8, attacker: [u8; 2], defender: [u8; 2]) -> u32 {
-    let Some(data) = move_data(id) else {
+/// effectiveness. Status moves, self-destructing moves, one-hit KO moves,
+/// and moves that only answer another move score 0. A move whose damage
+/// the table does not give (fixed damage, or Crystal's power of 1 for a
+/// value worked out in battle) counts as power 40.
+pub fn move_score(game: Game, id: u8, attacker: [u8; 2], defender: [u8; 2]) -> u32 {
+    let Some(data) = move_data(game, id) else {
         return 0;
     };
-    if data.power == 0 || data.effect == "EXPLODE_EFFECT" || data.effect == "OHKO_EFFECT" {
+    if data.power == 0 || UNHELPFUL.contains(&data.effect) || data.effect == "EFFECT_SNORE" {
         return 0;
     }
-    let power = if data.effect == "SPECIAL_DAMAGE_EFFECT" {
+    let fixed = matches!(
+        data.effect,
+        "SPECIAL_DAMAGE_EFFECT" | "EFFECT_STATIC_DAMAGE" | "EFFECT_LEVEL_DAMAGE"
+    );
+    // Yellow's table keeps its own power for such moves, as before.
+    let worked_out = game == Game::Crystal && data.power == 1;
+    let power = if fixed || worked_out {
         40
     } else {
         u32::from(data.power)
@@ -556,7 +591,7 @@ pub fn move_score(id: u8, attacker: [u8; 2], defender: [u8; 2]) -> u32 {
     } else {
         10
     };
-    power * u32::from(data.accuracy) * stab * effectiveness(data.kind, defender) / 100
+    power * u32::from(data.accuracy) * stab * effectiveness(game, data.kind, defender) / 100
 }
 
 /// Construct a valid 32 KiB Yellow save with one party Pokemon for tests and validation.
@@ -692,13 +727,16 @@ mod tests {
         const THUNDERSHOCK: u8 = 84;
         const TACKLE: u8 = 33;
         const GROWL: u8 = 45;
+        let species_types = |species| species_types(Game::Yellow, species);
+        let move_data = |id| move_data(Game::Yellow, id);
+        let move_score = |id, attacker, defender| move_score(Game::Yellow, id, attacker, defender);
         let pikachu = species_types(0x54).unwrap();
         let eevee = species_types(0x66).unwrap();
         let geodude = species_types(0xa9).unwrap();
         let pidgey = species_types(0x24).unwrap();
         assert_eq!(move_data(THUNDERSHOCK).unwrap().name, "THUNDERSHOCK");
         assert_eq!(
-            effectiveness(move_data(THUNDERSHOCK).unwrap().kind, eevee),
+            effectiveness(Game::Yellow, move_data(THUNDERSHOCK).unwrap().kind, eevee),
             10
         );
         // Electric has no effect on Ground; Geodude is Rock and Ground.
@@ -706,7 +744,50 @@ mod tests {
         // Electric is super effective on Flying Pidgey, with same-type bonus.
         assert!(move_score(THUNDERSHOCK, pikachu, pidgey) > move_score(TACKLE, pikachu, pidgey));
         assert_eq!(move_score(GROWL, pikachu, eevee), 0);
+        // Counter has power 1 in Yellow's table and scores as that, far
+        // below Tackle.
+        const COUNTER: u8 = 68;
+        assert_eq!(move_data(COUNTER).unwrap().power, 1);
+        assert!(move_score(COUNTER, pikachu, eevee) * 10 < move_score(TACKLE, pikachu, eevee));
         assert!(move_score(TACKLE, pikachu, geodude) > 0);
+    }
+
+    #[test]
+    fn crystal_moves_are_scored_with_crystal_species_and_types() {
+        const TACKLE: u8 = 33;
+        const EMBER: u8 = 52;
+        const LEER: u8 = 43;
+        const CUT: u8 = 15;
+        const HEADBUTT: u8 = 29;
+        const BITE: u8 = 44;
+        const FURY_CUTTER: u8 = 210;
+        const NIGHT_SHADE: u8 = 101;
+        let types = |species| species_types(Game::Crystal, species).unwrap();
+        let score = |id, attacker, defender| move_score(Game::Crystal, id, attacker, defender);
+        // Species are Pokedex numbers: Quilava 156, Gastly 92, Croconaw
+        // 159, Scyther 123, Magnemite 81, Rattata 19.
+        let (quilava, gastly, croconaw) = (types(156), types(92), types(159));
+        assert_eq!(quilava, [20, 20]);
+        assert_eq!(gastly, [8, 3]);
+        assert_eq!(move_data(Game::Crystal, CUT).unwrap().name, "CUT");
+        assert_eq!(move_data(Game::Crystal, HEADBUTT).unwrap().name, "HEADBUTT");
+        assert_eq!(move_data(Game::Crystal, FURY_CUTTER).unwrap().kind, 7);
+        // Normal moves do nothing to a Ghost. Ember does.
+        assert_eq!(score(TACKLE, quilava, gastly), 0);
+        assert!(score(EMBER, quilava, gastly) > 0);
+        assert_eq!(score(LEER, quilava, gastly), 0);
+        // Water resists Fire, so Tackle is the better move on Croconaw.
+        assert!(score(TACKLE, quilava, croconaw) > score(EMBER, quilava, croconaw));
+        // Fire is doubled on Bug and Flying Scyther is hit normally by it.
+        assert!(score(EMBER, quilava, types(123)) > score(TACKLE, quilava, types(123)));
+        // Bite is Dark in this game and Steel resists Normal.
+        assert_eq!(move_data(Game::Crystal, BITE).unwrap().kind, 27);
+        assert_eq!(effectiveness(Game::Crystal, 0, types(81)), 5);
+        // A level-damage move still cannot touch a Normal type.
+        assert_eq!(score(NIGHT_SHADE, gastly, types(19)), 0);
+        assert!(score(NIGHT_SHADE, gastly, quilava) > 0);
+        // The same number is another species in Yellow's own order.
+        assert_ne!(species_types(Game::Yellow, 92), Some(gastly));
     }
 
     #[test]
