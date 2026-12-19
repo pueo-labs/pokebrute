@@ -1055,6 +1055,32 @@ impl SearchDriver for WorkerDriver<'_> {
     }
 }
 
+impl<D: SearchDriver> SearchDriver for crate::routine::Traced<'_, D> {
+    fn game(&self) -> crate::game::Game {
+        self.inner.game()
+    }
+
+    fn restore(&mut self, checkpoint: &str) -> Result<()> {
+        self.inner.restore(checkpoint)
+    }
+
+    fn mark(&mut self) -> Result<()> {
+        self.inner.mark()
+    }
+
+    fn rewind(&mut self) -> Result<()> {
+        self.inner.rewind()
+    }
+
+    fn idle(&mut self, frames: u64) -> Result<()> {
+        self.inner.idle(frames)
+    }
+
+    fn checkpoint(&mut self, label: &str) -> Result<String> {
+        self.inner.checkpoint(label)
+    }
+}
+
 /// A worker's position in delay order. The worker's in-memory mark holds the
 /// base checkpoint advanced by `at` idle frames, so an attempt only runs the
 /// gap from the previous delay instead of the whole delay. Delays below the

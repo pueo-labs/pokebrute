@@ -61,7 +61,12 @@ exists only on the server.
   trial names `tree_score` (bad, good, or rare), `battles_in_ten`, and the
   `table` that tree uses: tell the user when the tree they face is a bad
   one. Quote the `odds` line of the report, never one in 8192
-  from memory: the Odd Egg, for one, is 14 in 100 and is not played. With `catch: true` a match is followed by Poke Balls, an
+  from memory: the Odd Egg, for one, is 14 in 100. `method: "odd-egg"` with
+  `map: "DAY_CARE"` hunts it from a save that faces the Day-Care Man,
+  where `reach` with `until: "day-care"` stops: each attempt restores a
+  checkpoint there and reads the egg, and `eggs` lists every one. He gives
+  the Odd Egg once, so a save that already took it reads none. With `catch: true` a match is followed by Poke Balls
+  (for the Odd Egg, by the rest of the Day-Care Man's talk), an
   in-game save, and a keep record. Ask the user before setting `catch`:
   it spends their Poke Balls and saves their game.
 - `grind` (Yellow): battles on Route 1 until the lead reaches

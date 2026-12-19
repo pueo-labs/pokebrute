@@ -291,7 +291,7 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "hunt",
-        usage: "Usage: pokebrute hunt --session DIRECTORY --map NAME [options]\n  --session DIRECTORY  English Crystal 1.1 session. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --map NAME  Observation map, such as ROUTE_29. Required, except odd-egg.\n  --method NAME  grass, fish, headbutt, or odd-egg. Default: grass.\n  --target SPEC  shiny, perfect, species:N, or item:N. Default: shiny.\n  --frames N  Frames after the continue screen. Default: 20000.\n  --catch  On a match, throw balls from the bag, save in the game, and seal.\n  --trace  Write scene, place, battle, and text changes to standard error.\nWalk visible grass on that map and print each trial. A match stops\nbefore any further button. The report names the published save revision\nthe hunt started from. Without --catch this does not save and does not seal.\nWith --catch a match is followed by balls from the Balls pocket. It never\nchooses FIGHT or RUN. A catch is saved in the game, and the keep record\nnames the revision before the encounter, the revision after that save,\nand the four DVs. A Pokemon that breaks out of every ball is not a keep.\nThe save must already be on that map.\nfish casts the rod registered on SELECT at the water the player faces.\nheadbutt answers YES at the tree the player faces. Neither walks, and\neach stops before a button unless the tile in front is water, or a\nheadbutt tree. A headbutt trial names the tree's score and its table.\nThe reach command's old-rod and headbutt stops are where they start.\nodd-egg presses nothing: it prints the Odd Egg's odds and its fourteen eggs.",
+        usage: "Usage: pokebrute hunt --session DIRECTORY --map NAME [options]\n  --session DIRECTORY  English Crystal 1.1 session. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --map NAME  Observation map, such as ROUTE_29. Required, except odd-egg.\n  --method NAME  grass, fish, headbutt, or odd-egg. Default: grass.\n  --target SPEC  shiny, perfect, species:N, or item:N. Default: shiny.\n  --frames N  Frames after the continue screen. Default: 20000.\n  --catch  On a match, throw balls from the bag, save in the game, and seal.\n  --trace  Write scene, place, battle, and text changes to standard error.\nWalk visible grass on that map and print each trial. A match stops\nbefore any further button. The report names the published save revision\nthe hunt started from. Without --catch this does not save and does not seal.\nWith --catch a match is followed by balls from the Balls pocket. It never\nchooses FIGHT or RUN. A catch is saved in the game, and the keep record\nnames the revision before the encounter, the revision after that save,\nand the four DVs. A Pokemon that breaks out of every ball is not a keep.\nThe save must already be on that map.\nfish casts the rod registered on SELECT at the water the player faces.\nheadbutt answers YES at the tree the player faces. Neither walks, and\neach stops before a button unless the tile in front is water, or a\nheadbutt tree. A headbutt trial names the tree's score and its table.\nThe reach command's old-rod and headbutt stops are where they start.\nodd-egg starts in the Day Care facing the Day-Care Man, where the reach\ncommand's day-care stop ends. Each attempt restores that point, waits its\nown number of frames, talks to him, and reads the egg. An egg that does not\nmatch is never saved. --catch keeps a match: it lets him finish, saves in\nthe game, and seals. Without it a match is reported and not kept.\nThe Odd Egg is 14 in 100 shiny, not one in 8192.",
         options: &[
             value("--session"),
             value("--backend"),
@@ -307,7 +307,7 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "reach",
-        usage: "Usage: pokebrute reach --session DIRECTORY [options]\n  --session DIRECTORY  English Crystal 1.1 session. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --starter NAME  chikorita, cyndaquil, or totodile. Default: cyndaquil.\n  --until STOP  grass, poke-balls, old-rod, or headbutt. Default: grass.\n  --trace  Write scene, place, battle, and text changes to standard error.\nPlay from a new game, or the current save, to Route 29.\nStop on land once grass is visible, then save in the game.\nWith poke-balls, first carry the Mystery Egg from Route 30 to Elm,\nwhich is how the game hands over its first five Poke Balls.\nWith old-rod, play on from there: train on Route 31, win Falkner's badge,\ntake the egg from Elm's aide, cross Route 32, accept the Old Rod, put it\non SELECT, and stop on Route 32 facing water. It fights trainers and wild\nPokemon with the local move policy and heals at the Pokemon Centers.\nWith headbutt, play on again: Union Cave, Azalea Town, Kurt and the\nSlowpoke Well, Bugsy's badge, the rival, the Farfetch'd in Ilex Forest,\nHM01, and TM02. For Cut and then for Headbutt the lead forgets a move:\nits first with no power, or else its weakest. The game does not let\nCut be forgotten. The stop is in Ilex Forest facing a tree.\nThis does not hunt and does not seal a result.",
+        usage: "Usage: pokebrute reach --session DIRECTORY [options]\n  --session DIRECTORY  English Crystal 1.1 session. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --starter NAME  chikorita, cyndaquil, or totodile. Default: cyndaquil.\n  --until STOP  grass, poke-balls, old-rod, headbutt, or day-care.\n      Default: grass.\n  --trace  Write scene, place, battle, and text changes to standard error.\nPlay from a new game, or the current save, to Route 29.\nStop on land once grass is visible, then save in the game.\nWith poke-balls, first carry the Mystery Egg from Route 30 to Elm,\nwhich is how the game hands over its first five Poke Balls.\nWith old-rod, play on from there: train on Route 31, win Falkner's badge,\ntake the egg from Elm's aide, cross Route 32, accept the Old Rod, put it\non SELECT, and stop on Route 32 facing water. It fights trainers and wild\nPokemon with the local move policy and heals at the Pokemon Centers.\nWith headbutt, play on again: Union Cave, Azalea Town, Kurt and the\nSlowpoke Well, Bugsy's badge, the rival, the Farfetch'd in Ilex Forest,\nHM01, and TM02. For Cut and then for Headbutt the lead forgets a move:\nits first with no power, or else its weakest. The game does not let\nCut be forgotten. The stop is in Ilex Forest facing a tree.\nWith day-care, play on north through the gate and up Route 34 into the\nDay Care, and stop facing the Day-Care Man without talking to him.\nThis does not hunt and does not seal a result.",
         options: &[
             value("--session"),
             value("--backend"),
@@ -1025,7 +1025,9 @@ fn reach_stop(
     starter: pokebrute::search::CrystalStarter,
     until: &str,
 ) -> Result<pokebrute::observation::Observation> {
-    if until == "headbutt" {
+    if until == "day-care" {
+        pokebrute::egg::reach_day_care(driver, starter)
+    } else if until == "headbutt" {
         pokebrute::tree::reach_ilex_forest_with_headbutt(driver, starter)
     } else if until == "old-rod" {
         pokebrute::rod::reach_route_32_with_rod(driver, starter)
@@ -1058,14 +1060,17 @@ fn reach(options: &BTreeMap<String, String>) -> Result<()> {
         Some("poke-balls") => "poke-balls",
         Some("old-rod") => "old-rod",
         Some("headbutt") => "headbutt",
+        Some("day-care") => "day-care",
         Some(other) => {
             return Err(format!(
-                "--until takes grass, poke-balls, old-rod, or headbutt, not {other}"
+                "--until takes grass, poke-balls, old-rod, headbutt, or day-care, not {other}"
             )
             .into());
         }
     };
-    let (stop_map, stop_key) = if until == "headbutt" {
+    let (stop_map, stop_key) = if until == "day-care" {
+        ("DAY_CARE", game::methods::map_key("DAY_CARE"))
+    } else if until == "headbutt" {
         ("ILEX_FOREST", game::methods::map_key("ILEX_FOREST"))
     } else if until == "old-rod" {
         ("ROUTE_32", game::methods::map_key("ROUTE_32"))
@@ -1103,7 +1108,10 @@ fn reach(options: &BTreeMap<String, String>) -> Result<()> {
         .is_some_and(|rows| rows.iter().any(|row| row.contains(',')));
     let water_ahead = standing.ahead() == Some(pokebrute::observation::AREA_WATER);
     let tree_ahead = standing.ahead() == Some(pokebrute::observation::AREA_HEADBUTT_TREE);
-    let arrived = if until == "headbutt" {
+    let faces_the_man = pokebrute::egg::faces_the_man(&standing);
+    let arrived = if until == "day-care" {
+        faces_the_man
+    } else if until == "headbutt" {
         tree_ahead && pokebrute::tree::knows(&standing, pokebrute::tree::HEADBUTT) == Some(true)
     } else if until == "old-rod" {
         water_ahead && standing.registered_item == Some(pokebrute::rod::OLD_ROD)
@@ -1158,6 +1166,7 @@ fn reach(options: &BTreeMap<String, String>) -> Result<()> {
             "grass_visible": grass,
             "water_ahead": water_ahead,
             "tree_ahead": tree_ahead,
+            "faces_day_care_man": pokebrute::egg::faces_the_man(&saved),
             "knows_headbutt": pokebrute::tree::knows(&saved, pokebrute::tree::HEADBUTT),
             "registered_item": saved.registered_item,
             "old_rod": pokebrute::rod::has_rod(&saved),
@@ -1217,6 +1226,39 @@ fn hunt_once(
     Ok(hunted)
 }
 
+/// Hunt the Odd Egg from a save that faces the Day-Care Man. With `keep`, a
+/// match is followed by the rest of his talk and an in-game save. Without
+/// it the checkpoint from before the egg is restored once the match has
+/// been read, so that stopping the worker publishes nothing: the game
+/// writes a new member's mail slot to save RAM as the egg is handed over.
+fn hunt_egg_once(
+    driver: &mut impl pokebrute::search::SearchDriver,
+    target: pokebrute::hunt::Target,
+    frames: u64,
+    keep: bool,
+) -> Result<(Hunted, Vec<pokebrute::egg::Seen>)> {
+    pokebrute::routine::continue_saved_game(driver, 6000)?;
+    let hunt = pokebrute::egg::hunt_odd_egg(driver, target, frames)?;
+    let mut hunted = Hunted {
+        played: hunt.played,
+        catch: None,
+        saved: false,
+        save_error: None,
+    };
+    if let (true, "match", Some(reading)) = (keep, hunted.played.stop, hunted.played.reading) {
+        // A failed save must not lose the report of what was received.
+        let saved = pokebrute::egg::finish_talk(driver, reading)
+            .and_then(|_| pokebrute::search::save_in_game(driver));
+        match saved {
+            Ok(_) => hunted.saved = true,
+            Err(error) => hunted.save_error = Some(error.to_string()),
+        }
+    } else if hunted.played.stop == "match" {
+        driver.restore(&hunt.base)?;
+    }
+    Ok((hunted, hunt.seen))
+}
+
 /// Boot the session's newest save in a new worker and say whether the party
 /// it loads holds a Pokemon with this species and these DVs. None means the
 /// party was not read, which is not the same as not holding it.
@@ -1267,40 +1309,16 @@ fn hunt(options: &BTreeMap<String, String>) -> Result<()> {
     let directory = Path::new(options.get("--session").ok_or("Missing --session")?);
     require_crystal(directory)?;
     let chosen = options.get("--method").map_or("grass", String::as_str);
-    if chosen == "odd-egg" {
-        // Named, not played: the odds and the fourteen eggs, so that a
-        // result from the Day Care is never read against one in 8192.
-        let target = hunt_target(options.get("--target").map_or("shiny", String::as_str))?;
-        hunt::admit_target(Method::OddEgg, target)?;
-        let eggs: Vec<serde_json::Value> = game::methods::odd_eggs()
-            .iter()
-            .map(|egg| {
-                serde_json::json!({
-                    "species": game::methods::species_name(egg.species),
-                    "species_index": egg.species,
-                    "percent": egg.percent,
-                    "shiny": egg.shiny,
-                    "attack": egg.dvs.attack,
-                    "defense": egg.dvs.defense,
-                    "speed": egg.dvs.speed,
-                    "special": egg.dvs.special,
-                })
-            })
-            .collect();
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "method": Method::OddEgg.name(),
-                "played": false,
-                "odds": hunt::odds(Method::OddEgg, None),
-                "shiny_percent": game::methods::odd_egg_shiny_percent(),
-                "eggs": eggs,
-                "note": "This build does not play the Day Care. Nothing was pressed and nothing was saved.",
-            }))?
-        );
-        return Ok(());
-    }
-    let map_name = hunt_map(options.get("--map").ok_or("Missing --map")?)?;
+    let odd_egg = chosen == "odd-egg";
+    // The Odd Egg is hunted in one place, so its map is not asked for.
+    let map_name = match options.get("--map") {
+        Some(name) if odd_egg && name != "DAY_CARE" => {
+            return Err("The Odd Egg hunt is in DAY_CARE. Leave --map out.".into());
+        }
+        Some(name) => hunt_map(name)?,
+        None if odd_egg => "DAY_CARE".to_string(),
+        None => return Err("Missing --map".into()),
+    };
     let target = hunt_target(
         options
             .get("--target")
@@ -1316,6 +1334,7 @@ fn hunt(options: &BTreeMap<String, String>) -> Result<()> {
         "grass" => Method::WildGrass { map },
         "fish" => Method::Fishing { map },
         "headbutt" => Method::Headbutt { map },
+        "odd-egg" => Method::OddEgg,
         other => {
             return Err(
                 format!("--method takes grass, fish, headbutt, or odd-egg, not {other}").into(),
@@ -1340,7 +1359,18 @@ fn hunt(options: &BTreeMap<String, String>) -> Result<()> {
         )
         .into());
     }
-    let hunted = if options.contains_key("--trace") {
+    let mut eggs = None;
+    let hunted = if odd_egg {
+        let hunted = if options.contains_key("--trace") {
+            hunt_egg_once(&mut Traced::new(&mut driver), target, frames, catch)
+        } else {
+            hunt_egg_once(&mut driver, target, frames, catch)
+        };
+        hunted.map(|(hunted, seen)| {
+            eggs = Some(seen);
+            hunted
+        })
+    } else if options.contains_key("--trace") {
         hunt_once(&mut Traced::new(&mut driver), method, target, frames, catch)
     } else {
         hunt_once(&mut driver, method, target, frames, catch)
@@ -1349,6 +1379,30 @@ fn hunt(options: &BTreeMap<String, String>) -> Result<()> {
     client.stop()?;
     let hunted = hunted?;
     let mut report = hunt::report(&hunted.played, Some(save_revision));
+    if let Some(seen) = &eggs {
+        // An egg is read from the party, so every attempt names what it
+        // was. `tries` is the attempts made.
+        report["eggs"] = seen
+            .iter()
+            .map(|egg| {
+                serde_json::json!({
+                    "delay": egg.delay,
+                    "species": game::methods::species_name(egg.species_index),
+                    "species_index": egg.species_index,
+                    "shiny": egg.shiny,
+                    "attack": egg.dvs.attack,
+                    "defense": egg.dvs.defense,
+                    "speed": egg.dvs.speed,
+                    "special": egg.dvs.special,
+                })
+            })
+            .collect();
+        report["shiny_percent"] = serde_json::json!(game::methods::odd_egg_shiny_percent());
+        report["saved_in_game"] = serde_json::json!(hunted.saved);
+        report["note"] = serde_json::json!(
+            "Each attempt restored the checkpoint in front of the Day-Care Man. An egg that did not match was never in the saved game. A match is a sealed keep only when sealed is true."
+        );
+    }
     if let Some(caught) = hunted.catch {
         report["catch"] = serde_json::json!({
             "end": caught.end.label(),
@@ -1410,11 +1464,11 @@ fn hunt(options: &BTreeMap<String, String>) -> Result<()> {
                     }
                 }
             }
-            Err(error) => failure = Some(format!("The catch was saved but not sealed: {error}")),
+            Err(error) => failure = Some(format!("The match was saved but not sealed: {error}")),
         }
     }
     if let Some(error) = &hunted.save_error {
-        failure = Some(format!("The catch was not saved in the game: {error}"));
+        failure = Some(format!("The match was not saved in the game: {error}"));
     }
     if let Some(error) = &failure {
         report["seal_error"] = serde_json::json!(error);

@@ -456,3 +456,180 @@ fn a_blank_cartridge_is_played_to_headbutt_and_a_tree_is_shaken() {
     }));
     assert_eq!(fs::read(&rom).unwrap(), original_rom);
 }
+
+#[test]
+#[ignore = "Requires the private Crystal ROM and built native bridge; see docs/development.md"]
+fn a_blank_cartridge_is_played_to_the_day_care_and_an_odd_egg_is_kept() {
+    let project = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let rom = project.join(".local/fixtures/crystal/crystal.gbc");
+    let original_rom = fs::read(&rom).unwrap();
+    let scratch = Scratch::new();
+    let directory = session::prepare(&rom, None, &scratch.0).unwrap();
+    let session_path = directory.to_str().unwrap();
+    let backend = native_backend(&project);
+    let backend = backend.to_str().unwrap();
+
+    // Everything up to Headbutt, then the gate, Route 34, and the Day Care.
+    let reached = run(&[
+        "reach",
+        "--session",
+        session_path,
+        "--backend",
+        backend,
+        "--until",
+        "day-care",
+    ]);
+    assert_eq!(reached["map"], "DAY_CARE");
+    assert_eq!(reached["saved"], true);
+    assert_eq!(reached["faces_day_care_man"], true);
+    let party_before = reached["party"].as_array().unwrap().len();
+
+    // Every egg read is one of the fourteen: a baby species with every DV
+    // at 0, or the shiny spread.
+    let in_table = |egg: &serde_json::Value| {
+        let dvs = [
+            egg["attack"].as_u64().unwrap(),
+            egg["defense"].as_u64().unwrap(),
+            egg["speed"].as_u64().unwrap(),
+            egg["special"].as_u64().unwrap(),
+        ];
+        let shiny = egg["shiny"].as_bool().unwrap();
+        [172, 173, 174, 236, 238, 239, 240].contains(&egg["species_index"].as_u64().unwrap())
+            && ((shiny && dvs == [2, 10, 10, 10]) || (!shiny && dvs == [0, 0, 0, 0]))
+    };
+
+    // A species no Odd Egg holds: every attempt is read and discarded, and
+    // nothing is saved.
+    let looked = run(&[
+        "hunt",
+        "--session",
+        session_path,
+        "--backend",
+        backend,
+        "--method",
+        "odd-egg",
+        "--target",
+        "species:16",
+        "--frames",
+        "8000",
+    ]);
+    assert_eq!(looked["method"], "odd_egg");
+    assert_eq!(looked["stop"], "frame budget");
+    assert_eq!(looked["failures"], 0);
+    assert_eq!(looked["sealed"], false);
+    assert_eq!(looked["saved_in_game"], false);
+    let eggs = looked["eggs"].as_array().unwrap();
+    assert!(eggs.len() >= 2, "{} eggs", eggs.len());
+    assert_eq!(looked["tries"].as_u64().unwrap(), eggs.len() as u64);
+    assert!(eggs.iter().all(in_table));
+    for trial in looked["trials"].as_array().unwrap() {
+        assert_eq!(trial["outcome"], "reset");
+        assert_eq!(trial["map"], "DAY_CARE");
+    }
+
+    // A shiny match that is not kept: read, reported, and gone. No
+    // revision is published and the saved party is the one from before.
+    let passed = run(&[
+        "hunt",
+        "--session",
+        session_path,
+        "--backend",
+        backend,
+        "--map",
+        "DAY_CARE",
+        "--method",
+        "odd-egg",
+        "--frames",
+        "400000",
+    ]);
+    assert_eq!(passed["stop"], "match");
+    assert_eq!(passed["sealed"], false);
+    assert_eq!(passed["saved_in_game"], false);
+    assert_eq!(passed["save_revision"], 1);
+    assert_eq!(
+        passed["eggs"].as_array().unwrap().last().unwrap()["shiny"],
+        true
+    );
+    let head = session::Session::open(&directory).unwrap().revision();
+    assert_eq!(head, 1);
+
+    // A shiny egg, the rest of the talk, the in-game save, and the seal.
+    let hunted = run(&[
+        "hunt",
+        "--session",
+        session_path,
+        "--backend",
+        backend,
+        "--method",
+        "odd-egg",
+        "--frames",
+        "400000",
+        "--catch",
+    ]);
+    assert_eq!(hunted["stop"], "match");
+    assert_eq!(hunted["failures"], 0);
+    let eggs = hunted["eggs"].as_array().unwrap();
+    assert!(eggs.iter().all(in_table));
+    let (kept, discarded) = eggs.split_last().unwrap();
+    assert_eq!(kept["shiny"], true);
+    assert!(discarded.iter().all(|egg| egg["shiny"] == false));
+    assert_eq!(hunted["saved_in_game"], true);
+    assert_eq!(hunted["sealed"], true);
+    assert_eq!(hunted["fresh_boot_holds_it"], true);
+    let keep = &hunted["keep"];
+    assert_eq!(keep["method"], "odd_egg");
+    assert_eq!(keep["map"], "DAY_CARE");
+    assert_eq!(keep["species_index"], kept["species_index"]);
+    // The game writes a new party member's empty mail slot to save RAM
+    // when the egg is handed over, outside any in-game save, so a
+    // revision with only that change can be published on the way. Every
+    // revision before the in-game save still holds the party from before
+    // any egg.
+    let before = keep["before"]["revision"].as_u64().unwrap();
+    let after = keep["after"]["revision"].as_u64().unwrap();
+    assert_eq!(before, 1);
+    assert!(after == 2 || after == 3, "after revision {after}");
+    let revision = |number: u64| {
+        let path = directory.join(format!("revisions/revision-{number:020}/save.sav"));
+        game::Game::Crystal
+            .inspect_save(&fs::read(path).unwrap())
+            .unwrap()
+    };
+    for earlier in before..after {
+        assert_eq!(revision(earlier).party.len(), party_before, "{earlier}");
+    }
+    let summary = revision(after);
+    // One egg joined the party, and no discarded one did.
+    assert_eq!(summary.party.len(), party_before + 1);
+    let last = summary.party.last().unwrap();
+    assert_eq!(u64::from(last.species_index), kept["species_index"]);
+    assert_eq!(
+        [
+            last.dvs.attack,
+            last.dvs.defense,
+            last.dvs.speed,
+            last.dvs.special
+        ],
+        [2, 10, 10, 10]
+    );
+
+    // He gives the Odd Egg once. A second hunt reads no egg and fails.
+    let again = Command::new(env!("CARGO_BIN_EXE_pokebrute"))
+        .args([
+            "hunt",
+            "--session",
+            session_path,
+            "--backend",
+            backend,
+            "--method",
+            "odd-egg",
+            "--frames",
+            "40000",
+        ])
+        .output()
+        .unwrap();
+    assert!(!again.status.success());
+    let message = String::from_utf8_lossy(&again.stderr);
+    assert!(message.contains("gave no egg"), "{message}");
+    assert_eq!(fs::read(&rom).unwrap(), original_rom);
+}

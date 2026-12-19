@@ -395,13 +395,20 @@ pub fn continue_saved_game(driver: &mut impl Driver, budget: u64) -> Result<Obse
             )
             .into());
         }
-        presses += 1;
-        let keys = if observation.scene == Scene::OutsideMap && presses.is_multiple_of(4) {
-            START
+        // Buttons are for the title, the menu, and the save summary, which
+        // are all outside the map. Once the map is loading nothing is
+        // pressed: the save may face a person or a tree, and an A that
+        // lands as control returns would talk to it.
+        observation = if observation.scene == Scene::OutsideMap {
+            presses += 1;
+            let keys = if presses.is_multiple_of(4) { START } else { A };
+            driver.run(&press(keys, 4, 20))?
         } else {
-            A
+            driver.run(&[Segment {
+                keys: 0,
+                frames: 24,
+            }])?
         };
-        observation = driver.run(&press(keys, 4, 20))?;
     }
 }
 
