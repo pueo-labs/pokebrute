@@ -493,10 +493,12 @@ fn aide_stands(observation: &Observation) -> bool {
 /// Route 32 Pokemon Center.
 pub fn fetch_old_rod(driver: &mut impl Driver) -> Result<Observation> {
     let maps = Maps::new()?;
-    let mut observation = clear(driver, SCENE_BUDGET)?;
-    if observation.game_id != Game::Crystal.id() {
+    // The game is checked on a sample that presses nothing.
+    let first = driver.run(&[Segment { keys: 0, frames: 2 }])?;
+    if first.game_id != Game::Crystal.id() {
         return Err("The road to the Old Rod is English Crystal 1.1 only".into());
     }
+    let mut observation = clear(driver, SCENE_BUDGET)?;
     if observation
         .party
         .as_ref()

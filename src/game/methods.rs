@@ -199,9 +199,60 @@ pub struct Trees {
     pub rare: Rolls,
 }
 
+/// What one tree is to one trainer (pret `GetTreeScore` and `GetTreeMon`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeScore {
+    /// A battle 1 time in 10, from the common table.
+    Bad,
+    /// A battle 5 times in 10, from the common table.
+    Good,
+    /// A battle 8 times in 10, from the rare table.
+    Rare,
+}
+
+impl TreeScore {
+    pub fn name(self) -> &'static str {
+        match self {
+            TreeScore::Bad => "bad",
+            TreeScore::Good => "good",
+            TreeScore::Rare => "rare",
+        }
+    }
+
+    /// Shakes out of ten that start a battle.
+    pub fn battles_in_ten(self) -> u8 {
+        match self {
+            TreeScore::Bad => 1,
+            TreeScore::Good => 5,
+            TreeScore::Rare => 8,
+        }
+    }
+
+    pub fn rare_table(self) -> bool {
+        self == TreeScore::Rare
+    }
+}
+
+/// The score of the tree at map tile (`x`, `y`) for a trainer ID.
+///
+/// The game takes the tile the player faces in its object coordinates,
+/// which are the map coordinates plus four, works out
+/// `(x * y + x + y) / 5 mod 10`, and subtracts the trainer ID mod 10. A
+/// difference of 0 is the rare tree, 1 to 4 a good one, and 5 to 9 a bad
+/// one. The sum is kept in 16 bits, as the game keeps it.
+pub fn tree_score(x: u8, y: u8, trainer_id: u16) -> TreeScore {
+    let (x, y) = (u16::from(x) + 4, u16::from(y) + 4);
+    let sum = x.wrapping_mul(y).wrapping_add(x).wrapping_add(y);
+    let place = (sum / 5) % 10;
+    match (place + 10 - trainer_id % 10) % 10 {
+        0 => TreeScore::Rare,
+        1..=4 => TreeScore::Good,
+        _ => TreeScore::Bad,
+    }
+}
+
 /// The headbutt tables of this map. None when its trees hold nothing or
-/// the map has none. Which table one tree uses comes from the tree's
-/// position and the trainer ID (`GetTreeScore`), and that is not read here.
+/// the map has none. Which table one tree uses is its `tree_score`.
 pub fn trees(map: &str) -> Option<Trees> {
     let set = data::TREE_MAPS.iter().find(|entry| entry.0 == map)?.1;
     let (name, common, rare) = data::TREE_SETS.get(usize::from(set.checked_sub(1)?))?;
@@ -269,6 +320,38 @@ mod tests {
     const STARYU: u8 = 120;
     const QWILFISH: u8 = 211;
     const HERACROSS: u8 = 214;
+
+    #[test]
+    fn a_tree_is_scored_from_its_tile_and_the_trainer_id() {
+        // Tile (0, 0) is (4, 4) to the game: 4 * 4 + 4 + 4 = 24, a fifth
+        // of it is 4, and 4 mod 10 is 4.
+        assert_eq!(tree_score(0, 0, 4), TreeScore::Rare);
+        assert_eq!(tree_score(0, 0, 65534), TreeScore::Rare);
+        for id in [0, 1, 2, 3] {
+            assert_eq!(tree_score(0, 0, id), TreeScore::Good, "id {id}");
+        }
+        for id in [5, 6, 7, 8, 9] {
+            assert_eq!(tree_score(0, 0, id), TreeScore::Bad, "id {id}");
+        }
+        // Every trainer has one rare tree score in ten, four good, and
+        // five bad, whatever the tile.
+        for (x, y) in [(16, 14), (3, 40), (255, 255)] {
+            let scores: Vec<_> = (0..10).map(|id| tree_score(x, y, id)).collect();
+            let count = |wanted| scores.iter().filter(|score| **score == wanted).count();
+            assert_eq!(count(TreeScore::Rare), 1);
+            assert_eq!(count(TreeScore::Good), 4);
+            assert_eq!(count(TreeScore::Bad), 5);
+        }
+        // The sum wraps at 16 bits, as the game's does: 259 * 259 + 518
+        // is 67599, kept as 2063, and a fifth of that mod 10 is 2.
+        assert_eq!(tree_score(255, 255, 2), TreeScore::Rare);
+        assert_eq!(TreeScore::Rare.battles_in_ten(), 8);
+        assert_eq!(TreeScore::Good.battles_in_ten(), 5);
+        assert_eq!(TreeScore::Bad.battles_in_ten(), 1);
+        assert!(TreeScore::Rare.rare_table());
+        assert!(!TreeScore::Good.rare_table());
+        assert_eq!(TreeScore::Bad.name(), "bad");
+    }
 
     #[test]
     fn every_fishing_table_adds_up_and_names_real_species() {

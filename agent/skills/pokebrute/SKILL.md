@@ -47,9 +47,10 @@ exists only on the server.
   the rod on SELECT, ready for `hunt` with `method: "fish"`.
   `until: "headbutt"` plays on through the second badge and Ilex Forest
   and stops facing a tree, ready for `hunt` with `method: "headbutt"`.
-  Tell the user first that it changes the lead's moves for good: the lead
-  forgets its first two moves that do no damage and learns Cut, which the
-  game does not let it forget, and Headbutt.
+  Tell the user first that it changes the lead's moves for good. For Cut
+  and then for Headbutt the lead forgets a move: its first with no power,
+  or else its weakest damaging move. The game does not let Cut be
+  forgotten.
 - `hunt` (Crystal): walks grass on the map the save is already on and
   returns one entry per encounter in `trials`. A match stops before any
   further button. `method: "fish"` casts the rod registered on SELECT at

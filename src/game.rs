@@ -550,7 +550,7 @@ pub fn effectiveness(game: Game, kind: u8, defender: [u8; 2]) -> u32 {
 
 /// Effects whose move the policy never picks: it faints the user, rarely
 /// hits, or needs a state the policy does not set up.
-const UNHELPFUL: [&str; 7] = [
+const UNHELPFUL: [&str; 8] = [
     "EXPLODE_EFFECT",
     "OHKO_EFFECT",
     "EFFECT_SELFDESTRUCT",
@@ -558,6 +558,8 @@ const UNHELPFUL: [&str; 7] = [
     "EFFECT_COUNTER",
     "EFFECT_MIRROR_COAT",
     "EFFECT_DREAM_EATER",
+    // It leaves the opponent at 1 HP, so it can never end a battle.
+    "EFFECT_FALSE_SWIPE",
 ];
 
 /// Expected-damage preference for choosing a move, in arbitrary units:
@@ -577,7 +579,9 @@ pub fn move_score(game: Game, id: u8, attacker: [u8; 2], defender: [u8; 2]) -> u
         data.effect,
         "SPECIAL_DAMAGE_EFFECT" | "EFFECT_STATIC_DAMAGE" | "EFFECT_LEVEL_DAMAGE"
     );
-    let power = if fixed || data.power == 1 {
+    // Yellow's table keeps its own power for such moves, as before.
+    let worked_out = game == Game::Crystal && data.power == 1;
+    let power = if fixed || worked_out {
         40
     } else {
         u32::from(data.power)
@@ -740,6 +744,11 @@ mod tests {
         // Electric is super effective on Flying Pidgey, with same-type bonus.
         assert!(move_score(THUNDERSHOCK, pikachu, pidgey) > move_score(TACKLE, pikachu, pidgey));
         assert_eq!(move_score(GROWL, pikachu, eevee), 0);
+        // Counter has power 1 in Yellow's table and scores as that, far
+        // below Tackle.
+        const COUNTER: u8 = 68;
+        assert_eq!(move_data(COUNTER).unwrap().power, 1);
+        assert!(move_score(COUNTER, pikachu, eevee) * 10 < move_score(TACKLE, pikachu, eevee));
         assert!(move_score(TACKLE, pikachu, geodude) > 0);
     }
 

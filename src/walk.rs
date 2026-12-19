@@ -239,7 +239,10 @@ pub fn walk(
         };
         recall(&mut people, area, here);
         let closed: Vec<(i32, i32)> = blocked.iter().chain(&people).copied().collect();
-        let Some(direction) = plan(area, here, goal, &closed) else {
+        // When memory closes every way, the walk goes to look again: the
+        // person may have moved on.
+        let planned = plan(area, here, goal, &closed).or_else(|| plan(area, here, goal, &blocked));
+        let Some(direction) = planned else {
             waits += 1;
             if waits > PATH_WAITS {
                 return Err(format!("No path to {goal:?} on map {map:?} from {here:?}").into());

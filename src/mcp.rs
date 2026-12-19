@@ -380,7 +380,7 @@ pub fn tools() -> Vec<Value> {
         tool(
             "reach",
             "Walk Crystal to Route 29",
-            "Crystal 1.1 only. Play from a new game or the current save to Route 29, stop on land with grass in view, and save in the game. With until poke-balls, first run the Mystery Egg errand that gives the first five Poke Balls. With until old-rod, play on through Falkner's badge to the Old Rod, register it on SELECT, and stop on Route 32 facing water, which is where a fish hunt starts. With until headbutt, play on through Azalea Town, Bugsy's badge, and Ilex Forest until the lead knows Cut and Headbutt, giving up its first two moves that do no damage, and stop in Ilex Forest facing a tree, which is where a headbutt hunt starts. Both fight trainers and wild Pokemon on the way. It does not hunt and does not seal a result.",
+            "Crystal 1.1 only. Play from a new game or the current save to Route 29, stop on land with grass in view, and save in the game. With until poke-balls, first run the Mystery Egg errand that gives the first five Poke Balls. With until old-rod, play on through Falkner's badge to the Old Rod, register it on SELECT, and stop on Route 32 facing water, which is where a fish hunt starts. With until headbutt, play on through Azalea Town, Bugsy's badge, and Ilex Forest until the lead knows Cut and Headbutt, and stop in Ilex Forest facing a tree, which is where a headbutt hunt starts. That changes the lead for good: for each of the two it forgets a move, its first with no power or else its weakest, and the game does not let Cut be forgotten. Both fight trainers and wild Pokemon on the way. It does not hunt and does not seal a result.",
             false,
             &["session", "max_seconds"],
             |p| {

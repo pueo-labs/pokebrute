@@ -26,6 +26,9 @@ use crate::{
 /// pret `CUT` and `HEADBUTT` in `constants/move_constants.asm`.
 pub const CUT: u8 = 0x0f;
 pub const HEADBUTT: u8 = 0x1d;
+/// The moves the game does not let a Pokemon forget: Cut, Fly, Surf,
+/// Strength, Flash, Whirlpool, and Waterfall (pret `HMMoves`).
+const HM_MOVES: [u8; 7] = [0x0f, 0x13, 0x39, 0x46, 0x94, 0xfa, 0x7f];
 /// pret `HIVEBADGE` is bit 1 of `wJohtoBadges`. Cut needs it outside battle.
 const HIVE_BADGE: u8 = 2;
 /// Blackouts before the road stops. Each one costs half the player's money.
@@ -92,6 +95,9 @@ struct Road {
     train_to: u8,
     /// The hop in progress walks into a Pokemon Center on purpose.
     to_center: bool,
+    /// A nurse on this road was visited, so a blackout returns to a map
+    /// the road knows and not to Violet City.
+    checked_in: bool,
 }
 
 impl Road {
@@ -276,15 +282,29 @@ fn rows_contain(observation: &Observation, needle: &str) -> bool {
         .is_some_and(|rows| rows.iter().any(|row| row.contains(needle)))
 }
 
+/// The TM pocket: a row starts with a machine number, `31` or `H1`, then
+/// a space or the cursor.
+fn machine_rows(rows: &[String]) -> bool {
+    rows.iter().any(|row| {
+        let mut characters = row.chars();
+        let first = characters.next();
+        let second = characters.next();
+        let third = characters.next();
+        first.is_some_and(|c| c.is_ascii_digit() || c == 'H')
+            && second.is_some_and(|c| c.is_ascii_digit())
+            && matches!(third, Some(' ' | '▶' | '▷'))
+    })
+}
+
 /// The move the lead gives up for a new one: its first move with no power,
-/// or when every move does damage, the weakest of them. Cut is never
-/// chosen: the game does not let an HM move be forgotten. None when a move
+/// or when every move does damage, the weakest of them. An HM move is
+/// never chosen: the game does not let one be forgotten. None when a move
 /// is not in the table.
 fn forgotten(observation: &Observation) -> Option<usize> {
     let lead = lead(observation)?;
     let mut powers = Vec::new();
     for (slot, &id) in lead.moves.ids.iter().enumerate() {
-        if id != 0 && id != CUT {
+        if id != 0 && !HM_MOVES.contains(&id) {
             powers.push((move_data(Game::Crystal, id)?.power, slot));
         }
     }
@@ -317,16 +337,24 @@ fn teach_move(observation: &Observation, item: &str, move_id: u8) -> Teach {
     if start_menu {
         return Teach::Press(if marked.starts_with("PACK") { A } else { DOWN });
     }
-    if marked.starts_with("YES") {
-        let teaching = ["Teach", "make room", "older move"]
+    let rows = observation.screen_text.as_deref().unwrap_or_default();
+    let cursor = rows.iter().position(|row| row.contains('▶'));
+    if marked == "YES" {
+        // "Teach CUT to a POKeMON?" and "...make room for CUT?": the
+        // question has to be about this machine's move.
+        let text = rows
             .iter()
-            .any(|needle| rows_contain(observation, needle));
+            .flat_map(|row| row.split_whitespace())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let teaching = text.contains(&format!("Teach {item}"))
+            || text.contains(&format!("make room for {item}?"));
         return Teach::Press(if teaching { A } else { B });
     }
-    if marked.starts_with("NO") {
+    if marked == "NO" {
         return Teach::Press(B);
     }
-    if rows_contain(observation, "forgotten") || rows_contain(observation, "Which move") {
+    if rows_contain(observation, "Which move") {
         let Some(slot) = forgotten(observation) else {
             return Teach::Press(B);
         };
@@ -337,14 +365,18 @@ fn teach_move(observation: &Observation, item: &str, move_id: u8) -> Teach {
             std::cmp::Ordering::Equal => A,
         });
     }
-    if rows_contain(observation, "NOT ABLE") && menu.current_item <= 1 {
-        // The lead cannot learn this move. Nothing is confirmed, and the
-        // caller runs out of tries and says so.
-        return Teach::Press(B);
-    }
-    if rows_contain(observation, "ABLE") {
-        // The party list. The lead is its first row.
-        return Teach::Press(if menu.current_item <= 1 { A } else { UP });
+    if rows_contain(observation, "Teach which") {
+        // The party list. The lead is its first row, and the row under a
+        // name says whether that Pokemon is ABLE.
+        if menu.current_item > 1 {
+            return Teach::Press(UP);
+        }
+        let able = cursor
+            .and_then(|cursor| rows.get(cursor + 1))
+            .is_some_and(|row| row.contains("ABLE") && !row.contains("NOT ABLE"));
+        // A lead that cannot learn the move is not confirmed. The caller
+        // runs out of tries and says so.
+        return Teach::Press(if able { A } else { B });
     }
     // The TM pocket lists a machine as its number and its move, with the
     // cursor between the two: `H1 CUT`, `49▶FURY CUTTER`.
@@ -352,14 +384,15 @@ fn teach_move(observation: &Observation, item: &str, move_id: u8) -> Teach {
         return Teach::Press(A);
     }
     // The pocket opens where the cursor was left, which can be below.
-    let rows = observation.screen_text.as_deref().unwrap_or_default();
     let listed = rows
         .iter()
         .position(|row| row.trim_end().ends_with(&format!(" {item}")));
-    let cursor = rows.iter().position(|row| row.contains('▶'));
     match (listed, cursor) {
         (Some(listed), Some(cursor)) if listed < cursor => Teach::Press(UP),
         (Some(_), _) => Teach::Press(DOWN),
+        // The TM pocket shows five rows. A machine further down is
+        // scrolled to before the pocket is given up at CANCEL.
+        (None, _) if machine_rows(rows) && marked != "CANCEL" => Teach::Press(DOWN),
         (None, _) => Teach::Press(RIGHT),
     }
 }
@@ -539,12 +572,13 @@ fn hop(
     road.to_center = false;
     if here == maps.route_32_center || here == maps.azalea_center {
         let mut observation = current;
-        if hurt(&observation) || (here == maps.azalea_center && !road.healed) {
+        if hurt(&observation) || !road.checked_in || (here == maps.azalea_center && !road.healed) {
             observation = heal(driver, here)?;
             if walk::map_key(&observation) != Some(here) {
                 return Ok(observation);
             }
         }
+        road.checked_in = true;
         if here == maps.azalea_center {
             road.healed = true;
         }
@@ -556,8 +590,9 @@ fn hop(
                 road.wants_training(observation)
             });
         }
-        if worn(&current) {
-            // The Center's door is at (11, 73).
+        if worn(&current) || !road.checked_in {
+            // The Center's door is at (11, 73). The first visit makes it
+            // the place a blackout in Union Cave returns to.
             road.to_center = true;
             return exit(driver, here, (11, 74), UP);
         }
@@ -642,10 +677,12 @@ fn hop(
 /// Headbutt. Ends in Ilex Forest.
 pub fn learn_headbutt(driver: &mut impl Driver) -> Result<Observation> {
     let maps = Maps::new()?;
-    let mut observation = clear(driver, SCENE_BUDGET)?;
-    if observation.game_id != Game::Crystal.id() {
+    // The game is checked on a sample that presses nothing.
+    let first = driver.run(&[Segment { keys: 0, frames: 2 }])?;
+    if first.game_id != Game::Crystal.id() {
         return Err("The road to Headbutt is English Crystal 1.1 only".into());
     }
+    let mut observation = clear(driver, SCENE_BUDGET)?;
     let mut road = Road::default();
     for _ in 0..HOP_LIMIT {
         match knows(&observation, HEADBUTT) {
@@ -888,6 +925,22 @@ mod tests {
         // YES only for the two questions of teaching.
         let teach = ["H1▷CUT", "CANCEL ▶YES", "NO", "Teach CUT", "to a POK MON?"];
         assert_eq!(teach_move(&screen(&teach, 1), "CUT", CUT), Teach::Press(A));
+        // The same question about another machine is not this one's.
+        assert_eq!(
+            teach_move(&screen(&teach, 1), "HEADBUTT", HEADBUTT),
+            Teach::Press(B)
+        );
+        // A machine below the five rows shown is scrolled to, and the
+        // pocket is left only at CANCEL.
+        assert_eq!(
+            teach_move(&screen(&pocket, 1), "HEADBUTT", HEADBUTT),
+            Teach::Press(DOWN)
+        );
+        let at_cancel = ["31 MUD-SLAP", "× 1", "H1 CUT", "▶CANCEL"];
+        assert_eq!(
+            teach_move(&screen(&at_cancel, 3), "HEADBUTT", HEADBUTT),
+            Teach::Press(RIGHT)
+        );
         let room = ["▷  QUILAVA", "▶YES", "NO", "move to make room", "for CUT?"];
         assert_eq!(teach_move(&screen(&room, 1), "CUT", CUT), Teach::Press(A));
         let other = ["▶YES", "NO", "Want to buy a", "SLOWPOKETAIL?"];
@@ -904,6 +957,17 @@ mod tests {
         ];
         assert_eq!(teach_move(&screen(&party, 1), "CUT", CUT), Teach::Press(A));
         assert_eq!(teach_move(&screen(&party, 2), "CUT", CUT), Teach::Press(UP));
+        // Another member that cannot learn it does not stop the lead, and
+        // a lead whose name starts with NO is still the lead.
+        let two = [
+            "▶  NOCTOWL",
+            "23 ABLE",
+            "MAGIKARP",
+            "10 NOT ABLE",
+            "CANCEL",
+            "Teach which PKMN?",
+        ];
+        assert_eq!(teach_move(&screen(&two, 1), "CUT", CUT), Teach::Press(A));
         // The first move with no power is given up: Leer, the second.
         let forget = [
             "▷  QUILAVA",
@@ -951,7 +1015,13 @@ mod tests {
         let error = teach(&mut script, "CUT", CUT).unwrap_err();
         assert!(error.to_string().contains("first party member"));
         assert!(script.presses.is_empty());
-        let unable = ["▶  QUILAVA", "23 NOT ABLE", "CANCEL", "Teach which PKMN?"];
+        let unable = [
+            "▶  QUILAVA",
+            "23 NOT ABLE",
+            "PIDGEY",
+            " 5 ABLE",
+            "Teach which PKMN?",
+        ];
         assert_eq!(teach_move(&screen(&unable, 1), "CUT", CUT), Teach::Press(B));
     }
 
@@ -965,6 +1035,10 @@ mod tests {
         let mut croconaw = crystal("ILEX_FOREST", 5, 29);
         croconaw.party.as_mut().unwrap()[0].moves.ids = [SCRATCH, CUT, RAGE, WATER_GUN];
         assert_eq!(forgotten(&croconaw), Some(2));
+        // Flash has no power and is an HM move, so it is passed over.
+        const FLASH: u8 = 148;
+        croconaw.party.as_mut().unwrap()[0].moves.ids = [SCRATCH, CUT, FLASH, WATER_GUN];
+        assert_eq!(forgotten(&croconaw), Some(0));
         // Equal power: the earliest slot.
         croconaw.party.as_mut().unwrap()[0].moves.ids = [SCRATCH, CUT, WATER_GUN, EMBER];
         assert_eq!(forgotten(&croconaw), Some(0));
@@ -1006,6 +1080,7 @@ mod tests {
         let mut script = Script::new([], yellow);
         let error = learn_headbutt(&mut script).unwrap_err();
         assert!(error.to_string().contains("Crystal"));
+        assert!(script.presses.is_empty());
         // A lead that already knows Headbutt is done before any button.
         let mut done = crystal("ILEX_FOREST", 16, 15);
         done.party.as_mut().unwrap()[0].moves.ids[1] = HEADBUTT;
