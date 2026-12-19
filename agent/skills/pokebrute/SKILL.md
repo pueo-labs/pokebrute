@@ -57,8 +57,10 @@ exists only on the server.
   the water the player already faces, and `method: "headbutt"` uses
   Headbutt on the tree the player already faces. Neither walks: the hunt
   stops before any button unless the tile in front is water, or a
-  headbutt tree. Fishing has been played on the commercial ROM. Headbutt
-  has not, so say so when you report a headbutt result. Quote the `odds` line of the report, never one in 8192
+  headbutt tree. Both have been played on the commercial ROM. A headbutt
+  trial names `tree_score` (bad, good, or rare), `battles_in_ten`, and the
+  `table` that tree uses: tell the user when the tree they face is a bad
+  one. Quote the `odds` line of the report, never one in 8192
   from memory: the Odd Egg, for one, is 14 in 100 and is not played. With `catch: true` a match is followed by Poke Balls, an
   in-game save, and a keep record. Ask the user before setting `catch`:
   it spends their Poke Balls and saves their game.

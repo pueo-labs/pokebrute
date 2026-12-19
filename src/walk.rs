@@ -75,6 +75,20 @@ fn size(area: &[String]) -> (i32, i32) {
 /// edge goal ends with one step from an edge tile onto a border
 /// tile that is land or grass, which is where a connected map begins. None
 /// means there is no such path, or the player already stands on the goal.
+/// The first step toward `goal` that keeps off `blocked` and the people
+/// remembered. When memory closes every way, the walk goes to look again
+/// without it: the person may have moved on.
+fn plan_around(
+    area: &[String],
+    from: (i32, i32),
+    goal: Goal,
+    blocked: &[(i32, i32)],
+    people: &[(i32, i32)],
+) -> Option<u8> {
+    let closed: Vec<(i32, i32)> = blocked.iter().chain(people).copied().collect();
+    plan(area, from, goal, &closed).or_else(|| plan(area, from, goal, blocked))
+}
+
 pub fn plan(area: &[String], from: (i32, i32), goal: Goal, blocked: &[(i32, i32)]) -> Option<u8> {
     let (width, height) = size(area);
     if width == 0 || height == 0 {
@@ -238,11 +252,7 @@ pub fn walk(
             continue;
         };
         recall(&mut people, area, here);
-        let closed: Vec<(i32, i32)> = blocked.iter().chain(&people).copied().collect();
-        // When memory closes every way, the walk goes to look again: the
-        // person may have moved on.
-        let planned = plan(area, here, goal, &closed).or_else(|| plan(area, here, goal, &blocked));
-        let Some(direction) = planned else {
+        let Some(direction) = plan_around(area, here, goal, &blocked, &people) else {
             waits += 1;
             if waits > PATH_WAITS {
                 return Err(format!("No path to {goal:?} on map {map:?} from {here:?}").into());
@@ -353,6 +363,22 @@ mod tests {
         recall(&mut people, &far, (0, 0));
         assert_eq!(people, vec![(9, 0)]);
         assert_eq!(plan(&far, (0, 0), Goal::Tile(9, 0), &people), None);
+        // With no other way, the walk goes to look without the memory,
+        // and a tile the caller closed stays closed.
+        assert_eq!(
+            plan_around(&far, (0, 0), Goal::Tile(9, 0), &[], &people),
+            Some(RIGHT)
+        );
+        assert_eq!(
+            plan_around(&far, (0, 0), Goal::Tile(9, 0), &[(4, 0)], &people),
+            None
+        );
+        // A way around a remembered person is taken first.
+        let wide = area(&["..........", ".........."], &[]);
+        assert_eq!(
+            plan_around(&wide, (0, 0), Goal::Tile(2, 0), &[], &[(1, 0)]),
+            Some(DOWN)
+        );
         // Back on screen and gone: the tile opens.
         recall(&mut people, &far, (5, 0));
         assert!(people.is_empty());

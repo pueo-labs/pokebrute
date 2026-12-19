@@ -239,10 +239,11 @@ impl TreeScore {
 /// which are the map coordinates plus four, works out
 /// `(x * y + x + y) / 5 mod 10`, and subtracts the trainer ID mod 10. A
 /// difference of 0 is the rare tree, 1 to 4 a good one, and 5 to 9 a bad
-/// one. The sum is kept in 16 bits, as the game keeps it.
+/// one. The game keeps each coordinate in one byte, so the four is added
+/// in 8 bits and the sum fits in 16.
 pub fn tree_score(x: u8, y: u8, trainer_id: u16) -> TreeScore {
-    let (x, y) = (u16::from(x) + 4, u16::from(y) + 4);
-    let sum = x.wrapping_mul(y).wrapping_add(x).wrapping_add(y);
+    let (x, y) = (u16::from(x.wrapping_add(4)), u16::from(y.wrapping_add(4)));
+    let sum = x * y + x + y;
     let place = (sum / 5) % 10;
     match (place + 10 - trainer_id % 10) % 10 {
         0 => TreeScore::Rare,
@@ -342,9 +343,12 @@ mod tests {
             assert_eq!(count(TreeScore::Good), 4);
             assert_eq!(count(TreeScore::Bad), 5);
         }
-        // The sum wraps at 16 bits, as the game's does: 259 * 259 + 518
-        // is 67599, kept as 2063, and a fifth of that mod 10 is 2.
-        assert_eq!(tree_score(255, 255, 2), TreeScore::Rare);
+        // The game adds the four in one byte: 255 becomes 3, and
+        // 3 * 3 + 3 + 3 = 15, a fifth of which is 3. The largest sum,
+        // 255 * 255 + 510 = 65535, fits in 16 bits.
+        assert_eq!(tree_score(255, 255, 3), TreeScore::Rare);
+        // 65535 / 5 = 13107, and 13107 mod 10 is 7.
+        assert_eq!(tree_score(251, 251, 7), TreeScore::Rare);
         assert_eq!(TreeScore::Rare.battles_in_ten(), 8);
         assert_eq!(TreeScore::Good.battles_in_ten(), 5);
         assert_eq!(TreeScore::Bad.battles_in_ten(), 1);

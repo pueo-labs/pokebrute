@@ -28,6 +28,9 @@ pub const CUT: u8 = 0x0f;
 pub const HEADBUTT: u8 = 0x1d;
 /// The moves the game does not let a Pokemon forget: Cut, Fly, Surf,
 /// Strength, Flash, Whirlpool, and Waterfall (pret `HMMoves`).
+/// Presses up a pocket before it is read downward. The TM pocket holds at
+/// most 57 machines.
+const RISE: u8 = 60;
 const HM_MOVES: [u8; 7] = [0x0f, 0x13, 0x39, 0x46, 0x94, 0xfa, 0x7f];
 /// pret `HIVEBADGE` is bit 1 of `wJohtoBadges`. Cut needs it outside battle.
 const HIVE_BADGE: u8 = 2;
@@ -93,8 +96,6 @@ struct Road {
     /// The lead trains to this level before it goes on: two above the
     /// level it last blacked out at.
     train_to: u8,
-    /// The hop in progress walks into a Pokemon Center on purpose.
-    to_center: bool,
     /// A nurse on this road was visited, so a blackout returns to a map
     /// the road knows and not to Violet City.
     checked_in: bool,
@@ -120,6 +121,33 @@ impl Road {
         }
         Ok(())
     }
+}
+
+/// Whether the hop that started on `here` with `money` ended in a blackout.
+///
+/// The game puts a party that whited out on the tile outside the last
+/// Pokemon Center it used, healed, with half its money (pret
+/// `data/maps/spawn_points.asm`: Route 32 at (11, 74) and Azalea Town at
+/// (15, 10)). No walk on this road ends on those tiles except the way out
+/// of that Center, and the road buys nothing, so the money never falls
+/// otherwise.
+fn whited_out(maps: &Maps, here: MapKey, money: Option<u32>, after: &Observation) -> bool {
+    let now = walk::map_key(after);
+    let (spawn, center) = if now == Some(maps.azalea) {
+        ((15, 10), maps.azalea_center)
+    } else if now == Some(maps.route_32) {
+        ((11, 74), maps.route_32_center)
+    } else {
+        return false;
+    };
+    if at(after) != Some(spawn) {
+        return false;
+    }
+    let poorer = match (money, after.player.as_ref()) {
+        (Some(before), Some(player)) => player.money < before,
+        _ => false,
+    };
+    poorer || (now != Some(here) && here != center && !hurt(after))
 }
 
 /// Where to go next in Azalea Town.
@@ -285,6 +313,10 @@ fn rows_contain(observation: &Observation, needle: &str) -> bool {
 /// The TM pocket: a row starts with a machine number, `31` or `H1`, then
 /// a space or the cursor.
 fn machine_rows(rows: &[String]) -> bool {
+    // The party list has rows that start the same way: `23 ABLE`.
+    if rows.iter().any(|row| row.contains("ABLE")) {
+        return false;
+    }
     rows.iter().any(|row| {
         let mut characters = row.chars();
         let first = characters.next();
@@ -315,7 +347,7 @@ fn forgotten(observation: &Observation) -> Option<usize> {
 /// The next button toward the lead knowing `move_id` from the machine the
 /// pack lists under the move's name, `item` ("CUT" or "HEADBUTT"). Every screen is read, never
 /// assumed: YES is pressed only on the two questions of teaching.
-fn teach_move(observation: &Observation, item: &str, move_id: u8) -> Teach {
+fn teach_move(observation: &Observation, item: &str, move_id: u8, rising: bool) -> Teach {
     if knows(observation, move_id) == Some(true) {
         return Teach::Done;
     }
@@ -339,6 +371,19 @@ fn teach_move(observation: &Observation, item: &str, move_id: u8) -> Teach {
     }
     let rows = observation.screen_text.as_deref().unwrap_or_default();
     let cursor = rows.iter().position(|row| row.contains('▶'));
+    if rows_contain(observation, "Teach which") {
+        // The party list. The lead is its first row, and the row under a
+        // name says whether that Pokemon is ABLE.
+        if menu.current_item > 1 {
+            return Teach::Press(UP);
+        }
+        let able = cursor
+            .and_then(|cursor| rows.get(cursor + 1))
+            .is_some_and(|row| row.contains("ABLE") && !row.contains("NOT ABLE"));
+        // A lead that cannot learn the move is not confirmed. The caller
+        // runs out of tries and says so.
+        return Teach::Press(if able { A } else { B });
+    }
     if marked == "YES" {
         // "Teach CUT to a POKeMON?" and "...make room for CUT?": the
         // question has to be about this machine's move.
@@ -365,19 +410,6 @@ fn teach_move(observation: &Observation, item: &str, move_id: u8) -> Teach {
             std::cmp::Ordering::Equal => A,
         });
     }
-    if rows_contain(observation, "Teach which") {
-        // The party list. The lead is its first row, and the row under a
-        // name says whether that Pokemon is ABLE.
-        if menu.current_item > 1 {
-            return Teach::Press(UP);
-        }
-        let able = cursor
-            .and_then(|cursor| rows.get(cursor + 1))
-            .is_some_and(|row| row.contains("ABLE") && !row.contains("NOT ABLE"));
-        // A lead that cannot learn the move is not confirmed. The caller
-        // runs out of tries and says so.
-        return Teach::Press(if able { A } else { B });
-    }
     // The TM pocket lists a machine as its number and its move, with the
     // cursor between the two: `H1 CUT`, `49▶FURY CUTTER`.
     if marked == item || marked.starts_with("USE") {
@@ -390,8 +422,11 @@ fn teach_move(observation: &Observation, item: &str, move_id: u8) -> Teach {
     match (listed, cursor) {
         (Some(listed), Some(cursor)) if listed < cursor => Teach::Press(UP),
         (Some(_), _) => Teach::Press(DOWN),
-        // The TM pocket shows five rows. A machine further down is
-        // scrolled to before the pocket is given up at CANCEL.
+        // The TM pocket shows five rows. A machine out of view is
+        // scrolled to: up to the top first, because the pocket opens
+        // where the cursor was left, then down until CANCEL, where the
+        // pocket is given up.
+        (None, _) if machine_rows(rows) && rising => Teach::Press(UP),
         (None, _) if machine_rows(rows) && marked != "CANCEL" => Teach::Press(DOWN),
         (None, _) => Teach::Press(RIGHT),
     }
@@ -425,8 +460,14 @@ fn teach(driver: &mut impl Driver, item: &str, move_id: u8) -> Result<Observatio
         .into());
     }
     let mut pockets = 0u8;
-    for _ in 0..240 {
-        observation = match teach_move(&observation, item, move_id) {
+    // Presses toward the top of a pocket that does not show the machine.
+    let mut risen = 0u8;
+    for _ in 0..400 {
+        let step = teach_move(&observation, item, move_id, risen < RISE);
+        if step == Teach::Press(UP) && risen < RISE {
+            risen += 1;
+        }
+        observation = match step {
             Teach::Done => {
                 for _ in 0..40 {
                     if observation.scene == Scene::Overworld && observation.menu.is_none() {
@@ -448,6 +489,7 @@ fn teach(driver: &mut impl Driver, item: &str, move_id: u8) -> Result<Observatio
             ])?,
             Teach::Press(keys) => {
                 if keys == RIGHT {
+                    risen = 0;
                     pockets += 1;
                     if pockets > 8 {
                         return Err(format!(
@@ -569,7 +611,6 @@ fn hop(
         .ok_or("The story flags were not read on the road")?;
     let hive = hive_badge(&current).ok_or("The badges were not read on the road")?;
     let training = road.wants_training(&current);
-    road.to_center = false;
     if here == maps.route_32_center || here == maps.azalea_center {
         let mut observation = current;
         if hurt(&observation) || !road.checked_in || (here == maps.azalea_center && !road.healed) {
@@ -593,7 +634,6 @@ fn hop(
         if worn(&current) || !road.checked_in {
             // The Center's door is at (11, 73). The first visit makes it
             // the place a blackout in Union Cave returns to.
-            road.to_center = true;
             return exit(driver, here, (11, 74), UP);
         }
         // The mouth of Union Cave is at (6, 79), entered from the south.
@@ -615,10 +655,7 @@ fn hop(
     }
     if here == maps.azalea {
         let (tile, keys) = match azalea_plan(road, &story, hive, hurt(&current), training) {
-            Azalea::Center => {
-                road.to_center = true;
-                ((15, 10), UP)
-            }
+            Azalea::Center => ((15, 10), UP),
             Azalea::Route33 => return leg(driver, here, Goal::Edge(RIGHT), &[]),
             Azalea::Kurt => ((9, 6), UP),
             Azalea::Well => ((31, 8), UP),
@@ -693,6 +730,7 @@ pub fn learn_headbutt(driver: &mut impl Driver) -> Result<Observation> {
         let Some(here) = walk::map_key(&observation) else {
             return Err(format!("No place on the road: {}", describe(&observation)).into());
         };
+        let money = observation.player.as_ref().map(|player| player.money);
         observation = hop(driver, &maps, here, observation, &mut road)?;
         if observation.scene != Scene::Overworld
             || observation.story.is_none()
@@ -701,9 +739,7 @@ pub fn learn_headbutt(driver: &mut impl Driver) -> Result<Observation> {
         {
             observation = clear(driver, SCENE_BUDGET)?;
         }
-        let now = walk::map_key(&observation);
-        let center = now == Some(maps.route_32_center) || now == Some(maps.azalea_center);
-        if center && now != Some(here) && !road.to_center {
+        if whited_out(&maps, here, money, &observation) {
             road.blacked_out(&observation)?;
         }
     }
@@ -881,7 +917,7 @@ mod tests {
             "CANCEL",
         ];
         assert_eq!(
-            teach_move(&screen(&pocket, 1), "CUT", CUT),
+            teach_move(&screen(&pocket, 1), "CUT", CUT, false),
             Teach::Press(DOWN)
         );
         // FURY CUTTER is not CUT.
@@ -894,7 +930,7 @@ mod tests {
             "CANCEL",
         ];
         assert_eq!(
-            teach_move(&screen(&cutter, 2), "CUT", CUT),
+            teach_move(&screen(&cutter, 2), "CUT", CUT, false),
             Teach::Press(DOWN)
         );
         let on_cut = [
@@ -905,48 +941,78 @@ mod tests {
             "H1▶CUT",
             "CANCEL",
         ];
-        assert_eq!(teach_move(&screen(&on_cut, 4), "CUT", CUT), Teach::Press(A));
+        assert_eq!(
+            teach_move(&screen(&on_cut, 4), "CUT", CUT, false),
+            Teach::Press(A)
+        );
         // The pocket opens where the cursor was left, below the new machine.
         assert_eq!(
-            teach_move(&screen(&on_cut, 4), "HEADBUTT", HEADBUTT),
+            teach_move(&screen(&on_cut, 4), "HEADBUTT", HEADBUTT, false),
             Teach::Press(UP)
         );
         // Another pocket: move on.
         let items = ["▶POTION", "× 1", "CANCEL"];
         assert_eq!(
-            teach_move(&screen(&items, 1), "CUT", CUT),
+            teach_move(&screen(&items, 1), "CUT", CUT, false),
             Teach::Press(RIGHT)
         );
         let submenu = ["H1▷CUT", "CANCE ▶USE", "QUIT"];
         assert_eq!(
-            teach_move(&screen(&submenu, 1), "CUT", CUT),
+            teach_move(&screen(&submenu, 1), "CUT", CUT, false),
             Teach::Press(A)
         );
         // YES only for the two questions of teaching.
         let teach = ["H1▷CUT", "CANCEL ▶YES", "NO", "Teach CUT", "to a POK MON?"];
-        assert_eq!(teach_move(&screen(&teach, 1), "CUT", CUT), Teach::Press(A));
+        assert_eq!(
+            teach_move(&screen(&teach, 1), "CUT", CUT, false),
+            Teach::Press(A)
+        );
         // The same question about another machine is not this one's.
         assert_eq!(
-            teach_move(&screen(&teach, 1), "HEADBUTT", HEADBUTT),
+            teach_move(&screen(&teach, 1), "HEADBUTT", HEADBUTT, false),
             Teach::Press(B)
         );
         // A machine below the five rows shown is scrolled to, and the
         // pocket is left only at CANCEL.
         assert_eq!(
-            teach_move(&screen(&pocket, 1), "HEADBUTT", HEADBUTT),
+            teach_move(&screen(&pocket, 1), "HEADBUTT", HEADBUTT, false),
             Teach::Press(DOWN)
         );
+        // First up to the top, where the cursor may have been left low.
+        assert_eq!(
+            teach_move(&screen(&pocket, 1), "HEADBUTT", HEADBUTT, true),
+            Teach::Press(UP)
+        );
+        // A lead named YES is still the first row of the party list.
+        let named = ["▶YES", "23 ABLE", "CANCEL", "Teach which PKMN?"];
+        assert_eq!(
+            teach_move(&screen(&named, 1), "CUT", CUT, false),
+            Teach::Press(A)
+        );
+        // Party rows are not machine rows.
+        let list = ["▶  QUILAVA", "23 ABLE", "CANCEL"];
+        let rows: Vec<String> = list.iter().map(|row| (*row).to_owned()).collect();
+        assert!(!machine_rows(&rows));
         let at_cancel = ["31 MUD-SLAP", "× 1", "H1 CUT", "▶CANCEL"];
         assert_eq!(
-            teach_move(&screen(&at_cancel, 3), "HEADBUTT", HEADBUTT),
+            teach_move(&screen(&at_cancel, 3), "HEADBUTT", HEADBUTT, false),
             Teach::Press(RIGHT)
         );
         let room = ["▷  QUILAVA", "▶YES", "NO", "move to make room", "for CUT?"];
-        assert_eq!(teach_move(&screen(&room, 1), "CUT", CUT), Teach::Press(A));
+        assert_eq!(
+            teach_move(&screen(&room, 1), "CUT", CUT, false),
+            Teach::Press(A)
+        );
         let other = ["▶YES", "NO", "Want to buy a", "SLOWPOKETAIL?"];
-        assert_eq!(teach_move(&screen(&other, 1), "CUT", CUT), Teach::Press(B));
+        assert_eq!(
+            teach_move(&screen(&other, 1), "CUT", CUT, false),
+            Teach::Press(B)
+        );
         let on_no = ["YES", "▶NO", "Teach CUT", "to a POK MON?"];
-        assert_eq!(teach_move(&screen(&on_no, 2), "CUT", CUT), Teach::Press(B));
+        assert_eq!(
+            teach_move(&screen(&on_no, 2), "CUT", CUT, false),
+            Teach::Press(B)
+        );
         // The lead is the first row of the party list.
         let party = [
             "▶  QUILAVA",
@@ -955,8 +1021,14 @@ mod tests {
             "CANCEL",
             "Teach which PKMN?",
         ];
-        assert_eq!(teach_move(&screen(&party, 1), "CUT", CUT), Teach::Press(A));
-        assert_eq!(teach_move(&screen(&party, 2), "CUT", CUT), Teach::Press(UP));
+        assert_eq!(
+            teach_move(&screen(&party, 1), "CUT", CUT, false),
+            Teach::Press(A)
+        );
+        assert_eq!(
+            teach_move(&screen(&party, 2), "CUT", CUT, false),
+            Teach::Press(UP)
+        );
         // Another member that cannot learn it does not stop the lead, and
         // a lead whose name starts with NO is still the lead.
         let two = [
@@ -967,7 +1039,10 @@ mod tests {
             "CANCEL",
             "Teach which PKMN?",
         ];
-        assert_eq!(teach_move(&screen(&two, 1), "CUT", CUT), Teach::Press(A));
+        assert_eq!(
+            teach_move(&screen(&two, 1), "CUT", CUT, false),
+            Teach::Press(A)
+        );
         // The first move with no power is given up: Leer, the second.
         let forget = [
             "▷  QUILAVA",
@@ -980,25 +1055,28 @@ mod tests {
         ];
         assert_eq!(forgotten(&screen(&forget, 1)), Some(1));
         assert_eq!(
-            teach_move(&screen(&forget, 1), "CUT", CUT),
+            teach_move(&screen(&forget, 1), "CUT", CUT, false),
             Teach::Press(DOWN)
         );
-        assert_eq!(teach_move(&screen(&forget, 2), "CUT", CUT), Teach::Press(A));
         assert_eq!(
-            teach_move(&screen(&forget, 3), "CUT", CUT),
+            teach_move(&screen(&forget, 2), "CUT", CUT, false),
+            Teach::Press(A)
+        );
+        assert_eq!(
+            teach_move(&screen(&forget, 3), "CUT", CUT, false),
             Teach::Press(UP)
         );
         // Plain text is advanced with B, the overworld opens the menu, and
         // a lead that knows the move is done.
         assert_eq!(
-            teach_move(&screen(&["Booted up an HM."], 0), "CUT", CUT),
+            teach_move(&screen(&["Booted up an HM."], 0), "CUT", CUT, false),
             Teach::Press(B)
         );
         let field = crystal("ILEX_FOREST", 5, 29);
-        assert_eq!(teach_move(&field, "CUT", CUT), Teach::Open);
+        assert_eq!(teach_move(&field, "CUT", CUT, false), Teach::Open);
         let mut taught = field;
         taught.party.as_mut().unwrap()[0].moves.ids[1] = CUT;
-        assert_eq!(teach_move(&taught, "CUT", CUT), Teach::Done);
+        assert_eq!(teach_move(&taught, "CUT", CUT, false), Teach::Done);
         assert_eq!(knows(&taught, CUT), Some(true));
         assert_eq!(knows(&taught, HEADBUTT), Some(false));
         taught.party = None;
@@ -1022,7 +1100,10 @@ mod tests {
             " 5 ABLE",
             "Teach which PKMN?",
         ];
-        assert_eq!(teach_move(&screen(&unable, 1), "CUT", CUT), Teach::Press(B));
+        assert_eq!(
+            teach_move(&screen(&unable, 1), "CUT", CUT, false),
+            Teach::Press(B)
+        );
     }
 
     #[test]
@@ -1055,6 +1136,39 @@ mod tests {
     }
 
     #[test]
+    fn a_blackout_is_read_from_the_spawn_tile_and_the_money() {
+        let maps = Maps::new().unwrap();
+        let rich = |mut observation: Observation, money| {
+            observation.player.as_mut().unwrap().money = money;
+            observation
+        };
+        // Lost in the gym: outside the Azalea Center, healed, half the money.
+        let outside = rich(crystal("AZALEA_TOWN", 15, 10), 500);
+        assert!(whited_out(&maps, maps.gym, Some(1000), &outside));
+        // With no money to lose, the place and the full HP still say so.
+        let broke = rich(crystal("AZALEA_TOWN", 15, 10), 0);
+        assert!(whited_out(&maps, maps.well, Some(0), &broke));
+        // Lost to the rival in Azalea Town itself: the money fell.
+        assert!(whited_out(&maps, maps.azalea, Some(1000), &outside));
+        // Walking out of the Center ends on the same tile and is not one.
+        let left = rich(crystal("AZALEA_TOWN", 15, 10), 1000);
+        assert!(!whited_out(&maps, maps.azalea_center, Some(1000), &left));
+        // Nor is a stop there on a walk across town, or a win that paid.
+        assert!(!whited_out(&maps, maps.azalea, Some(1000), &left));
+        let paid = rich(crystal("AZALEA_TOWN", 15, 10), 1400);
+        assert!(!whited_out(&maps, maps.azalea, Some(1000), &paid));
+        // Any other tile or map is not a spawn point.
+        let elsewhere = rich(crystal("AZALEA_TOWN", 9, 6), 500);
+        assert!(!whited_out(&maps, maps.gym, Some(1000), &elsewhere));
+        let cave = rich(crystal("UNION_CAVE_1F", 15, 10), 500);
+        assert!(!whited_out(&maps, maps.route_32, Some(1000), &cave));
+        // Union Cave returns to Route 32 once its Center was visited.
+        let route = rich(crystal("ROUTE_32", 11, 74), 500);
+        assert!(whited_out(&maps, maps.union_cave, Some(1000), &route));
+        assert!(!whited_out(&maps, maps.route_32_center, Some(500), &route));
+    }
+
+    #[test]
     fn a_blackout_raises_the_level_the_lead_trains_to() {
         let mut road = Road::default();
         let lead = crystal("AZALEA_POKECENTER_1F", 3, 3);
@@ -1077,6 +1191,9 @@ mod tests {
     fn the_road_starts_only_on_crystal_and_only_on_its_own_maps() {
         let mut yellow = crystal("ROUTE_32", 5, 5);
         yellow.game_id = Game::Yellow.id().into();
+        // Text is up, which `clear` would answer with B.
+        yellow.scene = Scene::TextOrMenu;
+        yellow.screen_text = Some(vec!["Hello there!".into()]);
         let mut script = Script::new([], yellow);
         let error = learn_headbutt(&mut script).unwrap_err();
         assert!(error.to_string().contains("Crystal"));
