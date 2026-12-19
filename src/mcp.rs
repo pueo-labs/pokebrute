@@ -290,8 +290,9 @@ const SECONDS: &str =
     "Wall-clock budget in seconds. At the limit the command and its worker are stopped.";
 const STARTERS: [&str; 3] = ["chikorita", "cyndaquil", "totodile"];
 const WILD: [&str; 3] = ["fight", "flee", "catch"];
-/// The played hunt methods. The Odd Egg is not played, so it is not here.
-const HUNT_METHODS: [&str; 3] = ["grass", "fish", "headbutt"];
+/// The played hunt methods.
+const HUNT_METHODS: [&str; 4] = ["grass", "fish", "headbutt", "odd-egg"];
+const REACH_STOPS: [&str; 5] = ["grass", "poke-balls", "old-rod", "headbutt", "day-care"];
 
 fn tool(
     name: &str,
@@ -380,7 +381,7 @@ pub fn tools() -> Vec<Value> {
         tool(
             "reach",
             "Walk Crystal to Route 29",
-            "Crystal 1.1 only. Play from a new game or the current save to Route 29, stop on land with grass in view, and save in the game. With until poke-balls, first run the Mystery Egg errand that gives the first five Poke Balls. With until old-rod, play on through Falkner's badge to the Old Rod, register it on SELECT, and stop on Route 32 facing water, which is where a fish hunt starts. With until headbutt, play on through Azalea Town, Bugsy's badge, and Ilex Forest until the lead knows Cut and Headbutt, and stop in Ilex Forest facing a tree, which is where a headbutt hunt starts. That changes the lead for good: for each of the two it forgets a move, its first with no power or else its weakest, and the game does not let Cut be forgotten. Both fight trainers and wild Pokemon on the way. It does not hunt and does not seal a result.",
+            "Crystal 1.1 only. Play from a new game or the current save to Route 29, stop on land with grass in view, and save in the game. With until poke-balls, first run the Mystery Egg errand that gives the first five Poke Balls. With until old-rod, play on through Falkner's badge to the Old Rod, register it on SELECT, and stop on Route 32 facing water, which is where a fish hunt starts. With until headbutt, play on through Azalea Town, Bugsy's badge, and Ilex Forest until the lead knows Cut and Headbutt, and stop in Ilex Forest facing a tree, which is where a headbutt hunt starts. That changes the lead for good: for each of the two it forgets a move, its first with no power or else its weakest, and the game does not let Cut be forgotten. With until day-care, play on north through the gate and up Route 34 into the Day Care and stop facing the Day-Care Man without talking to him, which is where an odd-egg hunt starts. These fight trainers and wild Pokemon on the way. It does not hunt and does not seal a result.",
             false,
             &["session", "max_seconds"],
             |p| {
@@ -391,19 +392,14 @@ pub fn tools() -> Vec<Value> {
                     "Starter to take on a new game. Default: cyndaquil.",
                     &STARTERS,
                 );
-                choices(
-                    p,
-                    "until",
-                    "Where to stop. Default: grass.",
-                    &["grass", "poke-balls", "old-rod", "headbutt"],
-                );
+                choices(p, "until", "Where to stop. Default: grass.", &REACH_STOPS);
                 integer(p, "max_seconds", SECONDS, 1, MAX_SECONDS);
             },
         ),
         tool(
             "hunt",
             "Hunt wild Pokemon on one Crystal map",
-            "Crystal 1.1 only. On the named map, which the save must already be on, walk visible grass, or with method fish cast the rod registered on SELECT at the water the player faces, or with method headbutt use Headbutt on the tree the player faces, and return the trial log with that method's own odds. fish and headbutt do not walk: each stops before any button unless the tile in front of the player is water, or a headbutt tree. reach with until old-rod ends where a fish hunt starts, and with until headbutt where a headbutt hunt starts. A headbutt trial names tree_score (bad, good, or rare), battles_in_ten, and the table that tree uses, worked out from its tile and the trainer ID. A match stops before any further button and hands the battle back. Without catch nothing is saved and nothing is sealed. With catch, a match is followed by balls from the bag, an in-game save, and a keep record over the two revisions; it never chooses FIGHT or RUN. This plays the encounter. It is not a savestate frame search.",
+            "Crystal 1.1 only. On the named map, which the save must already be on, walk visible grass, or with method fish cast the rod registered on SELECT at the water the player faces, or with method headbutt use Headbutt on the tree the player faces, and return the trial log with that method's own odds. fish and headbutt do not walk: each stops before any button unless the tile in front of the player is water, or a headbutt tree. reach with until old-rod ends where a fish hunt starts, and with until headbutt where a headbutt hunt starts. A headbutt trial names tree_score (bad, good, or rare), battles_in_ten, and the table that tree uses, worked out from its tile and the trainer ID. A match stops before any further button and hands the battle back. Without catch nothing is saved and nothing is sealed. With catch, a match is followed by balls from the bag, an in-game save, and a keep record over the two revisions; it never chooses FIGHT or RUN. Those three play the encounter and are not a savestate frame search. Method odd-egg is the starter search's shape instead: map is DAY_CARE, the save must face the Day-Care Man with one to five in the party and the Odd Egg not yet taken, and each attempt restores a checkpoint at that spot, waits its own number of frames, talks to him, and reads the egg, until one matches or frames run out. The report lists every egg in eggs. An egg that does not match is never in the saved game. With catch, a match is followed by the rest of his talk, an in-game save, and a keep record. The Odd Egg is 14 in 100 shiny, never one in 8192.",
             false,
             &["session", "map", "frames"],
             |p| {
@@ -658,9 +654,7 @@ fn plan(name: &str, given: &Map<String, Value>) -> std::result::Result<Plan, Str
             if let Some(starter) = arguments.choice("starter", &STARTERS)? {
                 push(&["--starter", starter]);
             }
-            if let Some(until) =
-                arguments.choice("until", &["grass", "poke-balls", "old-rod", "headbutt"])?
-            {
+            if let Some(until) = arguments.choice("until", &REACH_STOPS)? {
                 push(&["--until", until]);
             }
             (arguments.budget("max_seconds", 1, MAX_SECONDS)?, None)
@@ -1702,9 +1696,31 @@ mod tests {
                 "500"
             ]
         );
-        // The Odd Egg is not played, so it is not a method of this tool.
-        let egg = json!({ "session": "s", "map": "M", "method": "odd-egg", "frames": 5 });
-        assert!(planned("hunt", egg).is_err());
+        let egg = json!({ "session": "s", "map": "DAY_CARE", "method": "odd-egg", "frames": 5 });
+        assert_eq!(
+            planned("hunt", egg).unwrap(),
+            [
+                "hunt",
+                "--session",
+                "s",
+                "--map",
+                "DAY_CARE",
+                "--method",
+                "odd-egg",
+                "--frames",
+                "5"
+            ]
+        );
+        let bred = json!({ "session": "s", "map": "M", "method": "breeding", "frames": 5 });
+        assert!(planned("hunt", bred).is_err());
+        assert_eq!(
+            planned(
+                "reach",
+                json!({ "session": "s", "until": "day-care", "max_seconds": 9 })
+            )
+            .unwrap(),
+            ["reach", "--session", "s", "--until", "day-care"]
+        );
         assert_eq!(planned("doctor", json!({})).unwrap(), ["doctor", "--json"]);
         assert_eq!(
             planned("export", json!({ "session": "s" })).unwrap(),

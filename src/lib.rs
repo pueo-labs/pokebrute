@@ -3,6 +3,7 @@
 pub mod catch;
 pub mod client;
 pub mod control;
+pub mod egg;
 pub mod errand;
 pub mod game;
 pub mod grind;

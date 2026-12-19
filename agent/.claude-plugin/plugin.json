@@ -1,6 +1,6 @@
 {
   "name": "pokebrute",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Play the user's own Pokemon Yellow or Crystal 1.1 ROM through PokeBrute's bounded local commands: check the install, read sessions and the living dex, walk, hunt, grind, search starters, and export a save file.",
   "license": "Apache-2.0",
   "keywords": ["pokemon", "emulator", "mcp", "local"]

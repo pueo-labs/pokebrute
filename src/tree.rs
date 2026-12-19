@@ -282,7 +282,12 @@ fn talk_facing(
 
 /// Walk to `tile`, then step through the warp beside it. In a cave that
 /// last step can start a wild battle, which is cleared before the next try.
-fn exit(driver: &mut impl Driver, map: MapKey, tile: (u8, u8), keys: u8) -> Result<Observation> {
+pub(crate) fn exit(
+    driver: &mut impl Driver,
+    map: MapKey,
+    tile: (u8, u8),
+    keys: u8,
+) -> Result<Observation> {
     let mut failure = None;
     for _ in 0..4 {
         let beside = leg(driver, map, Goal::Tile(tile.0, tile.1), &[])?;

@@ -142,6 +142,9 @@ pub enum Outcome {
     FledByPokemon,
     /// The wild Pokemon fainted. The hunt never attacks, so this stops it.
     Fainted,
+    /// A gift that did not match was discarded by restoring the checkpoint
+    /// from before it was given. Nothing was released in the game.
+    Reset,
     /// A field the decision needs was not read.
     Unreadable,
 }
@@ -153,6 +156,7 @@ impl Outcome {
             Outcome::FledByUs => "fled_by_us",
             Outcome::FledByPokemon => "fled_by_pokemon",
             Outcome::Fainted => "fainted",
+            Outcome::Reset => "reset",
             Outcome::Unreadable => "unreadable",
         }
     }
@@ -635,7 +639,7 @@ pub fn play(
     admit(Game::Crystal, method)?;
     let Some(map) = method.map() else {
         return Err(
-            "The Odd Egg is not played by this build. Its odds are named so that a result is never labelled one in 8192."
+            "The Odd Egg is not a walk. It is hunted from a checkpoint in front of the Day-Care Man, with its own odds."
                 .into(),
         );
     };
@@ -3125,10 +3129,10 @@ mod tests {
     }
 
     #[test]
-    fn the_odd_egg_is_never_played() {
+    fn the_odd_egg_is_not_played_by_the_walk() {
         let mut script = script_of([overworld()]);
         let error = play(&mut script, Method::OddEgg, Target::Shiny, 100).unwrap_err();
-        assert!(error.to_string().contains("not played by this build"));
+        assert!(error.to_string().contains("not a walk"));
         assert!(script.presses.is_empty());
     }
 
