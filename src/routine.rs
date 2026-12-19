@@ -499,13 +499,14 @@ fn text_contains(observation: &Observation, needle: &str) -> bool {
 /// The best-scoring usable move slot for the active battler, if any has PP.
 pub fn best_move(observation: &Observation) -> Option<usize> {
     let battle = observation.battle.as_ref()?;
-    let attacker = crate::game::species_types(battle.player.species_index)?;
-    let defender = crate::game::species_types(battle.opponent.species_index)?;
+    let game = crate::game::Game::from_id(&observation.game_id)?;
+    let attacker = crate::game::species_types(game, battle.player.species_index)?;
+    let defender = crate::game::species_types(game, battle.opponent.species_index)?;
     let moves = &battle.player.moves;
     let usable = (0..4).filter(|&slot| moves.ids[slot] != 0 && moves.pp[slot] > 0);
     usable.max_by_key(|&slot| {
         (
-            crate::game::move_score(moves.ids[slot], attacker, defender),
+            crate::game::move_score(game, moves.ids[slot], attacker, defender),
             std::cmp::Reverse(slot),
         )
     })

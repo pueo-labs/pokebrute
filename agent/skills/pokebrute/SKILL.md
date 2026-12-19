@@ -45,6 +45,11 @@ exists only on the server.
   gives the first five Poke Balls. `until: "old-rod"` plays on through
   the first badge to the Old Rod and stops on Route 32 facing water with
   the rod on SELECT, ready for `hunt` with `method: "fish"`.
+  `until: "headbutt"` plays on through the second badge and Ilex Forest
+  and stops facing a tree, ready for `hunt` with `method: "headbutt"`.
+  Tell the user first that it changes the lead's moves for good: the lead
+  forgets its first two moves that do no damage and learns Cut, which the
+  game does not let it forget, and Headbutt.
 - `hunt` (Crystal): walks grass on the map the save is already on and
   returns one entry per encounter in `trials`. A match stops before any
   further button. `method: "fish"` casts the rod registered on SELECT at

@@ -334,3 +334,121 @@ fn a_blank_cartridge_is_played_to_a_rod_and_fished() {
     assert!(summary.party.iter().any(|member| member.egg));
     assert_eq!(fs::read(&rom).unwrap(), original_rom);
 }
+
+const HOOTHOOT: u64 = 163;
+
+#[test]
+#[ignore = "Requires the private Crystal ROM and built native bridge; see docs/development.md"]
+fn a_blank_cartridge_is_played_to_headbutt_and_a_tree_is_shaken() {
+    let project = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let rom = project.join(".local/fixtures/crystal/crystal.gbc");
+    let original_rom = fs::read(&rom).unwrap();
+    let scratch = Scratch::new();
+    let directory = session::prepare(&rom, None, &scratch.0).unwrap();
+    let session_path = directory.to_str().unwrap();
+    let backend = native_backend(&project);
+    let backend = backend.to_str().unwrap();
+
+    // Everything up to the Old Rod, then Union Cave, Kurt and the well,
+    // Bugsy, the rival, the Farfetch'd, Cut, the tree, and Headbutt.
+    let reached = run(&[
+        "reach",
+        "--session",
+        session_path,
+        "--backend",
+        backend,
+        "--until",
+        "headbutt",
+    ]);
+    assert_eq!(reached["map"], "ILEX_FOREST");
+    assert_eq!(reached["saved"], true);
+    assert_eq!(reached["knows_headbutt"], true);
+    assert_eq!(reached["tree_ahead"], true);
+    assert_eq!(reached["badges"], 3);
+    assert_eq!(reached["old_rod"], true);
+
+    // Shakes that only flee: every trial is a tree battle from the table.
+    let shaken = run(&[
+        "hunt",
+        "--session",
+        session_path,
+        "--backend",
+        backend,
+        "--map",
+        "ILEX_FOREST",
+        "--method",
+        "headbutt",
+        "--frames",
+        "12000",
+    ]);
+    assert_eq!(shaken["method"], "headbutt");
+    assert_eq!(shaken["failures"], 0);
+    assert_eq!(shaken["stop"], "frame budget");
+    let trials = shaken["trials"].as_array().unwrap();
+    assert!(!trials.is_empty());
+    let answered = shaken["misses"].as_u64().unwrap() + trials.len() as u64;
+    let tries = shaken["tries"].as_u64().unwrap();
+    assert!(
+        tries == answered || tries == answered + 1,
+        "{tries} tries, {answered} answered"
+    );
+    for trial in trials {
+        assert_eq!(trial["encounter_kind"], "tree");
+        assert_eq!(trial["outcome"], "fled_by_us");
+        assert_eq!(trial["can_roll"]["tree_set"], "forest");
+    }
+    assert_eq!(shaken["sealed"], false);
+
+    // A species target, a ball, the in-game save, and the seal. Hoothoot
+    // is at least half of either forest table.
+    let target = format!("species:{HOOTHOOT}");
+    let hunted = run(&[
+        "hunt",
+        "--session",
+        session_path,
+        "--backend",
+        backend,
+        "--map",
+        "ILEX_FOREST",
+        "--method",
+        "headbutt",
+        "--target",
+        &target,
+        "--frames",
+        "120000",
+        "--catch",
+    ]);
+    assert_eq!(hunted["stop"], "match");
+    assert_eq!(hunted["reading"]["species_index"], HOOTHOOT);
+    // The catch never weakens the Pokemon, so all five balls can fail.
+    // Both endings are checked. Neither may claim the other.
+    let end = hunted["catch"]["end"].as_str().unwrap();
+    if end == "no balls" {
+        assert_eq!(hunted["catch"]["balls_thrown"], 5);
+        assert_eq!(hunted["sealed"], false);
+        assert!(hunted["keep"].is_null());
+        assert_eq!(fs::read(&rom).unwrap(), original_rom);
+        return;
+    }
+    assert_eq!(end, "caught");
+    assert_eq!(hunted["sealed"], true);
+    assert_eq!(hunted["fresh_boot_holds_it"], true);
+    let keep = &hunted["keep"];
+    assert_eq!(keep["method"], "headbutt");
+    assert_eq!(keep["map"], "ILEX_FOREST");
+    assert_eq!(keep["species_index"], HOOTHOOT);
+    assert_eq!(keep["before"]["revision"], 1);
+    assert_eq!(keep["after"]["revision"], 2);
+    let after =
+        fs::read(directory.join("revisions/revision-00000000000000000002/save.sav")).unwrap();
+    let summary = game::Game::Crystal.inspect_save(&after).unwrap();
+    let dvs = &keep["dvs"];
+    assert!(summary.party.iter().any(|member| {
+        u64::from(member.species_index) == HOOTHOOT
+            && u64::from(member.dvs.attack) == dvs["attack"]
+            && u64::from(member.dvs.defense) == dvs["defense"]
+            && u64::from(member.dvs.speed) == dvs["speed"]
+            && u64::from(member.dvs.special) == dvs["special"]
+    }));
+    assert_eq!(fs::read(&rom).unwrap(), original_rom);
+}

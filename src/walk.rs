@@ -130,6 +130,27 @@ pub fn plan(area: &[String], from: (i32, i32), goal: Goal, blocked: &[(i32, i32)
     None
 }
 
+/// Keep the people this walk has seen. The game only tracks people near
+/// the screen, so a person who blocks a corridor drops off the map a few
+/// steps away and the corridor looks open again. Inside the screen the map
+/// is believed. Outside it, a tile where someone stood stays closed.
+fn recall(people: &mut Vec<(i32, i32)>, area: &[String], here: (i32, i32)) {
+    // The screen shows four tiles left and up of the player, five right,
+    // and four down.
+    let on_screen = |tile: (i32, i32)| {
+        (-4..=5).contains(&(tile.0 - here.0)) && (-4..=4).contains(&(tile.1 - here.1))
+    };
+    people.retain(|&tile| !on_screen(tile));
+    for dy in -4..=4 {
+        for dx in -4..=5 {
+            let tile = (here.0 + dx, here.1 + dy);
+            if cell(area, tile.0, tile.1) == b'o' {
+                people.push(tile);
+            }
+        }
+    }
+}
+
 fn delta(direction: u8) -> (i32, i32) {
     match direction {
         UP => (0, -1),
@@ -178,6 +199,7 @@ pub fn walk(
         .map(|&(x, y)| (i32::from(x), i32::from(y)))
         .collect();
     let mut attempts: Vec<((i32, i32), u8, u8)> = Vec::new();
+    let mut people: Vec<(i32, i32)> = Vec::new();
     let mut stalls = 0u32;
     let mut waits = 0u32;
     let mut observation = driver.run(&[Segment { keys: 0, frames: 2 }])?;
@@ -215,7 +237,9 @@ pub fn walk(
             observation = driver.run(&[Segment { keys: 0, frames: 8 }])?;
             continue;
         };
-        let Some(direction) = plan(area, here, goal, &blocked) else {
+        recall(&mut people, area, here);
+        let closed: Vec<(i32, i32)> = blocked.iter().chain(&people).copied().collect();
+        let Some(direction) = plan(area, here, goal, &closed) else {
             waits += 1;
             if waits > PATH_WAITS {
                 return Err(format!("No path to {goal:?} on map {map:?} from {here:?}").into());
@@ -310,6 +334,26 @@ mod tests {
         assert_eq!(plan(&map, (0, 0), Goal::Edge(UP), &[]), Some(RIGHT));
         assert_eq!(plan(&map, (2, 0), Goal::Edge(UP), &[]), Some(UP));
         assert_eq!(plan(&map, (0, 1), Goal::Edge(LEFT), &[]), None);
+    }
+
+    #[test]
+    fn a_person_who_dropped_off_the_map_still_closes_the_tile() {
+        // A corridor ten tiles long with someone at its far end.
+        let near = area(&[".........o"], &[]);
+        let mut people = Vec::new();
+        // On screen from (5, 0): remembered.
+        recall(&mut people, &near, (5, 0));
+        assert_eq!(people, vec![(9, 0)]);
+        // The game stops tracking the person once the player is far away.
+        // The map shows the tile open, and the memory keeps it closed.
+        let far = area(&[".........."], &[]);
+        recall(&mut people, &far, (0, 0));
+        assert_eq!(people, vec![(9, 0)]);
+        assert_eq!(plan(&far, (0, 0), Goal::Tile(9, 0), &people), None);
+        // Back on screen and gone: the tile opens.
+        recall(&mut people, &far, (5, 0));
+        assert!(people.is_empty());
+        assert_eq!(plan(&far, (5, 0), Goal::Tile(9, 0), &people), Some(RIGHT));
     }
 
     #[test]
