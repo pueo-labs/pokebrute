@@ -9,7 +9,7 @@ pub mod observe_crystal;
 mod tables;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{fs::File, io::Read, path::Path};
+use std::{io::Read, path::Path};
 
 pub const YELLOW_SHA256: &str = "8cbaa499397e4f1a679c992ea9382a2dd7942ab398b48c19829c2d9529de47bf";
 /// Crystal (USA, Europe) Rev A, built as pokecrystal11.gbc by pret/pokecrystal.
@@ -268,7 +268,21 @@ pub fn sha256(bytes: &[u8]) -> String {
 /// `Cannot read ROM /tmp/missing.gb: No such file or directory`.
 pub fn read_bounded(path: &Path, limit: usize, role: &str) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    let file = File::open(path).map_err(|error| cannot_read(role, path, &error))?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    // A named pipe or device would block the open or the read forever.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    let file = options
+        .open(path)
+        .map_err(|error| cannot_read(role, path, &error))?;
+    if !file
+        .metadata()
+        .map_err(|error| cannot_read(role, path, &error))?
+        .is_file()
+    {
+        return Err(format!("Cannot read {role} {}: not a regular file", path.display()).into());
+    }
     file.take(limit as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| cannot_read(role, path, &error))?;
@@ -280,6 +294,26 @@ pub fn read_bounded(path: &Path, limit: usize, role: &str) -> Result<Vec<u8>> {
         .into());
     }
     Ok(bytes)
+}
+
+/// Write a file, replacing an earlier one, without following a symlink at
+/// `path`: a planted link must not redirect the write to another file.
+pub fn write_no_follow(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
+    #[cfg(not(unix))]
+    if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(format!("Refusing to write through the link {}", path.display()).into());
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|error| format!("Cannot write {}: {error}", path.display()))?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
 }
 
 fn cannot_read(

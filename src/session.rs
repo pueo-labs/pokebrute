@@ -216,6 +216,26 @@ pub fn remove_branch(directory: &Path) -> Result<()> {
     if manifest.parent.is_none() {
         return Err("Refusing to remove a session that is not a branch".into());
     }
+    // A branch a worker still has open may publish while it is removed.
+    // Its writer lock is held for the checks and, where the platform allows
+    // removing an open file, for the removal too.
+    let lock_path = directory.join("writer.lock");
+    let lock = if lock_path.is_file() {
+        let lock = OpenOptions::new().read(true).write(true).open(&lock_path)?;
+        match lock.try_lock() {
+            Ok(()) => Some(lock),
+            Err(TryLockError::WouldBlock) => {
+                return Err(format!(
+                    "Refusing to remove branch {}: a worker still has it open",
+                    directory.display()
+                )
+                .into());
+            }
+            Err(TryLockError::Error(error)) => return Err(error.into()),
+        }
+    } else {
+        None
+    };
     // A branch whose game was saved, or that holds an export or a keep, may
     // hold the only copy of a result. It stays until someone removes it.
     for (folder, what) in [
@@ -236,7 +256,11 @@ pub fn remove_branch(directory: &Path) -> Result<()> {
             .into());
         }
     }
+    #[cfg(windows)]
+    drop(lock);
     fs::remove_dir_all(directory)?;
+    #[cfg(not(windows))]
+    drop(lock);
     Ok(())
 }
 

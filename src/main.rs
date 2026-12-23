@@ -597,20 +597,25 @@ fn cart_write(file: &Path, backup: &Path, options: &BTreeMap<String, String>) ->
         .map_err(|error| format!("The cartridge is not a supported game build: {error}"))?;
     // An export or a cart-write backup names the ROM it belongs to, and a
     // backup names its own hash.
-    let receipt: Option<serde_json::Value> =
-        match std::fs::read(file.with_file_name("receipt.json")) {
-            Ok(text) => Some(serde_json::from_slice(&text)?),
-            Err(_) => None,
-        };
+    let receipt_path = file.with_file_name("receipt.json");
+    let receipt: Option<serde_json::Value> = if receipt_path.exists() {
+        let text = game::read_bounded(&receipt_path, 1 << 20, "receipt")?;
+        Some(serde_json::from_slice(&text)?)
+    } else {
+        None
+    };
     if let Some(made_with) = receipt.as_ref().and_then(|r| r["rom_sha256"].as_str())
         && made_with != game::sha256(&rom)
     {
         return Err("The file's receipt names a different ROM than this cartridge".into());
     }
-    // A backup made by cart-write is restorable even when the save it holds
-    // does not pass the save checks (a blank or damaged cartridge save).
+    let current = read_save_twice(&mut reader, &cartridge)?;
+    // A cart-write backup is a restore only while the cartridge still holds
+    // the save that replaced it: then restoring loses nothing but that
+    // write. Only then may it hold a save that does not pass the checks (a
+    // blank or damaged cartridge save). A receipt alone proves nothing.
     let restoring = receipt.as_ref().is_some_and(|r| {
-        r["replaced_by_sha256"].is_string()
+        r["replaced_by_sha256"].as_str() == Some(game::sha256(&current).as_str())
             && r["sram_sha256"].as_str() == Some(game::sha256(&new).as_str())
     });
     let new_summary = match game.inspect_save(&new) {
@@ -623,7 +628,6 @@ fn cart_write(file: &Path, backup: &Path, options: &BTreeMap<String, String>) ->
             return Err(format!("The file is not a valid {} save: {error}", game.name()).into());
         }
     };
-    let current = read_save_twice(&mut reader, &cartridge)?;
     // An export names the save its session started from. A cartridge that
     // no longer holds it has progress the export does not: play on the Game
     // Boy since the dump, or another write. Replacing that needs saying so.
@@ -637,6 +641,16 @@ fn cart_write(file: &Path, backup: &Path, options: &BTreeMap<String, String>) ->
         && current != new;
     if moved_on && !restoring && !options.contains_key("--replace-progress") {
         return Err("The cartridge no longer holds the save this file was made from: it has progress since (play on the Game Boy, or another write), and writing would replace it. Nothing was written. Dump the cartridge and hunt from that save, or run again with --replace-progress to replace it anyway (it is still backed up first).".into());
+    }
+    // A file that does not say what it was made from (no receipt, or a new
+    // game) cannot show the cartridge's save is not newer. A valid save on
+    // the cartridge is then replaced only when asked.
+    let unknown_origin = started_from.is_none()
+        && !restoring
+        && current != new
+        && game.inspect_save(&current).is_ok();
+    if unknown_origin && !options.contains_key("--replace-progress") {
+        return Err("Nothing says which save this file was made from, so it cannot be shown that the cartridge's save is not newer, and writing would replace it. Nothing was written. Write an export made from a dump of this cartridge, or run again with --replace-progress to replace it anyway (it is still backed up first).".into());
     }
     if current == new {
         println!(
@@ -671,6 +685,7 @@ fn cart_write(file: &Path, backup: &Path, options: &BTreeMap<String, String>) ->
         "cartridge_now_sha256": game::sha256(&current),
         "file_made_from_sha256": started_from,
         "replaces_newer_progress": moved_on,
+        "origin_unknown": unknown_origin,
         "will_hold": new_summary,
         "will_hold_sha256": game::sha256(&new),
         "backup": backup.display().to_string(),
@@ -1189,7 +1204,7 @@ fn smoke(directory: &Path, options: &BTreeMap<String, String>) -> Result<()> {
         ppm.extend_from_slice(&pixel[..3]);
     }
     let image_path = directory.join("smoke-frame.ppm");
-    std::fs::write(&image_path, ppm)?;
+    game::write_no_follow(&image_path, &ppm)?;
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
@@ -1493,7 +1508,8 @@ fn finish_best(
 }
 
 /// The native bridge from --backend, or else next to the executable, or else
-/// in the build/native tree when running from target/<profile>/.
+/// in the build/native tree when running from target/<profile>/, or in the
+/// source tree it was built from. Never the working directory.
 fn backend(options: &BTreeMap<String, String>) -> Result<PathBuf> {
     if let Some(path) = options.get("--backend") {
         return Ok(PathBuf::from(path));
@@ -1519,8 +1535,8 @@ fn backend(options: &BTreeMap<String, String>) -> Result<PathBuf> {
             candidates.push(project.join("build/native").join(&name));
         }
     }
-    candidates.push(PathBuf::from("build/native/Release").join(&name));
-    candidates.push(PathBuf::from("build/native").join(&name));
+    // No path relative to the working directory: a library planted in the
+    // folder pokebrute is run from would otherwise be loaded and run.
     if let Some(manifest_dir) = option_env!("CARGO_MANIFEST_DIR") {
         let base = Path::new(manifest_dir);
         candidates.push(base.join("build/native/Release").join(&name));

@@ -588,6 +588,46 @@ fn records(directory: &Path, file: &str) -> Vec<Value> {
         .collect()
 }
 
+/// Refuse a `session` or `sessions` argument outside the sessions directory.
+/// An agent may be steered by text it reads, so the folders it names are
+/// held to the one place PokeBrute keeps sessions, after symlinks resolve.
+fn confine(given: &Map<String, Value>, root: &Path) -> std::result::Result<(), String> {
+    let root = std::fs::canonicalize(root).map_err(|error| {
+        format!(
+            "The sessions directory {} is not usable: {error}",
+            root.display()
+        )
+    })?;
+    for key in ["session", "sessions"] {
+        let Some(Value::String(folder)) = given.get(key) else {
+            continue;
+        };
+        // A value that reads as an option is refused by the plan itself.
+        if folder.starts_with('-') {
+            continue;
+        }
+        // A folder that does not exist yet is judged by its nearest existing
+        // parent, so a mistyped name still gets its own clear refusal.
+        let mut existing = Path::new(folder);
+        let resolved = loop {
+            match std::fs::canonicalize(existing) {
+                Ok(resolved) => break resolved,
+                Err(_) => match existing.parent() {
+                    Some(parent) if !parent.as_os_str().is_empty() => existing = parent,
+                    _ => break std::env::current_dir().map_err(|error| error.to_string())?,
+                },
+            }
+        };
+        if !resolved.starts_with(&root) || !resolved.is_dir() {
+            return Err(format!(
+                "'{key}' must be a folder inside the sessions directory {}",
+                root.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn plan(name: &str, given: &Map<String, Value>) -> std::result::Result<Plan, String> {
     let arguments = Arguments { given };
     let mut command: Vec<String> = Vec::new();
@@ -986,7 +1026,16 @@ impl Server {
                 return;
             }
         };
-        match plan(name, given) {
+        // Read tools read inside plan, so their folders are confined first.
+        // A played tool's arguments are checked first, so a missing budget or
+        // a wrong argument is named, and then its folders are confined.
+        let root = doctor::session_root();
+        let checked = if matches!(name, "library" | "session") {
+            confine(given, &root).and_then(|()| plan(name, given))
+        } else {
+            plan(name, given).and_then(|planned| confine(given, &root).map(|()| planned))
+        };
+        match checked {
             Ok(Plan::Read(value)) => {
                 let text = serde_json::to_string_pretty(&value).unwrap_or_default();
                 self.send(&complete(id, text_result(text, Some(value), false)));
@@ -1592,6 +1641,39 @@ mod tests {
         assert!(required("hunt").contains(&"frames".to_owned()));
         assert!(required("grind").contains(&"max_battles".to_owned()));
         assert!(required("starter_search").contains(&"attempts".to_owned()));
+    }
+
+    #[test]
+    fn session_folders_outside_the_sessions_directory_are_refused() {
+        let base = std::env::temp_dir().join(format!("pokebrute-confine-{}", std::process::id()));
+        let root = base.join("sessions");
+        let inside = root.join("one");
+        let outside = base.join("elsewhere");
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let given = |key: &str, path: &Path| {
+            json!({ key: path.to_str().unwrap() })
+                .as_object()
+                .unwrap()
+                .clone()
+        };
+        assert!(confine(&given("session", &inside), &root).is_ok());
+        assert!(confine(&given("sessions", &root), &root).is_ok());
+        let refused = confine(&given("session", &outside), &root).unwrap_err();
+        assert!(
+            refused.contains("inside the sessions directory"),
+            "{refused}"
+        );
+        let climbing = root.join("one/../../elsewhere");
+        assert!(confine(&given("session", &climbing), &root).is_err());
+        assert!(confine(&given("sessions", Path::new("/")), &root).is_err());
+        #[cfg(unix)]
+        {
+            let link = root.join("link");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert!(confine(&given("session", &link), &root).is_err());
+        }
+        let _ = std::fs::remove_dir_all(base);
     }
 
     fn planned(name: &str, arguments: Value) -> std::result::Result<Vec<String>, String> {

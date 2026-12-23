@@ -411,6 +411,17 @@ An audit of every path that writes a save, 2026-12-23, found three ways to lose 
 
 Still open from the audit: a publish interrupted by a full disk leaves the session needing a recovery decision that only the desktop window can make; the Gen 1 box banks and the Crystal backup copy are not checksum-checked when a stopping worker publishes; and the agent server runs commands that save in the game (it never writes save bytes directly).
 
+### Security review
+
+A security review on 2026-12-23 found no memory-safety defect and no network code, and six issues that each need an attacker to plant a file or steer the agent. They are fixed:
+
+- The native bridge was also looked for under `build/native` relative to the working directory, so a library planted in the folder pokebrute or an agent was started from would have been loaded and run. It is now looked for only beside the program, in the build tree next to it, in the source tree it was built from, through `POKEBRUTE_BACKEND`, or at `--backend`.
+- The agent server accepted any folder as `session` or `sessions`. They must now resolve, after symlinks, inside the sessions directory (`POKEBRUTE_SESSIONS` or the platform default); a played tool's arguments are checked first, so a missing budget is still named.
+- `smoke`, the `doctor` probe, and the desktop's starter-result record could follow a symlink planted at their file name. They now refuse links or create a new file under a fresh name.
+- `cart-write` treated any receipt with a backup's fields as a restore, which skipped the save checks and the progress guard. A backup is now a restore only while the cartridge still holds the save that replaced it. A file with no receipt, or from a new game, replaces a valid cartridge save only with `--replace-progress`. Receipts are read with a size limit.
+
+Hardening: file reads refuse anything but a regular file, so a named pipe at a session path cannot hang the agent server; removing a branch takes its writer lock and refuses a branch a worker still has open. Still open: checkpoint state from a session the app did not create goes to the emulator's own deserializer; the native bridge's failure path after a refused ROM may close the ROM file twice, which no current input reaches; a directory appearing between the existence check and the rename of a publish could be replaced.
+
 ### Agent surface
 
 An agent reaches the application three ways, all over the same code and none adding a game capability: the skill file `agent/skills/pokebrute/SKILL.md`, the local server `pokebrute mcp` (`src/mcp.rs`), and the plugin in `agent/` that bundles the skill with the server entry `agent/.mcp.json`. The server entry runs `pokebrute mcp`, so the program must be on the path or the entry edited to name it.
