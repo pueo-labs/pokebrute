@@ -8,7 +8,7 @@ See the [development guide](docs/development.md) to build and run the current in
 
 ## Earned by play, never edited
 
-PokéBrute does what a patient player does, thousands of times faster: save, try, check, and repeat until the game gives what you want. It never writes a Pokémon, its stats, or any other value into a save, and it does not manipulate the random number generator. Every Pokémon it keeps is one the game itself produced in ordinary play, saved through the game's own menu. It is the same thing you could do by hand, only quicker. This applies to every game it supports. A target the game cannot produce through play is reported as not found, never filled in. See [how a shiny hunt works](docs/shiny-hunting.md).
+PokéBrute does what a patient player does, thousands of times faster: save, try, check, and repeat until the game gives what you want. It never writes a Pokémon, its stats, or any other value into a save, and it does not manipulate the random number generator. Every Pokémon it keeps is one the game itself produced in ordinary play, saved through the game's own menu. It is the same thing you could do by hand, only quicker. This applies to every game it supports. A target the game cannot produce through play is reported as not found, never filled in. See [how a shiny hunt works](docs/shiny-hunting.md) and the [analysis of every hunt so far](docs/hunt-analysis.md), with charts.
 
 Your cartridge's data is protected the same way: every write is backed up first, checked before and after, and refused when anything looks wrong.
 

@@ -395,6 +395,10 @@ Evidence on 2026-12-18 (Windows, release build):
 
 Not built: a start screen with session cards and Add a game, a per-session list of every revision on screen (the command prints all of them), and a physical cartridge restore.
 
+### Hunt charts
+
+`pokebrute hunt-charts --reports LABEL=FILE,... --out DIR` reads starter-search reports and writes SVG charts (time to target, luck, speed, repeats against fair dice, and per-hunt DV counts for hunts of 5,000 attempts or more), `summary.json`, and a Markdown table. Odds are counted exactly over all 65,536 DV combinations. The [hunt analysis](hunt-analysis.md) page is generated this way from nine real hunts; the reports stay out of the repository. Unit tests cover the odds, the fair repeat range, and the chart output.
+
 ### Never losing a save
 
 An audit of every path that writes a save, 2026-12-23, found three ways to lose or roll back progress, and they are fixed:

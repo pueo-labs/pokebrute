@@ -1,6 +1,6 @@
 # How PokeBrute hunts a shiny, with numbers
 
-This page explains what a PokeBrute shiny hunt does, the math behind the odds, and what real hunts measured. Every number in the tables comes from a saved report and can be recomputed with `pokebrute hunt-stats --report FILE`.
+This page explains what a PokeBrute shiny hunt does, the math behind the odds, and what real hunts measured. Every number in the tables comes from a saved report and can be recomputed with `pokebrute hunt-stats --report FILE`. Every hunt so far, Gen 1 and Gen 2, perfect and shiny, is charted on the [hunt analysis](hunt-analysis.md) page.
 
 ## The method: the same thing a player does, many times at once
 

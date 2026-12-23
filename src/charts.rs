@@ -514,6 +514,17 @@ impl Canvas {
 
 /// Chance of having met a target by attempt n, for any shiny and for the
 /// perfect targets, with each hunt marked where it met its target.
+/// Left margin for charts that name each hunt beside its row: room for the
+/// longest label at 12 px, and never less than 250.
+fn label_margin(hunts: &[HuntSummary]) -> f64 {
+    let longest = hunts
+        .iter()
+        .map(|hunt| hunt.label.chars().count())
+        .max()
+        .unwrap_or(0);
+    (24.0 + 6.6 * longest as f64).max(250.0)
+}
+
 fn time_to_target(hunts: &[HuntSummary]) -> String {
     let (width, height) = (760.0, 420.0);
     let (left, right, top, bottom) = (64.0, 150.0, 88.0, 56.0);
@@ -582,6 +593,8 @@ fn time_to_target(hunts: &[HuntSummary]) -> String {
         ("Any shiny, 1 in 8,192", SHINY_ODDS, SERIES_1),
         ("Perfect, 1 in 65,536", STRONGEST_SHINY_ODDS, SERIES_2),
     ];
+    // The curves can end at the same height; their labels then stack.
+    let mut last_label_y: Option<f64> = None;
     for (label, p, color) in curves {
         let mut path = String::new();
         for i in 0..=200 {
@@ -600,9 +613,16 @@ fn time_to_target(hunts: &[HuntSummary]) -> String {
             r#"<path d="{path}" fill="none" stroke="{color}" stroke-width="2" stroke-linejoin="round"/>"#
         );
         let end = 1.0 - (1.0 - p).powf(x_max);
+        let mut label_y = y(end) + 4.0;
+        if let Some(previous) = last_label_y
+            && (label_y - previous).abs() < 16.0
+        {
+            label_y = previous + 16.0;
+        }
+        last_label_y = Some(label_y);
         canvas.text(
             left + plot_w + 8.0,
-            y(end) + 4.0,
+            label_y,
             label,
             12.0,
             TEXT,
@@ -666,7 +686,8 @@ fn luck(hunts: &[HuntSummary]) -> String {
         .iter()
         .filter(|hunt| hunt.chance_by_then.is_some())
         .collect();
-    let (width, left, right, top) = (760.0, 250.0, 40.0, 92.0);
+    let left = label_margin(hunts);
+    let (width, right, top) = (760.0 - 250.0 + left, 40.0, 92.0);
     let row_h = 30.0;
     let height = top + row_h * rows.len().max(1) as f64 + 56.0;
     let plot_w = width - left - right;
@@ -730,7 +751,8 @@ fn luck(hunts: &[HuntSummary]) -> String {
 
 /// Attempts per second for each hunt.
 fn speed(hunts: &[HuntSummary]) -> String {
-    let (width, left, right, top) = (760.0, 250.0, 70.0, 88.0);
+    let left = label_margin(hunts);
+    let (width, right, top) = (760.0 - 250.0 + left, 70.0, 88.0);
     let row_h = 30.0;
     let height = top + row_h * hunts.len().max(1) as f64 + 44.0;
     let plot_w = width - left - right;
@@ -802,7 +824,8 @@ fn repeats(hunts: &[HuntSummary]) -> String {
         .iter()
         .filter(|hunt| hunt.repeat_ratio.is_some() && hunt.fair_repeat_range.is_some())
         .collect();
-    let (width, left, right, top) = (760.0, 250.0, 60.0, 104.0);
+    let left = label_margin(hunts);
+    let (width, right, top) = (760.0 - 250.0 + left, 60.0, 104.0);
     let row_h = 30.0;
     let plot_bottom = top + row_h * rows.len().max(1) as f64;
     let height = plot_bottom + 56.0;

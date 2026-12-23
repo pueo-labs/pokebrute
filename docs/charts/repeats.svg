@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="804.5999999999999" height="430" viewBox="0 0 804.5999999999999 430" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" role="img" aria-label="Repeated DV outcomes as a share of the fair-dice expectation, with the fair range">
+<title>Repeated DV outcomes as a share of the fair-dice expectation, with the fair range</title>
+<rect width="804.5999999999999" height="430" rx="8" fill="#ffffff"/>
+<text x="24.0" y="32.0" font-size="17" fill="#191919" text-anchor="start" font-weight="600">Repeated DVs, measured against fair dice</text>
+<text x="24.0" y="54.0" font-size="13" fill="#666666" text-anchor="start" font-weight="400">100% is exactly as many repeats as fair dice. The gray band is where fair dice land 95% of the time.</text>
+<rect x="294.6" y="72.0" width="12" height="12" rx="3" fill="#257de0"/>
+<text x="312.6" y="82.0" font-size="12" fill="#191919" text-anchor="start" font-weight="400">Measured</text>
+<rect x="388.6" y="72.0" width="12" height="12" rx="3" fill="#e6e6e6"/>
+<text x="406.6" y="82.0" font-size="12" fill="#191919" text-anchor="start" font-weight="400">Fair-dice range</text>
+<line x1="294.6" y1="98.0" x2="294.6" y2="374.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="294.6" y="392.0" font-size="12" fill="#666666" text-anchor="middle" font-weight="400">80%</text>
+<line x1="384.6" y1="98.0" x2="384.6" y2="374.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="384.6" y="392.0" font-size="12" fill="#666666" text-anchor="middle" font-weight="400">90%</text>
+<line x1="474.6" y1="98.0" x2="474.6" y2="374.0" stroke="#bdbdbd" stroke-width="1" stroke-dasharray="4 4"/>
+<text x="474.6" y="392.0" font-size="12" fill="#666666" text-anchor="middle" font-weight="400">100%</text>
+<line x1="564.6" y1="98.0" x2="564.6" y2="374.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="564.6" y="392.0" font-size="12" fill="#666666" text-anchor="middle" font-weight="400">110%</text>
+<line x1="654.6" y1="98.0" x2="654.6" y2="374.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="654.6" y="392.0" font-size="12" fill="#666666" text-anchor="middle" font-weight="400">120%</text>
+<line x1="744.6" y1="98.0" x2="744.6" y2="374.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="744.6" y="392.0" font-size="12" fill="#666666" text-anchor="middle" font-weight="400">130%</text>
+<text x="519.6" y="418.0" font-size="12" fill="#666666" text-anchor="middle" font-weight="400">Repeats, as a share of the fair-dice count</text>
+<text x="282.6" y="123.0" font-size="12" fill="#191919" text-anchor="end" font-weight="400">Crystal Cyndaquil (shiny)</text>
+<rect x="413.8" y="113.0" width="121.6" height="12" rx="4" fill="#e6e6e6"/>
+<circle cx="608.1" cy="119.0" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="618.1" y="123.0" font-size="12" fill="#191919" text-anchor="start" font-weight="400">115%</text>
+<text x="282.6" y="153.0" font-size="12" fill="#191919" text-anchor="end" font-weight="400">Crystal Chikorita (shiny)</text>
+<rect x="299.2" y="143.0" width="350.7" height="12" rx="4" fill="#e6e6e6"/>
+<circle cx="712.2" cy="149.0" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="722.2" y="153.0" font-size="12" fill="#191919" text-anchor="start" font-weight="400">126%</text>
+<text x="282.6" y="183.0" font-size="12" fill="#191919" text-anchor="end" font-weight="400">Crystal Totodile (perfect shiny)</text>
+<rect x="440.9" y="173.0" width="67.5" height="12" rx="4" fill="#e6e6e6"/>
+<circle cx="507.1" cy="179.0" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="518.3" y="183.0" font-size="12" fill="#191919" text-anchor="start" font-weight="400">104%</text>
+<text x="282.6" y="213.0" font-size="12" fill="#191919" text-anchor="end" font-weight="400">Crystal Cyndaquil (perfect shiny)</text>
+<rect x="466.1" y="203.0" width="16.9" height="12" rx="4" fill="#e6e6e6"/>
+<circle cx="495.8" cy="209.0" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="505.8" y="213.0" font-size="12" fill="#191919" text-anchor="start" font-weight="400">102%</text>
+<text x="282.6" y="243.0" font-size="12" fill="#191919" text-anchor="end" font-weight="400">Crystal Chikorita (perfect shiny resumed)</text>
+<rect x="468.2" y="233.0" width="12.8" height="12" rx="4" fill="#e6e6e6"/>
+<circle cx="479.0" cy="239.0" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="491.0" y="243.0" font-size="12" fill="#191919" text-anchor="start" font-weight="400">100%</text>
+<text x="282.6" y="273.0" font-size="12" fill="#191919" text-anchor="end" font-weight="400">Yellow Pikachu (Gen 2 perfect shiny)</text>
+<rect x="466.3" y="263.0" width="16.6" height="12" rx="4" fill="#e6e6e6"/>
+<circle cx="475.9" cy="269.0" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="492.9" y="273.0" font-size="12" fill="#191919" text-anchor="start" font-weight="400">100%</text>
+<text x="282.6" y="303.0" font-size="12" fill="#191919" text-anchor="end" font-weight="400">Blue Charmander (perfect)</text>
+<rect x="429.5" y="293.0" width="90.3" height="12" rx="4" fill="#e6e6e6"/>
+<circle cx="485.0" cy="299.0" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="529.7" y="303.0" font-size="12" fill="#191919" text-anchor="start" font-weight="400">101%</text>
+<text x="282.6" y="333.0" font-size="12" fill="#191919" text-anchor="end" font-weight="400">Blue Squirtle (perfect)</text>
+<rect x="470.6" y="323.0" width="8.0" height="12" rx="4" fill="#e6e6e6"/>
+<circle cx="475.3" cy="329.0" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="488.6" y="333.0" font-size="12" fill="#191919" text-anchor="start" font-weight="400">100%</text>
+<text x="282.6" y="363.0" font-size="12" fill="#191919" text-anchor="end" font-weight="400">Blue Bulbasaur (perfect resumed)</text>
+<rect x="438.7" y="353.0" width="71.8" height="12" rx="4" fill="#e6e6e6"/>
+<circle cx="565.1" cy="359.0" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="575.1" y="363.0" font-size="12" fill="#191919" text-anchor="start" font-weight="400">110%</text>
+</svg>
