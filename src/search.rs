@@ -55,20 +55,37 @@ impl Target {
                 shiny: true,
             });
         }
+        // `shiny:ATK,DEF,SPD,SPC` asks for a Gen 2 shiny with at least these
+        // DVs, such as shiny:15,10,10,10 for the strongest shiny there is.
+        let (shiny, text) = match text.strip_prefix("shiny:") {
+            Some(rest) => (true, rest),
+            None => (false, text),
+        };
         let values: Vec<u8> = text
             .split(',')
             .map(|value| value.trim().parse::<u8>())
             .collect::<std::result::Result<_, _>>()?;
-        match values[..] {
-            [attack, defense, speed, special] if values.iter().all(|&v| v <= 15) => Ok(Self {
+        let target = match values[..] {
+            [attack, defense, speed, special] if values.iter().all(|&v| v <= 15) => Self {
                 attack,
                 defense,
                 speed,
                 special,
-                shiny: false,
-            }),
-            _ => Err("Target must be shiny or four DVs from 0 to 15: ATK,DEF,SPD,SPC".into()),
+                shiny,
+            },
+            _ => {
+                return Err(
+                    "Target must be shiny, four DVs from 0 to 15 (ATK,DEF,SPD,SPC), or shiny:ATK,DEF,SPD,SPC"
+                        .into(),
+                );
+            }
+        };
+        // A Gen 2 shiny has Defense, Speed, and Special of exactly 10, so a
+        // shiny target above that could never be met.
+        if shiny && (target.defense > 10 || target.speed > 10 || target.special > 10) {
+            return Err("No Gen 2 shiny has Defense, Speed, or Special above 10; the strongest is shiny:15,10,10,10".into());
         }
+        Ok(target)
     }
 
     pub fn met(&self, dvs: &Dvs) -> bool {
@@ -2170,6 +2187,25 @@ mod tests {
         let minimums = Target::parse("15,15,15,14").unwrap();
         assert!(!minimums.shiny && minimums.met(&strong) && !minimums.met(&shiny));
         assert!(Target::parse("16,0,0,0").is_err());
+        // Shiny with minimums: the strongest shiny, and an impossible one.
+        let best = Target::parse("shiny:15,10,10,10").unwrap();
+        let strong = |attack| Dvs {
+            attack,
+            defense: 10,
+            speed: 10,
+            special: 10,
+            hp: 0,
+        };
+        assert!(best.met(&strong(15)));
+        assert!(!best.met(&strong(14)), "14 is shiny but below the minimum");
+        assert!(!best.met(&Dvs {
+            attack: 15,
+            defense: 12,
+            speed: 10,
+            special: 10,
+            hp: 0
+        }));
+        assert!(Target::parse("shiny:15,15,15,15").is_err());
         assert_eq!(CrystalStarter::parse("totodile").unwrap().species(), 158);
         assert!(CrystalStarter::parse("pikachu").is_err());
     }

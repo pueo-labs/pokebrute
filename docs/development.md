@@ -48,7 +48,7 @@ pokebrute library [--sessions DIRECTORY]
 pokebrute prepare --rom FILE [--save FILE] --sessions DIRECTORY
 pokebrute doctor [--json] [--backend LIBRARY]
 pokebrute smoke --session DIRECTORY [--backend LIBRARY]
-pokebrute starter-search --session DIRECTORY [--backend LIBRARY] [--attempts N] [--target ATK,DEF,SPD,SPC|shiny] [--starter cyndaquil|totodile|chikorita] [--checkpoint ID [--delay N]] [--workers N [--admission measured|fixed]] [--save best]
+pokebrute starter-search --session DIRECTORY [--backend LIBRARY] [--attempts N] [--target ATK,DEF,SPD,SPC|shiny|shiny:ATK,DEF,SPD,SPC] [--starter cyndaquil|totodile|chikorita] [--checkpoint ID [--delay N]] [--workers N [--admission measured|fixed]] [--save best]
 pokebrute grind --session DIRECTORY [--backend LIBRARY] --target-level N [--heal-below PERCENT] [--heal-at auto|home|center] [--wild fight|flee|catch] [--max-battles N] [--save]
 pokebrute travel --session DIRECTORY [--backend LIBRARY] --to viridian-city|center|route-1 [--wild fight|flee|catch] [--save] [--trace]
 pokebrute hunt --session DIRECTORY [--map NAME] [--backend LIBRARY] [--method grass|fish|headbutt|odd-egg] [--target shiny|perfect|species:N|item:N] [--frames N] [--catch] [--trace]
@@ -208,7 +208,7 @@ On 2026-12-17 a release build ran `starter-search --attempts 1 --admission fixed
 
 Attempts in both games press A once for the decision (the Poke Ball in Yellow, YES in Crystal) and advance all later text with B. B declines the nickname prompt; mashing A had opened the naming screen and named the hunted starter "AAAAAAAAAA". A and B close text on the same frame, and a replay with B reproduced the hunted DVs exactly.
 
-`--target shiny` stops at the first candidate that meets the Gen 2 rule: Defense, Speed, and Special DVs of 10 and an Attack DV with bit 1 set, one in 8,192 combinations. Shininess ranks first, then the DV total. Yellow refuses this target. Crystal outcomes keep changing far past Yellow's attempt range, and up to 200,000 attempts are accepted; each worker advances from its previous delay instead of waiting the whole delay (see [attempt cost](#attempt-cost)). `--checkpoint ID --delay N` replays one attempt, for example a hunt report's best, and `--save best` then saves and exports it. Reports name the searched game; reports made before this fix said `yellow-en-canonical` for Crystal.
+`--target shiny` stops at the first candidate that meets the Gen 2 rule: Defense, Speed, and Special DVs of 10 and an Attack DV with bit 1 set, one in 8,192 combinations. Shininess ranks first, then the DV total. `--target shiny:ATK,DEF,SPD,SPC` also requires those minimums: the rule fixes Defense, Speed, and Special at 10, so the strongest shiny is `shiny:15,10,10,10` (Attack 15, HP 8), one in 65,536 combinations, and a shiny target above 10 in those three is refused because it can never be met. A perfect 15/15/15/15 spread is never shiny. Yellow refuses shiny targets. Crystal outcomes keep changing far past Yellow's attempt range, and up to 200,000 attempts are accepted; each worker advances from its previous delay instead of waiting the whole delay (see [attempt cost](#attempt-cost)). `--checkpoint ID --delay N` replays one attempt, for example a hunt report's best, and `--save best` then saves and exports it. Reports name the searched game; reports made before this fix said `yellow-en-canonical` for Crystal.
 
 Evidence on 2026-09-24 (Windows laptop, release build):
 
