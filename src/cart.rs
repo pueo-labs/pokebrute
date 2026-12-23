@@ -1375,7 +1375,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("no save data was sent"), "{error}");
-        assert!(error.contains("Unplug the reader"), "{error}");
+        assert!(error.contains("UNPLUG THE READER"), "{error}");
         // Two reads and the write command: no slices, and no cancel.
         assert_eq!(script.written.len(), 3);
         assert_eq!(script.written[2][0], WRITE_SAVE);
