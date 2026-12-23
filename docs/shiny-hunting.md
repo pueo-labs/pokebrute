@@ -54,6 +54,12 @@ A soft reset by hand, from reset through the title screen, Elm's dialogue and th
 
 Each attempt is cheaper than a player's because a worker does not reboot the game. It keeps the pre-starter state in memory and waits only the extra frames to its next delay, so an attempt costs about 414 emulated frames (6.9 seconds of game time) instead of a full reset. See [attempt cost](development.md#attempt-cost) for how that is done without changing any outcome.
 
+### Yellow, for the Time Capsule
+
+Yellow from a new game, 12 workers, target `shiny:15,10,10,10`: 51,576 attempts in 3,132 s (16.5 per second, slower than Crystal because Oak's Pikachu scene runs about 1,840 frames before the DVs are set). Four Pikachu had Gen 2 shiny DVs, at attempts 82 (10/10/10/10), 25,408 (2/10/10/10), 33,844 (14/10/10/10), and 51,559 (15/10/10/10, the target). That last one is shiny with the best possible Attack once traded to Gold, Silver, or Crystal. Expected for that many attempts: 6.3 shinies and 0.8 at Attack 15.
+
+Yellow's dice look even: 35,681 distinct combinations, 15,895 repeats against 15,873 for fair dice (z 0.3), every DV's chi-square under the 5 percent line (13.5, 16.6, 17.7, 20.9), and no neighboring delays alike. Unlike Crystal, there is no sign of favored combinations here.
+
 ## Are the dice fair?
 
 The hunt only finds what the game rolls, so the rolls themselves are worth checking. `hunt-stats` runs three checks:

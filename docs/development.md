@@ -136,7 +136,11 @@ The Blue adapter reuses Yellow's save checks, observer, tables, and route. Each 
 
 `starter-search --starter charmander|squirtle|bulbasaur` plays a new game with Yellow's route to Oak's lab, stands below that ball (pret `OaksLab.asm`: x 6, 7, and 8 at y 3), presses A, and checkpoints the YES/NO prompt. An attempt's A is YES, as in Crystal; B declines the nickname. The default target is 15/15/15/15, and `shiny` targets find DVs that are shiny once traded to Gen 2.
 
-Measured on 2026-12-23 with the owner's Blue cartridge dumped by `cart-dump` (its save, a finished game, was not used): from a new game, 24 Charmander attempts gave 24 distinct DV outcomes. For each starter a 16-attempt search with `--save best` saved in the game and exported a save that decodes as one level 5 Charmander (176), Squirtle (177), or Bulbasaur (153), and the Bulbasaur export reopened identically after a fresh boot (`smoke`).
+Measured on 2026-12-23 with the owner's Blue cartridge dumped by `cart-dump` (its save, a finished game, was not used): from a new game, 24 Charmander attempts gave 24 distinct DV outcomes. For each starter a 16-attempt search with `--save best` saved in the game and exported a save that decodes as one level 5 Charmander (176), Squirtle (177), or Bulbasaur (153), and the Bulbasaur export reopened identically after a fresh boot (`smoke`). A Blue attempt costs about 430 frames, close to Crystal's 414 and far below Yellow's, whose Pikachu appears about 1,840 frames after the Poke Ball.
+
+`grind` and `travel` admit Blue sessions, because Route 1, Viridian City, and its Pokemon Center are the same maps and the memory is read in Yellow's layout. On a Blue save made by a Squirtle search, `grind --target-level 7 --save` continued from Oak's lab, won two wild battles on Route 1, and saved at level 7, and `travel --to center` then walked to the Viridian Pokemon Center door.
+
+The private tests `blue_squirtle_search_saves_and_survives_a_fresh_boot` and `a_finished_blue_save_reads_as_blue` (in `tests/native_starter.rs`) need `.local/fixtures/blue/blue.gb` and `progress.sav`, a finished save. On the owner's cartridge that save reads as the player at Indigo Plateau with six in the party, 39 held, and 46 owned; box 11 fails its stored checksum, as does that bank's whole-bank checksum, so it is reported unread.
 
 ## Yellow starter search
 
