@@ -375,6 +375,36 @@ impl Header {
     }
 }
 
+/// How a ROM read settled.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RomRead {
+    /// Whole-ROM reads made.
+    pub reads: usize,
+    /// 512-byte packets the first two reads disagreed on.
+    pub packets_that_differed: usize,
+}
+
+/// Each packet as two of the reads agree on it, and the packets no two reads
+/// agree on yet.
+fn agreed_packets(reads: &[Vec<u8>]) -> (Vec<u8>, Vec<usize>) {
+    let len = reads[0].len();
+    let mut rom = vec![0u8; len];
+    let mut unsettled = Vec::new();
+    for (packet, start) in (0..len).step_by(PACKET_LEN).enumerate() {
+        let end = (start + PACKET_LEN).min(len);
+        let agreed = (0..reads.len()).find_map(|i| {
+            ((i + 1)..reads.len())
+                .find(|j| reads[i][start..end] == reads[*j][start..end])
+                .map(|_| &reads[i][start..end])
+        });
+        match agreed {
+            Some(bytes) => rom[start..end].copy_from_slice(bytes),
+            None => unsettled.push(packet),
+        }
+    }
+    (rom, unsettled)
+}
+
 /// Header facts read from a Game Boy Advance ROM image.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct GbaHeader {
@@ -630,6 +660,45 @@ impl<T: Transport> Operator<T> {
             },
             size,
         )
+    }
+
+    /// Read the ROM until every 512-byte packet has come back the same in
+    /// two reads, at most `max_reads` times. One read is not trusted: on the
+    /// owner's Mystery Dungeon cartridge, single reads lost bits (a 1 read as
+    /// 0) in the first 128 KiB, differently each time, with no unstable
+    /// marker and a valid header.
+    pub fn read_game_agreed(
+        &mut self,
+        cartridge: &Cartridge,
+        max_reads: usize,
+    ) -> Result<(Vec<u8>, RomRead)> {
+        let mut reads = vec![self.read_game(cartridge)?];
+        let mut first_disagreement = None;
+        loop {
+            reads.push(self.read_game(cartridge)?);
+            let (rom, unsettled) = agreed_packets(&reads);
+            if first_disagreement.is_none() {
+                first_disagreement = Some(unsettled.len());
+            }
+            if unsettled.is_empty() {
+                return Ok((
+                    rom,
+                    RomRead {
+                        reads: reads.len(),
+                        packets_that_differed: first_disagreement.unwrap_or_default(),
+                    },
+                ));
+            }
+            if reads.len() >= max_reads {
+                return Err(format!(
+                    "{} ROM packets never read the same twice in {} reads, starting at byte {:#x}; reseat the cartridge and clean its contacts",
+                    unsettled.len(),
+                    reads.len(),
+                    unsettled[0] * PACKET_LEN
+                )
+                .into());
+            }
+        }
     }
 
     pub fn read_save(&mut self, cartridge: &Cartridge) -> Result<Vec<u8>> {
@@ -1109,6 +1178,22 @@ mod tests {
             .to_string();
         assert!(error.contains("nothing was written"), "{error}");
         assert!(script.written.is_empty());
+    }
+
+    #[test]
+    fn rom_packets_need_two_reads_that_agree() {
+        let clean: Vec<u8> = (0..PACKET_LEN * 3).map(|i| (i % 251) as u8 | 1).collect();
+        let mut flipped = clean.clone();
+        flipped[10] &= 0xfe;
+        let mut other = clean.clone();
+        other[PACKET_LEN + 7] &= 0xfe;
+        // Three reads that each lose a different bit still settle.
+        let (rom, unsettled) = agreed_packets(&[flipped.clone(), other.clone(), clean.clone()]);
+        assert!(unsettled.is_empty());
+        assert_eq!(rom, clean);
+        // Two reads that disagree leave those packets unsettled.
+        let (_, unsettled) = agreed_packets(&[flipped, other]);
+        assert_eq!(unsettled, vec![0, 1]);
     }
 
     fn crystal_cartridge() -> Cartridge {

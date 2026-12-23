@@ -684,9 +684,9 @@ fn cart_dump(out: &Path, options: &BTreeMap<String, String>) -> Result<()> {
     use pokebrute::cart::Header;
     let started = std::time::Instant::now();
     let (mut reader, signature, cartridge) = any_cartridge(options)?;
-    let rom = reader.read_game(&cartridge)?;
+    let (rom, rom_read) = reader.read_game_agreed(&cartridge, 4)?;
     if cartridge.platform == "gba" {
-        return gba_dump(out, reader, signature, cartridge, rom, started);
+        return gba_dump(out, reader, signature, cartridge, (rom, rom_read), started);
     }
     let header = Header::parse(&rom)?;
     let mut save = read_save_twice(&mut reader, &cartridge)?;
@@ -735,6 +735,7 @@ fn cart_dump(out: &Path, options: &BTreeMap<String, String>) -> Result<()> {
         "protocol": reader.protocol(),
         "cartridge": cartridge,
         "header": header,
+        "rom_read": rom_read,
         "rom_bytes": rom.len(),
         "rom_sha256": game::sha256(&rom),
         "game": identified.map(game::Game::id),
@@ -764,7 +765,7 @@ fn gba_dump(
     mut reader: pokebrute::cart::Operator<impl pokebrute::cart::Transport>,
     signature: pokebrute::cart::Signature,
     mut cartridge: pokebrute::cart::Cartridge,
-    rom: Vec<u8>,
+    (rom, rom_read): (Vec<u8>, pokebrute::cart::RomRead),
     started: std::time::Instant,
 ) -> Result<()> {
     let header = pokebrute::cart::GbaHeader::parse(&rom)?;
@@ -795,6 +796,7 @@ fn gba_dump(
         "cartridge": cartridge,
         "header": header,
         "save_library": library,
+        "rom_read": rom_read,
         "rom_bytes": rom.len(),
         "rom_sha256": game::sha256(&rom),
         "game": serde_json::Value::Null,
