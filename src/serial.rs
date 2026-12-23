@@ -71,7 +71,7 @@ impl Serial {
         // prober could otherwise interleave bytes into a save write.
         // TIOCEXCL refuses later opens; one already open is found below.
         // SAFETY: fd is open; TIOCEXCL takes no argument.
-        if unsafe { libc::ioctl(fd, libc::TIOCEXCL) } != 0 {
+        if unsafe { libc::ioctl(fd, libc::TIOCEXCL as _) } != 0 {
             return Err(format!("Could not take {} for this process alone", path.display()).into());
         }
         if let Some(holder) = other_holder(path) {
