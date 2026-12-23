@@ -1961,13 +1961,20 @@ struct Hunted {
     saved: bool,
     /// Why the in-game save after a catch did not finish.
     save_error: Option<String>,
+    /// Why the catch itself did not finish. The match is still reported.
+    catch_error: Option<String>,
+    /// Engine checkpoint written at a match that was not caught, so the
+    /// encounter is not lost when the worker stops.
+    match_checkpoint: Option<String>,
+    /// Why that checkpoint could not be written.
+    checkpoint_error: Option<String>,
 }
 
 /// Frames a catch may take: five balls, the Pokedex page, and the nickname.
 const CATCH_FRAMES: u64 = 40_000;
 
 fn hunt_once(
-    driver: &mut impl pokebrute::routine::Driver,
+    driver: &mut impl pokebrute::search::SearchDriver,
     method: pokebrute::hunt::Method,
     target: pokebrute::hunt::Target,
     frames: u64,
@@ -1981,14 +1988,30 @@ fn hunt_once(
         catch: None,
         saved: false,
         save_error: None,
+        catch_error: None,
+        match_checkpoint: None,
+        checkpoint_error: None,
     };
-    let (true, Some(reading)) = (
-        catch && hunted.played.stop == "match",
-        hunted.played.reading,
-    ) else {
+    let (true, Some(reading)) = (hunted.played.stop == "match", hunted.played.reading) else {
         return Ok(hunted);
     };
-    let (_, caught) = hunt::catch(driver, reading, CATCH_FRAMES)?;
+    if !catch {
+        // Keep the encounter: without this the match exists only in the
+        // printed report once the worker stops.
+        match driver.checkpoint("hunt-match") {
+            Ok(id) => hunted.match_checkpoint = Some(id),
+            Err(error) => hunted.checkpoint_error = Some(error.to_string()),
+        }
+        return Ok(hunted);
+    }
+    // A failed catch must not lose the report of what was matched.
+    let caught = match hunt::catch(driver, reading, CATCH_FRAMES) {
+        Ok((_, caught)) => caught,
+        Err(error) => {
+            hunted.catch_error = Some(error.to_string());
+            return Ok(hunted);
+        }
+    };
     hunted.catch = Some(caught);
     if caught.end == CatchEnd::Caught {
         // A failed save must not lose the report of what was caught.
@@ -2018,6 +2041,9 @@ fn hunt_egg_once(
         catch: None,
         saved: false,
         save_error: None,
+        catch_error: None,
+        match_checkpoint: None,
+        checkpoint_error: None,
     };
     if let (true, "match", Some(reading)) = (keep, hunted.played.stop, hunted.played.reading) {
         // A failed save must not lose the report of what was received.
@@ -2152,9 +2178,31 @@ fn hunt(options: &BTreeMap<String, String>) -> Result<()> {
         hunt_once(&mut driver, method, target, frames, catch)
     };
     // Stop the worker first: that is when the in-game save is published.
-    client.stop()?;
-    let hunted = hunted?;
+    // A failed stop is reported with the match, not raised in its place.
+    let stopped = client.stop();
+    let mut hunted = hunted?;
     let mut report = hunt::report(&hunted.played, Some(save_revision));
+    if let Err(error) = &stopped {
+        report["stop_error"] = serde_json::json!(error.to_string());
+        // Without a clean stop the in-game save may not be published, so
+        // nothing below may seal it.
+        if hunted.saved {
+            hunted.saved = false;
+            hunted.save_error = Some(format!("the worker did not stop cleanly: {error}"));
+        }
+    }
+    if let Some(id) = &hunted.match_checkpoint {
+        report["match_checkpoint"] = serde_json::json!(id);
+        report["note"] = serde_json::json!(
+            "The match was not caught. match_checkpoint holds the engine state at the encounter in this session; it is not a save and not a sealed keep."
+        );
+    }
+    if let Some(error) = &hunted.checkpoint_error {
+        report["checkpoint_error"] = serde_json::json!(error);
+    }
+    if let Some(error) = &hunted.catch_error {
+        report["catch_error"] = serde_json::json!(error);
+    }
     if let Some(seen) = &eggs {
         // An egg is read from the party, so every attempt names what it
         // was. `tries` is the attempts made.
@@ -2248,6 +2296,18 @@ fn hunt(options: &BTreeMap<String, String>) -> Result<()> {
     }
     if let Some(error) = &failure {
         report["seal_error"] = serde_json::json!(error);
+    }
+    if failure.is_none() {
+        failure = hunted
+            .catch_error
+            .as_ref()
+            .map(|error| format!("The match was found but the catch failed: {error}"))
+            .or_else(|| {
+                stopped
+                    .as_ref()
+                    .err()
+                    .map(|error| format!("The worker did not stop cleanly: {error}"))
+            });
     }
     println!("{}", serde_json::to_string_pretty(&report)?);
     // The report is printed first so a caught Pokemon is never lost with it.

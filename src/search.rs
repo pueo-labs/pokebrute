@@ -197,6 +197,7 @@ pub enum Admission {
     Fixed,
     /// Admit one worker at a time, up to the requested count, while each new
     /// worker adds at least half of the average worker's measured throughput
+    /// (a short window is measured once more before a worker is retired)
     /// and the host still has room for that worker plus one of the same size.
     Measured,
 }
@@ -1523,13 +1524,18 @@ pub struct Parallel<'a> {
 enum Decision {
     Admit,
     Hold(String),
-    /// The newest worker added too little; retire it and hold.
+    /// The newest worker added too little in one window; measure the same
+    /// count once more before deciding, since one window can be noisy.
+    Confirm,
+    /// The newest worker added too little in two windows; retire it and hold.
     Retire(String),
 }
 
 /// Decide from measured throughput whether to admit another worker. A new
 /// worker must add at least half of the average worker's throughput before
-/// it joined; less means the host is saturated, and it is retired.
+/// it joined. One short window is measured again at the same count, and the
+/// two windows are averaged; a worker is retired only when that average is
+/// still short, which means the host is saturated.
 fn decide(
     steps: &[AdmissionStep],
     requested: usize,
@@ -1539,15 +1545,35 @@ fn decide(
     let Some(current) = steps.last() else {
         return Decision::Admit;
     };
-    if let [.., previous, _] = steps {
-        let share = previous.attempts_per_second / f64::from(previous.workers);
-        if current.attempts_per_second - previous.attempts_per_second < share / 2.0 {
+    // Windows at one worker count are averaged; a second window at the
+    // newest count is the confirmation of a short first one.
+    let mean_at = |workers: u32| {
+        let windows: Vec<f64> = steps
+            .iter()
+            .filter(|step| step.workers == workers)
+            .map(|step| step.attempts_per_second)
+            .collect();
+        (
+            windows.iter().sum::<f64>() / windows.len() as f64,
+            windows.len(),
+        )
+    };
+    let (measured, windows) = mean_at(current.workers);
+    let confirming = windows > 1;
+    let before = steps
+        .iter()
+        .rev()
+        .find(|step| step.workers < current.workers);
+    if let Some(previous) = before {
+        let (baseline, _) = mean_at(previous.workers);
+        let share = baseline / f64::from(previous.workers);
+        if measured - baseline < share / 2.0 {
+            if !confirming {
+                return Decision::Confirm;
+            }
             return Decision::Retire(format!(
-                "throughput stopped rising: {:.1} attempts per second with {} workers, {:.1} with {}",
-                previous.attempts_per_second,
-                previous.workers,
-                current.attempts_per_second,
-                current.workers
+                "throughput stopped rising: {:.1} attempts per second with {} workers, {:.1} with {} over two windows",
+                baseline, previous.workers, measured, current.workers
             ));
         }
     }
@@ -1739,6 +1765,7 @@ pub fn search_parallel(options: &Parallel, progress: &Progress) -> Result<Report
                     }
                     match decide(&steps, workers, cpu_limit, sample) {
                         Decision::Admit => handles.push(spawn(handles.len())),
+                        Decision::Confirm => {}
                         Decision::Hold(reason) => break reason,
                         Decision::Retire(reason) => {
                             slots[newest].retire.store(true, Ordering::Release);
@@ -2216,16 +2243,58 @@ mod tests {
             decide(&[step(1, 5.5), step(2, 11.6)], 8, 15, None),
             Decision::Admit
         );
-        // 43.3 with 12 is 3.6 per worker; a 13th adding 0.7 is retired.
-        assert!(matches!(
+        // 43.3 with 12 is 3.6 per worker; a 13th adding 0.7 is measured
+        // again, and retired when the second window is also short.
+        assert_eq!(
             decide(&[step(12, 43.3), step(13, 44.0)], 16, 15, None),
-            Decision::Retire(_)
-        ));
-        // Lower throughput after adding a worker also retires it.
+            Decision::Confirm
+        );
         assert!(matches!(
-            decide(&[step(3, 16.0), step(4, 15.0)], 8, 15, None),
+            decide(
+                &[step(12, 43.3), step(13, 44.0), step(13, 44.4)],
+                16,
+                15,
+                None
+            ),
             Decision::Retire(_)
         ));
+        // Lower throughput after adding a worker also retires it, after
+        // the confirmation window.
+        assert!(matches!(
+            decide(&[step(3, 16.0), step(4, 15.0), step(4, 15.5)], 8, 15, None),
+            Decision::Retire(_)
+        ));
+        // Known bad from a real Crystal search: one noisy window at 3
+        // workers (25.0 against a share of 11.0) must not end admission.
+        assert_eq!(
+            decide(&[step(1, 11.7), step(2, 22.0), step(3, 25.0)], 16, 15, None),
+            Decision::Confirm
+        );
+        assert_eq!(
+            decide(
+                &[step(1, 11.7), step(2, 22.0), step(3, 25.0), step(3, 34.0)],
+                16,
+                15,
+                None
+            ),
+            Decision::Admit
+        );
+        // A true plateau still retires: 60 with 6, then 63 twice with 7.
+        assert!(matches!(
+            decide(&[step(6, 60.0), step(7, 63.0), step(7, 63.0)], 16, 15, None),
+            Decision::Retire(_)
+        ));
+        // A confirmed count is the baseline for the next: 29.5 average with
+        // 3 workers, so a 4th at 37.0 adds 7.5 against a half share of 4.9.
+        assert_eq!(
+            decide(
+                &[step(2, 22.0), step(3, 25.0), step(3, 34.0), step(4, 37.0)],
+                16,
+                15,
+                None
+            ),
+            Decision::Admit
+        );
         assert!(matches!(
             decide(&[step(3, 16.0), step(4, 21.0)], 4, 15, None),
             Decision::Hold(reason) if reason == "requested count reached"
