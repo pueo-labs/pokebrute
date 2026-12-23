@@ -464,6 +464,38 @@ fn cart_info(options: &BTreeMap<String, String>) -> Result<()> {
     Ok(())
 }
 
+/// The reader and the inserted cartridge, Game Boy or Game Boy Advance.
+fn any_cartridge(
+    options: &BTreeMap<String, String>,
+) -> Result<(
+    pokebrute::cart::Operator<impl pokebrute::cart::Transport>,
+    pokebrute::cart::Signature,
+    pokebrute::cart::Cartridge,
+)> {
+    let mut reader = cart_reader(options)?;
+    let signature = reader.signature()?;
+    let cartridge = signature
+        .cartridge
+        .clone()
+        .ok_or("No cartridge is inserted in the reader")?;
+    if !matches!(cartridge.platform, "gb" | "gba") {
+        return Err(format!(
+            "This reads Game Boy, Game Boy Color, and Game Boy Advance cartridges; the reader reports {}",
+            cartridge.platform
+        )
+        .into());
+    }
+    // Measured on an Emerald cartridge with poor contact: no logo, a zero
+    // key, and data packets that carry the reader's unstable marker.
+    if cartridge.platform == "gba" && !cartridge.nintendo_logo {
+        return Err(
+            "The reader cannot see the cartridge's Nintendo logo: reseat it and clean its contacts"
+                .into(),
+        );
+    }
+    Ok((reader, signature, cartridge))
+}
+
 /// The reader and the inserted Game Boy cartridge.
 fn gb_cartridge(
     options: &BTreeMap<String, String>,
@@ -651,8 +683,11 @@ fn cart_verify(file: &Path, options: &BTreeMap<String, String>) -> Result<()> {
 fn cart_dump(out: &Path, options: &BTreeMap<String, String>) -> Result<()> {
     use pokebrute::cart::Header;
     let started = std::time::Instant::now();
-    let (mut reader, signature, cartridge) = gb_cartridge(options)?;
+    let (mut reader, signature, cartridge) = any_cartridge(options)?;
     let rom = reader.read_game(&cartridge)?;
+    if cartridge.platform == "gba" {
+        return gba_dump(out, reader, signature, cartridge, rom, started);
+    }
     let header = Header::parse(&rom)?;
     let mut save = read_save_twice(&mut reader, &cartridge)?;
     // A clock that cannot be trusted is recorded, and the save is kept
@@ -713,6 +748,60 @@ fn cart_dump(out: &Path, options: &BTreeMap<String, String>) -> Result<()> {
             Some(Err(error)) => serde_json::json!({ "error": error.to_string() }),
             None => serde_json::Value::Null,
         },
+        "elapsed_ms": started.elapsed().as_millis(),
+        "note": "Read only. Nothing was written to the cartridge.",
+    });
+    let text = serde_json::to_string_pretty(&receipt)?;
+    session::write_new(&out.join("receipt.json"), text.as_bytes())?;
+    println!("{text}");
+    Ok(())
+}
+
+/// The GBA half of `cart-dump`: header, save chip from the ROM, the save
+/// read twice. The cartridge clock (Emerald has one) is not read yet.
+fn gba_dump(
+    out: &Path,
+    mut reader: pokebrute::cart::Operator<impl pokebrute::cart::Transport>,
+    signature: pokebrute::cart::Signature,
+    mut cartridge: pokebrute::cart::Cartridge,
+    rom: Vec<u8>,
+    started: std::time::Instant,
+) -> Result<()> {
+    let header = pokebrute::cart::GbaHeader::parse(&rom)?;
+    if !header.header_checksum_ok {
+        return Err(
+            "The ROM header check failed: reseat the cartridge and clean its contacts".into(),
+        );
+    }
+    let (chip, implied, library) = pokebrute::cart::gba_save_chip(&rom)
+        .ok_or("The ROM names no save library, so its save chip is unknown")?;
+    if implied.is_some_and(|size| size != cartridge.save_size) {
+        return Err(format!(
+            "{library} implies {} bytes of save, but the reader reports {}; nothing was read",
+            implied.unwrap_or_default(),
+            cartridge.save_size
+        )
+        .into());
+    }
+    cartridge.save_chip = Some(chip);
+    let save = read_save_twice(&mut reader, &cartridge)?;
+    std::fs::create_dir(out)?;
+    session::write_new(&out.join("game.gba"), &rom)?;
+    session::write_new(&out.join("save.sav"), &save)?;
+    let receipt = serde_json::json!({
+        "reader": "GB Operator",
+        "firmware": signature.firmware,
+        "protocol": reader.protocol(),
+        "cartridge": cartridge,
+        "header": header,
+        "save_library": library,
+        "rom_bytes": rom.len(),
+        "rom_sha256": game::sha256(&rom),
+        "game": serde_json::Value::Null,
+        "save_bytes": save.len(),
+        "save_sha256": game::sha256(&save),
+        "save_reads_agree": true,
+        "clock": { "state": "not read: GBA cartridge clocks are not handled yet" },
         "elapsed_ms": started.elapsed().as_millis(),
         "note": "Read only. Nothing was written to the cartridge.",
     });

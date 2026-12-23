@@ -57,14 +57,56 @@ pub enum Read {
     Signature,
     /// The whole ROM.
     Game { rom_size: u32, save_size: u32 },
-    /// Battery-backed save memory.
-    Save { rom_size: u32, save_size: u32 },
+    /// Battery-backed save memory, on the given chip.
+    Save {
+        rom_size: u32,
+        save_size: u32,
+        chip: SaveChip,
+    },
     /// The MBC3 real-time clock.
     Clock,
 }
 
-/// Save chip flag for battery-backed SRAM, as Playback sends it.
-const CHIP_SRAM: u8 = 2;
+/// The kind of save memory, with the flag Playback sends for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SaveChip {
+    Eeprom,
+    Sram,
+    Flash,
+}
+
+impl SaveChip {
+    fn flag(self) -> u8 {
+        match self {
+            SaveChip::Eeprom => 1,
+            SaveChip::Sram => 2,
+            SaveChip::Flash => 3,
+        }
+    }
+}
+
+/// The save chip a GBA game uses, from the save library name Nintendo's SDK
+/// embeds in the ROM, with the save size that library implies (EEPROM size
+/// is not in the name). The reader does not report the chip; Playback takes
+/// it from its own database.
+pub fn gba_save_chip(rom: &[u8]) -> Option<(SaveChip, Option<u32>, String)> {
+    const TAGS: [(&[u8], SaveChip, Option<u32>); 5] = [
+        (b"FLASH1M_V", SaveChip::Flash, Some(128 * 1024)),
+        (b"FLASH512_V", SaveChip::Flash, Some(64 * 1024)),
+        (b"FLASH_V", SaveChip::Flash, Some(64 * 1024)),
+        (b"SRAM_V", SaveChip::Sram, Some(32 * 1024)),
+        (b"EEPROM_V", SaveChip::Eeprom, None),
+    ];
+    for (tag, chip, size) in TAGS {
+        if let Some(at) = rom.windows(tag.len()).position(|window| window == tag) {
+            let end = (at + tag.len() + 3).min(rom.len());
+            let name = String::from_utf8_lossy(&rom[at..end]).into_owned();
+            return Some((chip, size, name));
+        }
+    }
+    None
+}
 
 impl Read {
     fn opcode(self) -> u8 {
@@ -92,7 +134,8 @@ impl Read {
             Read::Save {
                 rom_size,
                 save_size,
-            } => (CHIP_SRAM, rom_size, save_size),
+                chip,
+            } => (chip.flag(), rom_size, save_size),
         }
     }
 }
@@ -166,6 +209,9 @@ pub struct Cartridge {
     pub nintendo_logo: bool,
     /// The reader's 7-byte key for this cartridge, as hex.
     pub key: String,
+    /// Game Boy cartridges keep their save in SRAM. A GBA cartridge's chip is
+    /// unknown until its ROM is read: see `gba_save_chip`.
+    pub save_chip: Option<SaveChip>,
 }
 
 impl Signature {
@@ -196,6 +242,7 @@ impl Signature {
                     .iter()
                     .map(|byte| format!("{byte:02x}"))
                     .collect(),
+                save_chip: (packet[2] & 0xf0 == 0x20).then_some(SaveChip::Sram),
             })
         };
         Ok(Self {
@@ -236,6 +283,7 @@ impl Signature {
                     .iter()
                     .map(|byte| format!("{byte:02x}"))
                     .collect(),
+                save_chip: (packet[2] & 0xf0 == 0x20).then_some(SaveChip::Sram),
             })
         };
         Ok(Self {
@@ -323,6 +371,52 @@ impl Header {
             cartridge_type: rom[0x147],
             has_clock: matches!(rom[0x147], 0x0f | 0x10),
             header_checksum_ok: checksum == rom[0x14d],
+        })
+    }
+}
+
+/// Header facts read from a Game Boy Advance ROM image.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct GbaHeader {
+    pub title: String,
+    /// Four letters, such as BPGE: B, the title code, then the region.
+    pub game_code: String,
+    pub maker: String,
+    pub version: u8,
+    /// The fixed byte 0x96 at 0xB2 and the complement check at 0xBD.
+    pub header_checksum_ok: bool,
+}
+
+impl GbaHeader {
+    pub fn parse(rom: &[u8]) -> Result<Self> {
+        if rom.len() < 0xc0 {
+            return Err("ROM is shorter than its header".into());
+        }
+        let text = |range: std::ops::Range<usize>| {
+            rom[range]
+                .iter()
+                .take_while(|byte| **byte != 0)
+                .map(|byte| {
+                    if byte.is_ascii_graphic() || *byte == b' ' {
+                        char::from(*byte)
+                    } else {
+                        '?'
+                    }
+                })
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+        };
+        let complement = rom[0xa0..0xbd]
+            .iter()
+            .fold(0u8, |sum, byte| sum.wrapping_sub(*byte))
+            .wrapping_sub(0x19);
+        Ok(Self {
+            title: text(0xa0..0xac),
+            game_code: text(0xac..0xb0),
+            maker: text(0xb0..0xb2),
+            version: rom[0xbc],
+            header_checksum_ok: rom[0xb2] == 0x96 && complement == rom[0xbd],
         })
     }
 }
@@ -543,10 +637,14 @@ impl<T: Transport> Operator<T> {
         if size == 0 {
             return Err("The reader reported no save memory on this cartridge".into());
         }
+        let chip = cartridge
+            .save_chip
+            .ok_or("The save chip is not known yet; read the ROM to find it")?;
         self.command(
             Read::Save {
                 rom_size: cartridge.rom_size,
                 save_size: cartridge.save_size,
+                chip,
             },
             size,
         )
@@ -571,6 +669,11 @@ impl<T: Transport> Operator<T> {
         if self.protocol != Some(Protocol::Streaming) {
             return Err("Writing a save needs reader firmware 9.5.1 or later".into());
         }
+        if cartridge.platform != "gb" || cartridge.save_chip != Some(SaveChip::Sram) {
+            return Err(
+                "Only Game Boy SRAM saves can be written so far; nothing was written".into(),
+            );
+        }
         let size = usize::try_from(cartridge.save_size)?;
         if size == 0 || save.len() != size || backed_up.len() != size {
             return Err(format!(
@@ -588,7 +691,7 @@ impl<T: Transport> Operator<T> {
         self.transport.write(
             &command_packet(
                 WRITE_SAVE,
-                CHIP_SRAM,
+                SaveChip::Sram.flag(),
                 cartridge.rom_size,
                 cartridge.save_size,
             ),
@@ -722,6 +825,7 @@ mod tests {
         let crystal = Read::Save {
             rom_size: 0x20_0000,
             save_size: 0x8000,
+            chip: SaveChip::Sram,
         }
         .packet();
         assert_eq!(
@@ -732,6 +836,7 @@ mod tests {
         let yellow = Read::Save {
             rom_size: 0x10_0000,
             save_size: 0x8000,
+            chip: SaveChip::Sram,
         }
         .packet();
         assert_eq!(yellow[60..], [0x31, 0xe3, 0x98, 0x6d]);
@@ -754,6 +859,7 @@ mod tests {
             Read::Save {
                 rom_size: 1,
                 save_size: 1,
+                chip: SaveChip::Flash,
             },
         ] {
             assert!(!FORBIDDEN.contains(&command.packet()[0]));
@@ -925,6 +1031,84 @@ mod tests {
                 .read_save(&cartridge)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_gba_save_chip_comes_from_the_rom_not_the_signature() {
+        let mut packet = signature_packet([10, 1, 2], 0x30);
+        packet[5] = 0x18;
+        packet[6] = 0x11;
+        let cartridge = Signature::parse(&packet).unwrap().cartridge.unwrap();
+        assert_eq!(cartridge.platform, "gba");
+        assert_eq!(cartridge.save_size, 128 * 1024);
+        assert_eq!(cartridge.save_chip, None);
+        let mut script = Script::default();
+        let error = Operator::with_protocol(&mut script, Protocol::Streaming)
+            .read_save(&cartridge)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("save chip is not known"), "{error}");
+        assert!(script.written.is_empty(), "nothing was sent");
+
+        let mut rom = vec![0u8; 4096];
+        rom[3000..3012].copy_from_slice(b"FLASH1M_V103");
+        assert_eq!(
+            gba_save_chip(&rom),
+            Some((SaveChip::Flash, Some(128 * 1024), "FLASH1M_V103".to_owned()))
+        );
+        rom[3000..3012].copy_from_slice(b"SRAM_V113\0\0\0");
+        assert_eq!(
+            gba_save_chip(&rom).map(|found| found.0),
+            Some(SaveChip::Sram)
+        );
+        assert_eq!(gba_save_chip(&[0u8; 64]), None);
+        let flash = Read::Save {
+            rom_size: 0x100_0000,
+            save_size: 0x2_0000,
+            chip: SaveChip::Flash,
+        }
+        .packet();
+        assert_eq!(flash[..2], [0x02, 0x03]);
+    }
+
+    #[test]
+    fn a_gba_header_is_read_and_checked() {
+        let mut rom = vec![0u8; 0xc0];
+        rom[0xa0..0xac].copy_from_slice(b"POKEMON LEAF");
+        rom[0xac..0xb0].copy_from_slice(b"BPGE");
+        rom[0xb0..0xb2].copy_from_slice(b"01");
+        rom[0xb2] = 0x96;
+        rom[0xbc] = 1;
+        let complement = rom[0xa0..0xbd]
+            .iter()
+            .fold(0u8, |sum, byte| sum.wrapping_sub(*byte))
+            .wrapping_sub(0x19);
+        rom[0xbd] = complement;
+        let header = GbaHeader::parse(&rom).unwrap();
+        assert_eq!(header.title, "POKEMON LEAF");
+        assert_eq!(header.game_code, "BPGE");
+        assert_eq!(header.version, 1);
+        assert!(header.header_checksum_ok);
+        rom[0xbd] ^= 1;
+        assert!(!GbaHeader::parse(&rom).unwrap().header_checksum_ok);
+        assert!(GbaHeader::parse(&rom[..0x80]).is_err());
+    }
+
+    #[test]
+    fn a_gba_save_is_never_written() {
+        let mut cartridge = Signature::parse(&signature_packet([10, 1, 2], 0x30))
+            .unwrap()
+            .cartridge
+            .unwrap();
+        cartridge.save_chip = Some(SaveChip::Flash);
+        let save = vec![0u8; cartridge.save_size as usize];
+        let mut script = Script::default();
+        let error = Operator::with_protocol(&mut script, Protocol::Streaming)
+            .write_save(&cartridge, &save, &save)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("nothing was written"), "{error}");
+        assert!(script.written.is_empty());
     }
 
     fn crystal_cartridge() -> Cartridge {
