@@ -937,7 +937,6 @@ fn grind(options: &BTreeMap<String, String>) -> Result<()> {
         client::Client,
         grind,
         routine::{self, WorkerDriver},
-        search,
     };
     let get = |key: &str| options.get(key).map(String::as_str);
     let directory = Path::new(get("--session").ok_or("Missing --session")?);
@@ -977,7 +976,7 @@ fn grind(options: &BTreeMap<String, String>) -> Result<()> {
         },
     )?;
     let export = if save {
-        search::save_in_game(&mut driver)?;
+        driver.save_and_confirm()?;
         Some(driver.export()?)
     } else {
         None
@@ -997,7 +996,6 @@ fn travel(options: &BTreeMap<String, String>) -> Result<()> {
         client::Client,
         journey::{self, Walked, Wild},
         routine::{self, Traced, WorkerDriver},
-        search,
     };
     let get = |key: &str| options.get(key).map(String::as_str);
     let directory = Path::new(get("--session").ok_or("Missing --session")?);
@@ -1037,7 +1035,7 @@ fn travel(options: &BTreeMap<String, String>) -> Result<()> {
     };
     // A handback leaves a battle or a prompt open, and that is not saved.
     let saved = if save && handback.is_none() {
-        search::save_in_game(&mut driver)?;
+        driver.save_and_confirm()?;
         true
     } else {
         false
@@ -1278,7 +1276,7 @@ fn reach(options: &BTreeMap<String, String>) -> Result<()> {
         )
         .into());
     }
-    let saved = search::save_in_game(&mut driver)?;
+    let saved = driver.save_and_confirm()?;
     client.stop()?;
     let location = saved.location.as_ref().ok_or("No position after saving")?;
     if !on_stop_map(&saved) {

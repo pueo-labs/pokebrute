@@ -100,6 +100,12 @@ impl Store {
         &self.save
     }
 
+    /// Whether the newest revision holds progress that `save`, captured at
+    /// revision `revision`, does not.
+    pub(super) fn moved_past(&self, save: &[u8], revision: u64) -> bool {
+        self.sequence() > revision && !self.game.same_progress(save, &self.save)
+    }
+
     pub(super) fn sequence(&self) -> u64 {
         self.head.as_ref().map_or(0, |revision| revision.sequence)
     }

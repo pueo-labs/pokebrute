@@ -276,6 +276,17 @@ impl<R: CoreRuntime> Worker<R> {
                 } else {
                     let engine = self.runtime.engine().to_owned();
                     match self.session.load_checkpoint(&checkpoint, &engine) {
+                        Ok(loaded)
+                            if self
+                                .session
+                                .moved_past(&loaded.save, loaded.receipt.save_revision) =>
+                        {
+                            out.error = Some(format!(
+                                "The game was saved after checkpoint {checkpoint} (revision {} is newer than {}), so restoring it would roll that save back. Nothing was restored. Branch a new session from the checkpoint instead.",
+                                self.session.revision(),
+                                loaded.receipt.save_revision
+                            ));
+                        }
                         Ok(loaded) => {
                             self.runtime.load_state(&loaded.state, &loaded.save)?;
                             self.mark = None;
@@ -364,17 +375,40 @@ pub(crate) fn serve<R: CoreRuntime, I: Read, O: Write>(
     input: I,
     mut output: O,
 ) -> Result<()> {
+    match serve_lines(worker, input, &mut output) {
+        // End of input: keep a valid in-game save before exiting.
+        Ok(true) => final_persist(worker),
+        Ok(false) => Ok(()),
+        // Any failure still tries to keep the game's save; the failure is
+        // what is reported.
+        Err(error) => {
+            let _ = final_persist(worker);
+            Err(error)
+        }
+    }
+}
+
+/// Publish the game's save if it is checksum-valid and the session is not
+/// awaiting a recovery decision.
+fn final_persist<R: CoreRuntime>(worker: &mut Worker<R>) -> Result<()> {
+    let bytes = worker.runtime.save()?;
+    if worker.session.recovery().is_none() && worker.session.game.inspect_save(&bytes).is_ok() {
+        worker.session.persist(&bytes)?;
+    }
+    Ok(())
+}
+
+/// Serve commands. Ok(true) means input ended; Ok(false) a Stop.
+fn serve_lines<R: CoreRuntime, I: Read, O: Write>(
+    worker: &mut Worker<R>,
+    input: I,
+    output: &mut O,
+) -> Result<bool> {
     let mut input = BufReader::new(input);
     loop {
         let mut line = String::new();
         if (&mut input).take(4097).read_line(&mut line)? == 0 {
-            let bytes = worker.runtime.save()?;
-            if worker.session.recovery().is_none()
-                && worker.session.game.inspect_save(&bytes).is_ok()
-            {
-                worker.session.persist(&bytes)?;
-            }
-            break;
+            return Ok(true);
         }
         if line.len() > 4096 || !line.ends_with('\n') {
             return Err("Worker command is truncated or too large".into());
@@ -410,12 +444,11 @@ pub(crate) fn serve<R: CoreRuntime, I: Read, O: Write>(
             memory: out.memory,
             audio,
         };
-        write_reply(&mut output, &reply)?;
+        write_reply(output, &reply)?;
         if out.stopping {
-            break;
+            return Ok(false);
         }
     }
-    Ok(())
 }
 
 struct ProbeCleanup(PathBuf);
@@ -1110,6 +1143,55 @@ mod tests {
         let empty_input = b"";
         let mut out2 = Vec::new();
         serve(&mut worker, &empty_input[..], &mut out2).unwrap();
+        assert_eq!(worker.session.revision(), 1);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn restore_refuses_a_checkpoint_older_than_a_newer_save() {
+        let (mut worker, dir) = new_mock_worker(false);
+        worker.runtime.state_bytes[..4]
+            .copy_from_slice(&pokebrute::session::checkpoint::STATE_MAGIC.to_le_bytes());
+        worker.control.transition(Owner::Agent);
+        let epoch = worker.control.epoch();
+        let progress = worker.runtime.save_bytes.clone();
+
+        // A checkpoint before the game was ever saved.
+        worker.runtime.save_bytes = vec![0; game::SAVE_SIZE];
+        let mut out = Outcome::default();
+        worker
+            .handle(
+                Command::Checkpoint {
+                    label: "before".into(),
+                    epoch,
+                    owner: Owner::Agent,
+                },
+                &mut out,
+            )
+            .unwrap();
+        let before = out.checkpoint.expect("checkpoint id");
+
+        // The game saves: a new revision with progress the checkpoint lacks.
+        worker.runtime.save_bytes = progress.clone();
+        out = Outcome::default();
+        worker.handle(Command::Flush, &mut out).unwrap();
+        assert_eq!(worker.session.revision(), 1);
+
+        out = Outcome::default();
+        worker
+            .handle(
+                Command::Restore {
+                    checkpoint: before,
+                    epoch,
+                    owner: Owner::Agent,
+                },
+                &mut out,
+            )
+            .unwrap();
+        let error = out.error.expect("refused");
+        assert!(error.contains("roll that save back"), "{error}");
+        assert_eq!(worker.runtime.save_bytes, progress);
         assert_eq!(worker.session.revision(), 1);
 
         let _ = fs::remove_dir_all(dir);

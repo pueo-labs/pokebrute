@@ -215,6 +215,26 @@ pub fn remove_branch(directory: &Path) -> Result<()> {
     if manifest.parent.is_none() {
         return Err("Refusing to remove a session that is not a branch".into());
     }
+    // A branch whose game was saved, or that holds an export or a keep, may
+    // hold the only copy of a result. It stays until someone removes it.
+    for (folder, what) in [
+        ("revisions", "saved progress"),
+        ("exports", "an export"),
+        ("keeps", "a keep"),
+    ] {
+        let held = match fs::read_dir(directory.join(folder)) {
+            Ok(mut entries) => entries.next().is_some(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
+        if held {
+            return Err(format!(
+                "Refusing to remove branch {}: it holds {what}",
+                directory.display()
+            )
+            .into());
+        }
+    }
     fs::remove_dir_all(directory)?;
     Ok(())
 }
@@ -397,6 +417,13 @@ impl Session {
             store,
             _lock: lock,
         })
+    }
+
+    /// Whether the session's newest save has progress a checkpoint's SRAM,
+    /// taken at revision `revision`, does not. Restoring it and saving would
+    /// make that newest save go backwards.
+    pub fn moved_past(&self, save: &[u8], revision: u64) -> bool {
+        self.store.moved_past(save, revision)
     }
 
     pub fn revision(&self) -> u64 {
@@ -856,7 +883,15 @@ mod tests {
         assert_eq!(branches, vec![fs::canonicalize(&branch).unwrap()]);
         assert!(branches_size(&parent).unwrap() >= 1024);
 
-        // Branch session is safely removed
+        // A branch holding an export stays.
+        fs::create_dir_all(branch.join("exports/only-copy")).unwrap();
+        let err = remove_branch(&branch).unwrap_err();
+        assert!(err.to_string().contains("it holds an export"), "{err}");
+        assert!(branch.join("exports/only-copy").exists());
+        fs::remove_dir_all(branch.join("exports")).unwrap();
+        fs::create_dir_all(branch.join("revisions")).unwrap();
+
+        // An empty revisions folder holds nothing; the branch is removed.
         remove_branch(&branch).unwrap();
         assert!(!branch.exists());
         assert!(branches_for(&parent).unwrap().is_empty());

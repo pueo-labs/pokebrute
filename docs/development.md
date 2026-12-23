@@ -395,6 +395,18 @@ Evidence on 2026-12-18 (Windows, release build):
 
 Not built: a start screen with session cards and Add a game, a per-session list of every revision on screen (the command prints all of them), and a physical cartridge restore.
 
+### Never losing a save
+
+An audit of every path that writes a save, 2026-12-23, found three ways to lose or roll back progress, and they are fixed:
+
+- Keep in the desktop window removed the search copy of the found starter once the game showed its save message. It now exports the game's save first and removes the search copy only when that export holds the starter's DVs; otherwise the copy stays and the window says where.
+- Dropping a worker killed it at once, so an in-game save from the last moments before an error was never published. A dropped worker now has its input closed and 10 seconds to publish a valid save and exit before it is ended, a worker that fails still tries to publish the game's save before it reports the failure, and commands that publish files (stop, flush, export, checkpoint) get 60 seconds instead of 5 before the watchdog ends the worker.
+- Restoring a checkpoint taken before a later in-game save, then saving, made the session's newest save go backwards. The worker now refuses that restore with nothing changed and says to branch a new session from the checkpoint instead.
+
+`grind --save`, `travel --save`, and `reach` now report saved only after a new revision is published, not from the save message on screen. A branch session that holds saved progress, an export, or a keep is never removed by cleanup. A desktop search that is taken over or closed records its best starter before it stops, and a failure to record it is shown instead of ignored. Unit tests cover the refused restore and the kept branch; the private fixture, recovery, checkpoint, starter, hunt, and journey tests passed on this change.
+
+Still open from the audit: a publish interrupted by a full disk leaves the session needing a recovery decision that only the desktop window can make; the Gen 1 box banks and the Crystal backup copy are not checksum-checked when a stopping worker publishes; and the agent server runs commands that save in the game (it never writes save bytes directly).
+
 ### Agent surface
 
 An agent reaches the application three ways, all over the same code and none adding a game capability: the skill file `agent/skills/pokebrute/SKILL.md`, the local server `pokebrute mcp` (`src/mcp.rs`), and the plugin in `agent/` that bundles the skill with the server entry `agent/.mcp.json`. The server entry runs `pokebrute mcp`, so the program must be on the path or the entry edited to name it.
