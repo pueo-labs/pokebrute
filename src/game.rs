@@ -329,7 +329,7 @@ pub struct SaveSummary {
 pub fn inspect_yellow_save(save: &[u8]) -> Result<SaveSummary> {
     if save.len() != SAVE_SIZE {
         return Err(
-            "Yellow SRAM must be exactly 32768 bytes; RTC/container conversion is not implemented"
+            "A Red, Blue, or Yellow save must be exactly 32768 bytes; RTC/container conversion is not implemented"
                 .into(),
         );
     }
@@ -337,11 +337,11 @@ pub fn inspect_yellow_save(save: &[u8]) -> Result<SaveSummary> {
         .iter()
         .fold(0u8, |sum, byte| sum.wrapping_add(*byte));
     if checksum != save[0x3523] {
-        return Err("Yellow main save checksum does not match".into());
+        return Err("The Gen 1 main save checksum does not match".into());
     }
     let count = save[0x2f2c] as usize;
     if !(1..=6).contains(&count) || save[0x2f2d + count] != 0xff {
-        return Err("Invalid Yellow party count or terminator".into());
+        return Err("Invalid Gen 1 party count or terminator".into());
     }
     let mut party = Vec::with_capacity(count);
     for index in 0..count {
@@ -357,7 +357,7 @@ pub fn inspect_yellow_save(save: &[u8]) -> Result<SaveSummary> {
             || hp > max_hp
             || max_hp == 0
         {
-            return Err(format!("Invalid Yellow party record {}", index + 1).into());
+            return Err(format!("Invalid Gen 1 party record {}", index + 1).into());
         }
         party.push(PartyMember {
             species_index: record[0],

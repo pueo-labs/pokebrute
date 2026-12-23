@@ -235,8 +235,11 @@ pub struct Kept {
 pub fn admit(game: Game, method: Method) -> crate::Result<()> {
     if game != Game::Crystal {
         return Err(
-            "Yellow has no native shiny hunt. Every hunt method is English Crystal 1.1 only."
-                .into(),
+            format!(
+                "{} has no wild or egg hunt yet. Every hunt method is English Crystal 1.1 only.",
+                game.name()
+            )
+            .into(),
         );
     }
     match method {

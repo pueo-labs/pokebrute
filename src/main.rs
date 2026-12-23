@@ -709,7 +709,7 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
     let mut output = serde_json::json!({ "report": report, "export": export });
     if game.gen1() && target.is_some_and(|target| target.shiny) {
         output["note"] = serde_json::json!(
-            "Yellow shows no shinies. These DVs are shiny once the Pokemon is traded to Gold, Silver, or Crystal through the Time Capsule, which keeps DVs as they are."
+            "Red, Blue, and Yellow show no shinies. These DVs are shiny once the Pokemon is traded to Gold, Silver, or Crystal through the Time Capsule, which keeps DVs as they are."
         );
     }
     println!("{}", serde_json::to_string_pretty(&output)?);
