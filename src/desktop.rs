@@ -79,6 +79,8 @@ struct HuntView {
     started: Instant,
     attempts: u32,
     shiny: bool,
+    /// Only the best shiny, Attack 15: one in 65,536 instead of 8,192.
+    perfect_shiny: bool,
     workers: usize,
     prior_finished: u32,
     prior_readable: u32,
@@ -682,14 +684,19 @@ fn connect(app: &App, state: &Arc<Mutex<State>>, game: Game, session: &Path) {
                 return;
             };
             const BUDGETS: [u32; 4] = [500, 5_000, 50_000, 200_000];
-            let target =
-                (game == Game::Crystal && app.get_hunt_target() == 1).then_some(search::Target {
+            // The first goal is the game's perfect starter; the search stops
+            // when it is found, so the default budget is the largest.
+            let target = match (game == Game::Crystal, app.get_hunt_target()) {
+                (_, 0) => Some(search::Target::perfect(game)),
+                (true, 1) => Some(search::Target {
                     attack: 0,
                     defense: 0,
                     speed: 0,
                     special: 0,
                     shiny: true,
-                });
+                }),
+                _ => None,
+            };
             let starter = match app.get_hunt_starter() {
                 1 => search::CrystalStarter::Totodile,
                 2 => search::CrystalStarter::Chikorita,
@@ -765,17 +772,22 @@ fn search_activity(hunt: &HuntView, title: &str) -> Activity {
         hunt.workers
     )];
     if hunt.shiny {
+        let (odds, label, what) = if hunt.perfect_shiny {
+            (65_536.0f64, "65,536", "the perfect shiny")
+        } else {
+            (8_192.0f64, "8,192", "a shiny")
+        };
         if total_readable > 0 {
-            let chance = 1.0 - (1.0 - 1.0 / 8192.0f64).powf(f64::from(total_readable));
+            let chance = 1.0 - (1.0 - 1.0 / odds).powf(f64::from(total_readable));
             facts.push(format!(
-                "Game-rule baseline: 1 in 8,192 per attempt. Assuming independent uniform trials, {} readable attempts would find a shiny in {:.0}% of searches; timings may not be independent.",
+                "Game-rule baseline: 1 in {label} per attempt. Assuming independent uniform trials, {} readable attempts would find {what} in {:.0}% of searches; timings may not be independent.",
                 thousands(u64::from(total_readable)),
                 100.0 * chance
             ));
         } else {
-            facts.push(
-                "Game-rule baseline: 1 in 8,192 per attempt. Unreadable attempts are not confirmed non-shinies.".into(),
-            );
+            facts.push(format!(
+                "Game-rule baseline: 1 in {label} per attempt. Unreadable attempts are not confirmed non-shinies."
+            ));
         }
     }
     if total_unreadable > 0 {
@@ -1507,6 +1519,7 @@ mod tests {
                         started: Instant::now() - Duration::from_secs(131),
                         attempts: 50_000,
                         shiny: true,
+                        perfect_shiny: false,
                         workers: 12,
                         prior_finished: 0,
                         prior_readable: 0,
@@ -1665,6 +1678,7 @@ mod tests {
             started: Instant::now() - Duration::from_secs(100),
             attempts: 50_000,
             shiny: true,
+            perfect_shiny: false,
             workers: 8,
             prior_finished: 0,
             prior_readable: 0,
@@ -1698,6 +1712,7 @@ mod tests {
             started: Instant::now() - Duration::from_secs(10),
             attempts: 1000,
             shiny: true,
+            perfect_shiny: false,
             workers: 4,
             prior_finished: 0,
             prior_readable: 0,
@@ -1739,6 +1754,7 @@ mod tests {
             started: Instant::now() - Duration::from_secs(5),
             attempts: 100,
             shiny: false,
+            perfect_shiny: false,
             workers: 2,
             prior_finished: 10,
             prior_readable: 8,

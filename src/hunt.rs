@@ -74,6 +74,9 @@ impl Method {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
     Shiny,
+    /// The best shiny there is: Attack 15 with Defense, Speed, and Special
+    /// 10, one in 65,536. This is the default wild target.
+    PerfectShiny,
     Species(u8),
     HeldItem(u8),
     /// 15 Attack, Defense, Speed, and Special. This is not the shiny rule.
@@ -262,6 +265,10 @@ pub fn admit_target(method: Method, target: Target) -> crate::Result<()> {
                 .into(),
         ),
         (Method::OddEgg, Target::HeldItem(_)) => Err("An Odd Egg holds no item.".into()),
+        (Method::OddEgg, Target::PerfectShiny) => Err(
+            "The Odd Egg has no Attack 15 shiny. Its best egg is the shiny 2/10/10/10: use --target shiny."
+                .into(),
+        ),
         _ => Ok(()),
     }
 }
@@ -301,6 +308,11 @@ pub fn judge(target: Target, reading: Reading) -> Verdict {
     match target {
         Target::Shiny => match reading.dvs {
             Some(dvs) if gen2_shiny(&dvs) => Verdict::Keep,
+            Some(_) => Verdict::Flee,
+            None => Verdict::Unreadable,
+        },
+        Target::PerfectShiny => match reading.dvs {
+            Some(dvs) if gen2_shiny(&dvs) && dvs.attack == 15 => Verdict::Keep,
             Some(_) => Verdict::Flee,
             None => Verdict::Unreadable,
         },
@@ -1657,6 +1669,20 @@ mod tests {
         assert!(gen2_shiny(&shiny));
         assert!(!gen2_shiny(&perfect));
         assert_eq!(judge(Target::Shiny, reading(Some(shiny))), Verdict::Keep);
+        // The perfect shiny keeps only Attack 15, never a weaker shiny.
+        assert_eq!(
+            judge(Target::PerfectShiny, reading(Some(dvs(15, 10, 10, 10)))),
+            Verdict::Keep
+        );
+        assert_eq!(
+            judge(Target::PerfectShiny, reading(Some(dvs(14, 10, 10, 10)))),
+            Verdict::Flee
+        );
+        assert_eq!(
+            judge(Target::PerfectShiny, reading(Some(dvs(15, 15, 15, 15)))),
+            Verdict::Flee
+        );
+        assert!(admit_target(Method::OddEgg, Target::PerfectShiny).is_err());
         assert_eq!(judge(Target::Shiny, reading(Some(perfect))), Verdict::Flee);
         assert_eq!(
             judge(Target::PerfectDvs, reading(Some(perfect))),

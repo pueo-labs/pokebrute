@@ -418,7 +418,7 @@ pub fn tools() -> Vec<Value> {
                 string(
                     p,
                     "target",
-                    "shiny, perfect, species:N, or item:N. Default: shiny.",
+                    "perfect (the best shiny, 15/10/10/10), shiny (any), perfect-dvs (15/15/15/15), species:N, or item:N. Default: perfect; shiny for the Odd Egg.",
                 );
                 integer(
                     p,
@@ -516,7 +516,7 @@ pub fn tools() -> Vec<Value> {
                 string(
                     p,
                     "target",
-                    "ATK,DEF,SPD,SPC (0 to 15 each) or shiny. Default: best found.",
+                    "perfect (the game's best: Crystal 15/10/10/10 shiny, Yellow 15/15/15/15), shiny (any), best (best within the attempts), ATK,DEF,SPD,SPC (0 to 15 each), or shiny:ATK,DEF,SPD,SPC. Default: perfect.",
                 );
                 choices(
                     p,

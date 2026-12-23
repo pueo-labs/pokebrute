@@ -649,6 +649,9 @@ fn run_hunt(
                 started: Instant::now(),
                 attempts: request.attempts,
                 shiny: request.target.is_some_and(|target| target.shiny),
+                perfect_shiny: request
+                    .target
+                    .is_some_and(|target| target.shiny && target.attack == 15),
                 workers: request.workers,
                 prior_finished,
                 prior_readable,
@@ -725,10 +728,16 @@ fn run_hunt(
                 branch_session: best.session.clone(),
                 game,
                 engine: "mGBA",
-                goal: if request.target.is_some_and(|t| t.shiny) {
-                    "A shiny"
-                } else {
-                    "Best stats in the budget"
+                goal: match request.target {
+                    Some(target) if target == search::Target::perfect(game) => {
+                        if target.shiny {
+                            "The perfect shiny"
+                        } else {
+                            "Perfect stats"
+                        }
+                    }
+                    Some(target) if target.shiny => "A shiny",
+                    _ => "Best stats in the budget",
                 },
                 delay: best.delay,
                 dvs: best.dvs,

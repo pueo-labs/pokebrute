@@ -121,7 +121,7 @@ slint::slint! {
         in property <bool> choose-starter: false;
         in-out property <int> hunt-target: 0;
         in-out property <int> hunt-starter: 0;
-        in-out property <int> hunt-budget: 1;
+        in-out property <int> hunt-budget: 3;
         in-out property <int> hunt-workers: 8;
 
         callback key-input(int, bool);
@@ -369,7 +369,7 @@ slint::slint! {
                                 Caption { text: "FIND A STARTER"; }
                                 Text { text: "Find a starter"; color: Theme.text; font-size: 20px; font-weight: 600; }
                                 Caption { text: "GOAL"; }
-                                ComboBox { model: root.shiny-supported ? ["Best stats in the budget", "A shiny"] : ["Best stats in the budget"]; current-index <=> root.hunt-target; }
+                                ComboBox { model: root.shiny-supported ? ["The perfect shiny (15/10/10/10)", "Any shiny", "Best stats in the budget"] : ["Perfect stats (15/15/15/15)", "Best stats in the budget"]; current-index <=> root.hunt-target; }
                                 if root.choose-starter: Caption { text: "STARTER"; }
                                 if root.choose-starter: ComboBox { model: ["Cyndaquil", "Totodile", "Chikorita"]; current-index <=> root.hunt-starter; }
                                 Caption { text: "ATTEMPTS"; }

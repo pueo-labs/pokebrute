@@ -22,9 +22,11 @@ Gen 2 stores four DVs (Attack, Defense, Speed, Special), each 0 to 15, so there 
 
 | Target | `--target` | Odds | Expected attempts |
 | --- | --- | --- | --- |
+| The perfect shiny (Attack 15, HP 8), the default | `perfect` or `shiny:15,10,10,10` | 1 in 65,536 | 65,536 |
 | Any shiny | `shiny` | 1 in 8,192 | 8,192 |
-| Strongest shiny (Attack 15, HP 8) | `shiny:15,10,10,10` | 1 in 65,536 | 65,536 |
 | Perfect DVs (never shiny) | `15,15,15,15` | 1 in 65,536 | 65,536 |
+
+PokeBrute hunts for the perfect starter by default and keeps going until it finds it, even when that takes hours; `--target shiny` settles for any shiny. What perfect means depends on the game: in Crystal it is the best shiny, in Yellow (no shinies) it is 15 in all four DVs, and for the Odd Egg, whose only shiny is 2/10/10/10, it is that egg.
 
 A shiny's Defense, Speed and Special are fixed at 10, so no shiny has perfect DVs. The strongest shiny maximizes the only DV left free, Attack. A shiny target that asks for more than 10 in those three is refused, because it can never be met.
 

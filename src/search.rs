@@ -45,6 +45,28 @@ pub struct Target {
 }
 
 impl Target {
+    /// What "perfect" means for a game's starter. Crystal: the best shiny
+    /// there is, 15/10/10/10, because a shiny's Defense, Speed, and Special
+    /// are always 10. Yellow has no shinies: 15 in all four DVs.
+    pub fn perfect(game: crate::game::Game) -> Self {
+        match game {
+            crate::game::Game::Crystal => Self {
+                attack: 15,
+                defense: 10,
+                speed: 10,
+                special: 10,
+                shiny: true,
+            },
+            _ => Self {
+                attack: 15,
+                defense: 15,
+                speed: 15,
+                special: 15,
+                shiny: false,
+            },
+        }
+    }
+
     pub fn parse(text: &str) -> Result<Self> {
         if text == "shiny" {
             return Ok(Self {
@@ -2206,6 +2228,14 @@ mod tests {
             hp: 0
         }));
         assert!(Target::parse("shiny:15,15,15,15").is_err());
+        assert_eq!(
+            Target::perfect(crate::game::Game::Crystal),
+            Target::parse("shiny:15,10,10,10").unwrap()
+        );
+        assert_eq!(
+            Target::perfect(crate::game::Game::Yellow),
+            Target::parse("15,15,15,15").unwrap()
+        );
         assert_eq!(CrystalStarter::parse("totodile").unwrap().species(), 158);
         assert!(CrystalStarter::parse("pikachu").is_err());
     }

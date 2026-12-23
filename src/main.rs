@@ -280,7 +280,7 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "starter-search",
-        usage: "Usage: pokebrute starter-search --session DIRECTORY [options]\n  --session DIRECTORY  Session to search. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --attempts N  Attempts to run. Default: 64. Not used with --delay.\n  --target SPEC  ATK,DEF,SPD,SPC (0-15 each), shiny, or shiny:ATK,DEF,SPD,SPC\n                 (at least these DVs and shiny). Default: best found.\n  --starter NAME  chikorita, cyndaquil, or totodile. Default: cyndaquil.\n  --checkpoint ID  Checkpoint to replay. Default: walk to the starter first.\n  --delay N  Replay one delay. Requires --checkpoint. Default: none.\n  --workers N  Parallel workers, 1 to 64. Default: 1.\n  --admission MODE  measured or fixed. Default: measured.\n  --save VALUE  Only best writes the starter into the game. Default: off.\nSearch starter DVs across parallel worker sessions.",
+        usage: "Usage: pokebrute starter-search --session DIRECTORY [options]\n  --session DIRECTORY  Session to search. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --attempts N  Attempts to run. Default: until the target, at most 200000;\n                64 with --target best. Not used with --delay.\n  --target SPEC  perfect, shiny, best, ATK,DEF,SPD,SPC (0-15 each), or\n                 shiny:ATK,DEF,SPD,SPC (at least these DVs and shiny).\n                 perfect is the game's best: Crystal 15/10/10/10 shiny,\n                 Yellow 15/15/15/15. best keeps the best in the budget.\n                 Default: perfect.\n  --starter NAME  chikorita, cyndaquil, or totodile. Default: cyndaquil.\n  --checkpoint ID  Checkpoint to replay. Default: walk to the starter first.\n  --delay N  Replay one delay. Requires --checkpoint. Default: none.\n  --workers N  Parallel workers, 1 to 64. Default: 1.\n  --admission MODE  measured or fixed. Default: measured.\n  --save VALUE  Only best writes the starter into the game. Default: off.\nSearch starter DVs across parallel worker sessions.",
         options: &[
             value("--session"),
             value("--backend"),
@@ -298,7 +298,7 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "hunt",
-        usage: "Usage: pokebrute hunt --session DIRECTORY --map NAME [options]\n  --session DIRECTORY  English Crystal 1.1 session. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --map NAME  Observation map, such as ROUTE_29. Required, except odd-egg.\n  --method NAME  grass, fish, headbutt, or odd-egg. Default: grass.\n  --target SPEC  shiny, perfect, species:N, or item:N. Default: shiny.\n  --frames N  Frames after the continue screen. Default: 20000.\n  --catch  On a match, throw balls from the bag, save in the game, and seal.\n  --trace  Write scene, place, battle, and text changes to standard error.\nWalk visible grass on that map and print each trial. A match stops\nbefore any further button. The report names the published save revision\nthe hunt started from. Without --catch this does not save and does not seal.\nWith --catch a match is followed by balls from the Balls pocket. It never\nchooses FIGHT or RUN. A catch is saved in the game, and the keep record\nnames the revision before the encounter, the revision after that save,\nand the four DVs. A Pokemon that breaks out of every ball is not a keep.\nThe save must already be on that map.\nfish casts the rod registered on SELECT at the water the player faces.\nheadbutt answers YES at the tree the player faces. Neither walks, and\neach stops before a button unless the tile in front is water, or a\nheadbutt tree. A headbutt trial names the tree's score and its table.\nThe reach command's old-rod and headbutt stops are where they start.\nodd-egg starts in the Day Care facing the Day-Care Man, where the reach\ncommand's day-care stop ends. Each attempt restores that point, waits its\nown number of frames, talks to him, and reads the egg. An egg that does not\nmatch is never saved. --catch keeps a match: it lets him finish, saves in\nthe game, and seals. Without it a match is reported and not kept.\nThe Odd Egg is 14 in 100 shiny, not one in 8192.",
+        usage: "Usage: pokebrute hunt --session DIRECTORY --map NAME [options]\n  --session DIRECTORY  English Crystal 1.1 session. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --map NAME  Observation map, such as ROUTE_29. Required, except odd-egg.\n  --method NAME  grass, fish, headbutt, or odd-egg. Default: grass.\n  --target SPEC  perfect, shiny, perfect-dvs, species:N, or item:N.\n                 perfect is the best shiny, 15/10/10/10; shiny is any;\n                 perfect-dvs is 15/15/15/15. Default: perfect (shiny\n                 for odd-egg).\n  --frames N  Frames after the continue screen. Default: 20000.\n  --catch  On a match, throw balls from the bag, save in the game, and seal.\n  --trace  Write scene, place, battle, and text changes to standard error.\nWalk visible grass on that map and print each trial. A match stops\nbefore any further button. The report names the published save revision\nthe hunt started from. Without --catch this does not save and does not seal.\nWith --catch a match is followed by balls from the Balls pocket. It never\nchooses FIGHT or RUN. A catch is saved in the game, and the keep record\nnames the revision before the encounter, the revision after that save,\nand the four DVs. A Pokemon that breaks out of every ball is not a keep.\nThe save must already be on that map.\nfish casts the rod registered on SELECT at the water the player faces.\nheadbutt answers YES at the tree the player faces. Neither walks, and\neach stops before a button unless the tile in front is water, or a\nheadbutt tree. A headbutt trial names the tree's score and its table.\nThe reach command's old-rod and headbutt stops are where they start.\nodd-egg starts in the Day Care facing the Day-Care Man, where the reach\ncommand's day-care stop ends. Each attempt restores that point, waits its\nown number of frames, talks to him, and reads the egg. An egg that does not\nmatch is never saved. --catch keeps a match: it lets him finish, saves in\nthe game, and seals. Without it a match is reported and not kept.\nThe Odd Egg is 14 in 100 shiny, not one in 8192.",
         options: &[
             value("--session"),
             value("--backend"),
@@ -600,12 +600,26 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
     let get = |key: &str| options.get(key).map(String::as_str);
     let directory = Path::new(get("--session").ok_or("Missing --session")?);
     let backend = &backend(options)?;
-    let attempts = get("--attempts").map_or(Ok(64), str::parse::<u32>)?;
+    // The default target is the game's perfect starter, and the search runs
+    // until it is met: up to the attempt limit unless --attempts is given.
+    // `--target best` keeps the best found within the budget instead.
+    let attempts = get("--attempts").map_or(
+        Ok(if get("--target") == Some("best") {
+            64
+        } else {
+            search::MAX_ATTEMPTS
+        }),
+        str::parse::<u32>,
+    )?;
     let workers = get("--workers").map_or(Ok(1), str::parse::<usize>)?;
     if !(1..=64).contains(&workers) {
         return Err("--workers must be from 1 to 64".into());
     }
-    let target = get("--target").map(search::Target::parse).transpose()?;
+    let target = match get("--target") {
+        None | Some("perfect") => Some(search::Target::perfect(game)),
+        Some("best") => None,
+        Some(text) => Some(search::Target::parse(text)?),
+    };
     if game == game::Game::Yellow && target.is_some_and(|target| target.shiny) {
         return Err("Yellow has no shiny Pokemon; use a DV target".into());
     }
@@ -1005,6 +1019,9 @@ fn hunt_target(spec: &str) -> Result<pokebrute::hunt::Target> {
         return Ok(Target::Shiny);
     }
     if spec == "perfect" {
+        return Ok(Target::PerfectShiny);
+    }
+    if spec == "perfect-dvs" {
         return Ok(Target::PerfectDvs);
     }
     if let Some(rest) = spec.strip_prefix("species:") {
@@ -1025,7 +1042,7 @@ fn hunt_target(spec: &str) -> Result<pokebrute::hunt::Target> {
         }
         return Err("item target must be from 0 to 255".into());
     }
-    Err("--target accepts shiny, perfect, species:N, or item:N".into())
+    Err("--target accepts perfect, shiny, perfect-dvs, species:N, or item:N".into())
 }
 
 fn hunt_frames(spec: Option<&str>) -> Result<u64> {
@@ -1310,7 +1327,8 @@ fn target_label(target: pokebrute::hunt::Target) -> String {
     use pokebrute::hunt::Target;
     match target {
         Target::Shiny => "shiny".into(),
-        Target::PerfectDvs => "perfect".into(),
+        Target::PerfectShiny => "perfect".into(),
+        Target::PerfectDvs => "perfect-dvs".into(),
         Target::Species(index) => format!("species:{index}"),
         Target::HeldItem(item) => format!("item:{item}"),
     }
@@ -1347,7 +1365,8 @@ fn hunt(options: &BTreeMap<String, String>) -> Result<()> {
         options
             .get("--target")
             .map(String::as_str)
-            .unwrap_or("shiny"),
+            // The Odd Egg's best is the shiny 2/10/10/10.
+            .unwrap_or(if odd_egg { "shiny" } else { "perfect" }),
     )?;
     let frames = hunt_frames(options.get("--frames").map(String::as_str))?;
     let catch = options.contains_key("--catch");
@@ -1642,6 +1661,10 @@ mod tests {
         ));
         assert!(matches!(
             hunt_target("perfect").unwrap(),
+            pokebrute::hunt::Target::PerfectShiny
+        ));
+        assert!(matches!(
+            hunt_target("perfect-dvs").unwrap(),
             pokebrute::hunt::Target::PerfectDvs
         ));
         assert!(matches!(
