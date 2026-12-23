@@ -441,6 +441,13 @@ fn cart_reader(_: &BTreeMap<String, String>) -> Result<pokebrute::cart::Operator
 struct NoSerial;
 
 #[cfg(not(unix))]
+mod serial {
+    pub fn signals_held<T>(f: impl FnOnce() -> T) -> T {
+        f()
+    }
+}
+
+#[cfg(not(unix))]
 impl pokebrute::cart::Transport for NoSerial {
     fn write(&mut self, _: &[u8], _: std::time::Duration) -> Result<()> {
         Err("unsupported".into())
@@ -550,22 +557,51 @@ fn cart_write(file: &Path, backup: &Path, options: &BTreeMap<String, String>) ->
         .into());
     }
     let (mut reader, signature, cartridge) = gb_cartridge(options)?;
+    if !signature.streaming() {
+        return Err(
+            "Writing a save needs reader firmware 9.5.1 or later; nothing was written".into(),
+        );
+    }
+    if usize::try_from(cartridge.save_size)? != new.len() {
+        return Err(format!(
+            "The cartridge has {} bytes of save memory and the file {}; nothing was written",
+            cartridge.save_size,
+            new.len()
+        )
+        .into());
+    }
+    // A ROM that fails to identify is refused below, so one read is enough.
     let rom = reader.read_game(&cartridge)?;
     let game = game::Game::identify(&rom)
         .map_err(|error| format!("The cartridge is not a supported game build: {error}"))?;
-    let new_summary = game
-        .inspect_save(&new)
-        .map_err(|error| format!("The file is not a valid {} save: {error}", game.name()))?;
-    // An export names the ROM it was made with; it must be this cartridge's.
-    let receipt = file.with_file_name("receipt.json");
-    if let Ok(text) = std::fs::read(&receipt) {
-        let receipt: serde_json::Value = serde_json::from_slice(&text)?;
-        if let Some(made_with) = receipt["rom_sha256"].as_str()
-            && made_with != game::sha256(&rom)
-        {
-            return Err("The file's receipt names a different ROM than this cartridge".into());
-        }
+    // An export or a cart-write backup names the ROM it belongs to, and a
+    // backup names its own hash.
+    let receipt: Option<serde_json::Value> =
+        match std::fs::read(file.with_file_name("receipt.json")) {
+            Ok(text) => Some(serde_json::from_slice(&text)?),
+            Err(_) => None,
+        };
+    if let Some(made_with) = receipt.as_ref().and_then(|r| r["rom_sha256"].as_str())
+        && made_with != game::sha256(&rom)
+    {
+        return Err("The file's receipt names a different ROM than this cartridge".into());
     }
+    // A backup made by cart-write is restorable even when the save it holds
+    // does not pass the save checks (a blank or damaged cartridge save).
+    let restoring = receipt.as_ref().is_some_and(|r| {
+        r["replaced_by_sha256"].is_string()
+            && r["sram_sha256"].as_str() == Some(game::sha256(&new).as_str())
+    });
+    let new_summary = match game.inspect_save(&new) {
+        Ok(summary) => serde_json::to_value(summary)?,
+        Err(error) if restoring => serde_json::json!({
+            "restoring_backup": true,
+            "check": error.to_string(),
+        }),
+        Err(error) => {
+            return Err(format!("The file is not a valid {} save: {error}", game.name()).into());
+        }
+    };
     let current = read_save_twice(&mut reader, &cartridge)?;
     if current == new {
         println!(
@@ -577,7 +613,18 @@ fn cart_write(file: &Path, backup: &Path, options: &BTreeMap<String, String>) ->
         );
         return Ok(());
     }
-    let code = game::sha256(&[current.as_slice(), new.as_slice()].concat())[..12].to_owned();
+    // The code covers this cartridge (its ROM and the reader's key for it)
+    // and both saves, so it cannot authorize a write to another cartridge.
+    let code = game::sha256(
+        &[
+            game::sha256(&rom).as_bytes(),
+            cartridge.key.as_bytes(),
+            current.as_slice(),
+            new.as_slice(),
+        ]
+        .concat(),
+    )[..12]
+        .to_owned();
     let current_summary = match game.inspect_save(&current) {
         Ok(summary) => serde_json::to_value(summary)?,
         Err(error) => serde_json::json!({ "error": error.to_string() }),
@@ -612,18 +659,18 @@ fn cart_write(file: &Path, backup: &Path, options: &BTreeMap<String, String>) ->
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs();
-        match reader
-            .read_clock_packet()
-            .and_then(|packet| pokebrute::cart::clock_footer(&packet, i64::try_from(now)?))
-        {
+        let packet = reader.read_clock_packet().map_err(|error| {
+            format!("The clock did not read ({error}); nothing was written. Run again.")
+        })?;
+        match pokebrute::cart::clock_footer(&packet, i64::try_from(now)?) {
             Ok(footer) => {
                 kept.extend_from_slice(&footer);
-                "footer appended"
+                "footer appended".to_owned()
             }
-            Err(_) => "not appended: the clock reading is not valid",
+            Err(error) => format!("not appended: {error}"),
         }
     } else {
-        "none"
+        "none".to_owned()
     };
     std::fs::create_dir(backup)?;
     session::write_new(&backup.join("cart-before.sav"), &kept)?;
@@ -635,18 +682,20 @@ fn cart_write(file: &Path, backup: &Path, options: &BTreeMap<String, String>) ->
             "sram_sha256": game::sha256(&current),
             "clock": clock,
             "replaced_by_sha256": game::sha256(&new),
-            "note": "The cartridge's save before cart-write. Restore it with cart-write --save cart-before.sav.",
+            "note": "The cartridge's save before cart-write. Restore it with cart-write --save cart-before.sav --backup NEW_DIRECTORY.",
         }))?
         .as_bytes(),
     )?;
-    reader
-        .write_save(&cartridge, &new, &current)
-        .map_err(|error| {
-            format!(
-                "{error}. The previous save is in {}",
-                backup.join("cart-before.sav").display()
-            )
-        })?;
+    // The backup must survive a crash or power loss during the write.
+    for directory in [backup, backup.parent().unwrap_or(Path::new("."))] {
+        std::fs::File::open(directory)?.sync_all()?;
+    }
+    serial::signals_held(|| reader.write_save(&cartridge, &new, &current)).map_err(|error| {
+        format!(
+            "{error}. The previous save is in {}",
+            backup.join("cart-before.sav").display()
+        )
+    })?;
     plan["written"] = serde_json::json!(true);
     plan["verified"] = serde_json::json!("read back twice and equal to the file");
     println!("{}", serde_json::to_string_pretty(&plan)?);
@@ -683,52 +732,71 @@ fn cart_verify(file: &Path, options: &BTreeMap<String, String>) -> Result<()> {
 fn cart_dump(out: &Path, options: &BTreeMap<String, String>) -> Result<()> {
     use pokebrute::cart::Header;
     let started = std::time::Instant::now();
+    if out.exists() {
+        return Err(format!("{} already exists; name a new directory", out.display()).into());
+    }
     let (mut reader, signature, cartridge) = any_cartridge(options)?;
     let (rom, rom_read) = reader.read_game_agreed(&cartridge, 4)?;
     if cartridge.platform == "gba" {
         return gba_dump(out, reader, signature, cartridge, (rom, rom_read), started);
     }
     let header = Header::parse(&rom)?;
-    let mut save = read_save_twice(&mut reader, &cartridge)?;
+    let identified = game::Game::identify(&rom).ok();
+    if identified.is_none() && !header.header_checksum_ok {
+        return Err(
+            "The ROM header check failed: reseat the cartridge and clean its contacts".into(),
+        );
+    }
+    // A cartridge without save memory still dumps its ROM.
+    let mut save = if cartridge.save_size == 0 {
+        Vec::new()
+    } else {
+        read_save_twice(&mut reader, &cartridge)?
+    };
+    let sram_len = save.len();
     // A clock that cannot be trusted is recorded, and the save is kept
     // without a footer instead of losing the dump.
     let clock = if header.has_clock && signature.reads_clock() {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs();
-        let packet = reader.read_clock_packet()?;
-        let registers = pokebrute::cart::clock_registers(&packet);
-        match pokebrute::cart::clock_footer(&packet, i64::try_from(now)?) {
-            Ok(footer) => {
-                save.extend_from_slice(&footer);
-                let (halted, day_overflow) =
-                    pokebrute::cart::clock_flags(&packet).unwrap_or_default();
-                serde_json::json!({
-                    "state": "footer appended: MBC3 registers and the host time",
-                    "registers": registers,
-                    "halted": halted,
-                    "day_overflow": day_overflow,
-                })
-            }
+        match reader.read_clock_packet() {
             Err(error) => serde_json::json!({
-                "state": "not appended: the clock reading is not valid",
+                "state": "not appended: the clock did not read",
                 "reason": error.to_string(),
-                "registers": registers,
             }),
+            Ok(packet) => {
+                let registers = pokebrute::cart::clock_registers(&packet);
+                match pokebrute::cart::clock_footer(&packet, i64::try_from(now)?) {
+                    Ok(footer) => {
+                        save.extend_from_slice(&footer);
+                        let (halted, day_overflow) =
+                            pokebrute::cart::clock_flags(&packet).unwrap_or_default();
+                        serde_json::json!({
+                            "state": "footer appended: MBC3 registers and the host time",
+                            "registers": registers,
+                            "halted": halted,
+                            "day_overflow": day_overflow,
+                        })
+                    }
+                    Err(error) => serde_json::json!({
+                        "state": "not appended: the clock reading is not valid",
+                        "reason": error.to_string(),
+                        "registers": registers,
+                    }),
+                }
+            }
         }
     } else if header.has_clock {
         serde_json::json!({ "state": "not read: reader firmware older than 9.5" })
     } else {
         serde_json::json!({ "state": "none: the cartridge has no clock" })
     };
-    let identified = game::Game::identify(&rom).ok();
     let summary = match identified {
-        Some(game) => Some(game.inspect_save(game::cartridge_sram(&save)?)),
-        None => None,
+        Some(game) if sram_len > 0 => Some(game.inspect_save(game::cartridge_sram(&save)?)),
+        _ => None,
     };
-    std::fs::create_dir(out)?;
-    session::write_new(&out.join("game.gb"), &rom)?;
-    session::write_new(&out.join("save.sav"), &save)?;
+
     let receipt = serde_json::json!({
         "reader": "GB Operator",
         "firmware": signature.firmware,
@@ -741,8 +809,8 @@ fn cart_dump(out: &Path, options: &BTreeMap<String, String>) -> Result<()> {
         "game": identified.map(game::Game::id),
         "save_bytes": save.len(),
         "save_sha256": game::sha256(&save),
-        "sram_sha256": game::sha256(&save[..save.len().min(game::SAVE_SIZE)]),
-        "save_reads_agree": true,
+        "sram_sha256": game::sha256(&save[..sram_len]),
+        "save_reads_agree": sram_len > 0,
         "clock": clock,
         "save": match &summary {
             Some(Ok(summary)) => serde_json::to_value(summary)?,
@@ -753,8 +821,50 @@ fn cart_dump(out: &Path, options: &BTreeMap<String, String>) -> Result<()> {
         "note": "Read only. Nothing was written to the cartridge.",
     });
     let text = serde_json::to_string_pretty(&receipt)?;
-    session::write_new(&out.join("receipt.json"), text.as_bytes())?;
+    publish_dump(
+        out,
+        &[
+            ("game.gb", &rom),
+            ("save.sav", &save),
+            ("receipt.json", text.as_bytes()),
+        ],
+    )?;
     println!("{text}");
+    Ok(())
+}
+
+/// Write a dump's files into a hidden staging directory beside `out`, then
+/// rename it into place: a failed dump leaves no half-written directory, and
+/// `out` appears only once every file is complete and synced.
+fn publish_dump(out: &Path, files: &[(&str, &[u8])]) -> Result<()> {
+    let name = out
+        .file_name()
+        .ok_or("Name a directory for the dump")?
+        .to_string_lossy();
+    let parent = out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let staging = parent.join(format!(".{name}.partial-{}", std::process::id()));
+    std::fs::create_dir(&staging)?;
+    let written = files
+        .iter()
+        .try_for_each(|(file, bytes)| session::write_new(&staging.join(file), bytes))
+        .and_then(|()| Ok(std::fs::File::open(&staging)?.sync_all()?));
+    if let Err(error) = written {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(error);
+    }
+    if out.exists() {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(format!(
+            "{} appeared during the dump; it was not replaced",
+            out.display()
+        )
+        .into());
+    }
+    std::fs::rename(&staging, out)?;
+    std::fs::File::open(parent)?.sync_all()?;
     Ok(())
 }
 
@@ -784,11 +894,16 @@ fn gba_dump(
         )
         .into());
     }
+    if chip == pokebrute::cart::SaveChip::Eeprom && !matches!(cartridge.save_size, 512 | 8192) {
+        return Err(format!(
+            "{library} is EEPROM, which holds 512 or 8192 bytes, but the reader reports {}; nothing was read",
+            cartridge.save_size
+        )
+        .into());
+    }
     cartridge.save_chip = Some(chip);
     let save = read_save_twice(&mut reader, &cartridge)?;
-    std::fs::create_dir(out)?;
-    session::write_new(&out.join("game.gba"), &rom)?;
-    session::write_new(&out.join("save.sav"), &save)?;
+
     let receipt = serde_json::json!({
         "reader": "GB Operator",
         "firmware": signature.firmware,
@@ -808,7 +923,14 @@ fn gba_dump(
         "note": "Read only. Nothing was written to the cartridge.",
     });
     let text = serde_json::to_string_pretty(&receipt)?;
-    session::write_new(&out.join("receipt.json"), text.as_bytes())?;
+    publish_dump(
+        out,
+        &[
+            ("game.gba", &rom),
+            ("save.sav", &save),
+            ("receipt.json", text.as_bytes()),
+        ],
+    )?;
     println!("{text}");
     Ok(())
 }

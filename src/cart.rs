@@ -47,7 +47,16 @@ const DONE_TIMEOUT: Duration = Duration::from_secs(30);
 pub trait Transport {
     fn write(&mut self, bytes: &[u8], timeout: Duration) -> Result<()>;
     fn read(&mut self, len: usize, timeout: Duration) -> Result<Vec<u8>>;
+    /// Drop bytes written but not yet sent, so a failed save write stops
+    /// sending at once. A transport without a queue has nothing to drop.
+    fn discard_output(&mut self) {}
 }
+
+/// Largest ROM and save the reader can hold: 32 MiB GBA ROMs and 128 KiB
+/// flash saves. A signature that reports more is misread, as a cartridge
+/// with poor contact did (twice its real ROM size).
+const MAX_ROM: u32 = 32 * 1024 * 1024;
+const MAX_SAVE: u32 = 128 * 1024;
 
 /// Commands this client may send. Writes and device commands are absent
 /// on purpose.
@@ -214,6 +223,19 @@ pub struct Cartridge {
     pub save_chip: Option<SaveChip>,
 }
 
+fn check_sizes(cartridge: &Option<Cartridge>) -> Result<()> {
+    if let Some(cartridge) = cartridge
+        && (cartridge.rom_size > MAX_ROM || cartridge.save_size > MAX_SAVE)
+    {
+        return Err(format!(
+            "The reader reported a {} byte ROM and {} bytes of save, more than any cartridge it reads; reseat the cartridge and clean its contacts",
+            cartridge.rom_size, cartridge.save_size
+        )
+        .into());
+    }
+    Ok(())
+}
+
 impl Signature {
     pub fn parse(packet: &[u8]) -> Result<Self> {
         if packet.len() < 0x21 || packet.iter().all(|byte| *byte == 0) {
@@ -245,6 +267,7 @@ impl Signature {
                 save_chip: (packet[2] & 0xf0 == 0x20).then_some(SaveChip::Sram),
             })
         };
+        check_sizes(&cartridge)?;
         Ok(Self {
             firmware: [packet[0x1a], packet[0x1b], packet[0x1c]],
             core_firmware: [packet[0x1d], packet[0x1e], packet[0x1f]],
@@ -286,6 +309,7 @@ impl Signature {
                 save_chip: (packet[2] & 0xf0 == 0x20).then_some(SaveChip::Sram),
             })
         };
+        check_sizes(&cartridge)?;
         Ok(Self {
             firmware: [packet[0x1a], packet[0x1b], packet[0x1c]],
             core_firmware: [packet[0x1d], packet[0x1e], packet[0x1f]],
@@ -375,6 +399,16 @@ impl Header {
     }
 }
 
+/// Whether the unstable marker is in `packet`, including one that starts in
+/// the last bytes of `before` and ends in `packet`.
+fn has_marker(before: &[u8], packet: &[u8]) -> bool {
+    let tail = &before[before.len().saturating_sub(UNSTABLE.len() - 1)..];
+    [tail, packet]
+        .concat()
+        .windows(UNSTABLE.len())
+        .any(|window| window == UNSTABLE)
+}
+
 /// How a ROM read settled.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct RomRead {
@@ -392,10 +426,20 @@ fn agreed_packets(reads: &[Vec<u8>]) -> (Vec<u8>, Vec<usize>) {
     let mut unsettled = Vec::new();
     for (packet, start) in (0..len).step_by(PACKET_LEN).enumerate() {
         let end = (start + PACKET_LEN).min(len);
+        // Dirty contacts were seen to drop bits, never to add them, so two
+        // reads that lost the same bit could agree. A packet settles only on
+        // a value that two reads agree on and that no read has a bit beyond.
+        let mut union = vec![0u8; end - start];
+        for read in reads {
+            for (bit, byte) in union.iter_mut().zip(&read[start..end]) {
+                *bit |= byte;
+            }
+        }
         let agreed = (0..reads.len()).find_map(|i| {
             ((i + 1)..reads.len())
                 .find(|j| reads[i][start..end] == reads[*j][start..end])
                 .map(|_| &reads[i][start..end])
+                .filter(|bytes| *bytes == union.as_slice())
         });
         match agreed {
             Some(bytes) => rom[start..end].copy_from_slice(bytes),
@@ -515,10 +559,7 @@ impl<T: Transport> Operator<T> {
             let packet = self.transport.read(want, DATA_TIMEOUT)?;
             let failure = if packet.len() != want {
                 Some("The reader stopped sending data")
-            } else if packet
-                .windows(UNSTABLE.len())
-                .any(|window| window == UNSTABLE)
-            {
+            } else if has_marker(&data, &packet) {
                 Some("The cartridge contact is unstable; reseat the cartridge and try again")
             } else {
                 None
@@ -568,6 +609,7 @@ impl<T: Transport> Operator<T> {
     fn streaming_data(&mut self, command: Read, ready: &[u8], packets: usize) -> Result<Vec<u8>> {
         let opcode = command.opcode();
         if !is_status(ready, 0x00, opcode) {
+            self.settle();
             return Err(format!(
                 "The reader did not accept command {opcode:#04x}; is the firmware older than 9.5.1?"
             )
@@ -578,10 +620,7 @@ impl<T: Transport> Operator<T> {
             let packet = self.transport.read(PACKET_LEN, DATA_TIMEOUT)?;
             let failure = if packet.len() != PACKET_LEN {
                 Some("The reader stopped sending data")
-            } else if packet
-                .windows(UNSTABLE.len())
-                .any(|window| window == UNSTABLE)
-            {
+            } else if has_marker(&data, &packet) {
                 Some("The cartridge contact is unstable; reseat the cartridge and try again")
             } else {
                 None
@@ -594,6 +633,7 @@ impl<T: Transport> Operator<T> {
         }
         let done = self.transport.read(PACKET_LEN, DONE_TIMEOUT)?;
         if !is_status(&done, 0x01, opcode) {
+            self.settle();
             return Err(format!("The reader did not finish command {opcode:#04x}").into());
         }
         Ok(data)
@@ -766,30 +806,47 @@ impl<T: Transport> Operator<T> {
             ),
             WRITE_TIMEOUT,
         )?;
-        let ready = self.transport.read(PACKET_LEN, READY_TIMEOUT)?;
+        // From here the reader may be waiting for save data. Like Playback,
+        // a failure only stops sending and drains: a cancel packet sent now
+        // could be taken as save data. The reader must then be unplugged.
+        const REPLUG: &str = "Unplug the reader and plug it back in before anything else";
+        let ready = self
+            .transport
+            .read(PACKET_LEN, READY_TIMEOUT)
+            .unwrap_or_default();
         if !is_status(&ready, 0x00, WRITE_SAVE) {
-            return Err("The reader did not accept the save write; nothing was written".into());
+            self.settle();
+            return Err(format!(
+                "The reader did not accept the save write, so no save data was sent. {REPLUG}, then run cart-verify against the backup"
+            )
+            .into());
         }
-        for (index, slice) in save.chunks(WRITE_SLICE).enumerate() {
-            // The reader prepares the save chip before taking the first slice.
-            let timeout = if index == 0 {
-                Duration::from_secs(20)
-            } else {
-                WRITE_TIMEOUT
-            };
+        // The reader prepares the save chip before it takes data. The line
+        // queues slices, so that pause can fall on any early slice: each
+        // slice may wait until 20 s after the ready packet, and at least 2 s.
+        let prepared_by = std::time::Instant::now() + Duration::from_secs(20);
+        for slice in save.chunks(WRITE_SLICE) {
+            let timeout =
+                WRITE_TIMEOUT.max(prepared_by.saturating_duration_since(std::time::Instant::now()));
             if let Err(error) = self.transport.write(slice, timeout) {
-                self.abort(WRITE_SAVE);
+                self.transport.discard_output();
+                self.settle();
                 return Err(format!(
-                    "The save write stopped partway ({error}); restore the backup"
+                    "The save write stopped partway ({error}), and the cartridge's save is now incomplete. {REPLUG}, then restore the backup"
                 )
                 .into());
             }
         }
-        let done = self.transport.read(PACKET_LEN, DONE_TIMEOUT)?;
+        let done = self
+            .transport
+            .read(PACKET_LEN, DONE_TIMEOUT)
+            .unwrap_or_default();
         if !is_status(&done, 0x01, WRITE_SAVE) {
-            return Err(
-                "The reader did not confirm the save write; verify it or restore the backup".into(),
-            );
+            self.settle();
+            return Err(format!(
+                "The reader did not confirm the save write. {REPLUG}, then run cart-verify, and restore the backup if it differs"
+            )
+            .into());
         }
         for _ in 0..2 {
             if self.read_save(cartridge)? != save {
@@ -846,12 +903,21 @@ mod tests {
     struct Script {
         replies: VecDeque<Vec<u8>>,
         written: Vec<Vec<u8>>,
+        /// Fail the write with this index (counting from 0).
+        fail_write: Option<usize>,
+        discarded: bool,
     }
 
     impl Transport for &mut Script {
         fn write(&mut self, bytes: &[u8], _: Duration) -> Result<()> {
+            if self.fail_write == Some(self.written.len()) {
+                return Err("Timed out writing to the reader".into());
+            }
             self.written.push(bytes.to_vec());
             Ok(())
+        }
+        fn discard_output(&mut self) {
+            self.discarded = true;
         }
         /// Each queued reply is one burst on the line: a read takes up to
         /// `len` bytes of it and leaves the rest for the next read.
@@ -1181,6 +1247,42 @@ mod tests {
     }
 
     #[test]
+    fn two_reads_that_lost_the_same_bit_do_not_settle() {
+        let clean: Vec<u8> = vec![0xff; PACKET_LEN];
+        let mut dropped = clean.clone();
+        dropped[3] = 0xfe;
+        // Reads 1 and 3 lost the same bit; read 2 has it. The packet must
+        // not settle on the dropped value.
+        let (rom, unsettled) = agreed_packets(&[dropped.clone(), clean.clone(), dropped.clone()]);
+        assert_eq!(unsettled, vec![0]);
+        let (rom2, unsettled) = agreed_packets(&[dropped, clean.clone(), clean.clone()]);
+        assert!(unsettled.is_empty());
+        assert_eq!(rom2, clean);
+        let _ = rom;
+    }
+
+    #[test]
+    fn a_marker_split_across_packets_is_found() {
+        let mut before = vec![0u8; PACKET_LEN];
+        before[PACKET_LEN - 3..].copy_from_slice(&UNSTABLE[..3]);
+        let mut packet = vec![0u8; PACKET_LEN];
+        packet[..5].copy_from_slice(&UNSTABLE[3..]);
+        assert!(has_marker(&before, &packet));
+        assert!(!has_marker(&before, &[0u8; PACKET_LEN]));
+        assert!(has_marker(&[], &UNSTABLE));
+    }
+
+    #[test]
+    fn a_signature_larger_than_any_cartridge_is_refused() {
+        let mut packet = signature_packet([10, 1, 2], 0x30);
+        packet[5] = 26; // 64 MiB
+        let error = Signature::parse(&packet).unwrap_err().to_string();
+        assert!(error.contains("reseat"), "{error}");
+        packet[5] = 25; // 32 MiB is the largest
+        assert!(Signature::parse(&packet).is_ok());
+    }
+
+    #[test]
     fn rom_packets_need_two_reads_that_agree() {
         let clean: Vec<u8> = (0..PACKET_LEN * 3).map(|i| (i % 251) as u8 | 1).collect();
         let mut flipped = clean.clone();
@@ -1239,6 +1341,71 @@ mod tests {
         let sent: Vec<u8> = script.written[3..515].concat();
         assert_eq!(sent, after);
         assert!(script.replies.is_empty());
+    }
+
+    #[test]
+    fn a_refused_save_write_sends_no_data_and_says_so() {
+        let cartridge = crystal_cartridge();
+        let before = vec![0x11u8; 0x8000];
+        let mut script = Script::default();
+        push_save(&mut script, &before);
+        push_save(&mut script, &before);
+        script.replies.push_back(status(1, 9));
+        let error = Operator::with_protocol(&mut script, Protocol::Streaming)
+            .write_save(&cartridge, &vec![0x22u8; 0x8000], &before)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("no save data was sent"), "{error}");
+        assert!(error.contains("Unplug the reader"), "{error}");
+        // Two reads and the write command: no slices, and no cancel.
+        assert_eq!(script.written.len(), 3);
+        assert_eq!(script.written[2][0], WRITE_SAVE);
+    }
+
+    #[test]
+    fn a_save_write_cut_off_partway_stops_without_a_cancel() {
+        let cartridge = crystal_cartridge();
+        let before = vec![0x11u8; 0x8000];
+        let mut script = Script {
+            fail_write: Some(3 + 40),
+            ..Script::default()
+        };
+        push_save(&mut script, &before);
+        push_save(&mut script, &before);
+        script.replies.push_back(status(0, 3));
+        let error = Operator::with_protocol(&mut script, Protocol::Streaming)
+            .write_save(&cartridge, &vec![0x22u8; 0x8000], &before)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("incomplete") && error.contains("restore the backup"),
+            "{error}"
+        );
+        assert!(script.discarded, "queued slices are dropped");
+        // Every packet after the command is a 64-byte slice of the save:
+        // no cancel packet went into the data stream.
+        assert_eq!(script.written.len(), 3 + 40);
+        assert!(
+            script.written[3..]
+                .iter()
+                .all(|slice| slice == &vec![0x22u8; 64])
+        );
+    }
+
+    #[test]
+    fn an_unconfirmed_save_write_asks_for_a_verify() {
+        let cartridge = crystal_cartridge();
+        let before = vec![0x11u8; 0x8000];
+        let mut script = Script::default();
+        push_save(&mut script, &before);
+        push_save(&mut script, &before);
+        script.replies.push_back(status(0, 3));
+        let error = Operator::with_protocol(&mut script, Protocol::Streaming)
+            .write_save(&cartridge, &vec![0x22u8; 0x8000], &before)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("cart-verify"), "{error}");
+        assert_eq!(script.written.len(), 3 + 512);
     }
 
     #[test]

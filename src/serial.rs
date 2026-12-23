@@ -27,7 +27,13 @@ impl Serial {
             .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)
             .open(path)
             .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> {
-                if error.kind() == std::io::ErrorKind::PermissionDenied {
+                if error.raw_os_error() == Some(libc::EBUSY) {
+                    format!(
+                        "The reader at {} is in use by another program (another pokebrute, or Playback); close it and try again",
+                        path.display()
+                    )
+                    .into()
+                } else if error.kind() == std::io::ErrorKind::PermissionDenied {
                     format!(
                         "No permission to open {}. Allow your user to use the reader (docs/development.md, GB Operator).",
                         path.display()
@@ -61,6 +67,15 @@ impl Serial {
         if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &settings) } != 0 {
             return Err(format!("Could not configure {}", path.display()).into());
         }
+        // One process at a time: a second pokebrute, Playback, or a modem
+        // prober could otherwise interleave bytes into a save write.
+        // SAFETY: fd is open; TIOCEXCL takes no argument.
+        if unsafe { libc::ioctl(fd, libc::TIOCEXCL) } != 0 {
+            return Err(format!("Could not take {} for this process alone", path.display()).into());
+        }
+        // Start from a quiet line: drop anything left from an earlier run.
+        // SAFETY: fd is an open terminal.
+        unsafe { libc::tcflush(fd, libc::TCIOFLUSH) };
         Ok(Self { file })
     }
 
@@ -88,7 +103,34 @@ impl Serial {
     }
 }
 
+/// Run `f` with Ctrl-C, SIGTERM, and SIGHUP held until it returns, so a save
+/// write is not cut off halfway by a keypress. Held signals arrive after.
+pub fn signals_held<T>(f: impl FnOnce() -> T) -> T {
+    let mut set = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+    let mut old = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+    // SAFETY: sigemptyset initializes `set`; sigaddset and sigprocmask take
+    // valid pointers to sigset_t values that live for these calls.
+    let held = unsafe {
+        libc::sigemptyset(set.as_mut_ptr());
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            libc::sigaddset(set.as_mut_ptr(), signal);
+        }
+        libc::pthread_sigmask(libc::SIG_BLOCK, set.as_ptr(), old.as_mut_ptr()) == 0
+    };
+    let result = f();
+    if held {
+        // SAFETY: `old` was filled by the successful pthread_sigmask above.
+        unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, old.as_ptr(), std::ptr::null_mut()) };
+    }
+    result
+}
+
 impl Transport for Serial {
+    fn discard_output(&mut self) {
+        // SAFETY: the descriptor is open for the life of `self`.
+        unsafe { libc::tcflush(self.file.as_raw_fd(), libc::TCOFLUSH) };
+    }
+
     fn write(&mut self, bytes: &[u8], timeout: Duration) -> Result<()> {
         let deadline = Instant::now() + timeout;
         let mut sent = 0;
