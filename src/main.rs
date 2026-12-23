@@ -433,8 +433,16 @@ impl pokebrute::cart::Transport for NoSerial {
 }
 
 fn cart_info(options: &BTreeMap<String, String>) -> Result<()> {
-    let signature = cart_reader(options)?.signature()?;
-    println!("{}", serde_json::to_string_pretty(&signature)?);
+    let mut reader = cart_reader(options)?;
+    let signature = reader.signature()?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "protocol": reader.protocol(),
+            "signature": signature,
+            "reads_clock": signature.reads_clock(),
+        }))?
+    );
     Ok(())
 }
 
@@ -511,16 +519,36 @@ fn cart_dump(out: &Path, options: &BTreeMap<String, String>) -> Result<()> {
     let rom = reader.read_game(&cartridge)?;
     let header = Header::parse(&rom)?;
     let mut save = read_save_twice(&mut reader, &cartridge)?;
+    // A clock that cannot be trusted is recorded, and the save is kept
+    // without a footer instead of losing the dump.
     let clock = if header.has_clock && signature.reads_clock() {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs();
-        save.extend_from_slice(&reader.read_clock(i64::try_from(now)?)?);
-        "footer appended: MBC3 registers and the host time"
+        let packet = reader.read_clock_packet()?;
+        let registers = pokebrute::cart::clock_registers(&packet);
+        match pokebrute::cart::clock_footer(&packet, i64::try_from(now)?) {
+            Ok(footer) => {
+                save.extend_from_slice(&footer);
+                let (halted, day_overflow) =
+                    pokebrute::cart::clock_flags(&packet).unwrap_or_default();
+                serde_json::json!({
+                    "state": "footer appended: MBC3 registers and the host time",
+                    "registers": registers,
+                    "halted": halted,
+                    "day_overflow": day_overflow,
+                })
+            }
+            Err(error) => serde_json::json!({
+                "state": "not appended: the clock reading is not valid",
+                "reason": error.to_string(),
+                "registers": registers,
+            }),
+        }
     } else if header.has_clock {
-        "not read: reader firmware older than 9.5"
+        serde_json::json!({ "state": "not read: reader firmware older than 9.5" })
     } else {
-        "none: the cartridge has no clock"
+        serde_json::json!({ "state": "none: the cartridge has no clock" })
     };
     let identified = game::Game::identify(&rom).ok();
     let summary = match identified {
@@ -533,6 +561,7 @@ fn cart_dump(out: &Path, options: &BTreeMap<String, String>) -> Result<()> {
     let receipt = serde_json::json!({
         "reader": "GB Operator",
         "firmware": signature.firmware,
+        "protocol": reader.protocol(),
         "cartridge": cartridge,
         "header": header,
         "rom_bytes": rom.len(),

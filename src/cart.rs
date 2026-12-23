@@ -9,11 +9,15 @@
 //! that write a cartridge's save, clock, or flash, and that change the
 //! device itself; none of them can be built with this module.
 //!
-//! The layout comes from a static reading of Epilogue Playback 1.10.0 for
-//! firmware 9.5.1 and later (the streaming protocol). Every command is 64
-//! bytes: opcode, flag, two little-endian u32 parameters, zero padding, and
-//! a CRC-32/MPEG-2 of bytes 0..60 stored little-endian at 60..64. Every
-//! reply is a 512-byte packet: a ready packet, the data, then a done packet.
+//! The layout comes from a static reading of Epilogue Playback 1.10.0.
+//! Every command is 64 bytes: opcode, flag, two little-endian u32
+//! parameters, zero padding, and a CRC-32/MPEG-2 of bytes 0..60 stored
+//! little-endian at 60..64. Firmware 9.5.1 and later reply with 512-byte
+//! packets: a ready packet, the data, then a done packet (the streaming
+//! protocol). Older firmware replies with a 64-byte zero header and then the
+//! data, with no done packet (the legacy protocol); that form was measured
+//! on a reader with firmware 9.3.0, whose save read matched a Playback
+//! backup byte for byte.
 
 use crate::Result;
 use std::time::Duration;
@@ -185,7 +189,47 @@ impl Signature {
         })
     }
 
-    /// Firmware 9.5.1 and later speak the protocol in this module.
+    /// A legacy signature. Measured on firmware 9.3.0 with Crystal inserted:
+    /// the ROM and save sizes are little-endian u32 values at 5 and 9, not
+    /// the size shifts the streaming signature carries.
+    pub fn parse_legacy(packet: &[u8]) -> Result<Self> {
+        if packet.len() < 0x21 || packet.iter().all(|byte| *byte == 0) {
+            return Err("The reader sent an empty signature".into());
+        }
+        let word = |at: usize| u32::from_le_bytes(packet[at..at + 4].try_into().expect("4 bytes"));
+        let size = |value: u32, what: &str| -> Result<u32> {
+            if value == 0 || value.is_power_of_two() {
+                Ok(value)
+            } else {
+                Err(format!("The reader reported an impossible {what} size {value}").into())
+            }
+        };
+        let cartridge = if packet[2] == 0 {
+            None
+        } else {
+            Some(Cartridge {
+                platform: match packet[2] & 0xf0 {
+                    0x20 => "gb",
+                    0x30 => "gba",
+                    _ => "other",
+                },
+                rom_size: size(word(5), "ROM")?,
+                save_size: size(word(9), "save")?,
+                nintendo_logo: packet[3] != 0,
+                key: packet[0x0d..0x14]
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect(),
+            })
+        };
+        Ok(Self {
+            firmware: [packet[0x1a], packet[0x1b], packet[0x1c]],
+            core_firmware: [packet[0x1d], packet[0x1e], packet[0x1f]],
+            cartridge,
+        })
+    }
+
+    /// Firmware 9.5.1 and later speak the streaming protocol.
     pub fn streaming(&self) -> bool {
         self.firmware > [9, 5, 0]
     }
@@ -218,16 +262,15 @@ pub fn clock_footer(packet: &[u8], unix_time: i64) -> Result<[u8; 48]> {
             register(set + 3),
             register(set + 4),
         );
-        if seconds > 59 || minutes > 59 || hours > 23 || low > 0xff || high > 0xff {
+        // Bits other than day 8, halt (6), and carry (7) do not exist in
+        // the day high register.
+        if seconds > 59 || minutes > 59 || hours > 23 || low > 0xff || high & !0xc1 != 0 {
             return Err("The cartridge clock reported an out-of-range time".into());
         }
-        if high & 0xc0 != 0 {
-            return Err(
-                "The cartridge clock is halted or its day counter overflowed; the battery may be dead"
-                    .into(),
-            );
-        }
     }
+    // Halt and carry are kept as the cartridge holds them. Carry means the
+    // day counter passed 511 days, which a running clock reaches by itself;
+    // the game, not this reader, decides what to do about it.
     let mut footer = [0u8; 48];
     footer[..40].copy_from_slice(&packet[..40]);
     footer[40..].copy_from_slice(&unix_time.to_le_bytes());
@@ -268,24 +311,123 @@ impl Header {
     }
 }
 
+/// Which reply format the reader's firmware uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Protocol {
+    /// Firmware 9.5.1 and later: ready, data, and done packets.
+    Streaming,
+    /// Older firmware: a 64-byte zero header, then the data.
+    Legacy,
+}
+
+/// Length of the header a legacy reply starts with.
+const LEGACY_HEADER: usize = 64;
+/// A legacy signature follows its header.
+const LEGACY_SIGNATURE: usize = 256;
+/// Legacy data arrives in reads of this size.
+const LEGACY_PACKET: usize = 256;
+
 /// A reader on a transport.
 pub struct Operator<T: Transport> {
     transport: T,
+    /// Learned from the first reply, to the signature.
+    protocol: Option<Protocol>,
 }
 
 impl<T: Transport> Operator<T> {
     pub fn new(transport: T) -> Self {
-        Self { transport }
+        Self {
+            transport,
+            protocol: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_protocol(transport: T, protocol: Protocol) -> Self {
+        Self {
+            transport,
+            protocol: Some(protocol),
+        }
+    }
+
+    pub fn protocol(&self) -> Option<Protocol> {
+        self.protocol
+    }
+
+    /// A legacy command: the zero header, then exactly `len` bytes of data.
+    /// A failure reads the line until it is quiet, so the next command
+    /// starts in step.
+    fn exchange_legacy(&mut self, command: Read, len: usize) -> Result<Vec<u8>> {
+        self.transport.write(&command.packet(), WRITE_TIMEOUT)?;
+        let header = self.transport.read(LEGACY_HEADER, READY_TIMEOUT)?;
+        self.legacy_data(&header, len)
+    }
+
+    fn legacy_data(&mut self, header: &[u8], len: usize) -> Result<Vec<u8>> {
+        if header.len() != LEGACY_HEADER || header.iter().any(|byte| *byte != 0) {
+            self.settle();
+            return Err("The reader sent an unexpected reply header".into());
+        }
+        let mut data = Vec::with_capacity(len);
+        while data.len() < len {
+            let want = LEGACY_PACKET.min(len - data.len());
+            let packet = self.transport.read(want, DATA_TIMEOUT)?;
+            let failure = if packet.len() != want {
+                Some("The reader stopped sending data")
+            } else if packet
+                .windows(UNSTABLE.len())
+                .any(|window| window == UNSTABLE)
+            {
+                Some("The cartridge contact is unstable; reseat the cartridge and try again")
+            } else {
+                None
+            };
+            if let Some(reason) = failure {
+                self.settle();
+                return Err(reason.into());
+            }
+            data.extend_from_slice(&packet);
+        }
+        Ok(data)
+    }
+
+    /// Read until nothing arrives for half a second, at most 3 s.
+    fn settle(&mut self) {
+        let until = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < until {
+            match self.transport.read(PACKET_LEN, Duration::from_millis(500)) {
+                Ok(packet) if !packet.is_empty() => {}
+                _ => return,
+            }
+        }
+    }
+
+    /// One read command in the reader's protocol.
+    fn command(&mut self, command: Read, len: usize) -> Result<Vec<u8>> {
+        match self.protocol {
+            Some(Protocol::Legacy) => self.exchange_legacy(command, len),
+            Some(Protocol::Streaming) => {
+                let mut data = self.exchange(command, len.div_ceil(PACKET_LEN))?;
+                data.truncate(len);
+                Ok(data)
+            }
+            None => Err("Read the reader's signature first".into()),
+        }
     }
 
     /// Send one read command and return its data packets, joined. A
     /// failure after the ready packet cancels the command and drains to its
     /// done packet, so the next command starts in step.
     fn exchange(&mut self, command: Read, packets: usize) -> Result<Vec<u8>> {
-        let opcode = command.opcode();
         self.transport.write(&command.packet(), WRITE_TIMEOUT)?;
         let ready = self.transport.read(PACKET_LEN, READY_TIMEOUT)?;
-        if !is_status(&ready, 0x00, opcode) {
+        self.streaming_data(command, &ready, packets)
+    }
+
+    fn streaming_data(&mut self, command: Read, ready: &[u8], packets: usize) -> Result<Vec<u8>> {
+        let opcode = command.opcode();
+        if !is_status(ready, 0x00, opcode) {
             return Err(format!(
                 "The reader did not accept command {opcode:#04x}; is the firmware older than 9.5.1?"
             )
@@ -335,30 +477,48 @@ impl<T: Transport> Operator<T> {
         }
     }
 
+    /// Ask for the signature, and learn the reply format from its start:
+    /// a streaming reader answers with a ready packet, a legacy one with a
+    /// zero header.
     pub fn signature(&mut self) -> Result<Signature> {
-        let packet = self.exchange(Read::Signature, 1)?;
-        let signature = Signature::parse(&packet)?;
-        if !signature.streaming() {
+        self.transport
+            .write(&Read::Signature.packet(), WRITE_TIMEOUT)?;
+        let start = self.transport.read(LEGACY_HEADER, READY_TIMEOUT)?;
+        let (protocol, signature) = if start.starts_with(&[0xc0, 0xde, 0x00]) {
+            let rest = self
+                .transport
+                .read(PACKET_LEN - start.len(), READY_TIMEOUT)?;
+            let ready = [start, rest].concat();
+            let packet = self.streaming_data(Read::Signature, &ready, 1)?;
+            (Protocol::Streaming, Signature::parse(&packet)?)
+        } else {
+            let packet = self.legacy_data(&start, LEGACY_SIGNATURE)?;
+            (Protocol::Legacy, Signature::parse_legacy(&packet)?)
+        };
+        // The firmware decides the format; a signature that disagrees with
+        // the format it came in is not trusted.
+        if signature.streaming() != (protocol == Protocol::Streaming) {
             let [major, minor, patch] = signature.firmware;
             return Err(format!(
-                "Reader firmware {major}.{minor}.{patch} uses the older protocol; update it with Playback to 9.5.1 or later"
+                "Reader firmware {major}.{minor}.{patch} answered in an unexpected format"
             )
             .into());
         }
+        self.protocol = Some(protocol);
         Ok(signature)
     }
 
     pub fn read_game(&mut self, cartridge: &Cartridge) -> Result<Vec<u8>> {
-        let packets = usize::try_from(cartridge.rom_size)? / PACKET_LEN;
-        if packets == 0 {
+        let size = usize::try_from(cartridge.rom_size)?;
+        if size < PACKET_LEN {
             return Err("The reader reported no ROM".into());
         }
-        self.exchange(
+        self.command(
             Read::Game {
                 rom_size: cartridge.rom_size,
                 save_size: cartridge.save_size,
             },
-            packets,
+            size,
         )
     }
 
@@ -367,22 +527,48 @@ impl<T: Transport> Operator<T> {
         if size == 0 {
             return Err("The reader reported no save memory on this cartridge".into());
         }
-        let mut data = self.exchange(
+        self.command(
             Read::Save {
                 rom_size: cartridge.rom_size,
                 save_size: cartridge.save_size,
             },
-            size.div_ceil(PACKET_LEN),
-        )?;
-        data.truncate(size);
-        Ok(data)
+            size,
+        )
     }
 
     /// The clock registers as the 48-byte footer, stamped with `unix_time`.
     pub fn read_clock(&mut self, unix_time: i64) -> Result<[u8; 48]> {
-        let packet = self.exchange(Read::Clock, 1)?;
-        clock_footer(&packet, unix_time)
+        clock_footer(&self.read_clock_packet()?, unix_time)
     }
+
+    /// The clock reply as the reader sent it, checked only for its length.
+    pub fn read_clock_packet(&mut self) -> Result<Vec<u8>> {
+        if self.protocol != Some(Protocol::Streaming) {
+            return Err("The clock is read only on reader firmware 9.5 and later".into());
+        }
+        let packet = self.exchange(Read::Clock, 1)?;
+        if packet.len() < 40 {
+            return Err("The reader sent a short clock reply".into());
+        }
+        Ok(packet)
+    }
+}
+
+/// Whether the clock reply says the clock is halted and whether its day
+/// counter has overflowed (passed 511 days).
+pub fn clock_flags(packet: &[u8]) -> Option<(bool, bool)> {
+    let high = clock_registers(packet)?[4];
+    Some((high & 0x40 != 0, high & 0x80 != 0))
+}
+
+/// The ten clock registers in a clock reply: seconds, minutes, hours, day
+/// low, day high, then the latched copies.
+pub fn clock_registers(packet: &[u8]) -> Option<[u32; 10]> {
+    let mut registers = [0u32; 10];
+    for (index, register) in registers.iter_mut().enumerate() {
+        *register = u32::from_le_bytes(packet.get(index * 4..index * 4 + 4)?.try_into().ok()?);
+    }
+    Some(registers)
 }
 
 #[cfg(test)]
@@ -402,9 +588,13 @@ mod tests {
             self.written.push(bytes.to_vec());
             Ok(())
         }
+        /// Each queued reply is one burst on the line: a read takes up to
+        /// `len` bytes of it and leaves the rest for the next read.
         fn read(&mut self, len: usize, _: Duration) -> Result<Vec<u8>> {
             let mut reply = self.replies.pop_front().unwrap_or_default();
-            reply.truncate(len);
+            if reply.len() > len {
+                self.replies.push_front(reply.split_off(len));
+            }
             Ok(reply)
         }
     }
@@ -495,6 +685,65 @@ mod tests {
         assert_eq!(script.written, vec![Read::Signature.packet().to_vec()]);
     }
 
+    /// The legacy reply to a signature request, as a reader on firmware
+    /// 9.3.0 sent it with a Crystal cartridge inserted: a 64-byte zero
+    /// header, then the 256-byte signature.
+    fn legacy_signature_reply() -> Vec<u8> {
+        let mut reply = vec![0u8; LEGACY_HEADER + LEGACY_SIGNATURE];
+        reply[LEGACY_HEADER..LEGACY_HEADER + 32].copy_from_slice(&[
+            0x09, 0x00, 0x20, 0x01, 0x01, 0x00, 0x00, 0x20, 0x00, 0x00, 0x80, 0x00, 0x00, 0x50,
+            0x10, 0x06, 0x03, 0x26, 0x18, 0xd2, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09, 0x03,
+            0x00, 0x02, 0x00, 0x00,
+        ]);
+        reply
+    }
+
+    #[test]
+    fn a_legacy_reader_is_recognized_from_its_reply() {
+        let mut script = Script::default();
+        let reply = legacy_signature_reply();
+        script.replies.push_back(reply[..LEGACY_HEADER].to_vec());
+        script.replies.push_back(reply[LEGACY_HEADER..].to_vec());
+        let mut reader = Operator::new(&mut script);
+        let signature = reader.signature().unwrap();
+        assert_eq!(reader.protocol(), Some(Protocol::Legacy));
+        assert_eq!(signature.firmware, [9, 3, 0]);
+        assert!(!signature.reads_clock());
+        let cartridge = signature.cartridge.unwrap();
+        assert_eq!(cartridge.platform, "gb");
+        assert_eq!(cartridge.rom_size, 0x20_0000);
+        assert_eq!(cartridge.save_size, 0x8000);
+        assert!(cartridge.nintendo_logo);
+    }
+
+    #[test]
+    fn a_legacy_save_skips_the_header_and_reads_every_byte() {
+        let mut script = Script::default();
+        let reply = legacy_signature_reply();
+        script.replies.push_back(reply[..LEGACY_HEADER].to_vec());
+        script.replies.push_back(reply[LEGACY_HEADER..].to_vec());
+        script.replies.push_back(vec![0u8; LEGACY_HEADER]);
+        for index in 0..128u8 {
+            script.replies.push_back(vec![index; LEGACY_PACKET]);
+        }
+        let mut reader = Operator::new(&mut script);
+        let cartridge = reader.signature().unwrap().cartridge.unwrap();
+        let save = reader.read_save(&cartridge).unwrap();
+        assert_eq!(save.len(), 0x8000);
+        assert_eq!(save[0], 0);
+        assert_eq!(save[0x7fff], 127);
+        assert!(reader.read_clock(0).is_err(), "no clock before 9.5");
+    }
+
+    #[test]
+    fn a_legacy_header_that_is_not_zero_is_refused() {
+        let mut script = Script::default();
+        let mut reply = legacy_signature_reply();
+        reply[3] = 1;
+        script.replies.push_back(reply[..LEGACY_HEADER].to_vec());
+        assert!(Operator::new(&mut script).signature().is_err());
+    }
+
     #[test]
     fn an_empty_slot_has_no_cartridge() {
         let parsed = Signature::parse(&signature_packet([9, 6, 2], 0)).unwrap();
@@ -534,7 +783,9 @@ mod tests {
             script.replies.push_back(vec![index; PACKET_LEN]);
         }
         script.replies.push_back(status(1, 2));
-        let save = Operator::new(&mut script).read_save(&cartridge).unwrap();
+        let save = Operator::with_protocol(&mut script, Protocol::Streaming)
+            .read_save(&cartridge)
+            .unwrap();
         assert_eq!(save.len(), 0x8000);
         assert_eq!(save[0], 0);
         assert_eq!(save[0x7fff], 63);
@@ -555,7 +806,7 @@ mod tests {
         script.replies.push_back(noisy);
         script.replies.push_back(vec![0u8; PACKET_LEN]);
         script.replies.push_back(status(1, 2));
-        let error = Operator::new(&mut script)
+        let error = Operator::with_protocol(&mut script, Protocol::Streaming)
             .read_save(&cartridge)
             .unwrap_err();
         assert!(error.to_string().contains("unstable"));
@@ -575,7 +826,11 @@ mod tests {
         script.replies.push_back(status(0, 2));
         script.replies.push_back(vec![0u8; PACKET_LEN]);
         script.replies.push_back(vec![0u8; 100]);
-        assert!(Operator::new(&mut script).read_save(&cartridge).is_err());
+        assert!(
+            Operator::with_protocol(&mut script, Protocol::Streaming)
+                .read_save(&cartridge)
+                .is_err()
+        );
     }
 
     #[test]
@@ -590,8 +845,15 @@ mod tests {
             i64::from_le_bytes(footer[40..].try_into().unwrap()),
             1_798_000_000
         );
-        // A halted clock is not passed off as a time.
+        // A clock that ran past 511 days (carry) or was halted is copied as
+        // it is: measured on a Crystal cartridge after about 643 days.
+        packet[16] = 0x80;
+        packet[36] = 0x80;
+        assert_eq!(clock_footer(&packet, 0).unwrap()[16], 0x80);
         packet[16] = 0x41;
+        assert_eq!(clock_footer(&packet, 0).unwrap()[16], 0x41);
+        // Bits the register does not have, and out-of-range times, are not.
+        packet[16] = 0x02;
         assert!(clock_footer(&packet, 0).is_err());
         packet[16] = 1;
         packet[0] = 60;
