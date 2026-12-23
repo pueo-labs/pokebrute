@@ -542,7 +542,10 @@ fn smoke(directory: &Path, options: &BTreeMap<String, String>) -> Result<()> {
     client.stop()?;
     drop(client);
     let reopened = session::Session::open(directory)?;
-    if reopened.save != bytes {
+    // Stepping the title screen rewrites only the game's scratch SRAM (Gen 1
+    // decompresses pictures there), which persist deliberately skips. The
+    // saved progress outside scratch memory must match exactly.
+    if !reopened.game.same_progress(&reopened.save, &bytes) {
         return Err("Reopened session differs from the exported saved progress".into());
     }
     let mut ppm = b"P6\n160 144\n255\n".to_vec();
