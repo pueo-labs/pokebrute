@@ -12,11 +12,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: verify-${{ github.ref }}
-  # Superseded PR runs are cancelled; every main push keeps a complete result.
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 env:
   CARGO_TERM_COLOR: always
   # CI builds do not need debug info; this shrinks caches and link time.
