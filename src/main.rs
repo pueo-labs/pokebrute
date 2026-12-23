@@ -696,8 +696,16 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
         })?
     };
     client.stop()?;
-    let export = match (&report.best, save_best) {
-        (Some(best), true) => Some(finish_best(
+    // A target that was not met in the budget saves nothing, but the report
+    // and the best candidate are still printed: a long hunt is never lost.
+    let missed = target.filter(|target| {
+        report
+            .best
+            .as_ref()
+            .is_none_or(|best| !target.met(&best.dvs))
+    });
+    let export = match (&report.best, save_best, missed) {
+        (Some(best), true, None) => Some(finish_best(
             &executable,
             backend,
             best.session.as_deref().map_or(directory, Path::new),
@@ -707,6 +715,28 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
         _ => None,
     };
     let mut output = serde_json::json!({ "report": report, "export": export });
+    if missed.is_some() {
+        output["note"] = serde_json::json!(match &report.best {
+            Some(best) => format!(
+                "The target was not met in {} attempts, so nothing was saved. The best was {}/{}/{}/{} at delay {}. To keep it: pokebrute starter-search --session {} --checkpoint {} --delay {} --target best --save best",
+                report.attempts.len(),
+                best.dvs.attack,
+                best.dvs.defense,
+                best.dvs.speed,
+                best.dvs.special,
+                best.delay,
+                directory.display(),
+                report.base_checkpoint,
+                best.delay
+            ),
+            None => format!(
+                "The target was not met in {} attempts, and no attempt gave a starter.",
+                report.attempts.len()
+            ),
+        });
+        println!("{}", serde_json::to_string_pretty(&output)?);
+        return Err("The target was not met; the report is printed and nothing was saved".into());
+    }
     if game.gen1() && target.is_some_and(|target| target.shiny) {
         output["note"] = serde_json::json!(
             "Red, Blue, and Yellow show no shinies. These DVs are shiny once the Pokemon is traded to Gold, Silver, or Crystal through the Time Capsule, which keeps DVs as they are."
