@@ -453,6 +453,20 @@ The starter route now uses map-view navigation instead of hand-placed waypoints.
 
 A concurrency flake in the native tests was traced to scratch directories and session identifiers named only by process id and a nanosecond timestamp. Tests in one process could start within the same clock tick and collide. Sessions now use the store's unique names, which include a per-process counter, and test scratch names include a counter.
 
+### GB Operator cartridge reader
+
+`pokebrute cart-info` and `pokebrute cart-dump --out DIRECTORY` read a Game Boy or Game Boy Color cartridge in an Epilogue GB Operator directly, without Playback. Both are read only. `src/cart.rs` builds only the read commands (signature, ROM, save, and clock), so a cartridge save, clock, flash, or the reader's own settings cannot be written through it. A unit test checks that none of the reader's write or firmware-update opcodes can be produced. Writing a save back to a cartridge still goes through Playback, after a backup.
+
+The protocol was read statically from Epilogue Playback 1.10.0 for Linux; nothing from Playback is linked or shipped. The reader is a USB CDC-ACM serial device (16d0:123d). Each command is 64 bytes: opcode, flag, two little-endian u32 parameters, and a CRC-32/MPEG-2 of bytes 0 to 59 at bytes 60 to 63. Each reply is a 512-byte ready packet, the data in 512-byte packets, and a done packet. The unit tests pin the CRC trailers Playback sends for the signature, the clock, and the Crystal and Yellow save reads. Firmware older than 9.5.1 uses an older reply format and is refused with a message to update it in Playback. A data packet carrying the reader's unstable-contact marker cancels the read and drains it to the done packet.
+
+`cart-dump` reads the signature, the whole ROM, and the save twice; the two save reads must match byte for byte. For an MBC3 cartridge with a timer (header type 0x0F or 0x10, such as Crystal), it also reads the clock and appends the 48-byte footer emulators use: ten little-endian u32 registers and the host's Unix time. A halted clock or an out-of-range register is an error, not a guessed time. The directory must not exist, and `game.gb`, `save.sav`, and `receipt.json` are created new. The receipt names the firmware, the header, the ROM and save hashes, the identified game when the ROM is a supported build, and the save summary.
+
+The serial transport (`src/serial.rs`) is POSIX only. On Linux the reader is found by its USB ids under `/sys/class/tty`; elsewhere name it with `--port`. Windows is not supported yet. On Linux the logged-in user needs access to the device, for example with a udev rule that tags it for the seat:
+
+```text
+SUBSYSTEM=="tty", ATTRS{idVendor}=="16d0", ATTRS{idProduct}=="123d", TAG+="uaccess"
+```
+
 ## Dependency baseline
 
 Measured from Cargo.lock for `x86_64-pc-windows-msvc`, excluding the root package and deduplicating package/version pairs:

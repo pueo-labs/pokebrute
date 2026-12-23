@@ -9,6 +9,8 @@ mod doctor;
 mod hostmem;
 mod mcp;
 pub(crate) mod runtime;
+#[cfg(unix)]
+mod serial;
 mod worker;
 
 fn main() {
@@ -27,7 +29,8 @@ fn main() {
     }
     match command.as_str() {
         "inspect" | "prepare" | "worker" | "smoke" | "starter-search" | "grind" | "hunt"
-        | "reach" | "travel" | "doctor" | "library" | "export" | "mcp" => {}
+        | "reach" | "travel" | "doctor" | "library" | "export" | "mcp" | "cart-info"
+        | "cart-dump" => {}
         #[cfg(feature = "desktop")]
         "play" => {}
         #[cfg(not(feature = "desktop"))]
@@ -95,6 +98,8 @@ fn run(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
             }
         }
         "smoke" => smoke(Path::new(option("--session")?), &options)?,
+        "cart-info" => cart_info(&options)?,
+        "cart-dump" => cart_dump(Path::new(option("--out")?), &options)?,
         "starter-search" => starter_search(&options)?,
         "grind" => grind(&options)?,
         "hunt" => hunt(&options)?,
@@ -186,6 +191,10 @@ Tools:
   inspect         Read ROM and save files, emitting JSON summary
   export          Write the newest saved revision as a labeled save file
   smoke           Exercise basic title, menu, and save cycles in a worker
+
+Cartridge reader (GB Operator, read only):
+  cart-info       Show the reader firmware and the inserted cartridge
+  cart-dump       Read a cartridge's ROM, save, and clock into new files
 
 Agents:
   mcp             Serve these commands to a local agent over stdin and stdout
@@ -349,6 +358,16 @@ const COMMANDS: &[CommandSpec] = &[
         ],
     },
     CommandSpec {
+        name: "cart-info",
+        usage: "Usage: pokebrute cart-info [--port DEVICE]\n  --port DEVICE  Serial device of the reader.\n                 Default: the GB Operator found on USB (Linux).\nAsk a GB Operator for its firmware and the inserted cartridge.\nRead only.",
+        options: &[value("--port"), flag("--help"), flag("-h")],
+    },
+    CommandSpec {
+        name: "cart-dump",
+        usage: "Usage: pokebrute cart-dump --out DIRECTORY [--port DEVICE]\n  --out DIRECTORY  New directory for game.gb, save.sav, and receipt.json.\n                   It must not exist.\n  --port DEVICE  Serial device of the reader.\n                 Default: the GB Operator found on USB (Linux).\nRead the ROM, save, and clock of a Game Boy cartridge in a GB Operator.\nThe save is read twice and must agree. Nothing is written to the cartridge.",
+        options: &[value("--out"), value("--port"), flag("--help"), flag("-h")],
+    },
+    CommandSpec {
         name: "inspect",
         usage: "Usage: pokebrute inspect --rom FILE --save FILE\nRead ROM and save files, emitting JSON summary.",
         options: &[value("--rom"), value("--save"), flag("--help"), flag("-h")],
@@ -376,6 +395,116 @@ const COMMANDS: &[CommandSpec] = &[
         ],
     },
 ];
+
+#[cfg(unix)]
+fn cart_reader(
+    options: &BTreeMap<String, String>,
+) -> Result<pokebrute::cart::Operator<serial::Serial>> {
+    let port = match options.get("--port") {
+        Some(port) => PathBuf::from(port),
+        None => serial::find()?,
+    };
+    Ok(pokebrute::cart::Operator::new(serial::Serial::open(&port)?))
+}
+
+#[cfg(not(unix))]
+fn cart_reader(_: &BTreeMap<String, String>) -> Result<pokebrute::cart::Operator<NoSerial>> {
+    Err("The cartridge reader commands support Linux and macOS for now.".into())
+}
+
+#[cfg(not(unix))]
+struct NoSerial;
+
+#[cfg(not(unix))]
+impl pokebrute::cart::Transport for NoSerial {
+    fn write(&mut self, _: &[u8], _: std::time::Duration) -> Result<()> {
+        Err("unsupported".into())
+    }
+    fn read(&mut self, _: usize, _: std::time::Duration) -> Result<Vec<u8>> {
+        Err("unsupported".into())
+    }
+}
+
+fn cart_info(options: &BTreeMap<String, String>) -> Result<()> {
+    let signature = cart_reader(options)?.signature()?;
+    println!("{}", serde_json::to_string_pretty(&signature)?);
+    Ok(())
+}
+
+/// Read a Game Boy cartridge into a new directory. The save is read twice
+/// and the two reads must match byte for byte; a clock cartridge also gets
+/// the 48-byte footer emulators expect. Only read commands exist.
+fn cart_dump(out: &Path, options: &BTreeMap<String, String>) -> Result<()> {
+    use pokebrute::cart::Header;
+    let started = std::time::Instant::now();
+    let mut reader = cart_reader(options)?;
+    let signature = reader.signature()?;
+    let cartridge = signature
+        .cartridge
+        .clone()
+        .ok_or("No cartridge is inserted in the reader")?;
+    if cartridge.platform != "gb" {
+        return Err(format!(
+            "This reads Game Boy and Game Boy Color cartridges; the reader reports {}",
+            cartridge.platform
+        )
+        .into());
+    }
+    let rom = reader.read_game(&cartridge)?;
+    let header = Header::parse(&rom)?;
+    let first = reader.read_save(&cartridge)?;
+    let second = reader.read_save(&cartridge)?;
+    if first != second {
+        return Err(
+            "Two reads of the save differ; reseat the cartridge and clean its contacts".into(),
+        );
+    }
+    let mut save = first;
+    let clock = if header.has_clock && signature.reads_clock() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        save.extend_from_slice(&reader.read_clock(i64::try_from(now)?)?);
+        "footer appended: MBC3 registers and the host time"
+    } else if header.has_clock {
+        "not read: reader firmware older than 9.5"
+    } else {
+        "none: the cartridge has no clock"
+    };
+    let identified = game::Game::identify(&rom).ok();
+    let summary = match identified {
+        Some(game) => Some(game.inspect_save(game::cartridge_sram(&save)?)),
+        None => None,
+    };
+    std::fs::create_dir(out)?;
+    session::write_new(&out.join("game.gb"), &rom)?;
+    session::write_new(&out.join("save.sav"), &save)?;
+    let receipt = serde_json::json!({
+        "reader": "GB Operator",
+        "firmware": signature.firmware,
+        "cartridge": cartridge,
+        "header": header,
+        "rom_bytes": rom.len(),
+        "rom_sha256": game::sha256(&rom),
+        "game": identified.map(game::Game::id),
+        "save_bytes": save.len(),
+        "save_sha256": game::sha256(&save),
+        "sram_sha256": game::sha256(&save[..save.len().min(game::SAVE_SIZE)]),
+        "save_reads_agree": true,
+        "clock": clock,
+        "save": match &summary {
+            Some(Ok(summary)) => serde_json::to_value(summary)?,
+            Some(Err(error)) => serde_json::json!({ "error": error.to_string() }),
+            None => serde_json::Value::Null,
+        },
+        "elapsed_ms": started.elapsed().as_millis(),
+        "note": "Read only. Nothing was written to the cartridge.",
+    });
+    let text = serde_json::to_string_pretty(&receipt)?;
+    session::write_new(&out.join("receipt.json"), text.as_bytes())?;
+    println!("{text}");
+    Ok(())
+}
 
 fn command_spec(command: &str) -> Option<&'static CommandSpec> {
     COMMANDS.iter().find(|spec| spec.name == command)

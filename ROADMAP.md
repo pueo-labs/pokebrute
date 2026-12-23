@@ -151,6 +151,7 @@ See [save preservation](docs/save-safety.md). The desktop plays game audio at th
 - Preserve append-only validated save revisions and explicit recovery evidence. Never automatically prune protected discoveries or their checkpoints; halt destructive hunt actions until preservation succeeds, including after worker restart.
 - Save through supported game/emulator behavior, flush storage, and reopen the exported result to verify progress.
 - Document the GB Operator import/export workflow and destination compatibility checks.
+- Read a cartridge directly from a GB Operator (`cart-info`, `cart-dump`, read only). Writing back stays in Playback until a write path has its own backup and verify gate.
 
 **Done when:** gameplay survives stop/restart; a newly exported save reopens with the expected party and progress; an interrupted export preserves the last good copy; invalid save/game combinations are rejected. A real cartridge restore and boot is a separate gate before labeling that transfer combination verified. Emulator development can continue while hardware verification is pending.
 
