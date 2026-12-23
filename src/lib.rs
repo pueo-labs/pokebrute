@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod cart;
 pub mod catch;
 pub mod charts;
 pub mod client;

@@ -9,6 +9,8 @@ mod doctor;
 mod hostmem;
 mod mcp;
 pub(crate) mod runtime;
+#[cfg(unix)]
+mod serial;
 mod worker;
 
 fn main() {
@@ -28,7 +30,7 @@ fn main() {
     match command.as_str() {
         "inspect" | "prepare" | "worker" | "smoke" | "starter-search" | "grind" | "hunt"
         | "reach" | "travel" | "doctor" | "library" | "export" | "mcp" | "hunt-stats"
-        | "hunt-charts" => {}
+        | "hunt-charts" | "cart-info" | "cart-dump" | "cart-verify" | "cart-write" => {}
         #[cfg(feature = "desktop")]
         "play" => {}
         #[cfg(not(feature = "desktop"))]
@@ -96,6 +98,14 @@ fn run(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
             }
         }
         "smoke" => smoke(Path::new(option("--session")?), &options)?,
+        "cart-info" => cart_info(&options)?,
+        "cart-dump" => cart_dump(Path::new(option("--out")?), &options)?,
+        "cart-verify" => cart_verify(Path::new(option("--save")?), &options)?,
+        "cart-write" => cart_write(
+            Path::new(option("--save")?),
+            Path::new(option("--backup")?),
+            &options,
+        )?,
         "starter-search" => starter_search(&options)?,
         "hunt-stats" => hunt_stats(Path::new(option("--report")?))?,
         "hunt-charts" => hunt_charts(option("--reports")?, Path::new(option("--out")?))?,
@@ -191,6 +201,12 @@ Tools:
   inspect         Read ROM and save files, emitting JSON summary
   export          Write the newest saved revision as a labeled save file
   smoke           Exercise basic title, menu, and save cycles in a worker
+
+Cartridge reader (GB Operator):
+  cart-info       Show the reader firmware and the inserted cartridge
+  cart-dump       Read a cartridge's ROM, save, and clock into new files
+  cart-verify     Check that the cartridge holds a given save, byte for byte
+  cart-write      Replace a cartridge's save after a backup, and read it back
 
 Agents:
   mcp             Serve these commands to a local agent over stdin and stdout
@@ -370,6 +386,34 @@ const COMMANDS: &[CommandSpec] = &[
         ],
     },
     CommandSpec {
+        name: "cart-info",
+        usage: "Usage: pokebrute cart-info [--port DEVICE]\n  --port DEVICE  Serial device of the reader.\n                 Default: the GB Operator found on USB (Linux).\nAsk a GB Operator for its firmware and the inserted cartridge.\nRead only.",
+        options: &[value("--port"), flag("--help"), flag("-h")],
+    },
+    CommandSpec {
+        name: "cart-dump",
+        usage: "Usage: pokebrute cart-dump --out DIRECTORY [--port DEVICE]\n  --out DIRECTORY  New directory for game.gb, save.sav, and receipt.json.\n                   It must not exist.\n  --port DEVICE  Serial device of the reader.\n                 Default: the GB Operator found on USB (Linux).\nRead the ROM, save, and clock of a Game Boy cartridge in a GB Operator.\nThe save is read twice and must agree. Nothing is written to the cartridge.",
+        options: &[value("--out"), value("--port"), flag("--help"), flag("-h")],
+    },
+    CommandSpec {
+        name: "cart-write",
+        usage: "Usage: pokebrute cart-write --save FILE --backup DIRECTORY [--confirm CODE]\n  --save FILE  Save to put on the cartridge, such as an export.\n  --backup DIRECTORY  New directory for the cartridge's current save.\n  --confirm CODE  The code a run without it printed. Without it,\n                  nothing is written: the plan and the code are shown.\n  --replace-progress  Write even though the cartridge has moved on from\n                  the save the file was made from. Default: refuse.\n  --port DEVICE  Serial device of the reader.\nReplace a cartridge's save. The cartridge ROM must be the save's game,\nthe current save is backed up first, and the result is read back.\nThe clock and the ROM are never written.",
+        options: &[
+            value("--save"),
+            value("--backup"),
+            value("--confirm"),
+            flag("--replace-progress"),
+            value("--port"),
+            flag("--help"),
+            flag("-h"),
+        ],
+    },
+    CommandSpec {
+        name: "cart-verify",
+        usage: "Usage: pokebrute cart-verify --save FILE [--port DEVICE]\n  --save FILE  Save file the cartridge should now hold, such as an export.\n  --port DEVICE  Serial device of the reader.\n                 Default: the GB Operator found on USB (Linux).\nRead the cartridge save twice and compare it with FILE, byte for byte.\nA clock footer in FILE is not cartridge memory and is not compared.\nUse it after writing a save with Playback. Nothing is written.",
+        options: &[value("--save"), value("--port"), flag("--help"), flag("-h")],
+    },
+    CommandSpec {
         name: "inspect",
         usage: "Usage: pokebrute inspect --rom FILE --save FILE\nRead ROM and save files, emitting JSON summary.",
         options: &[value("--rom"), value("--save"), flag("--help"), flag("-h")],
@@ -397,6 +441,577 @@ const COMMANDS: &[CommandSpec] = &[
         ],
     },
 ];
+
+#[cfg(unix)]
+fn cart_reader(
+    options: &BTreeMap<String, String>,
+) -> Result<pokebrute::cart::Operator<serial::Serial>> {
+    let port = match options.get("--port") {
+        Some(port) => PathBuf::from(port),
+        None => serial::find()?,
+    };
+    Ok(pokebrute::cart::Operator::new(serial::Serial::open(&port)?))
+}
+
+#[cfg(not(unix))]
+fn cart_reader(_: &BTreeMap<String, String>) -> Result<pokebrute::cart::Operator<NoSerial>> {
+    Err("The cartridge reader commands support Linux and macOS for now.".into())
+}
+
+#[cfg(not(unix))]
+struct NoSerial;
+
+#[cfg(not(unix))]
+mod serial {
+    pub fn signals_held<T>(f: impl FnOnce() -> T) -> T {
+        f()
+    }
+}
+
+#[cfg(not(unix))]
+impl pokebrute::cart::Transport for NoSerial {
+    fn write(&mut self, _: &[u8], _: std::time::Duration) -> Result<()> {
+        Err("unsupported".into())
+    }
+    fn read(&mut self, _: usize, _: std::time::Duration) -> Result<Vec<u8>> {
+        Err("unsupported".into())
+    }
+}
+
+fn cart_info(options: &BTreeMap<String, String>) -> Result<()> {
+    let mut reader = cart_reader(options)?;
+    let signature = reader.signature()?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "protocol": reader.protocol(),
+            "signature": signature,
+            "reads_clock": signature.reads_clock(),
+        }))?
+    );
+    Ok(())
+}
+
+/// The reader and the inserted cartridge, Game Boy or Game Boy Advance.
+fn any_cartridge(
+    options: &BTreeMap<String, String>,
+) -> Result<(
+    pokebrute::cart::Operator<impl pokebrute::cart::Transport>,
+    pokebrute::cart::Signature,
+    pokebrute::cart::Cartridge,
+)> {
+    let mut reader = cart_reader(options)?;
+    let signature = reader.signature()?;
+    let cartridge = signature
+        .cartridge
+        .clone()
+        .ok_or("No cartridge is inserted in the reader")?;
+    if !matches!(cartridge.platform, "gb" | "gba") {
+        return Err(format!(
+            "This reads Game Boy, Game Boy Color, and Game Boy Advance cartridges; the reader reports {}",
+            cartridge.platform
+        )
+        .into());
+    }
+    // Measured on an Emerald cartridge with poor contact: no logo, a zero
+    // key, and data packets that carry the reader's unstable marker.
+    if cartridge.platform == "gba" && !cartridge.nintendo_logo {
+        return Err(
+            "The reader cannot see the cartridge's Nintendo logo: reseat it and clean its contacts"
+                .into(),
+        );
+    }
+    Ok((reader, signature, cartridge))
+}
+
+/// The reader and the inserted Game Boy cartridge.
+fn gb_cartridge(
+    options: &BTreeMap<String, String>,
+) -> Result<(
+    pokebrute::cart::Operator<impl pokebrute::cart::Transport>,
+    pokebrute::cart::Signature,
+    pokebrute::cart::Cartridge,
+)> {
+    let mut reader = cart_reader(options)?;
+    let signature = reader.signature()?;
+    let cartridge = signature
+        .cartridge
+        .clone()
+        .ok_or("No cartridge is inserted in the reader")?;
+    if cartridge.platform != "gb" {
+        return Err(format!(
+            "This reads Game Boy and Game Boy Color cartridges; the reader reports {}",
+            cartridge.platform
+        )
+        .into());
+    }
+    Ok((reader, signature, cartridge))
+}
+
+/// The save, read twice; the reads must agree byte for byte.
+fn read_save_twice(
+    reader: &mut pokebrute::cart::Operator<impl pokebrute::cart::Transport>,
+    cartridge: &pokebrute::cart::Cartridge,
+) -> Result<Vec<u8>> {
+    let first = reader.read_save(cartridge)?;
+    let second = reader.read_save(cartridge)?;
+    if first != second {
+        return Err(
+            "Two reads of the save differ; reseat the cartridge and clean its contacts".into(),
+        );
+    }
+    Ok(first)
+}
+
+/// Replace a cartridge's save after identifying the destination and backing
+/// it up. A run without `--confirm` writes nothing and prints the code that
+/// authorizes this exact change: it covers the cartridge's current save and
+/// the new one, so a changed cartridge or file stops the write.
+fn cart_write(file: &Path, backup: &Path, options: &BTreeMap<String, String>) -> Result<()> {
+    let bytes = game::read_bounded(file, game::MAX_IMPORTED_SAVE, "save")?;
+    let new = game::cartridge_sram(&bytes)?.to_vec();
+    if backup.exists() {
+        return Err(format!(
+            "{} already exists; name a new backup directory",
+            backup.display()
+        )
+        .into());
+    }
+    let (mut reader, signature, cartridge) = gb_cartridge(options)?;
+    if !signature.streaming() {
+        return Err(
+            "Writing a save needs reader firmware 9.5.1 or later; nothing was written".into(),
+        );
+    }
+    if usize::try_from(cartridge.save_size)? != new.len() {
+        return Err(format!(
+            "The cartridge has {} bytes of save memory and the file {}; nothing was written",
+            cartridge.save_size,
+            new.len()
+        )
+        .into());
+    }
+    // A ROM that fails to identify is refused below, so one read is enough.
+    let rom = reader.read_game(&cartridge)?;
+    let game = game::Game::identify(&rom)
+        .map_err(|error| format!("The cartridge is not a supported game build: {error}"))?;
+    // An export or a cart-write backup names the ROM it belongs to, and a
+    // backup names its own hash.
+    let receipt: Option<serde_json::Value> =
+        match std::fs::read(file.with_file_name("receipt.json")) {
+            Ok(text) => Some(serde_json::from_slice(&text)?),
+            Err(_) => None,
+        };
+    if let Some(made_with) = receipt.as_ref().and_then(|r| r["rom_sha256"].as_str())
+        && made_with != game::sha256(&rom)
+    {
+        return Err("The file's receipt names a different ROM than this cartridge".into());
+    }
+    // A backup made by cart-write is restorable even when the save it holds
+    // does not pass the save checks (a blank or damaged cartridge save).
+    let restoring = receipt.as_ref().is_some_and(|r| {
+        r["replaced_by_sha256"].is_string()
+            && r["sram_sha256"].as_str() == Some(game::sha256(&new).as_str())
+    });
+    let new_summary = match game.inspect_save(&new) {
+        Ok(summary) => serde_json::to_value(summary)?,
+        Err(error) if restoring => serde_json::json!({
+            "restoring_backup": true,
+            "check": error.to_string(),
+        }),
+        Err(error) => {
+            return Err(format!("The file is not a valid {} save: {error}", game.name()).into());
+        }
+    };
+    let current = read_save_twice(&mut reader, &cartridge)?;
+    // An export names the save its session started from. A cartridge that
+    // no longer holds it has progress the export does not: play on the Game
+    // Boy since the dump, or another write. Replacing that needs saying so.
+    let started_from = receipt
+        .as_ref()
+        .and_then(|r| r["source_sram_sha256"].as_str())
+        .map(str::to_owned);
+    let moved_on = started_from
+        .as_deref()
+        .is_some_and(|hash| hash != game::sha256(&current))
+        && current != new;
+    if moved_on && !restoring && !options.contains_key("--replace-progress") {
+        return Err("The cartridge no longer holds the save this file was made from: it has progress since (play on the Game Boy, or another write), and writing would replace it. Nothing was written. Dump the cartridge and hunt from that save, or run again with --replace-progress to replace it anyway (it is still backed up first).".into());
+    }
+    if current == new {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "written": false,
+                "reason": "The cartridge already holds this save.",
+            }))?
+        );
+        return Ok(());
+    }
+    // The code covers this cartridge (its ROM and the reader's key for it)
+    // and both saves, so it cannot authorize a write to another cartridge.
+    let code = game::sha256(
+        &[
+            game::sha256(&rom).as_bytes(),
+            cartridge.key.as_bytes(),
+            current.as_slice(),
+            new.as_slice(),
+        ]
+        .concat(),
+    )[..12]
+        .to_owned();
+    let current_summary = match game.inspect_save(&current) {
+        Ok(summary) => serde_json::to_value(summary)?,
+        Err(error) => serde_json::json!({ "error": error.to_string() }),
+    };
+    let mut plan = serde_json::json!({
+        "game": game.id(),
+        "firmware": signature.firmware,
+        "cartridge_now": current_summary,
+        "cartridge_now_sha256": game::sha256(&current),
+        "file_made_from_sha256": started_from,
+        "replaces_newer_progress": moved_on,
+        "will_hold": new_summary,
+        "will_hold_sha256": game::sha256(&new),
+        "backup": backup.display().to_string(),
+        "confirm": code,
+    });
+    match options.get("--confirm") {
+        None => {
+            plan["written"] = serde_json::json!(false);
+            plan["next"] = serde_json::json!(format!(
+                "Nothing was written. To replace the cartridge's save, run again with --confirm {code}"
+            ));
+            println!("{}", serde_json::to_string_pretty(&plan)?);
+            return Ok(());
+        }
+        Some(given) if *given != code => {
+            return Err("The confirm code does not match: the cartridge or the file changed. Run again without --confirm.".into());
+        }
+        Some(_) => {}
+    }
+    // Back up before any byte is written, with the clock when it reads.
+    let mut kept = current.clone();
+    let clock = if game == game::Game::Crystal && signature.reads_clock() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        let packet = reader.read_clock_packet().map_err(|error| {
+            format!("The clock did not read ({error}); nothing was written. Run again.")
+        })?;
+        match pokebrute::cart::clock_footer(&packet, i64::try_from(now)?) {
+            Ok(footer) => {
+                kept.extend_from_slice(&footer);
+                "footer appended".to_owned()
+            }
+            Err(error) => format!("not appended: {error}"),
+        }
+    } else {
+        "none".to_owned()
+    };
+    let made = (|| -> Result<()> {
+        std::fs::create_dir(backup)?;
+        session::write_new(&backup.join("cart-before.sav"), &kept)?;
+        session::write_new(
+        &backup.join("receipt.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "game": game.id(),
+            "rom_sha256": game::sha256(&rom),
+            "sram_sha256": game::sha256(&current),
+            "clock": clock,
+            "replaced_by_sha256": game::sha256(&new),
+            "note": "The cartridge's save before cart-write, made before the write was sent; the cart-write output says whether it was. Restore it with cart-write --save cart-before.sav --backup NEW_DIRECTORY.",
+        }))?
+        .as_bytes(),
+        )
+    })();
+    if let Err(error) = made {
+        return Err(format!(
+            "The backup could not be made in {} ({error}); nothing was written to the cartridge",
+            backup.display()
+        )
+        .into());
+    }
+    // The backup must survive a crash or power loss during the write.
+    let parent = backup
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let durable = (|| -> Result<()> {
+        for directory in [backup, parent] {
+            std::fs::File::open(directory)?.sync_all()?;
+        }
+        // The backup on disk, not the copy in memory, is what a restore uses.
+        let on_disk = std::fs::read(backup.join("cart-before.sav"))?;
+        if on_disk.get(..current.len()) != Some(current.as_slice()) {
+            return Err("the backup file does not read back as the cartridge's save".into());
+        }
+        Ok(())
+    })();
+    if let Err(error) = durable {
+        return Err(format!(
+            "The backup in {} could not be confirmed ({error}); nothing was written to the cartridge",
+            backup.display()
+        )
+        .into());
+    }
+    // The result is printed before held signals are let through, so a
+    // Ctrl-C pressed during the write cannot hide whether it succeeded.
+    serial::signals_held(|| -> Result<()> {
+        reader
+            .write_save(&cartridge, &new, &current)
+            .map_err(|error| {
+                format!(
+                    "{error}. The previous save is in {}",
+                    backup.join("cart-before.sav").display()
+                )
+            })?;
+        plan["written"] = serde_json::json!(true);
+        plan["verified"] = serde_json::json!("read back twice and equal to the file");
+        println!("{}", serde_json::to_string_pretty(&plan)?);
+        Ok(())
+    })
+}
+
+/// Compare the cartridge's save with a file it should now hold.
+fn cart_verify(file: &Path, options: &BTreeMap<String, String>) -> Result<()> {
+    let expected = game::read_bounded(file, game::MAX_IMPORTED_SAVE, "save")?;
+    let expected = game::cartridge_sram(&expected)?;
+    let (mut reader, _, cartridge) = gb_cartridge(options)?;
+    let actual = read_save_twice(&mut reader, &cartridge)?;
+    let differing: Vec<usize> = (0..actual.len().max(expected.len()))
+        .filter(|&index| actual.get(index) != expected.get(index))
+        .collect();
+    let report = serde_json::json!({
+        "matches": differing.is_empty(),
+        "cartridge_sram_sha256": game::sha256(&actual),
+        "file_sram_sha256": game::sha256(expected),
+        "differing_bytes": differing.len(),
+        "first_difference": differing.first(),
+        "note": "Read only. A clock footer is not cartridge memory and is not compared.",
+    });
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    if !differing.is_empty() {
+        return Err("The cartridge does not hold this save".into());
+    }
+    Ok(())
+}
+
+/// Read a Game Boy cartridge into a new directory. The save is read twice
+/// and the two reads must match byte for byte; a clock cartridge also gets
+/// the 48-byte footer emulators expect. Only read commands exist.
+fn cart_dump(out: &Path, options: &BTreeMap<String, String>) -> Result<()> {
+    use pokebrute::cart::Header;
+    let started = std::time::Instant::now();
+    if out.exists() {
+        return Err(format!("{} already exists; name a new directory", out.display()).into());
+    }
+    let parent = out
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if !parent.is_dir() {
+        return Err(format!("{} is not a directory", parent.display()).into());
+    }
+    let (mut reader, signature, cartridge) = any_cartridge(options)?;
+    let (rom, rom_read) = reader.read_game_agreed(&cartridge, 4)?;
+    if cartridge.platform == "gba" {
+        return gba_dump(out, reader, signature, cartridge, (rom, rom_read), started);
+    }
+    let header = Header::parse(&rom)?;
+    let identified = game::Game::identify(&rom).ok();
+    if identified.is_none() && !header.header_checksum_ok {
+        return Err(
+            "The ROM header check failed: reseat the cartridge and clean its contacts".into(),
+        );
+    }
+    // A cartridge without save memory still dumps its ROM.
+    let mut save = if cartridge.save_size == 0 {
+        Vec::new()
+    } else {
+        read_save_twice(&mut reader, &cartridge)?
+    };
+    let sram_len = save.len();
+    // A clock that cannot be trusted is recorded, and the save is kept
+    // without a footer instead of losing the dump.
+    let clock = if header.has_clock && signature.reads_clock() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        match reader.read_clock_packet() {
+            Err(error) => serde_json::json!({
+                "state": "not appended: the clock did not read",
+                "reason": error.to_string(),
+            }),
+            Ok(packet) => {
+                let registers = pokebrute::cart::clock_registers(&packet);
+                match pokebrute::cart::clock_footer(&packet, i64::try_from(now)?) {
+                    Ok(footer) => {
+                        save.extend_from_slice(&footer);
+                        let (halted, day_overflow) =
+                            pokebrute::cart::clock_flags(&packet).unwrap_or_default();
+                        serde_json::json!({
+                            "state": "footer appended: MBC3 registers and the host time",
+                            "registers": registers,
+                            "halted": halted,
+                            "day_overflow": day_overflow,
+                        })
+                    }
+                    Err(error) => serde_json::json!({
+                        "state": "not appended: the clock reading is not valid",
+                        "reason": error.to_string(),
+                        "registers": registers,
+                    }),
+                }
+            }
+        }
+    } else if header.has_clock {
+        serde_json::json!({ "state": "not read: reader firmware older than 9.5" })
+    } else {
+        serde_json::json!({ "state": "none: the cartridge has no clock" })
+    };
+    let summary = match identified {
+        Some(game) if sram_len > 0 => Some(game.inspect_save(game::cartridge_sram(&save)?)),
+        _ => None,
+    };
+
+    let receipt = serde_json::json!({
+        "reader": "GB Operator",
+        "firmware": signature.firmware,
+        "protocol": reader.protocol(),
+        "cartridge": cartridge,
+        "header": header,
+        "rom_read": rom_read,
+        "rom_bytes": rom.len(),
+        "rom_sha256": game::sha256(&rom),
+        "game": identified.map(game::Game::id),
+        "save_bytes": save.len(),
+        "save_sha256": game::sha256(&save),
+        "sram_sha256": game::sha256(&save[..sram_len]),
+        "save_reads_agree": sram_len > 0,
+        "clock": clock,
+        "save": match &summary {
+            Some(Ok(summary)) => serde_json::to_value(summary)?,
+            Some(Err(error)) => serde_json::json!({ "error": error.to_string() }),
+            None => serde_json::Value::Null,
+        },
+        "elapsed_ms": started.elapsed().as_millis(),
+        "note": "Read only. Nothing was written to the cartridge.",
+    });
+    let text = serde_json::to_string_pretty(&receipt)?;
+    publish_dump(
+        out,
+        &[
+            ("game.gb", &rom),
+            ("save.sav", &save),
+            ("receipt.json", text.as_bytes()),
+        ],
+    )?;
+    println!("{text}");
+    Ok(())
+}
+
+/// Write a dump's files into a hidden staging directory beside `out`, then
+/// rename it into place: a failed dump leaves no half-written directory, and
+/// `out` appears only once every file is complete and synced.
+fn publish_dump(out: &Path, files: &[(&str, &[u8])]) -> Result<()> {
+    let name = out
+        .file_name()
+        .ok_or("Name a directory for the dump")?
+        .to_string_lossy();
+    let parent = out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let staging = parent.join(format!(".{name}.partial-{}", std::process::id()));
+    std::fs::create_dir(&staging)?;
+    let written = files
+        .iter()
+        .try_for_each(|(file, bytes)| session::write_new(&staging.join(file), bytes))
+        .and_then(|()| Ok(std::fs::File::open(&staging)?.sync_all()?));
+    if let Err(error) = written {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(error);
+    }
+    if out.exists() {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(format!(
+            "{} appeared during the dump; it was not replaced",
+            out.display()
+        )
+        .into());
+    }
+    std::fs::rename(&staging, out)?;
+    std::fs::File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
+/// The GBA half of `cart-dump`: header, save chip from the ROM, the save
+/// read twice. The cartridge clock (Emerald has one) is not read yet.
+fn gba_dump(
+    out: &Path,
+    mut reader: pokebrute::cart::Operator<impl pokebrute::cart::Transport>,
+    signature: pokebrute::cart::Signature,
+    mut cartridge: pokebrute::cart::Cartridge,
+    (rom, rom_read): (Vec<u8>, pokebrute::cart::RomRead),
+    started: std::time::Instant,
+) -> Result<()> {
+    let header = pokebrute::cart::GbaHeader::parse(&rom)?;
+    if !header.header_checksum_ok {
+        return Err(
+            "The ROM header check failed: reseat the cartridge and clean its contacts".into(),
+        );
+    }
+    let (chip, implied, library) = pokebrute::cart::gba_save_chip(&rom)
+        .ok_or("The ROM names no save library, so its save chip is unknown")?;
+    if implied.is_some_and(|size| size != cartridge.save_size) {
+        return Err(format!(
+            "{library} implies {} bytes of save, but the reader reports {}; nothing was read",
+            implied.unwrap_or_default(),
+            cartridge.save_size
+        )
+        .into());
+    }
+    if chip == pokebrute::cart::SaveChip::Eeprom && !matches!(cartridge.save_size, 512 | 8192) {
+        return Err(format!(
+            "{library} is EEPROM, which holds 512 or 8192 bytes, but the reader reports {}; nothing was read",
+            cartridge.save_size
+        )
+        .into());
+    }
+    cartridge.save_chip = Some(chip);
+    let save = read_save_twice(&mut reader, &cartridge)?;
+
+    let receipt = serde_json::json!({
+        "reader": "GB Operator",
+        "firmware": signature.firmware,
+        "protocol": reader.protocol(),
+        "cartridge": cartridge,
+        "header": header,
+        "save_library": library,
+        "rom_read": rom_read,
+        "rom_bytes": rom.len(),
+        "rom_sha256": game::sha256(&rom),
+        "game": serde_json::Value::Null,
+        "save_bytes": save.len(),
+        "save_sha256": game::sha256(&save),
+        "save_reads_agree": true,
+        "clock": { "state": "not read: GBA cartridge clocks are not handled yet" },
+        "elapsed_ms": started.elapsed().as_millis(),
+        "note": "Read only. Nothing was written to the cartridge.",
+    });
+    let text = serde_json::to_string_pretty(&receipt)?;
+    publish_dump(
+        out,
+        &[
+            ("game.gba", &rom),
+            ("save.sav", &save),
+            ("receipt.json", text.as_bytes()),
+        ],
+    )?;
+    println!("{text}");
+    Ok(())
+}
 
 fn command_spec(command: &str) -> Option<&'static CommandSpec> {
     COMMANDS.iter().find(|spec| spec.name == command)

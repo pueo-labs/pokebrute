@@ -14,7 +14,7 @@ Implemented so far (Windows gameplay evidence, plus a Linux build and synthetic 
 - A Crystal wild grass hunt plays from a blank cartridge to a caught, saved, and sealed keep over two save revisions. It was a species match, not a shiny.
 - Measured worker admission is shared by the command line and the desktop search. It keeps one CPU for the foreground and, when the host reports memory, one worker-sized reserve measured from the newest worker.
 
-CI checks formatting, supply-chain policy, tests, and lints on Windows, Linux, and macOS. No milestone is complete. Version 0.4.0 is a source-only development preview. <!-- current:version --> On 2026-10-12 the Linux build and synthetic tests, including `pokebrute doctor`, passed on Omarchy 4.0.4 (Ryzen 7 7840U). Real gameplay on Linux is unverified. No supported release exists. [Development](docs/development.md) records the evidence and limits.
+CI checks formatting, supply-chain policy, tests, and lints on Windows, Linux, and macOS. No milestone is complete. Version 0.4.0 is a source-only development preview. <!-- current:version --> On 2026-10-12 the Linux build and synthetic tests, including `pokebrute doctor`, passed on Omarchy 4.0.4 (Ryzen 7 7840U). Headless gameplay on Linux was verified on 2026-12-23: the private native fixture suite (17 tests, Crystal and Yellow) passed on Omarchy (Ryzen 7 7840U) with cartridge dumps read by `cart-dump`. The desktop window on Linux has not been inspected. No supported release exists. [Development](docs/development.md) records the evidence and limits.
 
 The product must deliver three modes: watching an agent play your game with controller handoff, selecting strong starters, and shiny hunting. The planned foundation is Rust with a natively rendered desktop interface on Windows, macOS, and Linux. Keep dependencies deliberate and model services optional by capability. The original-ROM runtime is decided (see [runtime decision](#runtime-decision)); Slint is the first UI candidate and the toolkit decision remains pending. Fan-game support is planned per build and capability. The [product design](DESIGN.md) defines the experience and the [specification](docs/specification.md) defines acceptance requirements.
 
@@ -153,6 +153,7 @@ See [save preservation](docs/save-safety.md). The desktop plays game audio at th
 - Preserve append-only validated save revisions and explicit recovery evidence. Never automatically prune protected discoveries or their checkpoints; halt destructive hunt actions until preservation succeeds, including after worker restart.
 - Save through supported game/emulator behavior, flush storage, and reopen the exported result to verify progress.
 - Document the GB Operator import/export workflow and destination compatibility checks.
+- Read a cartridge directly from a GB Operator (`cart-info`, `cart-dump`, read only). Writing back stays in Playback until a write path has its own backup and verify gate.
 
 **Done when:** gameplay survives stop/restart; a newly exported save reopens with the expected party and progress; an interrupted export preserves the last good copy; invalid save/game combinations are rejected. A real cartridge restore and boot is a separate gate before labeling that transfer combination verified. Emulator development can continue while hardware verification is pending.
 

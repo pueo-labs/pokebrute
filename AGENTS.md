@@ -90,8 +90,9 @@ tests or storage locks as real gameplay or concurrent hunts.
   and release obligations in `THIRD_PARTY_NOTICES.md`. Do not promise legal
   immunity.
 - **Platform honesty:** Windows has recorded gameplay runs; Linux build and
-  synthetic tests are verified, while real gameplay on Linux and macOS remains
-  unverified. CPU/manual play must work without model services. Exact Yellow
+  synthetic tests are verified, headless gameplay on Linux passed the private
+  fixture suite on 2026-12-23, and the Linux desktop window and all real
+  gameplay on macOS remain unverified. CPU/manual play must work without model services. Exact Yellow
   identity and save checks do not establish compatibility with other builds.
 - **Safety and ownership:** Preserve source backups and prior valid results.
   Unknown or stale state must not authorize actions. Saves and engine
