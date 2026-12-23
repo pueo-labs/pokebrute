@@ -105,6 +105,24 @@ impl Snapshot {
     }
 }
 
+/// First Yellow WRAM address that is one byte lower than in Red and Blue.
+/// From here to the stack, pret's pokeyellow and pokered symbols differ by
+/// exactly one for every one of 1,327 shared labels; below it, and at the
+/// stack top, they are equal.
+const RED_BLUE_SHIFT_START: u16 = 0xcf1a;
+
+/// A Red or Blue snapshot rearranged into Yellow's layout, so the Yellow
+/// observer reads it unchanged.
+pub fn from_red_blue(memory: &Snapshot) -> Snapshot {
+    let mut bytes = memory.bytes.clone();
+    let start = usize::from(RED_BLUE_SHIFT_START - WRAM_START);
+    let stack = WRAM_BYTES - 1;
+    bytes.copy_within(start + 1..stack + 1, start);
+    bytes[stack - 1] = 0;
+    bytes[stack] = memory.bytes[stack];
+    Snapshot { bytes }
+}
+
 /// Decode Gen 1 text bytes up to the 0x50 terminator. Unmapped bytes fail.
 pub fn decode_text(bytes: &[u8]) -> Option<String> {
     let mut text = String::new();
@@ -666,6 +684,27 @@ pub(crate) mod tests {
             &[0x8f, 0x88, 0x8a, 0x80, 0x82, 0x87, 0x94, 0x50],
         );
         bytes
+    }
+
+    #[test]
+    fn red_blue_memory_is_read_in_yellow_layout() {
+        // Red and Blue keep wPartyCount at 0xd163 and wCurMap at 0xd35e,
+        // one byte above Yellow's; wTileMap at 0xc3a0 does not move.
+        let mut blue = vec![0u8; SNAPSHOT_BYTES];
+        blue[usize::from(0xd163 - WRAM_START)] = 1;
+        blue[usize::from(0xd35e - WRAM_START)] = 0x28;
+        blue[usize::from(0xc3a0 - WRAM_START)] = 0x7f;
+        blue[WRAM_BYTES - 1] = 0x99;
+        blue[WRAM_BYTES] = 0x42;
+        let yellow = from_red_blue(&Snapshot::new(blue).unwrap());
+        assert_eq!(yellow.byte(PARTY_COUNT), 1);
+        assert_eq!(yellow.byte(CUR_MAP), 0x28);
+        assert_eq!(yellow.byte(TILE_MAP), 0x7f);
+        // The stack top and high RAM stay where they are.
+        assert_eq!(yellow.byte(0xdfff), 0x99);
+        assert_eq!(yellow.byte(HRAM_START), 0x42);
+        // Below the shift nothing moves: wJoyIgnore is 0xcd6b in both.
+        assert_eq!(yellow.byte(JOY_IGNORE), 0);
     }
 
     #[test]

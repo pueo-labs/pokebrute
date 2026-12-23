@@ -521,6 +521,7 @@ fn describe(dvs: &Dvs, game: Game) -> String {
 fn species(game: Game, request: &HuntRequest) -> &'static str {
     match game {
         Game::Yellow => "Pikachu",
+        Game::Blue => request.kanto.name(),
         Game::Crystal => match request.starter {
             search::CrystalStarter::Cyndaquil => "Cyndaquil",
             search::CrystalStarter::Totodile => "Totodile",
@@ -623,6 +624,7 @@ fn run_hunt(
     match game {
         Game::Yellow => search::route_to_starter(driver)?,
         Game::Crystal => search::route_to_crystal_starter(driver, request.starter)?,
+        Game::Blue => search::route_to_kanto_starter(driver, request.kanto)?,
     };
     let base = driver.checkpoint(search::BASE_LABEL)?;
     let executable = std::env::current_exe()?;

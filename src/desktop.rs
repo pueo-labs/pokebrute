@@ -68,6 +68,8 @@ enum Choice {
 struct HuntRequest {
     target: Option<search::Target>,
     starter: search::CrystalStarter,
+    /// The Red and Blue choice, from the same picker (fire, water, grass).
+    kanto: search::KantoStarter,
     attempts: u32,
     workers: usize,
     generation: u64,
@@ -348,14 +350,14 @@ fn tasks(
             true,
         ),
         (Game::Yellow, true) => ("Needs a Pokémon first.".to_owned(), false),
-        (Game::Crystal, _) => (
+        (Game::Crystal | Game::Blue, _) => (
             "Co-play routes are written for Yellow so far.".to_owned(),
             false,
         ),
     };
     let starter = if has_team {
         (
-            "This game already has a Pokémon. Start from a new game (Yellow) or a save before the starter (Crystal).".to_owned(),
+            "This game already has a Pokémon. Start from a new game (Yellow, Blue) or a save before the starter (Crystal).".to_owned(),
             false,
         )
     } else {
@@ -364,7 +366,7 @@ fn tasks(
                 "Tries many timings for Pikachu's hidden stats in background copies, then lets you keep the best.".to_owned(),
                 true,
             ),
-            Game::Crystal => (
+            Game::Crystal | Game::Blue => (
                 "Tries many timings for the starter's hidden stats or a shiny in background copies, then lets you keep it.".to_owned(),
                 true,
             ),
@@ -417,9 +419,10 @@ pub fn run(session: &Path, backend: &Path) -> Result<()> {
         &pokebrute::game::read_bounded(&session.join("session.json"), 16384, "session manifest")?,
     )?;
     let game = Game::from_id(&manifest.game_id).ok_or("Unsupported session game")?;
-    // Only Crystal has shiny Pokémon and a choice of starter.
+    // Only Crystal shows shiny Pokémon; Crystal and Blue offer three starters.
     app.set_shiny_supported(game == Game::Crystal);
-    app.set_choose_starter(game == Game::Crystal);
+    app.set_choose_starter(matches!(game, Game::Crystal | Game::Blue));
+    app.set_kanto_starters(game == Game::Blue);
     let state = Arc::new(Mutex::new(State::new()));
     state.lock().unwrap().game = Some(game);
     // The stream stays on this thread; the supervisor only feeds its queue.
@@ -644,7 +647,7 @@ fn connect(app: &App, state: &Arc<Mutex<State>>, game: Game, session: &Path) {
                         state.panel = Some("result");
                         let name = match game {
                             Game::Yellow => "Pikachu",
-                            Game::Crystal => "Starter",
+                            Game::Crystal | Game::Blue => "Starter",
                         };
                         state.activity = Activity {
                             title: if saved.shiny {
@@ -702,6 +705,11 @@ fn connect(app: &App, state: &Arc<Mutex<State>>, game: Game, session: &Path) {
                 2 => search::CrystalStarter::Chikorita,
                 _ => search::CrystalStarter::Cyndaquil,
             };
+            let kanto = match app.get_hunt_starter() {
+                1 => search::KantoStarter::Squirtle,
+                2 => search::KantoStarter::Bulbasaur,
+                _ => search::KantoStarter::Charmander,
+            };
             let attempts = usize::try_from(app.get_hunt_budget())
                 .ok()
                 .and_then(|index| BUDGETS.get(index).copied())
@@ -713,6 +721,7 @@ fn connect(app: &App, state: &Arc<Mutex<State>>, game: Game, session: &Path) {
                 state.hunt_requested = Some(HuntRequest {
                     target,
                     starter,
+                    kanto,
                     attempts,
                     workers,
                     generation,

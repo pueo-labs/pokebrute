@@ -13,6 +13,9 @@ use std::{fs::File, io::Read, path::Path};
 
 pub const YELLOW_SHA256: &str = "8cbaa499397e4f1a679c992ea9382a2dd7942ab398b48c19829c2d9529de47bf";
 /// Crystal (USA, Europe) Rev A, built as pokecrystal11.gbc by pret/pokecrystal.
+/// English Pokemon Blue (UE), the build pret/pokered reproduces (SHA-1
+/// d7037c83e1ae5b39bde3c30787637ba1d4c48ce2).
+pub const BLUE_SHA256: &str = "2a951313c2640e8c2cb21f25d1db019ae6245d9c7121f754fa61afd7bee6452d";
 pub const CRYSTAL_SHA256: &str = "fdcc3c8c43813cf8731fc037d2a6d191bac75439c34b24ba1c27526e6acdc8a2";
 pub const SAVE_SIZE: usize = 32_768;
 pub const ROM_SIZE: usize = 1_048_576;
@@ -27,10 +30,16 @@ pub const MAX_IMPORTED_SAVE: usize = SAVE_SIZE + RTC_FOOTER_SIZE;
 pub enum Game {
     Yellow,
     Crystal,
+    Blue,
 }
 
 impl Game {
-    pub const ALL: [Game; 2] = [Game::Yellow, Game::Crystal];
+    pub const ALL: [Game; 3] = [Game::Yellow, Game::Crystal, Game::Blue];
+
+    /// Red, Blue, and Yellow: no shinies, one Special DV, and the Gen 1 save.
+    pub fn gen1(self) -> bool {
+        matches!(self, Game::Yellow | Game::Blue)
+    }
 
     /// SRAM the game uses as scratch memory rather than saved progress. Gen 1
     /// decompresses Pokemon pictures into three sprite buffers at the start of
@@ -38,7 +47,7 @@ impl Game {
     /// and padding before sHallOfFame); Crystal keeps sScratch there.
     pub fn scratch_sram(self) -> std::ops::Range<usize> {
         match self {
-            Game::Yellow => 0..0x598,
+            Game::Yellow | Game::Blue => 0..0x598,
             Game::Crystal => 0..0x600,
         }
     }
@@ -57,6 +66,7 @@ impl Game {
     pub fn id(self) -> &'static str {
         match self {
             Game::Yellow => "yellow-en-canonical",
+            Game::Blue => "blue-en",
             Game::Crystal => "crystal-en-1.1",
         }
     }
@@ -64,6 +74,7 @@ impl Game {
     pub fn name(self) -> &'static str {
         match self {
             Game::Yellow => "Yellow",
+            Game::Blue => "Blue",
             Game::Crystal => "Crystal",
         }
     }
@@ -71,6 +82,7 @@ impl Game {
     pub fn rom_sha256(self) -> &'static str {
         match self {
             Game::Yellow => YELLOW_SHA256,
+            Game::Blue => BLUE_SHA256,
             Game::Crystal => CRYSTAL_SHA256,
         }
     }
@@ -86,7 +98,7 @@ impl Game {
             .into_iter()
             .find(|game| game.rom_sha256() == hash)
             .ok_or_else(|| {
-                "Unsupported ROM: no adapter exists for this exact build (supported: English Yellow, Crystal 1.1)"
+                "Unsupported ROM: no adapter exists for this exact build (supported: English Yellow, Blue, Crystal 1.1)"
                     .into()
             })
     }
@@ -118,6 +130,22 @@ impl Game {
                 ),
                 can("export", "A 32,768-byte cartridge save with a receipt."),
             ],
+            Game::Blue => [
+                can(
+                    "play",
+                    "Keyboard or gamepad, with in-game saves kept as revisions.",
+                ),
+                cannot("co-play", "Co-play routes are written for Yellow so far."),
+                can(
+                    "starter search",
+                    "Charmander, Squirtle, or Bulbasaur from Oak's table.",
+                ),
+                can(
+                    "shiny hunt",
+                    "Starter DVs that are shiny once traded to Gen 2 through the Time Capsule.",
+                ),
+                can("export", "A 32,768-byte cartridge save with a receipt."),
+            ],
             Game::Crystal => [
                 can(
                     "play",
@@ -137,7 +165,9 @@ impl Game {
     /// Validate cartridge SRAM for this game.
     pub fn inspect_save(self, save: &[u8]) -> Result<SaveSummary> {
         match self {
-            Game::Yellow => inspect_yellow_save(save),
+            // Red and Blue keep the same save layout as Yellow (pret
+            // ram/sram.asm), checked symbol by symbol.
+            Game::Yellow | Game::Blue => inspect_yellow_save(save),
             Game::Crystal => inspect_crystal_save(save),
         }
     }
@@ -164,6 +194,16 @@ pub fn observe(
 ) -> crate::observation::Observation {
     match game {
         Game::Yellow => observe::observe(rom, previous, current, frame),
+        Game::Blue => {
+            let mut observation = observe::observe(
+                rom,
+                &observe::from_red_blue(previous),
+                &observe::from_red_blue(current),
+                frame,
+            );
+            observation.game_id = Game::Blue.id().into();
+            observation
+        }
         Game::Crystal => observe_crystal::observe(rom, previous, current, frame),
     }
 }
@@ -507,7 +547,9 @@ pub struct MoveData {
 /// numbers species by Pokedex where Yellow uses its internal order.
 pub fn move_data(game: Game, id: u8) -> Option<MoveData> {
     let table: &[Option<tables::MoveRow>] = match game {
-        Game::Yellow => &tables::MOVES,
+        // Blue's move table and type chart are byte-identical to Yellow's
+        // in the two ROMs, and so are the species types in its base stats.
+        Game::Yellow | Game::Blue => &tables::MOVES,
         Game::Crystal => &battle_tables::CRYSTAL_MOVES,
     };
     let (name, effect, power, kind, accuracy, pp) =
@@ -524,7 +566,7 @@ pub fn move_data(game: Game, id: u8) -> Option<MoveData> {
 
 pub fn species_types(game: Game, species: u8) -> Option<[u8; 2]> {
     let table: &[Option<[u8; 2]>] = match game {
-        Game::Yellow => &tables::SPECIES_TYPES,
+        Game::Yellow | Game::Blue => &tables::SPECIES_TYPES,
         Game::Crystal => &battle_tables::CRYSTAL_SPECIES_TYPES,
     };
     table.get(usize::from(species)).copied().flatten()
@@ -534,7 +576,7 @@ pub fn species_types(game: Game, species: u8) -> Option<[u8; 2]> {
 /// defender's types; a single-type defender lists its type twice.
 pub fn effectiveness(game: Game, kind: u8, defender: [u8; 2]) -> u32 {
     let chart: &[(u8, u8, u8)] = match game {
-        Game::Yellow => &tables::TYPE_MATCHUPS,
+        Game::Yellow | Game::Blue => &tables::TYPE_MATCHUPS,
         Game::Crystal => &battle_tables::CRYSTAL_TYPE_MATCHUPS,
     };
     let one = |target: u8| {

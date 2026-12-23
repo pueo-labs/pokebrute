@@ -323,6 +323,30 @@ fn require_empty_party(observation: &Observation) -> Result<()> {
 /// it starts a new game; in Red's house, Pallet Town, or Oak's lab without a
 /// Pokemon it continues from there.
 pub fn route_to_starter(driver: &mut impl Driver) -> Result<Observation> {
+    route_to_ball(driver, 7)
+}
+
+/// Play a new Red or Blue game to Oak's table and stop at the YES/NO prompt
+/// for `starter`, with an empty party. An attempt's A is YES, as in Crystal.
+pub fn route_to_kanto_starter(
+    driver: &mut impl Driver,
+    starter: KantoStarter,
+) -> Result<Observation> {
+    route_to_ball(driver, starter.ball_x())?;
+    driver.run(&press(A))?;
+    let prompt = routine::advance_until(driver, 6000, |o| {
+        o.menu
+            .as_ref()
+            .is_some_and(|menu| menu.cursor_line.contains("YES"))
+    })?;
+    if prompt.party.as_ref().is_none_or(|party| !party.is_empty()) {
+        return Err("Route did not end at the starter prompt with an empty party".into());
+    }
+    Ok(prompt)
+}
+
+/// Play to Oak's lab and stand below the Poke Ball at `ball_x`, facing it.
+fn route_to_ball(driver: &mut impl Driver, ball_x: u8) -> Result<Observation> {
     let stages = [
         (routine::REDS_HOUSE_2F, 7, 1),
         // One step past the door tile leaves the house.
@@ -353,7 +377,7 @@ pub fn route_to_starter(driver: &mut impl Driver) -> Result<Observation> {
                 && routine::position(o).is_some_and(|p| p.0 == routine::OAKS_LAB)
         })?;
     }
-    routine::navigate_to(driver, routine::OAKS_LAB, 7, 4, 3000)?;
+    routine::navigate_to(driver, routine::OAKS_LAB, ball_x, 4, 3000)?;
     let observation = driver.run(&[
         Segment {
             keys: UP,
@@ -364,7 +388,7 @@ pub fn route_to_starter(driver: &mut impl Driver) -> Result<Observation> {
             frames: 20,
         },
     ])?;
-    if routine::position(&observation) != Some((routine::OAKS_LAB, 7, 4))
+    if routine::position(&observation) != Some((routine::OAKS_LAB, ball_x, 4))
         || observation.scene != Scene::Overworld
         || observation
             .party
@@ -392,8 +416,63 @@ fn is_starter(observation: &Observation, species: u8) -> bool {
         CRYSTAL_STARTERS
             .iter()
             .any(|starter| starter.species() == species)
+    } else if observation.game_id == crate::game::Game::Blue.id() {
+        KANTO_STARTERS
+            .iter()
+            .any(|starter| starter.species() == species)
     } else {
         species == PIKACHU
+    }
+}
+
+/// Red and Blue starter Poke Balls on Oak's table (pret pokered
+/// data/maps/objects/OaksLab.asm), with internal species ids
+/// (constants/pokemon_constants.asm).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum KantoStarter {
+    Charmander,
+    Squirtle,
+    Bulbasaur,
+}
+
+pub const KANTO_STARTERS: [KantoStarter; 3] = [
+    KantoStarter::Charmander,
+    KantoStarter::Squirtle,
+    KantoStarter::Bulbasaur,
+];
+
+impl KantoStarter {
+    pub fn parse(text: &str) -> Result<Self> {
+        match text {
+            "charmander" => Ok(Self::Charmander),
+            "squirtle" => Ok(Self::Squirtle),
+            "bulbasaur" => Ok(Self::Bulbasaur),
+            _ => Err("Starter must be charmander, squirtle, or bulbasaur".into()),
+        }
+    }
+
+    pub fn species(self) -> u8 {
+        match self {
+            Self::Charmander => 0xb0,
+            Self::Squirtle => 0xb1,
+            Self::Bulbasaur => 0x99,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Charmander => "Charmander",
+            Self::Squirtle => "Squirtle",
+            Self::Bulbasaur => "Bulbasaur",
+        }
+    }
+
+    fn ball_x(self) -> u8 {
+        match self {
+            Self::Charmander => 6,
+            Self::Squirtle => 7,
+            Self::Bulbasaur => 8,
+        }
     }
 }
 
@@ -2228,6 +2307,13 @@ mod tests {
             hp: 0
         }));
         assert!(Target::parse("shiny:15,15,15,15").is_err());
+        assert_eq!(KantoStarter::parse("squirtle").unwrap().species(), 0xb1);
+        assert_eq!(KantoStarter::parse("bulbasaur").unwrap().ball_x(), 8);
+        assert!(KantoStarter::parse("pikachu").is_err());
+        assert_eq!(
+            Target::perfect(crate::game::Game::Blue),
+            Target::parse("15,15,15,15").unwrap()
+        );
         assert_eq!(
             Target::perfect(crate::game::Game::Crystal),
             Target::parse("shiny:15,10,10,10").unwrap()
