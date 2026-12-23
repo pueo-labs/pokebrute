@@ -18,15 +18,19 @@ use std::{
 const REQUEST_LIMIT: Duration = Duration::from_secs(5);
 /// How long a request that publishes files may take.
 const PUBLISH_LIMIT: Duration = Duration::from_secs(60);
-/// How long a dropped client waits for the worker to save and exit.
-const EXIT_LIMIT: Duration = Duration::from_secs(10);
+/// How long a checkpoint may take: native state capture, then one publish.
+const CHECKPOINT_LIMIT: Duration = Duration::from_secs(20);
+/// How long a dropped client waits for the worker to save and exit: as long
+/// as a publish may take, so slow storage is not cut off partway.
+const EXIT_LIMIT: Duration = PUBLISH_LIMIT;
 
 pub struct Client {
     session: std::path::PathBuf,
     child: Arc<Mutex<Child>>,
     /// None once closed, which asks the worker to save and exit.
     input: Option<ChildStdin>,
-    output: BufReader<ChildStdout>,
+    /// None once dropped, so a worker blocked writing a reply is not stuck.
+    output: Option<BufReader<ChildStdout>>,
     /// When the outstanding request started, and how long it may take.
     pending: Arc<Mutex<Option<(Instant, Duration)>>>,
     running: Arc<AtomicBool>,
@@ -123,7 +127,7 @@ impl Client {
             session: session.unwrap_or(Path::new("")).to_owned(),
             child,
             input: Some(input),
-            output,
+            output: Some(output),
             pending,
             running,
             watchdog: Some(watchdog),
@@ -138,13 +142,11 @@ impl Client {
     pub fn request(&mut self, command: Command) -> Result<Reply> {
         // Commands that publish files fsync several times; on slow storage
         // they get longer before the watchdog ends the worker mid-publish.
-        let limit = if matches!(
-            command,
-            Command::Stop | Command::Export | Command::Flush | Command::Checkpoint { .. }
-        ) {
-            PUBLISH_LIMIT
-        } else {
-            REQUEST_LIMIT
+        let limit = match command {
+            Command::Stop | Command::Export | Command::Flush => PUBLISH_LIMIT,
+            // Mostly native work, then one publish.
+            Command::Checkpoint { .. } => CHECKPOINT_LIMIT,
+            _ => REQUEST_LIMIT,
         };
         *self.pending.lock().unwrap() = Some((Instant::now(), limit));
         let result = (|| {
@@ -152,7 +154,7 @@ impl Client {
             serde_json::to_writer(&mut *input, &command)?;
             input.write_all(b"\n")?;
             input.flush()?;
-            read_reply(&mut self.output)
+            read_reply(self.output.as_mut().ok_or("Worker output is closed")?)
         })();
         *self.pending.lock().unwrap() = None;
         result
@@ -165,7 +167,7 @@ impl Client {
         }
         // Keep the watchdog active until the process exits, including native
         // deinitialization. Drop remains the bounded crash fallback.
-        *self.pending.lock().unwrap() = Some((Instant::now(), PUBLISH_LIMIT));
+        *self.pending.lock().unwrap() = Some((Instant::now(), REQUEST_LIMIT));
         loop {
             let status = self.child.lock().unwrap().try_wait()?;
             if let Some(status) = status {
@@ -187,6 +189,9 @@ impl Drop for Client {
         // exit; killing it at once would lose a save made moments ago. A
         // worker that does not exit in time is killed.
         drop(self.input.take());
+        // A worker blocked writing a reply nobody reads gets a broken pipe
+        // instead, and still publishes on its error path.
+        drop(self.output.take());
         let deadline = Instant::now() + EXIT_LIMIT;
         let mut child = self.child.lock().unwrap();
         while Instant::now() < deadline {

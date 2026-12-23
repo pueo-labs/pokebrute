@@ -106,6 +106,10 @@ impl Store {
         self.sequence() > revision && !self.game.same_progress(save, &self.save)
     }
 
+    pub(super) fn unpublished(&self, save: &[u8]) -> bool {
+        !self.game.same_save_block(save, &self.save)
+    }
+
     pub(super) fn sequence(&self) -> u64 {
         self.head.as_ref().map_or(0, |revision| revision.sequence)
     }

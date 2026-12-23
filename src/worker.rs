@@ -72,7 +72,8 @@ pub(crate) struct Worker<R: CoreRuntime = Runtime> {
     /// Memory at the end of the most recent frame, when it was sampled.
     pub(crate) last_memory: Option<(u64, Vec<u8>)>,
     /// Transient engine state from `Mark`: state, SRAM, and frame.
-    pub(crate) mark: Option<(Vec<u8>, Vec<u8>, u64)>,
+    /// Engine state, SRAM, frame, and the published revision when marked.
+    pub(crate) mark: Option<(Vec<u8>, Vec<u8>, u64, u64)>,
 }
 
 #[derive(Default)]
@@ -109,6 +110,29 @@ impl<R: CoreRuntime> Worker<R> {
 
     /// Adopt restored engine state at `frame`: nothing observed or planned
     /// before it applies.
+    /// Why loading `save`, captured at published revision `revision`, would
+    /// lose a save: one published since, or one the game has written that
+    /// is not published yet. None when it is safe.
+    fn rollback(&mut self, save: &[u8], revision: u64, what: &str) -> Result<Option<String>> {
+        if self.session.moved_past(save, revision) {
+            return Ok(Some(format!(
+                "The game was saved after {what} (revision {} is newer than {revision}), so going back to it would roll that save back. Nothing was restored. Branch a new session from a checkpoint instead.",
+                self.session.revision()
+            )));
+        }
+        let current = self.runtime.save()?;
+        let game = self.session.game;
+        if game.inspect_save(&current).is_ok()
+            && self.session.unpublished(&current)
+            && !game.same_save_block(&current, save)
+        {
+            return Ok(Some(format!(
+                "The game has just saved and that save is not published yet, so going back to {what} would lose it. Nothing was restored. Try again in a moment."
+            )));
+        }
+        Ok(None)
+    }
+
     pub(crate) fn restored(&mut self, frame: u64, owner: Owner) {
         self.frame = frame;
         self.checked_frame = frame;
@@ -276,23 +300,19 @@ impl<R: CoreRuntime> Worker<R> {
                 } else {
                     let engine = self.runtime.engine().to_owned();
                     match self.session.load_checkpoint(&checkpoint, &engine) {
-                        Ok(loaded)
-                            if self
-                                .session
-                                .moved_past(&loaded.save, loaded.receipt.save_revision) =>
-                        {
-                            out.error = Some(format!(
-                                "The game was saved after checkpoint {checkpoint} (revision {} is newer than {}), so restoring it would roll that save back. Nothing was restored. Branch a new session from the checkpoint instead.",
-                                self.session.revision(),
-                                loaded.receipt.save_revision
-                            ));
-                        }
-                        Ok(loaded) => {
-                            self.runtime.load_state(&loaded.state, &loaded.save)?;
-                            self.mark = None;
-                            self.restored(loaded.receipt.frame, owner);
-                            out.checkpoint = Some(checkpoint);
-                        }
+                        Ok(loaded) => match self.rollback(
+                            &loaded.save,
+                            loaded.receipt.save_revision,
+                            &format!("checkpoint {checkpoint}"),
+                        )? {
+                            Some(refusal) => out.error = Some(refusal),
+                            None => {
+                                self.runtime.load_state(&loaded.state, &loaded.save)?;
+                                self.mark = None;
+                                self.restored(loaded.receipt.frame, owner);
+                                out.checkpoint = Some(checkpoint);
+                            }
+                        },
                         Err(error) => out.error = Some(error.to_string()),
                     }
                 }
@@ -305,7 +325,7 @@ impl<R: CoreRuntime> Worker<R> {
                 } else {
                     let state = self.runtime.save_state()?;
                     let save = self.runtime.save()?;
-                    self.mark = Some((state, save, self.frame));
+                    self.mark = Some((state, save, self.frame, self.session.revision()));
                 }
             }
             Command::Rewind { epoch, owner } => {
@@ -313,10 +333,13 @@ impl<R: CoreRuntime> Worker<R> {
                     out.error = Some("Acknowledge recovered progress before rewinding".into());
                 } else if !self.authorized(owner, epoch) {
                     out.error = Some("Rejected stale rewind authority".into());
-                } else if let Some((state, save, frame)) = &self.mark {
-                    self.runtime.load_state(state, save)?;
-                    let frame = *frame;
-                    self.restored(frame, owner);
+                } else if let Some((state, save, frame, revision)) = self.mark.clone() {
+                    if let Some(refusal) = self.rollback(&save, revision, "the mark")? {
+                        out.error = Some(refusal);
+                    } else {
+                        self.runtime.load_state(&state, &save)?;
+                        self.restored(frame, owner);
+                    }
                 } else {
                     out.error = Some("No mark to rewind to".into());
                 }
@@ -379,10 +402,16 @@ pub(crate) fn serve<R: CoreRuntime, I: Read, O: Write>(
         // End of input: keep a valid in-game save before exiting.
         Ok(true) => final_persist(worker),
         Ok(false) => Ok(()),
-        // Any failure still tries to keep the game's save; the failure is
-        // what is reported.
+        // A failure still keeps the game's save, but only SRAM the autosave
+        // check has seen unchanged: a failure can land while the game is
+        // writing its save, or partway through loading a checkpoint. The
+        // failure is what is reported.
         Err(error) => {
-            let _ = final_persist(worker);
+            if let Ok(bytes) = worker.runtime.save()
+                && worker.observed_save.as_deref() == Some(bytes.as_slice())
+            {
+                let _ = final_persist(worker);
+            }
             Err(error)
         }
     }
@@ -1193,6 +1222,118 @@ mod tests {
         assert!(error.contains("roll that save back"), "{error}");
         assert_eq!(worker.runtime.save_bytes, progress);
         assert_eq!(worker.session.revision(), 1);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn restore_discards_a_write_outside_the_save_block() {
+        // Crystal writes party mail when an egg is handed over, without
+        // saving; going back to try again must stay allowed.
+        let (mut worker, dir) = new_mock_worker(false);
+        worker.runtime.state_bytes[..4]
+            .copy_from_slice(&pokebrute::session::checkpoint::STATE_MAGIC.to_le_bytes());
+        worker.control.transition(Owner::Agent);
+        let epoch = worker.control.epoch();
+        let mut out = Outcome::default();
+        worker.handle(Command::Flush, &mut out).unwrap();
+        out = Outcome::default();
+        worker
+            .handle(
+                Command::Checkpoint {
+                    label: "egg".into(),
+                    epoch,
+                    owner: Owner::Agent,
+                },
+                &mut out,
+            )
+            .unwrap();
+        let egg = out.checkpoint.expect("checkpoint id");
+        worker.runtime.save_bytes[0x1000] ^= 0xff;
+        assert!(
+            game::Game::Yellow
+                .inspect_save(&worker.runtime.save_bytes)
+                .is_ok()
+        );
+        out = Outcome::default();
+        worker
+            .handle(
+                Command::Restore {
+                    checkpoint: egg,
+                    epoch,
+                    owner: Owner::Agent,
+                },
+                &mut out,
+            )
+            .unwrap();
+        assert!(out.error.is_none(), "{:?}", out.error);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rewind_and_restore_refuse_to_lose_a_save() {
+        let (mut worker, dir) = new_mock_worker(false);
+        worker.runtime.state_bytes[..4]
+            .copy_from_slice(&pokebrute::session::checkpoint::STATE_MAGIC.to_le_bytes());
+        worker.control.transition(Owner::Agent);
+        let epoch = worker.control.epoch();
+        let progress = worker.runtime.save_bytes.clone();
+        let agent = |worker: &mut Worker<MockRuntime>, command| {
+            let mut out = Outcome::default();
+            worker.handle(command, &mut out).unwrap();
+            out
+        };
+
+        // Before any save: a checkpoint and a mark on blank SRAM.
+        worker.runtime.save_bytes = vec![0; game::SAVE_SIZE];
+        let before = agent(
+            &mut worker,
+            Command::Checkpoint {
+                label: "before".into(),
+                epoch,
+                owner: Owner::Agent,
+            },
+        )
+        .checkpoint
+        .unwrap();
+        agent(
+            &mut worker,
+            Command::Mark {
+                epoch,
+                owner: Owner::Agent,
+            },
+        );
+
+        // The game saves; nothing is published yet.
+        worker.runtime.save_bytes = progress.clone();
+        let error = agent(
+            &mut worker,
+            Command::Restore {
+                checkpoint: before.clone(),
+                epoch,
+                owner: Owner::Agent,
+            },
+        )
+        .error
+        .expect("unpublished save protected");
+        assert!(error.contains("not published yet"), "{error}");
+        assert_eq!(worker.runtime.save_bytes, progress);
+
+        // Once published, rewinding to the mark is refused too.
+        agent(&mut worker, Command::Flush);
+        assert_eq!(worker.session.revision(), 1);
+        let error = agent(
+            &mut worker,
+            Command::Rewind {
+                epoch,
+                owner: Owner::Agent,
+            },
+        )
+        .error
+        .expect("published save protected");
+        assert!(error.contains("roll that save back"), "{error}");
+        assert_eq!(worker.runtime.save_bytes, progress);
 
         let _ = fs::remove_dir_all(dir);
     }

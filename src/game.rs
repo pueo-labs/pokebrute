@@ -61,6 +61,22 @@ impl Game {
         }
     }
 
+    /// The main save block an in-game save rewrites, with its check values
+    /// and checksum. Other writes, such as Crystal's party mail when an egg is
+    /// handed over, leave it alone.
+    pub fn save_block(self) -> std::ops::Range<usize> {
+        match self {
+            Game::Yellow | Game::Blue | Game::Red => 0x2598..0x3524,
+            Game::Crystal => bank1(0xa008)..bank1(0xad10),
+        }
+    }
+
+    /// Whether two SRAM images hold the same main save block.
+    pub fn same_save_block(self, a: &[u8], b: &[u8]) -> bool {
+        let block = self.save_block();
+        a.len() == b.len() && a.len() >= block.end && a[block.clone()] == b[block]
+    }
+
     /// Whether two SRAM images hold the same saved progress: equal outside
     /// the game's scratch memory.
     pub fn same_progress(self, a: &[u8], b: &[u8]) -> bool {

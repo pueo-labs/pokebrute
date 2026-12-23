@@ -876,7 +876,10 @@ fn run_hunt(
                 .and_then(|bytes| game.inspect_save(&bytes));
                 let confirmed = saved
                     .as_ref()
-                    .is_ok_and(|saved| saved.party.iter().any(|member| member.dvs == best.dvs));
+                    // The starter is the first member, as the command line checks.
+                    .is_ok_and(|saved| {
+                        saved.party.first().map(|member| member.dvs) == Some(best.dvs)
+                    });
                 if !confirmed {
                     return Err(format!(
                         "the saved game does not show the starter with {}; it stays in {kept_copy}",
@@ -891,8 +894,13 @@ fn run_hunt(
                     let _ = pokebrute::session::starter_result::save(files.session, &receipt);
                     driver.state.lock().unwrap().saved_starter = Some(receipt);
                 }
-                if let Some(session_path) = best.session.as_deref() {
-                    let _ = pokebrute::session::remove_branch(Path::new(session_path));
+                if let Some(session_path) = best.session.as_deref()
+                    && let Err(error) = pokebrute::session::remove_branch(Path::new(session_path))
+                {
+                    state
+                        .lock()
+                        .unwrap()
+                        .event(&format!("The search copy was kept: {error}"));
                 }
                 return Ok((
                     format!("{name} is yours"),

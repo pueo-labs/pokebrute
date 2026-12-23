@@ -26,6 +26,10 @@ Manual launch, observation, each task, starter search, each hunt method, save ex
 
 The same session is the shiny-hunting platform and the co-player. A new supported game is its own adapter, not a flag on an existing one. mGBA covers Game Boy, Game Boy Color, and Game Boy Advance only. A hunt method on that game uses the played-encounter, per-method odds, per-worker log, and two-revision proof in [SHINY-01](#shiny-01-detection-through-acquisition). An unknown build may be opened for manual play. Exact stats, shininess, and automated export stay disabled. Fan-game rules are not inherited from the retail base.
 
+## Results come from play
+
+A hunt or search must produce its result through the game's own play: retry from a saved or checkpointed point, observe the outcome, and repeat. No path may write a Pokémon, its stats, or other game values into SRAM or emulator memory to create or improve a result, or seed or steer the game's random number generator. Memory may be read to observe. A kept result must be reproduced through ordinary input from the recorded starting point and saved through the in-game save menu, and the exported save must be checked to contain it. A target the game does not produce within the search must be reported as not met, with the best found. This applies to every supported game and to every new adapter.
+
 ## Sessions, viewing, and saves
 
 ### VIEW-01 Live game and understandable controls

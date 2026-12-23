@@ -426,6 +426,12 @@ impl Session {
         self.store.moved_past(save, revision)
     }
 
+    /// Whether `save` holds an in-game save the newest revision does not:
+    /// its main save block differs.
+    pub fn unpublished(&self, save: &[u8]) -> bool {
+        self.store.unpublished(save)
+    }
+
     pub fn revision(&self) -> u64 {
         self.store.sequence()
     }

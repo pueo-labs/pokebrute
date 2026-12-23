@@ -6,6 +6,12 @@ PokéBrute is a planned Pokémon co-player for your own game and save. Hand over
 
 See the [development guide](docs/development.md) to build and run the current integration. `pokebrute library` and the Library screen list what each session's saved revisions hold, read only. An agent can use the same bounded commands through `pokebrute mcp`, a local server over standard input and output, with the skill and plugin in `agent/`; it has no tool that edits a save. Valid in-game saves are preserved as immutable revisions and reopened automatically; recovery from damaged newer revisions requires acknowledgment. [Save protection](docs/save-safety.md) describes the limits: checkpoint lineage, shiny discovery protection, complete progress round trips, and model integration remain unfinished.
 
+## Earned by play, never edited
+
+PokéBrute does what a patient player does, thousands of times faster: save, try, check, and repeat until the game gives what you want. It never writes a Pokémon, its stats, or any other value into a save, and it does not manipulate the random number generator. Every Pokémon it keeps is one the game itself produced in ordinary play, saved through the game's own menu. It is the same thing you could do by hand, only quicker. This applies to every game it supports. A target the game cannot produce through play is reported as not found, never filled in. See [how a shiny hunt works](docs/shiny-hunting.md).
+
+Your cartridge's data is protected the same way: every write is backed up first, checked before and after, and refused when anything looks wrong.
+
 ## Three ways to play
 
 | Mode | Your objective | Intended behavior |
