@@ -28,6 +28,8 @@ Gen 2 stores four DVs (Attack, Defense, Speed, Special), each 0 to 15, so there 
 
 PokeBrute hunts for the perfect starter by default and keeps going until it finds it, even when that takes hours; `--target shiny` settles for any shiny. What perfect means depends on the game: in Crystal it is the best shiny, in Yellow (no shinies) it is 15 in all four DVs, and for the Odd Egg, whose only shiny is 2/10/10/10, it is that egg.
 
+Gen 1 games show no shinies, but they roll the same four DVs, and the Time Capsule carries DVs unchanged into Gold, Silver, and Crystal, where the Gen 2 rule applies. So `--target shiny` and `--target shiny:15,10,10,10` work in Yellow too: they find a Pikachu that is shiny once traded to Gen 2.
+
 A shiny's Defense, Speed and Special are fixed at 10, so no shiny has perfect DVs. The strongest shiny maximizes the only DV left free, Attack. A shiny target that asks for more than 10 in those three is refused, because it can never be met.
 
 The attempt count to the first shiny follows a geometric distribution, so luck matters. With 1 in 8,192 odds, half of all hunts need more than 5,678 attempts, one in ten needs more than 18,862, and one in a hundred more than 37,724. `hunt-stats` reports `chance_by_then`, the share of fair hunts that would have found a shiny by the attempt this one did: 0.5 is average, lower is lucky.

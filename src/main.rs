@@ -620,9 +620,6 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
         Some("best") => None,
         Some(text) => Some(search::Target::parse(text)?),
     };
-    if game == game::Game::Yellow && target.is_some_and(|target| target.shiny) {
-        return Err("Yellow has no shiny Pokemon; use a DV target".into());
-    }
     if game == game::Game::Yellow && get("--starter").is_some() {
         return Err("--starter applies to Crystal; Yellow's starter is Pikachu".into());
     }
@@ -697,10 +694,13 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
         )?),
         _ => None,
     };
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&serde_json::json!({ "report": report, "export": export }))?
-    );
+    let mut output = serde_json::json!({ "report": report, "export": export });
+    if game == game::Game::Yellow && target.is_some_and(|target| target.shiny) {
+        output["note"] = serde_json::json!(
+            "Yellow shows no shinies. These DVs are shiny once the Pokemon is traded to Gold, Silver, or Crystal through the Time Capsule, which keeps DVs as they are."
+        );
+    }
+    println!("{}", serde_json::to_string_pretty(&output)?);
     Ok(())
 }
 

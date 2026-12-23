@@ -112,7 +112,10 @@ impl Game {
                 ),
                 can("co-play", "Route 1, Viridian City, and its Pokemon Center."),
                 can("starter search", "Pikachu's DVs."),
-                cannot("shiny hunt", "Yellow has no shiny Pokemon."),
+                can(
+                    "shiny hunt",
+                    "Pikachu DVs that are shiny once traded to Gen 2 through the Time Capsule.",
+                ),
                 can("export", "A 32,768-byte cartridge save with a receipt."),
             ],
             Game::Crystal => [
