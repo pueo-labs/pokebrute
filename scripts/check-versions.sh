@@ -21,6 +21,34 @@ toolchain=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
 [ -n "$schema" ] || { echo "error: could not read SCHEMA_VERSION from src/observation.rs" >&2; exit 1; }
 [ -n "$toolchain" ] || { echo "error: could not read channel from rust-toolchain.toml" >&2; exit 1; }
 
+# A value must appear as a whole token next to its label: "ABI 4" must not
+# pass for ABI 5 because the same line names mGBA 0.10.5. A token ends at a
+# non-digit, or at a dot that does not start another number.
+end='([^0-9.]|\.([^0-9]|$)|$)'
+literal() { printf '%s' "${1//./\\.}"; }
+version_re="(^|[^0-9.])$(literal "$version")$end"
+abi_re="ABI (version )?$abi$end"
+protocol_re="[Pp]rotocol (version )?$protocol$end"
+schema_re="[Ss]chema (version )?$schema$end"
+toolchain_re="(^|[^0-9.])$(literal "$toolchain")$end"
+
+# Known-bad inputs the patterns must reject, so the check cannot pass drift.
+self_test() {
+    local pattern="$1" line="$2" want="$3"
+    if [[ "$line" =~ $pattern ]]; then got=match; else got=reject; fi
+    if [ "$got" != "$want" ]; then
+        echo "error: self-test: '$line' should $want against $pattern" >&2
+        exit 1
+    fi
+}
+self_test "ABI (version )?5$end" "Pinned GB bridge (ABI 4) mGBA 0.10.5" reject
+self_test "ABI (version )?1$end" "Native bridge ABI 14 provides" reject
+self_test "ABI (version )?4$end" "Pinned GB bridge (ABI 4) <!-- current:abi -->" match
+self_test "ABI (version )?4$end" "ABI version 4." match
+self_test "(^|[^0-9.])0\.4\.0$end" "version 0x4y0 is" reject
+self_test "(^|[^0-9.])0\.4\.0$end" "version 10.4.0 is" reject
+self_test "(^|[^0-9.])0\.4\.0$end" "Version 0.4.0 is a preview" match
+
 tmp_err=$(mktemp)
 trap 'rm -f "$tmp_err"' EXIT
 
@@ -45,11 +73,11 @@ check_tag() {
     fi
 }
 
-check_tag "<!-- current:version -->" "$version" "package version"
-check_tag "<!-- current:abi -->" "$abi" "ABI version"
-check_tag "<!-- current:protocol -->" "$protocol" "worker protocol version"
-check_tag "<!-- current:observation_schema -->" "$schema" "observation schema version"
-check_tag "<!-- current:rust_toolchain -->" "$toolchain" "Rust toolchain"
+check_tag "<!-- current:version -->" "$version_re" "package version"
+check_tag "<!-- current:abi -->" "$abi_re" "ABI version"
+check_tag "<!-- current:protocol -->" "$protocol_re" "worker protocol version"
+check_tag "<!-- current:observation_schema -->" "$schema_re" "observation schema version"
+check_tag "<!-- current:rust_toolchain -->" "$toolchain_re" "Rust toolchain"
 
 # The agent plugin manifest is JSON and cannot carry a marker comment.
 plugin=$(sed -n 's/^  "version": "\(.*\)",/\1/p' agent/.claude-plugin/plugin.json)
