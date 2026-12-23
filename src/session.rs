@@ -74,6 +74,7 @@ fn prefix(game: Game) -> &'static str {
     match game {
         Game::Yellow => "yellow",
         Game::Blue => "blue",
+        Game::Red => "red",
         Game::Crystal => "crystal",
     }
 }

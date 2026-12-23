@@ -416,7 +416,9 @@ fn is_starter(observation: &Observation, species: u8) -> bool {
         CRYSTAL_STARTERS
             .iter()
             .any(|starter| starter.species() == species)
-    } else if observation.game_id == crate::game::Game::Blue.id() {
+    } else if crate::game::Game::from_id(&observation.game_id)
+        .is_some_and(crate::game::Game::red_or_blue)
+    {
         KANTO_STARTERS
             .iter()
             .any(|starter| starter.species() == species)

@@ -280,7 +280,7 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "starter-search",
-        usage: "Usage: pokebrute starter-search --session DIRECTORY [options]\n  --session DIRECTORY  Session to search. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --attempts N  Attempts to run. Default: until the target is met, through\n                5000000 delays; 64 with --target best. Not with --delay.\n  --target SPEC  perfect, shiny, best, ATK,DEF,SPD,SPC (0-15 each), or\n                 shiny:ATK,DEF,SPD,SPC (at least these DVs and shiny).\n                 perfect is the game's best: Crystal 15/10/10/10 shiny,\n                 Red, Blue, and Yellow 15/15/15/15. best keeps the best in\n                 the budget. Default: perfect.\n  --starter NAME  Crystal: chikorita, cyndaquil, or totodile (default\n                  cyndaquil). Blue: charmander, squirtle, or bulbasaur\n                  (default charmander).\n  --checkpoint ID  Checkpoint to replay. Default: walk to the starter first.\n  --from-delay N  First delay to try, to continue an earlier hunt. Default: 0.\n  --delay N  Replay one delay. Requires --checkpoint. Default: none.\n  --workers N  Parallel workers, 1 to 64. Default: 1.\n  --admission MODE  measured or fixed. Default: measured.\n  --save VALUE  Only best writes the starter into the game. Default: off.\nSearch starter DVs across parallel worker sessions.",
+        usage: "Usage: pokebrute starter-search --session DIRECTORY [options]\n  --session DIRECTORY  Session to search. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --attempts N  Attempts to run. Default: until the target is met, through\n                5000000 delays; 64 with --target best. Not with --delay.\n  --target SPEC  perfect, shiny, best, ATK,DEF,SPD,SPC (0-15 each), or\n                 shiny:ATK,DEF,SPD,SPC (at least these DVs and shiny).\n                 perfect is the game's best: Crystal 15/10/10/10 shiny,\n                 Red, Blue, and Yellow 15/15/15/15. best keeps the best in\n                 the budget. Default: perfect.\n  --starter NAME  Crystal: chikorita, cyndaquil, or totodile (default\n                  cyndaquil). Red, Blue: charmander, squirtle, bulbasaur\n                  (default charmander).\n  --checkpoint ID  Checkpoint to replay. Default: walk to the starter first.\n  --from-delay N  First delay to try, to continue an earlier hunt. Default: 0.\n  --delay N  Replay one delay. Requires --checkpoint. Default: none.\n  --workers N  Parallel workers, 1 to 64. Default: 1.\n  --admission MODE  measured or fixed. Default: measured.\n  --save VALUE  Only best writes the starter into the game. Default: off.\nSearch starter DVs across parallel worker sessions.",
         options: &[
             value("--session"),
             value("--backend"),
@@ -627,7 +627,9 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
         Some(text) => Some(search::Target::parse(text)?),
     };
     if game == game::Game::Yellow && get("--starter").is_some() {
-        return Err("--starter applies to Crystal and Blue; Yellow's starter is Pikachu".into());
+        return Err(
+            "--starter applies to Crystal, Red, and Blue; Yellow's starter is Pikachu".into(),
+        );
     }
     // Crystal's starter is chosen on Elm's table, Red and Blue's on Oak's.
     let starter = match game {
@@ -638,7 +640,7 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
         _ => search::CrystalStarter::Cyndaquil,
     };
     let kanto_starter = match game {
-        game::Game::Blue => get("--starter")
+        game::Game::Red | game::Game::Blue => get("--starter")
             .map(search::KantoStarter::parse)
             .transpose()?
             .unwrap_or(search::KantoStarter::Charmander),
@@ -669,7 +671,9 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
             match game {
                 game::Game::Yellow => search::route_to_starter(&mut driver)?,
                 game::Game::Crystal => search::route_to_crystal_starter(&mut driver, starter)?,
-                game::Game::Blue => search::route_to_kanto_starter(&mut driver, kanto_starter)?,
+                game::Game::Red | game::Game::Blue => {
+                    search::route_to_kanto_starter(&mut driver, kanto_starter)?
+                }
             };
             driver.checkpoint(search::BASE_LABEL)?
         }

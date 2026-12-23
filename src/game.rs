@@ -16,6 +16,9 @@ pub const YELLOW_SHA256: &str = "8cbaa499397e4f1a679c992ea9382a2dd7942ab398b48c1
 /// English Pokemon Blue (UE), the build pret/pokered reproduces (SHA-1
 /// d7037c83e1ae5b39bde3c30787637ba1d4c48ce2).
 pub const BLUE_SHA256: &str = "2a951313c2640e8c2cb21f25d1db019ae6245d9c7121f754fa61afd7bee6452d";
+/// English Pokemon Red (UE), the build pret/pokered reproduces (SHA-1
+/// ea9bcae617fdf159b045185467ae58b2e4a48b9a).
+pub const RED_SHA256: &str = "5ca7ba01642a3b27b0cc0b5349b52792795b62d3ed977e98a09390659af96b7b";
 pub const CRYSTAL_SHA256: &str = "fdcc3c8c43813cf8731fc037d2a6d191bac75439c34b24ba1c27526e6acdc8a2";
 pub const SAVE_SIZE: usize = 32_768;
 pub const ROM_SIZE: usize = 1_048_576;
@@ -31,14 +34,20 @@ pub enum Game {
     Yellow,
     Crystal,
     Blue,
+    Red,
 }
 
 impl Game {
-    pub const ALL: [Game; 3] = [Game::Yellow, Game::Crystal, Game::Blue];
+    pub const ALL: [Game; 4] = [Game::Yellow, Game::Crystal, Game::Blue, Game::Red];
 
     /// Red, Blue, and Yellow: no shinies, one Special DV, and the Gen 1 save.
     pub fn gen1(self) -> bool {
-        matches!(self, Game::Yellow | Game::Blue)
+        matches!(self, Game::Yellow | Game::Blue | Game::Red)
+    }
+
+    /// Red and Blue: one memory layout, and three starters on Oak's table.
+    pub fn red_or_blue(self) -> bool {
+        matches!(self, Game::Red | Game::Blue)
     }
 
     /// SRAM the game uses as scratch memory rather than saved progress. Gen 1
@@ -47,7 +56,7 @@ impl Game {
     /// and padding before sHallOfFame); Crystal keeps sScratch there.
     pub fn scratch_sram(self) -> std::ops::Range<usize> {
         match self {
-            Game::Yellow | Game::Blue => 0..0x598,
+            Game::Yellow | Game::Blue | Game::Red => 0..0x598,
             Game::Crystal => 0..0x600,
         }
     }
@@ -67,6 +76,7 @@ impl Game {
         match self {
             Game::Yellow => "yellow-en-canonical",
             Game::Blue => "blue-en",
+            Game::Red => "red-en",
             Game::Crystal => "crystal-en-1.1",
         }
     }
@@ -75,6 +85,7 @@ impl Game {
         match self {
             Game::Yellow => "Yellow",
             Game::Blue => "Blue",
+            Game::Red => "Red",
             Game::Crystal => "Crystal",
         }
     }
@@ -83,6 +94,7 @@ impl Game {
         match self {
             Game::Yellow => YELLOW_SHA256,
             Game::Blue => BLUE_SHA256,
+            Game::Red => RED_SHA256,
             Game::Crystal => CRYSTAL_SHA256,
         }
     }
@@ -98,7 +110,7 @@ impl Game {
             .into_iter()
             .find(|game| game.rom_sha256() == hash)
             .ok_or_else(|| {
-                "Unsupported ROM: no adapter exists for this exact build (supported: English Yellow, Blue, Crystal 1.1)"
+                "Unsupported ROM: no adapter exists for this exact build (supported: English Red, Blue, Yellow, Crystal 1.1)"
                     .into()
             })
     }
@@ -130,7 +142,7 @@ impl Game {
                 ),
                 can("export", "A 32,768-byte cartridge save with a receipt."),
             ],
-            Game::Blue => [
+            Game::Red | Game::Blue => [
                 can(
                     "play",
                     "Keyboard or gamepad, with in-game saves kept as revisions.",
@@ -170,7 +182,7 @@ impl Game {
         match self {
             // Red and Blue keep the same save layout as Yellow (pret
             // ram/sram.asm), checked symbol by symbol.
-            Game::Yellow | Game::Blue => inspect_yellow_save(save),
+            Game::Yellow | Game::Blue | Game::Red => inspect_yellow_save(save),
             Game::Crystal => inspect_crystal_save(save),
         }
     }
@@ -197,14 +209,14 @@ pub fn observe(
 ) -> crate::observation::Observation {
     match game {
         Game::Yellow => observe::observe(rom, previous, current, frame),
-        Game::Blue => {
+        Game::Red | Game::Blue => {
             let mut observation = observe::observe(
                 rom,
                 &observe::from_red_blue(previous),
                 &observe::from_red_blue(current),
                 frame,
             );
-            observation.game_id = Game::Blue.id().into();
+            observation.game_id = game.id().into();
             observation
         }
         Game::Crystal => observe_crystal::observe(rom, previous, current, frame),
@@ -552,7 +564,7 @@ pub fn move_data(game: Game, id: u8) -> Option<MoveData> {
     let table: &[Option<tables::MoveRow>] = match game {
         // Blue's move table and type chart are byte-identical to Yellow's
         // in the two ROMs, and so are the species types in its base stats.
-        Game::Yellow | Game::Blue => &tables::MOVES,
+        Game::Yellow | Game::Blue | Game::Red => &tables::MOVES,
         Game::Crystal => &battle_tables::CRYSTAL_MOVES,
     };
     let (name, effect, power, kind, accuracy, pp) =
@@ -569,7 +581,7 @@ pub fn move_data(game: Game, id: u8) -> Option<MoveData> {
 
 pub fn species_types(game: Game, species: u8) -> Option<[u8; 2]> {
     let table: &[Option<[u8; 2]>] = match game {
-        Game::Yellow | Game::Blue => &tables::SPECIES_TYPES,
+        Game::Yellow | Game::Blue | Game::Red => &tables::SPECIES_TYPES,
         Game::Crystal => &battle_tables::CRYSTAL_SPECIES_TYPES,
     };
     table.get(usize::from(species)).copied().flatten()
@@ -579,7 +591,7 @@ pub fn species_types(game: Game, species: u8) -> Option<[u8; 2]> {
 /// defender's types; a single-type defender lists its type twice.
 pub fn effectiveness(game: Game, kind: u8, defender: [u8; 2]) -> u32 {
     let chart: &[(u8, u8, u8)] = match game {
-        Game::Yellow | Game::Blue => &tables::TYPE_MATCHUPS,
+        Game::Yellow | Game::Blue | Game::Red => &tables::TYPE_MATCHUPS,
         Game::Crystal => &battle_tables::CRYSTAL_TYPE_MATCHUPS,
     };
     let one = |target: u8| {

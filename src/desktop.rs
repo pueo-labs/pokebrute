@@ -344,12 +344,14 @@ fn tasks(
     // the save and checks the party itself.
     let no_team = team.is_some_and(<[Member]>::is_empty);
     let grind = match (game, no_team) {
-        (Game::Yellow | Game::Blue, false) => (
+        (Game::Yellow | Game::Blue | Game::Red, false) => (
             "Walks to Route 1, battles with the best moves, heals at home, and stops one level up."
                 .to_owned(),
             true,
         ),
-        (Game::Yellow | Game::Blue, true) => ("Needs a Pokémon first.".to_owned(), false),
+        (Game::Yellow | Game::Blue | Game::Red, true) => {
+            ("Needs a Pokémon first.".to_owned(), false)
+        }
         (Game::Crystal, _) => (
             "Co-play routes are written for Yellow and Blue so far.".to_owned(),
             false,
@@ -366,7 +368,7 @@ fn tasks(
                 "Tries many timings for Pikachu's hidden stats in background copies, then lets you keep the best.".to_owned(),
                 true,
             ),
-            Game::Crystal | Game::Blue => (
+            Game::Crystal | Game::Blue | Game::Red => (
                 "Tries many timings for the starter's hidden stats or a shiny in background copies, then lets you keep it.".to_owned(),
                 true,
             ),
@@ -421,8 +423,8 @@ pub fn run(session: &Path, backend: &Path) -> Result<()> {
     let game = Game::from_id(&manifest.game_id).ok_or("Unsupported session game")?;
     // Only Crystal shows shiny Pokémon; Crystal and Blue offer three starters.
     app.set_shiny_supported(game == Game::Crystal);
-    app.set_choose_starter(matches!(game, Game::Crystal | Game::Blue));
-    app.set_kanto_starters(game == Game::Blue);
+    app.set_choose_starter(matches!(game, Game::Crystal | Game::Blue | Game::Red));
+    app.set_kanto_starters(game.red_or_blue());
     let state = Arc::new(Mutex::new(State::new()));
     state.lock().unwrap().game = Some(game);
     // The stream stays on this thread; the supervisor only feeds its queue.
@@ -647,7 +649,7 @@ fn connect(app: &App, state: &Arc<Mutex<State>>, game: Game, session: &Path) {
                         state.panel = Some("result");
                         let name = match game {
                             Game::Yellow => "Pikachu",
-                            Game::Crystal | Game::Blue => "Starter",
+                            Game::Crystal | Game::Blue | Game::Red => "Starter",
                         };
                         state.activity = Activity {
                             title: if saved.shiny {

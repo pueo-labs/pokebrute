@@ -341,7 +341,7 @@ impl Game {
         self.inspect_save(save)?;
         debug_assert_eq!(save.len(), SAVE_SIZE);
         Ok(match self {
-            Game::Yellow | Game::Blue => yellow(save),
+            Game::Yellow | Game::Blue | Game::Red => yellow(save),
             Game::Crystal => crystal(save),
         })
     }
