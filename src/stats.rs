@@ -57,6 +57,9 @@ pub struct Luck {
     pub expected_shinies: f64,
     pub strongest_shinies: usize,
     pub expected_strongest_shinies: f64,
+    /// The same chance for the first strongest shiny (Attack 15).
+    pub first_strongest_attempt: Option<u32>,
+    pub strongest_chance_by_then: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -103,18 +106,26 @@ pub fn analyze(report: &Report) -> Stats {
         })
         .collect();
     let first = shinies.iter().map(|found| found.attempt).min();
+    let first_strongest = shinies
+        .iter()
+        .filter(|found| found.dvs.attack == 15)
+        .map(|found| found.attempt)
+        .min();
+    let chance = |odds: f64, attempt: u32| 1.0 - (1.0 - odds).powf(f64::from(attempt) + 1.0);
     let n = completed as f64;
     let luck = Luck {
         expected_attempts_per_shiny: 1.0 / SHINY_ODDS,
         first_shiny_attempt: first,
-        chance_by_then: first
-            .map(|attempt| 1.0 - (1.0 - SHINY_ODDS).powf(f64::from(attempt) + 1.0)),
+        chance_by_then: first.map(|attempt| chance(SHINY_ODDS, attempt)),
         expected_shinies: n * SHINY_ODDS,
         strongest_shinies: shinies
             .iter()
             .filter(|found| found.dvs.attack == 15)
             .count(),
         expected_strongest_shinies: n * STRONGEST_SHINY_ODDS,
+        first_strongest_attempt: first_strongest,
+        strongest_chance_by_then: first_strongest
+            .map(|attempt| chance(STRONGEST_SHINY_ODDS, attempt)),
     };
     Stats {
         game_id: report.game_id.clone(),
@@ -281,6 +292,9 @@ mod tests {
         assert_eq!(stats.shinies.len(), 1);
         assert_eq!(stats.luck.first_shiny_attempt, Some(99));
         assert_eq!(stats.luck.strongest_shinies, 1);
+        assert_eq!(stats.luck.first_strongest_attempt, Some(99));
+        let any = stats.luck.chance_by_then.unwrap();
+        assert!(stats.luck.strongest_chance_by_then.unwrap() < any);
         let chance = stats.luck.chance_by_then.unwrap();
         assert!((chance - (1.0 - (1.0 - SHINY_ODDS).powi(100))).abs() < 1e-12);
         assert!((stats.attempts_per_second - 50.0).abs() < 1e-9);

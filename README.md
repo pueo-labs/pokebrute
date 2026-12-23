@@ -62,6 +62,7 @@ The [roadmap](ROADMAP.md) is ordered by dependencies and observable completion c
 | [Product design](DESIGN.md) | User experience, shared decisions, and document ownership |
 | [Specification](docs/specification.md) | Stable acceptance requirements for the planned application |
 | [Development guide](docs/development.md) | Build/run commands, current behavior, evidence, and limitations |
+| [Shiny hunting](docs/shiny-hunting.md) | How a hunt works, the odds, measured hunts, and DV fairness checks |
 | [Roadmap](ROADMAP.md) | Priorities, dependencies, and acceptance gates |
 | [Architecture](docs/architecture.md) | State extraction, local decisions and models, controls, and saves |
 | [Language and stack](docs/stack-decision.md) | Rust/Go tradeoffs, native UI, dependency policy, and quality gates |
