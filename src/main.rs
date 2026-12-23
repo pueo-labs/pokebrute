@@ -27,7 +27,8 @@ fn main() {
     }
     match command.as_str() {
         "inspect" | "prepare" | "worker" | "smoke" | "starter-search" | "grind" | "hunt"
-        | "reach" | "travel" | "doctor" | "library" | "export" | "mcp" | "hunt-stats" => {}
+        | "reach" | "travel" | "doctor" | "library" | "export" | "mcp" | "hunt-stats"
+        | "hunt-charts" => {}
         #[cfg(feature = "desktop")]
         "play" => {}
         #[cfg(not(feature = "desktop"))]
@@ -97,6 +98,7 @@ fn run(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
         "smoke" => smoke(Path::new(option("--session")?), &options)?,
         "starter-search" => starter_search(&options)?,
         "hunt-stats" => hunt_stats(Path::new(option("--report")?))?,
+        "hunt-charts" => hunt_charts(option("--reports")?, Path::new(option("--out")?))?,
         "grind" => grind(&options)?,
         "hunt" => hunt(&options)?,
         "reach" => reach(&options)?,
@@ -176,6 +178,7 @@ Start here:
 Search:
   starter-search  Search starter DVs across parallel worker sessions
   hunt-stats      Speed, luck, and DV fairness of a starter-search report
+  hunt-charts     Charts and a table comparing starter-search reports
   hunt            Walk Crystal grass on one map and print the trial log
   reach           Walk Crystal to Route 29 grass and save there
 
@@ -277,6 +280,16 @@ const COMMANDS: &[CommandSpec] = &[
         name: "hunt-stats",
         usage: "Usage: pokebrute hunt-stats --report FILE\n  --report FILE  A starter-search report, as it printed it.\nSpeed, luck, and whether the rolled DVs look like fair dice.",
         options: &[value("--report"), flag("--help"), flag("-h")],
+    },
+    CommandSpec {
+        name: "hunt-charts",
+        usage: "Usage: pokebrute hunt-charts --reports LIST --out DIRECTORY\n  --reports LIST  LABEL=FILE pairs, comma separated: starter-search\n                  reports and the label to show for each.\n  --out DIRECTORY  Where to write the SVG charts, summary.json, table.md.\nCharts of time to target, luck, speed, repeated DVs, and DV values.",
+        options: &[
+            value("--reports"),
+            value("--out"),
+            flag("--help"),
+            flag("-h"),
+        ],
     },
     CommandSpec {
         name: "starter-search",
@@ -581,14 +594,52 @@ fn smoke(directory: &Path, options: &BTreeMap<String, String>) -> Result<()> {
 /// known attempt from an existing checkpoint, such as a hunt report's best.
 /// Analyze a starter-search report: the printed output or the bare report.
 fn hunt_stats(file: &Path) -> Result<()> {
-    let text = game::read_bounded(file, 256 * 1024 * 1024, "report")?;
-    let value: serde_json::Value = serde_json::from_slice(&text)?;
-    let report = value.get("report").cloned().unwrap_or(value);
-    let report: pokebrute::search::Report = serde_json::from_value(report)
-        .map_err(|error| format!("{} is not a starter-search report: {error}", file.display()))?;
+    let report = read_report(file)?;
     println!(
         "{}",
         serde_json::to_string_pretty(&pokebrute::stats::analyze(&report))?
+    );
+    Ok(())
+}
+
+fn read_report(file: &Path) -> Result<pokebrute::search::Report> {
+    let text = game::read_bounded(file, 256 * 1024 * 1024, "report")?;
+    let value: serde_json::Value = serde_json::from_slice(&text)?;
+    let report = value.get("report").cloned().unwrap_or(value);
+    Ok(serde_json::from_value(report)
+        .map_err(|error| format!("{} is not a starter-search report: {error}", file.display()))?)
+}
+
+fn hunt_charts(list: &str, out: &Path) -> Result<()> {
+    use pokebrute::charts;
+    let mut hunts = Vec::new();
+    for entry in list.split(',').filter(|entry| !entry.trim().is_empty()) {
+        let (label, file) = entry
+            .split_once('=')
+            .ok_or_else(|| format!("'{entry}' is not LABEL=FILE"))?;
+        hunts.push(charts::summarize(
+            label.trim(),
+            &read_report(Path::new(file.trim()))?,
+        ));
+    }
+    if hunts.is_empty() {
+        return Err("--reports names no reports".into());
+    }
+    std::fs::create_dir_all(out)?;
+    let mut written = Vec::new();
+    for chart in charts::draw(&hunts) {
+        std::fs::write(out.join(&chart.name), chart.svg)?;
+        written.push(chart.name);
+    }
+    std::fs::write(
+        out.join("summary.json"),
+        serde_json::to_string_pretty(&hunts)? + "\n",
+    )?;
+    std::fs::write(out.join("table.md"), charts::table(&hunts))?;
+    written.extend(["summary.json".to_owned(), "table.md".to_owned()]);
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({"out": out, "written": written}))?
     );
     Ok(())
 }

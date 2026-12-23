@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod catch;
+pub mod charts;
 pub mod client;
 pub mod control;
 pub mod egg;
