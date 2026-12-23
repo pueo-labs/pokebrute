@@ -30,7 +30,7 @@ fn main() {
     match command.as_str() {
         "inspect" | "prepare" | "worker" | "smoke" | "starter-search" | "grind" | "hunt"
         | "reach" | "travel" | "doctor" | "library" | "export" | "mcp" | "cart-info"
-        | "cart-dump" | "cart-verify" => {}
+        | "cart-dump" | "cart-verify" | "cart-write" => {}
         #[cfg(feature = "desktop")]
         "play" => {}
         #[cfg(not(feature = "desktop"))]
@@ -101,6 +101,11 @@ fn run(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
         "cart-info" => cart_info(&options)?,
         "cart-dump" => cart_dump(Path::new(option("--out")?), &options)?,
         "cart-verify" => cart_verify(Path::new(option("--save")?), &options)?,
+        "cart-write" => cart_write(
+            Path::new(option("--save")?),
+            Path::new(option("--backup")?),
+            &options,
+        )?,
         "starter-search" => starter_search(&options)?,
         "grind" => grind(&options)?,
         "hunt" => hunt(&options)?,
@@ -193,10 +198,11 @@ Tools:
   export          Write the newest saved revision as a labeled save file
   smoke           Exercise basic title, menu, and save cycles in a worker
 
-Cartridge reader (GB Operator, read only):
+Cartridge reader (GB Operator):
   cart-info       Show the reader firmware and the inserted cartridge
   cart-dump       Read a cartridge's ROM, save, and clock into new files
   cart-verify     Check that the cartridge holds a given save, byte for byte
+  cart-write      Replace a cartridge's save after a backup, and read it back
 
 Agents:
   mcp             Serve these commands to a local agent over stdin and stdout
@@ -370,6 +376,18 @@ const COMMANDS: &[CommandSpec] = &[
         options: &[value("--out"), value("--port"), flag("--help"), flag("-h")],
     },
     CommandSpec {
+        name: "cart-write",
+        usage: "Usage: pokebrute cart-write --save FILE --backup DIRECTORY [--confirm CODE]\n  --save FILE  Save to put on the cartridge, such as an export.\n  --backup DIRECTORY  New directory for the cartridge's current save.\n  --confirm CODE  The code a run without it printed. Without it,\n                  nothing is written: the plan and the code are shown.\n  --port DEVICE  Serial device of the reader.\nReplace a cartridge's save. The cartridge ROM must be the save's game,\nthe current save is backed up first, and the result is read back.\nThe clock and the ROM are never written.",
+        options: &[
+            value("--save"),
+            value("--backup"),
+            value("--confirm"),
+            value("--port"),
+            flag("--help"),
+            flag("-h"),
+        ],
+    },
+    CommandSpec {
         name: "cart-verify",
         usage: "Usage: pokebrute cart-verify --save FILE [--port DEVICE]\n  --save FILE  Save file the cartridge should now hold, such as an export.\n  --port DEVICE  Serial device of the reader.\n                 Default: the GB Operator found on USB (Linux).\nRead the cartridge save twice and compare it with FILE, byte for byte.\nA clock footer in FILE is not cartridge memory and is not compared.\nUse it after writing a save with Playback. Nothing is written.",
         options: &[value("--save"), value("--port"), flag("--help"), flag("-h")],
@@ -483,6 +501,124 @@ fn read_save_twice(
         );
     }
     Ok(first)
+}
+
+/// Replace a cartridge's save after identifying the destination and backing
+/// it up. A run without `--confirm` writes nothing and prints the code that
+/// authorizes this exact change: it covers the cartridge's current save and
+/// the new one, so a changed cartridge or file stops the write.
+fn cart_write(file: &Path, backup: &Path, options: &BTreeMap<String, String>) -> Result<()> {
+    let bytes = game::read_bounded(file, game::MAX_IMPORTED_SAVE, "save")?;
+    let new = game::cartridge_sram(&bytes)?.to_vec();
+    if backup.exists() {
+        return Err(format!(
+            "{} already exists; name a new backup directory",
+            backup.display()
+        )
+        .into());
+    }
+    let (mut reader, signature, cartridge) = gb_cartridge(options)?;
+    let rom = reader.read_game(&cartridge)?;
+    let game = game::Game::identify(&rom)
+        .map_err(|error| format!("The cartridge is not a supported game build: {error}"))?;
+    let new_summary = game
+        .inspect_save(&new)
+        .map_err(|error| format!("The file is not a valid {} save: {error}", game.name()))?;
+    // An export names the ROM it was made with; it must be this cartridge's.
+    let receipt = file.with_file_name("receipt.json");
+    if let Ok(text) = std::fs::read(&receipt) {
+        let receipt: serde_json::Value = serde_json::from_slice(&text)?;
+        if let Some(made_with) = receipt["rom_sha256"].as_str()
+            && made_with != game::sha256(&rom)
+        {
+            return Err("The file's receipt names a different ROM than this cartridge".into());
+        }
+    }
+    let current = read_save_twice(&mut reader, &cartridge)?;
+    if current == new {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "written": false,
+                "reason": "The cartridge already holds this save.",
+            }))?
+        );
+        return Ok(());
+    }
+    let code = game::sha256(&[current.as_slice(), new.as_slice()].concat())[..12].to_owned();
+    let current_summary = match game.inspect_save(&current) {
+        Ok(summary) => serde_json::to_value(summary)?,
+        Err(error) => serde_json::json!({ "error": error.to_string() }),
+    };
+    let mut plan = serde_json::json!({
+        "game": game.id(),
+        "firmware": signature.firmware,
+        "cartridge_now": current_summary,
+        "cartridge_now_sha256": game::sha256(&current),
+        "will_hold": new_summary,
+        "will_hold_sha256": game::sha256(&new),
+        "backup": backup.display().to_string(),
+        "confirm": code,
+    });
+    match options.get("--confirm") {
+        None => {
+            plan["written"] = serde_json::json!(false);
+            plan["next"] = serde_json::json!(format!(
+                "Nothing was written. To replace the cartridge's save, run again with --confirm {code}"
+            ));
+            println!("{}", serde_json::to_string_pretty(&plan)?);
+            return Ok(());
+        }
+        Some(given) if *given != code => {
+            return Err("The confirm code does not match: the cartridge or the file changed. Run again without --confirm.".into());
+        }
+        Some(_) => {}
+    }
+    // Back up before any byte is written, with the clock when it reads.
+    let mut kept = current.clone();
+    let clock = if game == game::Game::Crystal && signature.reads_clock() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        match reader
+            .read_clock_packet()
+            .and_then(|packet| pokebrute::cart::clock_footer(&packet, i64::try_from(now)?))
+        {
+            Ok(footer) => {
+                kept.extend_from_slice(&footer);
+                "footer appended"
+            }
+            Err(_) => "not appended: the clock reading is not valid",
+        }
+    } else {
+        "none"
+    };
+    std::fs::create_dir(backup)?;
+    session::write_new(&backup.join("cart-before.sav"), &kept)?;
+    session::write_new(
+        &backup.join("receipt.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "game": game.id(),
+            "rom_sha256": game::sha256(&rom),
+            "sram_sha256": game::sha256(&current),
+            "clock": clock,
+            "replaced_by_sha256": game::sha256(&new),
+            "note": "The cartridge's save before cart-write. Restore it with cart-write --save cart-before.sav.",
+        }))?
+        .as_bytes(),
+    )?;
+    reader
+        .write_save(&cartridge, &new, &current)
+        .map_err(|error| {
+            format!(
+                "{error}. The previous save is in {}",
+                backup.join("cart-before.sav").display()
+            )
+        })?;
+    plan["written"] = serde_json::json!(true);
+    plan["verified"] = serde_json::json!("read back twice and equal to the file");
+    println!("{}", serde_json::to_string_pretty(&plan)?);
+    Ok(())
 }
 
 /// Compare the cartridge's save with a file it should now hold.

@@ -1,13 +1,16 @@
-//! Read-only client for the Epilogue GB Operator cartridge reader.
+//! Client for the Epilogue GB Operator cartridge reader.
 //!
 //! The reader enumerates as a CDC-ACM serial device (USB 16d0:123d). This
 //! module owns the command packets, the replies, and what they mean; the
 //! serial port itself is a [`Transport`] supplied by the caller, so the
 //! protocol is tested here against a scripted reader.
 //!
-//! Only read commands exist in [`Read`]. The reader also accepts commands
-//! that write a cartridge's save, clock, or flash, and that change the
-//! device itself; none of them can be built with this module.
+//! Read commands are the [`Read`] values. The one write is
+//! [`Operator::write_save`], which replaces battery-backed save memory only
+//! after it confirms the cartridge still holds the save the caller backed
+//! up, and which reads the result back. The reader also accepts commands
+//! that write a cartridge's clock or flash and that change the device
+//! itself; none of them can be built with this module.
 //!
 //! The layout comes from a static reading of Epilogue Playback 1.10.0.
 //! Every command is 64 bytes: opcode, flag, two little-endian u32
@@ -75,7 +78,12 @@ impl Read {
 
     /// The 64-byte command packet.
     pub fn packet(self) -> [u8; COMMAND_LEN] {
-        let (flag, p1, p2) = match self {
+        let (flag, p1, p2) = self.parameters();
+        command_packet(self.opcode(), flag, p1, p2)
+    }
+
+    fn parameters(self) -> (u8, u32, u32) {
+        match self {
             Read::Signature | Read::Clock => (0, 0, 0),
             Read::Game {
                 rom_size,
@@ -85,16 +93,24 @@ impl Read {
                 rom_size,
                 save_size,
             } => (CHIP_SRAM, rom_size, save_size),
-        };
-        let mut packet = [0u8; COMMAND_LEN];
-        packet[0] = self.opcode();
-        packet[1] = flag;
-        packet[2..6].copy_from_slice(&p1.to_le_bytes());
-        packet[6..10].copy_from_slice(&p2.to_le_bytes());
-        let crc = crc32_mpeg2(&packet[..60]);
-        packet[60..].copy_from_slice(&crc.to_le_bytes());
-        packet
+        }
     }
+}
+
+/// Opcode of the save write, the only write this module sends.
+const WRITE_SAVE: u8 = 0x03;
+/// A save write streams its data in slices of this size, without headers.
+const WRITE_SLICE: usize = 64;
+
+fn command_packet(opcode: u8, flag: u8, p1: u32, p2: u32) -> [u8; COMMAND_LEN] {
+    let mut packet = [0u8; COMMAND_LEN];
+    packet[0] = opcode;
+    packet[1] = flag;
+    packet[2..6].copy_from_slice(&p1.to_le_bytes());
+    packet[6..10].copy_from_slice(&p2.to_le_bytes());
+    let crc = crc32_mpeg2(&packet[..60]);
+    packet[60..].copy_from_slice(&crc.to_le_bytes());
+    packet
 }
 
 /// CRC-32/MPEG-2: polynomial 0x04C11DB7, initial 0xFFFFFFFF, no reflection,
@@ -537,6 +553,83 @@ impl<T: Transport> Operator<T> {
     }
 
     /// The clock registers as the 48-byte footer, stamped with `unix_time`.
+    /// Replace the cartridge's save memory with `save`.
+    ///
+    /// `backed_up` is the save the caller has already stored as its backup.
+    /// The cartridge is read twice first and must still hold exactly that,
+    /// so a stale backup or a swapped cartridge stops the write before any
+    /// byte is sent. Afterwards the save is read back twice and must equal
+    /// `save`. Only the save memory is written: never the clock, the ROM,
+    /// or the reader's settings. Legacy firmware is refused, because its
+    /// write form was not measured.
+    pub fn write_save(
+        &mut self,
+        cartridge: &Cartridge,
+        save: &[u8],
+        backed_up: &[u8],
+    ) -> Result<()> {
+        if self.protocol != Some(Protocol::Streaming) {
+            return Err("Writing a save needs reader firmware 9.5.1 or later".into());
+        }
+        let size = usize::try_from(cartridge.save_size)?;
+        if size == 0 || save.len() != size || backed_up.len() != size {
+            return Err(format!(
+                "The cartridge has {size} bytes of save memory; the save and its backup must be that size"
+            )
+            .into());
+        }
+        for _ in 0..2 {
+            if self.read_save(cartridge)? != backed_up {
+                return Err(
+                    "The cartridge no longer holds the backed-up save; nothing was written".into(),
+                );
+            }
+        }
+        self.transport.write(
+            &command_packet(
+                WRITE_SAVE,
+                CHIP_SRAM,
+                cartridge.rom_size,
+                cartridge.save_size,
+            ),
+            WRITE_TIMEOUT,
+        )?;
+        let ready = self.transport.read(PACKET_LEN, READY_TIMEOUT)?;
+        if !is_status(&ready, 0x00, WRITE_SAVE) {
+            return Err("The reader did not accept the save write; nothing was written".into());
+        }
+        for (index, slice) in save.chunks(WRITE_SLICE).enumerate() {
+            // The reader prepares the save chip before taking the first slice.
+            let timeout = if index == 0 {
+                Duration::from_secs(20)
+            } else {
+                WRITE_TIMEOUT
+            };
+            if let Err(error) = self.transport.write(slice, timeout) {
+                self.abort(WRITE_SAVE);
+                return Err(format!(
+                    "The save write stopped partway ({error}); restore the backup"
+                )
+                .into());
+            }
+        }
+        let done = self.transport.read(PACKET_LEN, DONE_TIMEOUT)?;
+        if !is_status(&done, 0x01, WRITE_SAVE) {
+            return Err(
+                "The reader did not confirm the save write; verify it or restore the backup".into(),
+            );
+        }
+        for _ in 0..2 {
+            if self.read_save(cartridge)? != save {
+                return Err(
+                    "The save read back from the cartridge differs from the file; restore the backup"
+                        .into(),
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub fn read_clock(&mut self, unix_time: i64) -> Result<[u8; 48]> {
         clock_footer(&self.read_clock_packet()?, unix_time)
     }
@@ -646,9 +739,10 @@ mod tests {
     }
 
     #[test]
-    fn no_command_this_module_builds_can_write() {
+    fn no_read_command_can_write() {
         // Writes and device commands: game, save, LED settings, clock,
-        // factory reset, and both firmware-update reboots.
+        // factory reset, and both firmware-update reboots. The save write
+        // is reachable only through write_save.
         const FORBIDDEN: [u8; 7] = [0x01, 0x03, 0x05, 0x08, 0x10, 0x20, 0x35];
         for command in [
             Read::Signature,
@@ -831,6 +925,99 @@ mod tests {
                 .read_save(&cartridge)
                 .is_err()
         );
+    }
+
+    fn crystal_cartridge() -> Cartridge {
+        Signature::parse(&signature_packet([10, 1, 2], 0x20))
+            .unwrap()
+            .cartridge
+            .unwrap()
+    }
+
+    /// One streaming save read of `save`.
+    fn push_save(script: &mut Script, save: &[u8]) {
+        script.replies.push_back(status(0, 2));
+        for packet in save.chunks(PACKET_LEN) {
+            script.replies.push_back(packet.to_vec());
+        }
+        script.replies.push_back(status(1, 2));
+    }
+
+    #[test]
+    fn a_save_write_checks_the_backup_writes_slices_and_reads_back() {
+        let cartridge = crystal_cartridge();
+        let before = vec![0x11u8; 0x8000];
+        let after = vec![0x22u8; 0x8000];
+        let mut script = Script::default();
+        push_save(&mut script, &before);
+        push_save(&mut script, &before);
+        script.replies.push_back(status(0, 3));
+        script.replies.push_back(status(1, 3));
+        push_save(&mut script, &after);
+        push_save(&mut script, &after);
+        Operator::with_protocol(&mut script, Protocol::Streaming)
+            .write_save(&cartridge, &after, &before)
+            .unwrap();
+        // Two reads, the write command, 512 slices, then two reads.
+        assert_eq!(script.written.len(), 2 + 1 + 512 + 2);
+        let command = &script.written[2];
+        assert_eq!(command[..2], [0x03, 0x02]);
+        assert_eq!(
+            u32::from_le_bytes(command[6..10].try_into().unwrap()),
+            0x8000
+        );
+        assert_eq!(crc32_mpeg2(&command[..60]).to_le_bytes(), command[60..64]);
+        let sent: Vec<u8> = script.written[3..515].concat();
+        assert_eq!(sent, after);
+        assert!(script.replies.is_empty());
+    }
+
+    #[test]
+    fn a_cartridge_that_changed_since_the_backup_is_not_written() {
+        let cartridge = crystal_cartridge();
+        let backup = vec![0x11u8; 0x8000];
+        let mut script = Script::default();
+        push_save(&mut script, &vec![0x33u8; 0x8000]);
+        let error = Operator::with_protocol(&mut script, Protocol::Streaming)
+            .write_save(&cartridge, &vec![0x22u8; 0x8000], &backup)
+            .unwrap_err();
+        assert!(error.to_string().contains("nothing was written"));
+        assert!(script.written.iter().all(|packet| packet[0] != WRITE_SAVE));
+    }
+
+    #[test]
+    fn a_write_that_reads_back_wrong_fails_and_names_the_backup() {
+        let cartridge = crystal_cartridge();
+        let before = vec![0x11u8; 0x8000];
+        let after = vec![0x22u8; 0x8000];
+        let mut script = Script::default();
+        push_save(&mut script, &before);
+        push_save(&mut script, &before);
+        script.replies.push_back(status(0, 3));
+        script.replies.push_back(status(1, 3));
+        push_save(&mut script, &before);
+        let error = Operator::with_protocol(&mut script, Protocol::Streaming)
+            .write_save(&cartridge, &after, &before)
+            .unwrap_err();
+        assert!(error.to_string().contains("restore the backup"));
+    }
+
+    #[test]
+    fn legacy_firmware_and_wrong_sizes_never_write() {
+        let cartridge = crystal_cartridge();
+        let save = vec![0u8; 0x8000];
+        let mut script = Script::default();
+        assert!(
+            Operator::with_protocol(&mut script, Protocol::Legacy)
+                .write_save(&cartridge, &save, &save)
+                .is_err()
+        );
+        assert!(
+            Operator::with_protocol(&mut script, Protocol::Streaming)
+                .write_save(&cartridge, &save[..100], &save)
+                .is_err()
+        );
+        assert!(script.written.is_empty());
     }
 
     #[test]
