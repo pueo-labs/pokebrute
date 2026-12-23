@@ -377,11 +377,12 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "cart-write",
-        usage: "Usage: pokebrute cart-write --save FILE --backup DIRECTORY [--confirm CODE]\n  --save FILE  Save to put on the cartridge, such as an export.\n  --backup DIRECTORY  New directory for the cartridge's current save.\n  --confirm CODE  The code a run without it printed. Without it,\n                  nothing is written: the plan and the code are shown.\n  --port DEVICE  Serial device of the reader.\nReplace a cartridge's save. The cartridge ROM must be the save's game,\nthe current save is backed up first, and the result is read back.\nThe clock and the ROM are never written.",
+        usage: "Usage: pokebrute cart-write --save FILE --backup DIRECTORY [--confirm CODE]\n  --save FILE  Save to put on the cartridge, such as an export.\n  --backup DIRECTORY  New directory for the cartridge's current save.\n  --confirm CODE  The code a run without it printed. Without it,\n                  nothing is written: the plan and the code are shown.\n  --replace-progress  Write even though the cartridge has moved on from\n                  the save the file was made from. Default: refuse.\n  --port DEVICE  Serial device of the reader.\nReplace a cartridge's save. The cartridge ROM must be the save's game,\nthe current save is backed up first, and the result is read back.\nThe clock and the ROM are never written.",
         options: &[
             value("--save"),
             value("--backup"),
             value("--confirm"),
+            flag("--replace-progress"),
             value("--port"),
             flag("--help"),
             flag("-h"),
@@ -603,6 +604,20 @@ fn cart_write(file: &Path, backup: &Path, options: &BTreeMap<String, String>) ->
         }
     };
     let current = read_save_twice(&mut reader, &cartridge)?;
+    // An export names the save its session started from. A cartridge that
+    // no longer holds it has progress the export does not: play on the Game
+    // Boy since the dump, or another write. Replacing that needs saying so.
+    let started_from = receipt
+        .as_ref()
+        .and_then(|r| r["source_sram_sha256"].as_str())
+        .map(str::to_owned);
+    let moved_on = started_from
+        .as_deref()
+        .is_some_and(|hash| hash != game::sha256(&current))
+        && current != new;
+    if moved_on && !restoring && !options.contains_key("--replace-progress") {
+        return Err("The cartridge no longer holds the save this file was made from: it has progress since (play on the Game Boy, or another write), and writing would replace it. Nothing was written. Dump the cartridge and hunt from that save, or run again with --replace-progress to replace it anyway (it is still backed up first).".into());
+    }
     if current == new {
         println!(
             "{}",
@@ -634,6 +649,8 @@ fn cart_write(file: &Path, backup: &Path, options: &BTreeMap<String, String>) ->
         "firmware": signature.firmware,
         "cartridge_now": current_summary,
         "cartridge_now_sha256": game::sha256(&current),
+        "file_made_from_sha256": started_from,
+        "replaces_newer_progress": moved_on,
         "will_hold": new_summary,
         "will_hold_sha256": game::sha256(&new),
         "backup": backup.display().to_string(),

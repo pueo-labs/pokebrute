@@ -41,7 +41,8 @@ pub struct Parent {
 pub const SCHEMA_VERSION: u32 = 3;
 /// Export receipt. Schema 1 named the session and the save summary.
 /// Schema 2 also names the game, the cartridge length, and clock handling.
-const EXPORT_RECEIPT_SCHEMA: u32 = 2;
+/// Schema 3 also names the SRAM the session started from.
+const EXPORT_RECEIPT_SCHEMA: u32 = 3;
 
 /// What happened to an emulator clock footer. The cartridge file is SRAM only.
 fn clock_note(directory: &Path) -> Result<&'static str> {
@@ -420,6 +421,20 @@ impl Session {
     /// the file to a cartridge.
     pub fn export(&self, save: &[u8]) -> Result<PathBuf> {
         let summary = self.game.inspect_save(save)?;
+        // The SRAM this session started from: its imported save, or for a
+        // branch the parent checkpoint's. cart-write compares it with the
+        // cartridge, so progress made on hardware since is not replaced
+        // unnoticed. None for a new game.
+        let source = self.directory.join("source.sav");
+        let source_sram_sha256 = if source.is_file() {
+            let bytes = game::read_bounded(&source, game::MAX_IMPORTED_SAVE, "source save")?;
+            Some(game::sha256(game::cartridge_sram(&bytes)?))
+        } else {
+            self.manifest
+                .parent
+                .as_ref()
+                .map(|parent| parent.save_sha256.clone())
+        };
         let directory = self.directory.join("exports");
         let receipt = serde_json::to_vec_pretty(&serde_json::json!({
             "schema_version": EXPORT_RECEIPT_SCHEMA,
@@ -428,6 +443,7 @@ impl Session {
             "rom_sha256": self.manifest.rom_sha256,
             "revision": self.revision(),
             "bytes": save.len(),
+            "source_sram_sha256": source_sram_sha256,
             "clock": clock_note(&self.directory)?,
             "save": summary,
             "kind": "cartridge_sram",
@@ -916,6 +932,9 @@ mod tests {
             plain_receipt["clock"],
             "The imported save had no clock footer. This file is the 32768-byte cartridge SRAM."
         );
+        assert_eq!(receipt["source_sram_sha256"], serde_json::Value::Null);
+        let blank = game::sha256(&vec![0u8; game::SAVE_SIZE]);
+        assert_eq!(plain_receipt["source_sram_sha256"], blank.as_str());
 
         let mut imported = vec![0u8; game::MAX_IMPORTED_SAVE];
         imported[game::SAVE_SIZE] = 0xab;
@@ -925,6 +944,8 @@ mod tests {
             &fs::read(again.parent().unwrap().join("receipt.json")).unwrap(),
         )
         .unwrap();
+        // The clock footer is not part of the SRAM the cartridge compares.
+        assert_eq!(labeled["source_sram_sha256"], blank.as_str());
         assert_eq!(
             labeled["clock"],
             "The imported save had a 48-byte clock footer. That footer stays on source.sav and is not in this file."
