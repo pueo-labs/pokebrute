@@ -280,7 +280,7 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "starter-search",
-        usage: "Usage: pokebrute starter-search --session DIRECTORY [options]\n  --session DIRECTORY  Session to search. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --attempts N  Attempts to run. Default: until the target, at most 200000;\n                64 with --target best. Not used with --delay.\n  --target SPEC  perfect, shiny, best, ATK,DEF,SPD,SPC (0-15 each), or\n                 shiny:ATK,DEF,SPD,SPC (at least these DVs and shiny).\n                 perfect is the game's best: Crystal 15/10/10/10 shiny,\n                 Red, Blue, and Yellow 15/15/15/15. best keeps the best in\n                 the budget. Default: perfect.\n  --starter NAME  Crystal: chikorita, cyndaquil, or totodile (default\n                  cyndaquil). Blue: charmander, squirtle, or bulbasaur\n                  (default charmander).\n  --checkpoint ID  Checkpoint to replay. Default: walk to the starter first.\n  --delay N  Replay one delay. Requires --checkpoint. Default: none.\n  --workers N  Parallel workers, 1 to 64. Default: 1.\n  --admission MODE  measured or fixed. Default: measured.\n  --save VALUE  Only best writes the starter into the game. Default: off.\nSearch starter DVs across parallel worker sessions.",
+        usage: "Usage: pokebrute starter-search --session DIRECTORY [options]\n  --session DIRECTORY  Session to search. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --attempts N  Attempts to run. Default: until the target is met, through\n                5000000 delays; 64 with --target best. Not with --delay.\n  --target SPEC  perfect, shiny, best, ATK,DEF,SPD,SPC (0-15 each), or\n                 shiny:ATK,DEF,SPD,SPC (at least these DVs and shiny).\n                 perfect is the game's best: Crystal 15/10/10/10 shiny,\n                 Red, Blue, and Yellow 15/15/15/15. best keeps the best in\n                 the budget. Default: perfect.\n  --starter NAME  Crystal: chikorita, cyndaquil, or totodile (default\n                  cyndaquil). Blue: charmander, squirtle, or bulbasaur\n                  (default charmander).\n  --checkpoint ID  Checkpoint to replay. Default: walk to the starter first.\n  --from-delay N  First delay to try, to continue an earlier hunt. Default: 0.\n  --delay N  Replay one delay. Requires --checkpoint. Default: none.\n  --workers N  Parallel workers, 1 to 64. Default: 1.\n  --admission MODE  measured or fixed. Default: measured.\n  --save VALUE  Only best writes the starter into the game. Default: off.\nSearch starter DVs across parallel worker sessions.",
         options: &[
             value("--session"),
             value("--backend"),
@@ -288,6 +288,7 @@ const COMMANDS: &[CommandSpec] = &[
             value("--target"),
             value("--starter"),
             value("--checkpoint"),
+            value("--from-delay"),
             value("--delay"),
             value("--workers"),
             value("--admission"),
@@ -601,13 +602,18 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
     let directory = Path::new(get("--session").ok_or("Missing --session")?);
     let backend = &backend(options)?;
     // The default target is the game's perfect starter, and the search runs
-    // until it is met: up to the attempt limit unless --attempts is given.
+    // until it is met, through every delay unless --attempts is given.
     // `--target best` keeps the best found within the budget instead.
+    // --from-delay continues a hunt past the delays an earlier one tried.
+    let first_delay = get("--from-delay").map_or(Ok(0), str::parse::<u32>)?;
+    if first_delay >= search::MAX_ATTEMPTS {
+        return Err(format!("--from-delay must be below {}", search::MAX_ATTEMPTS).into());
+    }
     let attempts = get("--attempts").map_or(
         Ok(if get("--target") == Some("best") {
             64
         } else {
-            search::MAX_ATTEMPTS
+            search::MAX_ATTEMPTS - first_delay
         }),
         str::parse::<u32>,
     )?;
@@ -681,7 +687,7 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
             base: &base,
             workers,
             admission,
-            first_delay: 0,
+            first_delay,
             attempts,
             target,
             memory: Some(hostmem::sample),

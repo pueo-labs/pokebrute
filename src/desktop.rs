@@ -686,7 +686,8 @@ fn connect(app: &App, state: &Arc<Mutex<State>>, game: Game, session: &Path) {
             let Some(app) = weak.upgrade() else {
                 return;
             };
-            const BUDGETS: [u32; 4] = [500, 5_000, 50_000, 200_000];
+            // The last budget is "Until found": every delay the search tries.
+            const BUDGETS: [u32; 4] = [500, 5_000, 50_000, search::MAX_ATTEMPTS];
             // The first goal is the game's perfect starter; the search stops
             // when it is found, so the default budget is the largest.
             let target = match (game == Game::Crystal, app.get_hunt_target()) {

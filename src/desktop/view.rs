@@ -374,7 +374,7 @@ slint::slint! {
                                 if root.choose-starter: Caption { text: "STARTER"; }
                                 if root.choose-starter: ComboBox { model: root.kanto-starters ? ["Charmander", "Squirtle", "Bulbasaur"] : ["Cyndaquil", "Totodile", "Chikorita"]; current-index <=> root.hunt-starter; }
                                 Caption { text: "ATTEMPTS"; }
-                                ComboBox { model: ["500", "5,000", "50,000", "200,000"]; current-index <=> root.hunt-budget; }
+                                ComboBox { model: ["500", "5,000", "50,000", "Until found"]; current-index <=> root.hunt-budget; }
                                 Caption { text: "BACKGROUND COPIES"; }
                                 HorizontalLayout {
                                     spacing: 8px;
