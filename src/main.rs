@@ -27,7 +27,7 @@ fn main() {
     }
     match command.as_str() {
         "inspect" | "prepare" | "worker" | "smoke" | "starter-search" | "grind" | "hunt"
-        | "reach" | "travel" | "doctor" | "library" | "export" | "mcp" => {}
+        | "reach" | "travel" | "doctor" | "library" | "export" | "mcp" | "hunt-stats" => {}
         #[cfg(feature = "desktop")]
         "play" => {}
         #[cfg(not(feature = "desktop"))]
@@ -96,6 +96,7 @@ fn run(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
         }
         "smoke" => smoke(Path::new(option("--session")?), &options)?,
         "starter-search" => starter_search(&options)?,
+        "hunt-stats" => hunt_stats(Path::new(option("--report")?))?,
         "grind" => grind(&options)?,
         "hunt" => hunt(&options)?,
         "reach" => reach(&options)?,
@@ -174,6 +175,7 @@ Start here:
 
 Search:
   starter-search  Search starter DVs across parallel worker sessions
+  hunt-stats      Speed, luck, and DV fairness of a starter-search report
   hunt            Walk Crystal grass on one map and print the trial log
   reach           Walk Crystal to Route 29 grass and save there
 
@@ -270,6 +272,11 @@ const COMMANDS: &[CommandSpec] = &[
             flag("--help"),
             flag("-h"),
         ],
+    },
+    CommandSpec {
+        name: "hunt-stats",
+        usage: "Usage: pokebrute hunt-stats --report FILE\n  --report FILE  A starter-search report, as it printed it.\nSpeed, luck, and whether the rolled DVs look like fair dice.",
+        options: &[value("--report"), flag("--help"), flag("-h")],
     },
     CommandSpec {
         name: "starter-search",
@@ -571,6 +578,20 @@ fn smoke(directory: &Path, options: &BTreeMap<String, String>) -> Result<()> {
 /// driven to the starter (Oak's lab in a new Yellow game, or Elm's lab from a
 /// Crystal save) and a pre-starter checkpoint is created. --delay replays one
 /// known attempt from an existing checkpoint, such as a hunt report's best.
+/// Analyze a starter-search report: the printed output or the bare report.
+fn hunt_stats(file: &Path) -> Result<()> {
+    let text = game::read_bounded(file, 256 * 1024 * 1024, "report")?;
+    let value: serde_json::Value = serde_json::from_slice(&text)?;
+    let report = value.get("report").cloned().unwrap_or(value);
+    let report: pokebrute::search::Report = serde_json::from_value(report)
+        .map_err(|error| format!("{} is not a starter-search report: {error}", file.display()))?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&pokebrute::stats::analyze(&report))?
+    );
+    Ok(())
+}
+
 fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
     use pokebrute::{client::Client, routine::WorkerDriver, search};
     let game = session_game(Path::new(

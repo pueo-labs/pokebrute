@@ -17,6 +17,7 @@ pub mod rod;
 pub mod routine;
 pub mod search;
 pub mod session;
+pub mod stats;
 #[cfg(test)]
 mod testkit;
 pub mod tree;
