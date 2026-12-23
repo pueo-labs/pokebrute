@@ -30,7 +30,7 @@ fn main() {
     match command.as_str() {
         "inspect" | "prepare" | "worker" | "smoke" | "starter-search" | "grind" | "hunt"
         | "reach" | "travel" | "doctor" | "library" | "export" | "mcp" | "cart-info"
-        | "cart-dump" => {}
+        | "cart-dump" | "cart-verify" => {}
         #[cfg(feature = "desktop")]
         "play" => {}
         #[cfg(not(feature = "desktop"))]
@@ -100,6 +100,7 @@ fn run(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
         "smoke" => smoke(Path::new(option("--session")?), &options)?,
         "cart-info" => cart_info(&options)?,
         "cart-dump" => cart_dump(Path::new(option("--out")?), &options)?,
+        "cart-verify" => cart_verify(Path::new(option("--save")?), &options)?,
         "starter-search" => starter_search(&options)?,
         "grind" => grind(&options)?,
         "hunt" => hunt(&options)?,
@@ -195,6 +196,7 @@ Tools:
 Cartridge reader (GB Operator, read only):
   cart-info       Show the reader firmware and the inserted cartridge
   cart-dump       Read a cartridge's ROM, save, and clock into new files
+  cart-verify     Check that the cartridge holds a given save, byte for byte
 
 Agents:
   mcp             Serve these commands to a local agent over stdin and stdout
@@ -368,6 +370,11 @@ const COMMANDS: &[CommandSpec] = &[
         options: &[value("--out"), value("--port"), flag("--help"), flag("-h")],
     },
     CommandSpec {
+        name: "cart-verify",
+        usage: "Usage: pokebrute cart-verify --save FILE [--port DEVICE]\n  --save FILE  Save file the cartridge should now hold, such as an export.\n  --port DEVICE  Serial device of the reader.\n                 Default: the GB Operator found on USB (Linux).\nRead the cartridge save twice and compare it with FILE, byte for byte.\nA clock footer in FILE is not cartridge memory and is not compared.\nUse it after writing a save with Playback. Nothing is written.",
+        options: &[value("--save"), value("--port"), flag("--help"), flag("-h")],
+    },
+    CommandSpec {
         name: "inspect",
         usage: "Usage: pokebrute inspect --rom FILE --save FILE\nRead ROM and save files, emitting JSON summary.",
         options: &[value("--rom"), value("--save"), flag("--help"), flag("-h")],
@@ -431,12 +438,14 @@ fn cart_info(options: &BTreeMap<String, String>) -> Result<()> {
     Ok(())
 }
 
-/// Read a Game Boy cartridge into a new directory. The save is read twice
-/// and the two reads must match byte for byte; a clock cartridge also gets
-/// the 48-byte footer emulators expect. Only read commands exist.
-fn cart_dump(out: &Path, options: &BTreeMap<String, String>) -> Result<()> {
-    use pokebrute::cart::Header;
-    let started = std::time::Instant::now();
+/// The reader and the inserted Game Boy cartridge.
+fn gb_cartridge(
+    options: &BTreeMap<String, String>,
+) -> Result<(
+    pokebrute::cart::Operator<impl pokebrute::cart::Transport>,
+    pokebrute::cart::Signature,
+    pokebrute::cart::Cartridge,
+)> {
     let mut reader = cart_reader(options)?;
     let signature = reader.signature()?;
     let cartridge = signature
@@ -450,16 +459,58 @@ fn cart_dump(out: &Path, options: &BTreeMap<String, String>) -> Result<()> {
         )
         .into());
     }
-    let rom = reader.read_game(&cartridge)?;
-    let header = Header::parse(&rom)?;
-    let first = reader.read_save(&cartridge)?;
-    let second = reader.read_save(&cartridge)?;
+    Ok((reader, signature, cartridge))
+}
+
+/// The save, read twice; the reads must agree byte for byte.
+fn read_save_twice(
+    reader: &mut pokebrute::cart::Operator<impl pokebrute::cart::Transport>,
+    cartridge: &pokebrute::cart::Cartridge,
+) -> Result<Vec<u8>> {
+    let first = reader.read_save(cartridge)?;
+    let second = reader.read_save(cartridge)?;
     if first != second {
         return Err(
             "Two reads of the save differ; reseat the cartridge and clean its contacts".into(),
         );
     }
-    let mut save = first;
+    Ok(first)
+}
+
+/// Compare the cartridge's save with a file it should now hold.
+fn cart_verify(file: &Path, options: &BTreeMap<String, String>) -> Result<()> {
+    let expected = game::read_bounded(file, game::MAX_IMPORTED_SAVE, "save")?;
+    let expected = game::cartridge_sram(&expected)?;
+    let (mut reader, _, cartridge) = gb_cartridge(options)?;
+    let actual = read_save_twice(&mut reader, &cartridge)?;
+    let differing: Vec<usize> = (0..actual.len().max(expected.len()))
+        .filter(|&index| actual.get(index) != expected.get(index))
+        .collect();
+    let report = serde_json::json!({
+        "matches": differing.is_empty(),
+        "cartridge_sram_sha256": game::sha256(&actual),
+        "file_sram_sha256": game::sha256(expected),
+        "differing_bytes": differing.len(),
+        "first_difference": differing.first(),
+        "note": "Read only. A clock footer is not cartridge memory and is not compared.",
+    });
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    if !differing.is_empty() {
+        return Err("The cartridge does not hold this save".into());
+    }
+    Ok(())
+}
+
+/// Read a Game Boy cartridge into a new directory. The save is read twice
+/// and the two reads must match byte for byte; a clock cartridge also gets
+/// the 48-byte footer emulators expect. Only read commands exist.
+fn cart_dump(out: &Path, options: &BTreeMap<String, String>) -> Result<()> {
+    use pokebrute::cart::Header;
+    let started = std::time::Instant::now();
+    let (mut reader, signature, cartridge) = gb_cartridge(options)?;
+    let rom = reader.read_game(&cartridge)?;
+    let header = Header::parse(&rom)?;
+    let mut save = read_save_twice(&mut reader, &cartridge)?;
     let clock = if header.has_clock && signature.reads_clock() {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?

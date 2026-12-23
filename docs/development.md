@@ -461,6 +461,8 @@ The protocol was read statically from Epilogue Playback 1.10.0 for Linux; nothin
 
 `cart-dump` reads the signature, the whole ROM, and the save twice; the two save reads must match byte for byte. For an MBC3 cartridge with a timer (header type 0x0F or 0x10, such as Crystal), it also reads the clock and appends the 48-byte footer emulators use: ten little-endian u32 registers and the host's Unix time. A halted clock or an out-of-range register is an error, not a guessed time. The directory must not exist, and `game.gb`, `save.sav`, and `receipt.json` are created new. The receipt names the firmware, the header, the ROM and save hashes, the identified game when the ROM is a supported build, and the save summary.
 
+`pokebrute cart-verify --save FILE` closes the cartridge round trip after a save is written with Playback: it reads the cartridge save twice and compares it with the first 32,768 bytes of FILE, byte for byte, and fails when any byte differs. A clock footer in FILE is not compared, because it is not cartridge memory.
+
 The serial transport (`src/serial.rs`) is POSIX only. On Linux the reader is found by its USB ids under `/sys/class/tty`; elsewhere name it with `--port`. Windows is not supported yet. On Linux the logged-in user needs access to the device, for example with a udev rule that tags it for the seat:
 
 ```text
