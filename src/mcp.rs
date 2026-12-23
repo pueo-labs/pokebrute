@@ -438,7 +438,7 @@ pub fn tools() -> Vec<Value> {
         tool(
             "grind",
             "Raise the Yellow party lead",
-            "Yellow only. The local scripted co-player battles on Route 1 until the lead reaches the target level, healing with Mom or at the Viridian Pokemon Center. The controller comes back, with the game left as it is, when the lead faints, a move that does not fit is offered, the battle budget is hit, or a catch cannot be made.",
+            "Yellow and Blue. The local scripted co-player battles on Route 1 until the lead reaches the target level, healing with Mom or at the Viridian Pokemon Center. The controller comes back, with the game left as it is, when the lead faints, a move that does not fit is offered, the battle budget is hit, or a catch cannot be made.",
             false,
             &["session", "target_level", "max_battles"],
             |p| {
@@ -477,7 +477,7 @@ pub fn tools() -> Vec<Value> {
         tool(
             "travel",
             "Walk one segment of Yellow",
-            "Yellow only. Walk between Route 1, Viridian City, and its Pokemon Center. center heals there and stops at the door. The controller comes back when the lead faints or a move is offered.",
+            "Yellow and Blue. Walk between Route 1, Viridian City, and its Pokemon Center. center heals there and stops at the door. The controller comes back when the lead faints or a move is offered.",
             false,
             &["session", "to", "max_seconds"],
             |p| {

@@ -987,12 +987,13 @@ fn session_game(session: &Path) -> Result<game::Game> {
     game::Game::from_id(&manifest.game_id).ok_or_else(|| "Unsupported session game".into())
 }
 
-/// Co-play routines use Yellow's maps, text, and memory.
+/// Co-play routines use Gen 1 maps, text, and memory, which Yellow and
+/// Blue share (Blue's memory is read in Yellow's layout).
 fn require_yellow(session: &Path) -> Result<()> {
     let game = session_game(session)?;
-    if game != game::Game::Yellow {
+    if !game.gen1() {
         return Err(format!(
-            "This command supports Yellow sessions; this session is {}",
+            "This command supports Yellow and Blue sessions; this session is {}",
             game.id()
         )
         .into());

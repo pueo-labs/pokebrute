@@ -234,13 +234,11 @@ pub struct Kept {
 /// has no such hunt.
 pub fn admit(game: Game, method: Method) -> crate::Result<()> {
     if game != Game::Crystal {
-        return Err(
-            format!(
-                "{} has no wild or egg hunt yet. Every hunt method is English Crystal 1.1 only.",
-                game.name()
-            )
-            .into(),
-        );
+        return Err(format!(
+            "{} has no wild or egg hunt yet. Every hunt method is English Crystal 1.1 only.",
+            game.name()
+        )
+        .into());
     }
     match method {
         Method::WildGrass { map } if !map.is_empty() => Ok(()),

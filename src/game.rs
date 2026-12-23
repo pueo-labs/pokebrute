@@ -135,7 +135,7 @@ impl Game {
                     "play",
                     "Keyboard or gamepad, with in-game saves kept as revisions.",
                 ),
-                cannot("co-play", "Co-play routes are written for Yellow so far."),
+                can("co-play", "Route 1, Viridian City, and its Pokemon Center."),
                 can(
                     "starter search",
                     "Charmander, Squirtle, or Bulbasaur from Oak's table.",
@@ -151,7 +151,10 @@ impl Game {
                     "play",
                     "Keyboard or gamepad, with in-game saves kept as revisions.",
                 ),
-                cannot("co-play", "Co-play routes are written for Yellow so far."),
+                cannot(
+                    "co-play",
+                    "Co-play routes are written for Yellow and Blue so far.",
+                ),
                 can("starter search", "The starter's DVs in Elm's lab."),
                 can(
                     "shiny hunt",

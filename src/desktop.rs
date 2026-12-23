@@ -227,7 +227,7 @@ impl State {
             return;
         }
         if let Some(lead) = observation.party.as_ref().and_then(|party| party.first())
-            && self.game == Some(Game::Yellow)
+            && self.game.is_some_and(Game::gen1)
             && let Some(experience) = lead.experience
             && let Some(fraction) =
                 pokebrute::game::yellow_level_progress(lead.species_index, lead.level, experience)
@@ -344,14 +344,14 @@ fn tasks(
     // the save and checks the party itself.
     let no_team = team.is_some_and(<[Member]>::is_empty);
     let grind = match (game, no_team) {
-        (Game::Yellow, false) => (
+        (Game::Yellow | Game::Blue, false) => (
             "Walks to Route 1, battles with the best moves, heals at home, and stops one level up."
                 .to_owned(),
             true,
         ),
-        (Game::Yellow, true) => ("Needs a Pokémon first.".to_owned(), false),
-        (Game::Crystal | Game::Blue, _) => (
-            "Co-play routes are written for Yellow so far.".to_owned(),
+        (Game::Yellow | Game::Blue, true) => ("Needs a Pokémon first.".to_owned(), false),
+        (Game::Crystal, _) => (
+            "Co-play routes are written for Yellow and Blue so far.".to_owned(),
             false,
         ),
     };
