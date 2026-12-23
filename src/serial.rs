@@ -69,9 +69,17 @@ impl Serial {
         }
         // One process at a time: a second pokebrute, Playback, or a modem
         // prober could otherwise interleave bytes into a save write.
+        // TIOCEXCL refuses later opens; one already open is found below.
         // SAFETY: fd is open; TIOCEXCL takes no argument.
         if unsafe { libc::ioctl(fd, libc::TIOCEXCL) } != 0 {
             return Err(format!("Could not take {} for this process alone", path.display()).into());
+        }
+        if let Some(holder) = other_holder(path) {
+            return Err(format!(
+                "The reader at {} is already open in another program ({holder}); close it and try again",
+                path.display()
+            )
+            .into());
         }
         // Start from a quiet line: drop anything left from an earlier run.
         // SAFETY: fd is an open terminal.
@@ -103,7 +111,39 @@ impl Serial {
     }
 }
 
-/// Run `f` with Ctrl-C, SIGTERM, and SIGHUP held until it returns, so a save
+/// Another process that has `port` open, by its command name. Linux only:
+/// elsewhere TIOCEXCL alone guards later opens.
+fn other_holder(port: &Path) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let target = std::fs::canonicalize(port).ok()?;
+        let me = std::process::id().to_string();
+        for process in std::fs::read_dir("/proc").ok()?.flatten() {
+            let pid = process.file_name().to_string_lossy().into_owned();
+            if pid == me || !pid.bytes().all(|byte| byte.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(fds) = std::fs::read_dir(process.path().join("fd")) else {
+                continue;
+            };
+            if fds
+                .flatten()
+                .any(|fd| std::fs::read_link(fd.path()).is_ok_and(|link| link == target))
+            {
+                let name = std::fs::read_to_string(process.path().join("comm")).unwrap_or_default();
+                return Some(format!("{} pid {pid}", name.trim()));
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = port;
+        None
+    }
+}
+
+/// Run `f` with Ctrl-C, Ctrl-\\, Ctrl-Z, SIGTERM, and SIGHUP held until it returns, so a save
 /// write is not cut off halfway by a keypress. Held signals arrive after.
 pub fn signals_held<T>(f: impl FnOnce() -> T) -> T {
     let mut set = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
@@ -112,7 +152,13 @@ pub fn signals_held<T>(f: impl FnOnce() -> T) -> T {
     // valid pointers to sigset_t values that live for these calls.
     let held = unsafe {
         libc::sigemptyset(set.as_mut_ptr());
-        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        for signal in [
+            libc::SIGINT,
+            libc::SIGTERM,
+            libc::SIGHUP,
+            libc::SIGQUIT,
+            libc::SIGTSTP,
+        ] {
             libc::sigaddset(set.as_mut_ptr(), signal);
         }
         libc::pthread_sigmask(libc::SIG_BLOCK, set.as_ptr(), old.as_mut_ptr()) == 0

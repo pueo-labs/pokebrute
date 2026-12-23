@@ -431,7 +431,7 @@ impl Session {
             "clock": clock_note(&self.directory)?,
             "save": summary,
             "kind": "cartridge_sram",
-            "note": "This file is cartridge SRAM. The application does not write it to a cartridge.",
+            "note": "This file is cartridge SRAM. Exporting does not write a cartridge; pokebrute cart-write does, only when asked, after a backup.",
         }))?;
         Ok(store::publish(
             &directory,
@@ -902,7 +902,7 @@ mod tests {
             "No imported save. There is no clock footer on this export."
         );
         let note = receipt["note"].as_str().unwrap();
-        assert!(note.contains("does not write it to a cartridge"));
+        assert!(note.contains("Exporting does not write a cartridge"));
         assert!(!note.to_lowercase().contains("legal"));
         assert_eq!(fs::read(&exported).unwrap().len(), game::SAVE_SIZE);
 

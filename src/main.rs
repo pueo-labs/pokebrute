@@ -672,9 +672,10 @@ fn cart_write(file: &Path, backup: &Path, options: &BTreeMap<String, String>) ->
     } else {
         "none".to_owned()
     };
-    std::fs::create_dir(backup)?;
-    session::write_new(&backup.join("cart-before.sav"), &kept)?;
-    session::write_new(
+    let made = (|| -> Result<()> {
+        std::fs::create_dir(backup)?;
+        session::write_new(&backup.join("cart-before.sav"), &kept)?;
+        session::write_new(
         &backup.join("receipt.json"),
         serde_json::to_string_pretty(&serde_json::json!({
             "game": game.id(),
@@ -682,24 +683,57 @@ fn cart_write(file: &Path, backup: &Path, options: &BTreeMap<String, String>) ->
             "sram_sha256": game::sha256(&current),
             "clock": clock,
             "replaced_by_sha256": game::sha256(&new),
-            "note": "The cartridge's save before cart-write. Restore it with cart-write --save cart-before.sav --backup NEW_DIRECTORY.",
+            "note": "The cartridge's save before cart-write, made before the write was sent; the cart-write output says whether it was. Restore it with cart-write --save cart-before.sav --backup NEW_DIRECTORY.",
         }))?
         .as_bytes(),
-    )?;
-    // The backup must survive a crash or power loss during the write.
-    for directory in [backup, backup.parent().unwrap_or(Path::new("."))] {
-        std::fs::File::open(directory)?.sync_all()?;
-    }
-    serial::signals_held(|| reader.write_save(&cartridge, &new, &current)).map_err(|error| {
-        format!(
-            "{error}. The previous save is in {}",
-            backup.join("cart-before.sav").display()
         )
-    })?;
-    plan["written"] = serde_json::json!(true);
-    plan["verified"] = serde_json::json!("read back twice and equal to the file");
-    println!("{}", serde_json::to_string_pretty(&plan)?);
-    Ok(())
+    })();
+    if let Err(error) = made {
+        return Err(format!(
+            "The backup could not be made in {} ({error}); nothing was written to the cartridge",
+            backup.display()
+        )
+        .into());
+    }
+    // The backup must survive a crash or power loss during the write.
+    let parent = backup
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let durable = (|| -> Result<()> {
+        for directory in [backup, parent] {
+            std::fs::File::open(directory)?.sync_all()?;
+        }
+        // The backup on disk, not the copy in memory, is what a restore uses.
+        let on_disk = std::fs::read(backup.join("cart-before.sav"))?;
+        if on_disk.get(..current.len()) != Some(current.as_slice()) {
+            return Err("the backup file does not read back as the cartridge's save".into());
+        }
+        Ok(())
+    })();
+    if let Err(error) = durable {
+        return Err(format!(
+            "The backup in {} could not be confirmed ({error}); nothing was written to the cartridge",
+            backup.display()
+        )
+        .into());
+    }
+    // The result is printed before held signals are let through, so a
+    // Ctrl-C pressed during the write cannot hide whether it succeeded.
+    serial::signals_held(|| -> Result<()> {
+        reader
+            .write_save(&cartridge, &new, &current)
+            .map_err(|error| {
+                format!(
+                    "{error}. The previous save is in {}",
+                    backup.join("cart-before.sav").display()
+                )
+            })?;
+        plan["written"] = serde_json::json!(true);
+        plan["verified"] = serde_json::json!("read back twice and equal to the file");
+        println!("{}", serde_json::to_string_pretty(&plan)?);
+        Ok(())
+    })
 }
 
 /// Compare the cartridge's save with a file it should now hold.
@@ -734,6 +768,13 @@ fn cart_dump(out: &Path, options: &BTreeMap<String, String>) -> Result<()> {
     let started = std::time::Instant::now();
     if out.exists() {
         return Err(format!("{} already exists; name a new directory", out.display()).into());
+    }
+    let parent = out
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if !parent.is_dir() {
+        return Err(format!("{} is not a directory", parent.display()).into());
     }
     let (mut reader, signature, cartridge) = any_cartridge(options)?;
     let (rom, rom_read) = reader.read_game_agreed(&cartridge, 4)?;

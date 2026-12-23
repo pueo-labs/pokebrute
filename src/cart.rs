@@ -323,8 +323,10 @@ impl Signature {
     }
 
     /// Firmware 9.5 and later can read the cartridge clock.
+    /// Playback reads the clock from firmware 9.5 on, but this client reads
+    /// it only in the streaming protocol, from 9.5.1.
     pub fn reads_clock(&self) -> bool {
-        u32::from(self.firmware[0]) * 10 + u32::from(self.firmware[1]) > 94
+        self.streaming()
     }
 }
 
@@ -797,7 +799,12 @@ impl<T: Transport> Operator<T> {
                 );
             }
         }
-        self.transport.write(
+        // From the write command on, the reader may be waiting for save data.
+        // Like Playback, a failure only stops sending and drains: a cancel
+        // packet sent now could be taken as save data. The reader must then
+        // be unplugged.
+        const REPLUG: &str = "UNPLUG THE READER AND PLUG IT BACK IN before anything else";
+        if let Err(error) = self.transport.write(
             &command_packet(
                 WRITE_SAVE,
                 SaveChip::Sram.flag(),
@@ -805,11 +812,14 @@ impl<T: Transport> Operator<T> {
                 cartridge.save_size,
             ),
             WRITE_TIMEOUT,
-        )?;
-        // From here the reader may be waiting for save data. Like Playback,
-        // a failure only stops sending and drains: a cancel packet sent now
-        // could be taken as save data. The reader must then be unplugged.
-        const REPLUG: &str = "Unplug the reader and plug it back in before anything else";
+        ) {
+            self.transport.discard_output();
+            self.settle();
+            return Err(format!(
+                "The save write command did not go out whole ({error}), and no save data was sent. {REPLUG}, then run cart-verify against the backup"
+            )
+            .into());
+        }
         let ready = self
             .transport
             .read(PACKET_LEN, READY_TIMEOUT)
@@ -849,11 +859,20 @@ impl<T: Transport> Operator<T> {
             .into());
         }
         for _ in 0..2 {
-            if self.read_save(cartridge)? != save {
-                return Err(
-                    "The save read back from the cartridge differs from the file; restore the backup"
-                        .into(),
-                );
+            match self.read_save(cartridge) {
+                Ok(read) if read == save => {}
+                Ok(_) => {
+                    return Err(
+                        "The save was written, but it reads back different from the file; restore the backup"
+                            .into(),
+                    );
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "The save was written and confirmed, but it could not be read back ({error}). Run cart-verify with the file; if it differs, restore the backup"
+                    )
+                    .into());
+                }
             }
         }
         Ok(())
