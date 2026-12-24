@@ -90,6 +90,15 @@ pub(crate) fn staff(crew: &mut impl Crew, mode: Admission, requested: usize) -> 
         .map_or(1, |cpus| cpus.get())
         .saturating_sub(1)
         .max(1);
+    staff_within(crew, mode, requested, cpu_limit)
+}
+
+pub(crate) fn staff_within(
+    crew: &mut impl Crew,
+    mode: Admission,
+    requested: usize,
+    cpu_limit: usize,
+) -> AdmissionReport {
     let done = match mode {
         Admission::Fixed => {
             crew.start(requested);

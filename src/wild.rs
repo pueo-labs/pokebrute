@@ -483,7 +483,7 @@ struct Team<'t, 'scope> {
     slots: &'t [Slot],
     shared: &'t Shared<'t>,
     memory: Option<fn(u32) -> Option<MemorySample>>,
-    since: Instant,
+    clock: Box<dyn Fn() -> Duration + 't>,
 }
 
 impl Crew for Team<'_, '_> {
@@ -549,7 +549,7 @@ impl Crew for Team<'_, '_> {
     }
 
     fn now(&self) -> Duration {
-        self.since.elapsed()
+        (self.clock)()
     }
 
     fn wait(&mut self) {
@@ -560,6 +560,18 @@ impl Crew for Team<'_, '_> {
 /// Play a planned hunt. Every worker's branch is settled before this returns:
 /// what it found is in the player's session, or its folder is in the report.
 pub fn run<S: Stage>(stage: &S, hunt: &Hunt, progress: &Progress) -> Result<Report> {
+    run_with(stage, hunt, progress, |team| {
+        admission::staff(team, hunt.admission, hunt.plan.seats.len())
+    })
+}
+
+/// `steward` starts the workers and decides who rests.
+fn run_with<S: Stage>(
+    stage: &S,
+    hunt: &Hunt,
+    progress: &Progress,
+    steward: impl FnOnce(&mut Team) -> AdmissionReport,
+) -> Result<Report> {
     let plan: &Plan = hunt.plan;
     let workers = plan.seats.len();
     if workers == 0 {
@@ -590,9 +602,9 @@ pub fn run<S: Stage>(stage: &S, hunt: &Hunt, progress: &Progress) -> Result<Repo
             slots: &slots,
             shared: &shared,
             memory: hunt.memory,
-            since: started,
+            clock: Box::new(move || started.elapsed()),
         };
-        let admission = admission::staff(&mut team, hunt.admission, workers);
+        let admission = steward(&mut team);
         let handles = team.handles;
         let outcomes: Vec<Result<Outcome>> = handles
             .into_iter()
@@ -961,7 +973,10 @@ mod tests {
         },
         testkit::Scratch,
     };
-    use std::{fs, sync::Arc};
+    use std::{
+        fs,
+        sync::{Arc, atomic::AtomicU64, mpsc},
+    };
 
     const STARTER: (u8, [u8; 2]) = (155, [0x93, 0x4b]);
     const BEST: [u8; 2] = [0xfa, 0xaa];
@@ -1020,8 +1035,8 @@ mod tests {
         written: bool,
         /// A new process does not end up in the memory the first one had.
         differs: bool,
-        /// Measured admission with this budget, instead of all at once.
-        measured: Option<u64>,
+        /// Frames for each worker, if not the usual 40,000.
+        budget: Option<u64>,
     }
 
     impl Fake<'_> {
@@ -1178,6 +1193,7 @@ mod tests {
         session: Option<Session>,
         progress: Arc<Progress>,
         interrupt: Arc<AtomicBool>,
+        hung: AtomicBool,
         decided: Vec<Find>,
         /// What was told of while it was still tried.
         troubles: Mutex<Vec<Lost>>,
@@ -1196,6 +1212,7 @@ mod tests {
                 scratch,
                 progress: Arc::default(),
                 interrupt: Arc::default(),
+                hung: AtomicBool::new(false),
                 decided: Vec::new(),
                 troubles: Mutex::default(),
             }
@@ -1211,7 +1228,18 @@ mod tests {
                 .count()
         }
 
-        fn run(&self, mut script: Script, waits: &[u32]) -> (Report, Plan) {
+        fn run(&self, script: Script, waits: &[u32]) -> (Report, Plan) {
+            self.run_with(script, waits, |team| {
+                admission::staff(team, Admission::Fixed, waits.len())
+            })
+        }
+
+        fn run_with(
+            &self,
+            mut script: Script,
+            waits: &[u32],
+            steward: impl FnOnce(&mut Team) -> AdmissionReport,
+        ) -> (Report, Plan) {
             let session = self.session.as_ref().unwrap();
             let engine = Engine {
                 name: "engine",
@@ -1223,7 +1251,7 @@ mod tests {
                 map: "ROUTE_29",
                 target: "perfect",
                 pass_shinies: false,
-                frames: script.measured.unwrap_or(40_000),
+                frames: script.budget.unwrap_or(40_000),
             };
             let plan = Plan::new(session, &engine, &asked, waits)
                 .unwrap()
@@ -1236,10 +1264,7 @@ mod tests {
                 plan: &plan,
                 method: Method::WildGrass { map: "ROUTE_29" },
                 target: Target::PerfectShiny,
-                admission: match script.measured {
-                    Some(_) => Admission::Measured,
-                    None => Admission::Fixed,
-                },
+                admission: Admission::Fixed,
                 memory: None,
                 decided: &self.decided,
                 ledger: &|_| None,
@@ -1247,8 +1272,50 @@ mod tests {
                 patience: Duration::from_millis(1),
                 trouble: &|lost| lock(&self.troubles).push(lost.clone()),
             };
-            let report = run(&script, &hunt, &self.progress).unwrap();
+            let report = thread::scope(|scope| {
+                let (over, watched) = mpsc::channel::<()>();
+                scope.spawn(move || self.watch(&watched));
+                let report = run_with(&script, &hunt, &self.progress, steward);
+                drop(over);
+                report.unwrap()
+            });
+            assert!(!self.hung(), "the hunt hung");
             (report, (*plan).clone())
+        }
+
+        /// Ends a hunt in which no trial was finished for a minute. That is no
+        /// limit on how long a hunt takes, only on how long it stands still.
+        fn watch(&self, over: &mpsc::Receiver<()>) {
+            let finished = || self.progress.finished.load(Ordering::Relaxed);
+            let mut last = (finished(), Instant::now());
+            while over.recv_timeout(Duration::from_millis(100))
+                == Err(mpsc::RecvTimeoutError::Timeout)
+            {
+                if finished() != last.0 {
+                    last = (finished(), Instant::now());
+                }
+                if last.1.elapsed() > Duration::from_secs(60) {
+                    self.hung.store(true, Ordering::SeqCst);
+                    self.interrupt.store(true, Ordering::SeqCst);
+                    return;
+                }
+            }
+        }
+
+        fn hung(&self) -> bool {
+            self.hung.load(Ordering::SeqCst)
+        }
+
+        /// Wait for something the workers do.
+        fn until(&self, team: &mut Team, what: &str, happened: impl Fn(&Team) -> bool) {
+            while !happened(team) {
+                if self.hung() {
+                    // Everybody goes home before this fails.
+                    team.rest(0..team.handles.len(), false);
+                    panic!("hung before {what}");
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
         }
     }
 
@@ -1267,117 +1334,129 @@ mod tests {
             .collect()
     }
 
-    /// A machine that plays 80 trials a second for each of `most` workers, and
-    /// no more than that however many there are.
-    struct Full {
-        most: u32,
-        progress: Arc<Progress>,
-        next: Mutex<Instant>,
-    }
-
-    impl Full {
-        fn new(bench: &Bench, most: u32) -> Self {
-            Self {
-                most,
-                progress: bench.progress.clone(),
-                next: Mutex::new(Instant::now()),
-            }
-        }
-
-        fn running(&self) -> u32 {
-            self.progress.workers.load(Ordering::Relaxed)
-        }
-
-        /// The time of one trial, in turn.
-        fn trial(&self) {
-            let each = Duration::from_micros(12_500) / self.running().clamp(1, self.most);
-            let mut next = lock(&self.next);
-            *next = (*next).max(Instant::now()) + each;
-            let until = *next;
-            drop(next);
-            thread::sleep(until.saturating_duration_since(Instant::now()));
-        }
+    fn trials(team: &Team, worker: usize) -> u32 {
+        team.slots[worker].finished.load(Ordering::Relaxed)
     }
 
     /// A worker that rests goes on in its own stream, and what it finds then
-    /// is what it would have found without the rest.
+    /// is what it would have found without the rest. One that is asked to
+    /// rest while it stands at its find keeps that first.
     #[test]
     fn a_worker_that_rested_keeps_what_it_finds() {
+        const FIND: usize = 33;
         let mut found = Vec::new();
-        for measured in [None, Some(4_000_000)] {
+        for asked_at in [None, Some(5), Some(FIND)] {
             let bench = Bench::new("wild-rested");
-            let mut second = many(1, 110);
+            let mut second = many(1, FIND as u16);
             second.push(BEST);
             let mut script = streams([many(0, 4000), second]);
-            script.measured = measured;
+            script.budget = Some(4_000_000);
             script.marked = true;
-            let rested = Arc::new(AtomicBool::new(false));
-            if measured.is_some() {
-                let (full, rests) = (Full::new(&bench, 1), rested.clone());
-                let started = AtomicBool::new(false);
-                script.met = Some(Box::new(move |worker, trial| {
-                    full.trial();
-                    if worker == 1 {
-                        // Not any more once it stands at its find.
-                        started.store(trial < 110, Ordering::Relaxed);
-                    }
-                    let alone = started.load(Ordering::Relaxed) && full.running() == 1;
-                    rests.fetch_or(alone, Ordering::Relaxed);
-                }));
-            }
-            let (report, _) = bench.run(script, &[0, 9]);
+            // The second worker stands in this battle until it was asked.
+            let (at, asked) = (mpsc::channel(), mpsc::channel::<()>());
+            let gate = Mutex::new((at.0, asked.1));
+            script.met = Some(Box::new(move |worker, trial| {
+                if worker == 1 && Some(trial) == asked_at {
+                    let gate = lock(&gate);
+                    gate.0.send(()).unwrap();
+                    gate.1.recv().unwrap();
+                }
+            }));
+            let (report, _) = bench.run_with(script, &[0, 9], |team| {
+                let report = admission::staff(team, Admission::Fixed, 2);
+                let Some(asked_at) = asked_at else {
+                    return report;
+                };
+                at.1.recv().unwrap();
+                team.rest(1..2, true);
+                asked.0.send(()).unwrap();
+                if asked_at == FIND {
+                    bench.until(team, "the find was kept", |team| {
+                        assert!(!team.resting(1));
+                        team.handles[1].is_finished()
+                    });
+                    return report;
+                }
+                bench.until(team, "the rest", |team| team.resting(1));
+                let rested = trials(team, 1);
+                assert_eq!(rested as usize, asked_at + 1, "the open trial is played");
+                let others = trials(team, 0);
+                bench.until(team, "20 trials of the other worker", |team| {
+                    trials(team, 0) >= others + 20
+                });
+                assert!(team.resting(1));
+                assert_eq!(trials(team, 1), rested);
+                team.rest(1..2, false);
+                report
+            });
             assert!(report.lost.is_empty() && report.branches.is_empty());
             assert_eq!((report.finds.len(), report.finds[0].wait), (1, 9));
             assert_eq!(finds::list(bench.parent()).unwrap().len(), 1);
             assert_eq!(bench.folders(), 1);
-            assert_eq!(rested.load(Ordering::Relaxed), measured.is_some());
             found.push((report.finds[0].dvs, report.finds[0].frame));
         }
         assert_eq!(found[0], found[1]);
+        assert_eq!(found[0], found[2]);
     }
 
-    /// Ctrl-C while a worker rests ends the hunt at once, with a report.
+    /// Ctrl-C while a worker rests ends the hunt with a report. The resting
+    /// worker plays no further trial, and the other one only its open one.
     #[test]
     fn a_hunt_stops_at_once_while_a_worker_rests() {
         let bench = Bench::new("wild-rest-interrupt");
         let mut script = streams([many(0, 4000), many(1, 4000)]);
-        script.measured = Some(4_000_000);
+        script.budget = Some(4_000_000);
         script.marked = true;
-        let (full, interrupt) = (Full::new(&bench, 1), bench.interrupt.clone());
-        let second = AtomicBool::new(false);
-        let at = Arc::new(Mutex::new(None));
-        let when = at.clone();
-        script.met = Some(Box::new(move |worker, _| {
-            full.trial();
-            if worker == 1 {
-                second.store(true, Ordering::Relaxed);
-            } else if second.load(Ordering::Relaxed) && full.running() == 1 {
-                interrupt.store(true, Ordering::SeqCst);
-                lock(&when).get_or_insert_with(Instant::now);
-            }
-        }));
-        let (report, _) = bench.run(script, &[0, 1]);
-        let took = lock(&at).expect("no worker rested").elapsed();
-        assert!(took < Duration::from_secs(2), "{took:?}");
+        let mut stopped = [0; 2];
+        let (report, _) = bench.run_with(script, &[0, 1], |team| {
+            let report = admission::staff(team, Admission::Fixed, 2);
+            bench.until(team, "a trial of each", |team| {
+                team.played(0) && team.played(1)
+            });
+            team.rest(1..2, true);
+            bench.until(team, "the rest", |team| team.resting(1));
+            bench.interrupt.store(true, Ordering::SeqCst);
+            stopped = [trials(team, 0), trials(team, 1)];
+            bench.until(team, "the end of both", |team| {
+                team.ended(0) && team.ended(1)
+            });
+            report
+        });
         assert!(report.seats.iter().all(|seat| seat.stop == INTERRUPTED));
+        assert!(report.seats[0].trials <= stopped[0] + 1);
+        assert_eq!(report.seats[1].trials, stopped[1]);
         assert!(report.branches.is_empty());
         assert_eq!(bench.folders(), 1);
     }
 
     /// One of the newest workers holds a find that cannot be written while
-    /// the other one rests. Neither waits for the other for good.
+    /// the other one rests. Neither waits for the other for good. The clock
+    /// counts trials, so this machine is full with two workers however busy
+    /// the real one is.
     #[test]
     fn a_find_that_cannot_be_written_leaves_nobody_resting_for_good() {
         let bench = Bench::new("wild-rest-blocked");
         fs::write(bench.parent().join("finds"), b"in the way").unwrap();
-        let mut stuck = many(2, 30);
+        let mut stuck = many(2, 10);
         stuck.push(BEST);
         let mut script = streams([many(0, 4000), many(1, 4000), stuck, many(3, 4000)]);
-        script.measured = Some(40_000);
         script.marked = true;
-        let full = Full::new(&bench, 2);
-        script.met = Some(Box::new(move |_, _| full.trial()));
-        let (report, _) = bench.run(script, &[0, 1, 2, 3]);
+        let clock = Arc::new(AtomicU64::new(0));
+        let (progress, passes) = (bench.progress.clone(), clock.clone());
+        script.met = Some(Box::new(move |_, _| {
+            let took = match progress.workers.load(Ordering::Relaxed) {
+                0 | 1 => 12_500,
+                2 => 6_250,
+                _ => 50_000,
+            };
+            passes.fetch_add(took, Ordering::Relaxed);
+            // Admission looks every 50 ms and should not miss too much.
+            thread::sleep(Duration::from_millis(1));
+        }));
+        let (report, _) = bench.run_with(script, &[0, 1, 2, 3], |team| {
+            team.clock = Box::new(move || Duration::from_micros(clock.load(Ordering::Relaxed)));
+            admission::staff_within(team, Admission::Measured, 4, 15)
+        });
         assert!(report.admission.steps.len() > 3, "nobody rested");
         assert_eq!((report.lost.len(), report.lost[0].wait), (1, 2));
         assert_eq!(report.seats[3].stop, "frame budget");
