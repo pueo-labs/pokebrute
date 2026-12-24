@@ -100,6 +100,7 @@ The [roadmap](ROADMAP.md) has the order and the completion criteria.
 | [Hunt analysis](docs/hunt-analysis.md) | Every hunt so far, with charts |
 | [Save protection](docs/save-safety.md) | How saves and cartridges are kept safe, and the limits |
 | [Product design](DESIGN.md) | The experience, the hunting principle, and who owns which decision |
+| [Let's Play plan](docs/lets-play.md) and [roads](docs/roads.md) | The next big goal, not built yet: the app plays a whole game by brute force, and you watch |
 | [Specification](docs/specification.md) | Acceptance requirements |
 | [Roadmap](ROADMAP.md) | Priorities, dependencies, and acceptance gates |
 | [Architecture](docs/architecture.md) | Game state, local decisions and models, controls, and saves |

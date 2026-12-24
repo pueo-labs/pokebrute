@@ -1,6 +1,6 @@
 # PokéBrute roadmap
 
-Updated: 2026-12-23.
+Updated: 2026-12-24.
 
 This is an implementation plan. Priority describes intended order; dependencies identify what must actually be available. There are no calendar estimates.
 
@@ -68,6 +68,22 @@ Adopt, in this order:
 Odds stay separate. Gen 2 wild, gift, and event shinies are one in 8,192 only when every DV spread is equally likely: Defense, Speed, and Special are 10, and Attack is 2, 3, 6, 7, 10, 11, 14, or 15. A spread of 15 in every stat fails that rule and is a different stop. The international Crystal Odd Egg is 14 percent shiny, and only 2/10/10/10 is shiny. Japanese Crystal is not a supported build. Shiny-parent breeding is one in 64 and is not a wild hunt. The Shiny Charm does not exist in these games. Repel changes which grass encounters appear. Neither fishing nor the headbutt script checks Repel in the pinned build, which corrects an earlier line here. On a Crystal grass trial the log uses the step counter from the game. Zero is off, and a missing read is not recorded as off. A grass hunt stops before a button on a fish, headbutt, roaming, contest, or other named battle type, and when the contest timer still has time. A fishing or headbutt hunt stops the same way on a battle from any other table.
 
 The product does not write stats, personality, or RNG, and it does not include a save editor, including one behind a toggle. Hunts are the player's own loop run faster: save before the deciding moment, play it, check what the game produced, and go back and repeat. Going back to a checkpoint and waiting a different number of frames before the deciding press is that loop, the same as soft-resetting and pressing a moment later; it is how every starter search works, in every game. It does not add retail seed calendars or seed tables. Emerald's boot seed is constant, so on Emerald, as on Crystal, the same delay is the same Pokemon, and the delay is what a hunt varies. Fan-game adapters waited on the played wild method in issue 82, which was sealed on 2026-12-18. None has been chosen. Polished Crystal does not use the retail DV shiny rule, so that test must not be reused on it. The application writes a cartridge only through the explicit `cart-write` command, with a backup, a confirm code, a progress guard, and a read-back, and it never autosaves onto one. Link-cable co-op and a shared story between two players are out of scope. The scripted policy remains the default co-player. A local model that watches the game and plays it through, gyms included, is a goal: it stays optional and local, runs through the same bounded decisions with the code's vetoes, and stays shadowed until it beats the scripted policy on paired replays.
+
+## The goal: Let's Play
+
+Set by the owner on 2026-12-24. The app's main screen becomes a show: choose a game, press one button, and watch it brute-force the best starter, play on, fan out into parallel games at the hard parts, keep the best few, and go on to the credits, with one replayable recording from power-on at the end. The single tools move into a menu. None of this is built yet.
+
+The [Let's Play plan](docs/lets-play.md) holds the design, the tests that could prove it wrong, the order of work, and the questions the owner still has to answer. The [roads](docs/roads.md) list every milestone from the second badge to the end of Crystal, LeafGreen, and Emerald. The work is filed under five GitHub milestones:
+
+| Milestone | Issues | Reached when |
+| --- | --- | --- |
+| Episode 1: Crystal to badge 2 | [138 to 150](https://github.com/pueo-labs/pokebrute/issues/138) | One run found by brute force replays from power-on and verifies |
+| The Let's Play screen | [151 to 159](https://github.com/pueo-labs/pokebrute/issues/151) | The app opens on the show, and Episode 1 can be watched in it |
+| Crystal to the credits | [160 to 167](https://github.com/pueo-labs/pokebrute/issues/160) | One verified recording to the Hall of Fame, then to Red |
+| A local model that plans | [168 to 171](https://github.com/pueo-labs/pokebrute/issues/168) | A model's plans beat random ones in play, or the model is dropped |
+| LeafGreen and Emerald | [172 to 174](https://github.com/pueo-labs/pokebrute/issues/172) | One verified recording to the credits in each |
+
+It draws on milestones 3, 5, 7, and 8 below, whose rules and acceptance checks still hold. Where the order differs, the plan's order counts for this goal.
 
 ## Next steps
 
