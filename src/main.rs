@@ -3473,6 +3473,25 @@ mod tests {
             assert!(help.contains(stop), "{stop} is not in the help");
         }
         assert_eq!(reach_until(None).unwrap(), "grass");
+        // Settings not named keep the ones the road already had.
+        let base = pokebrute::road::Settings {
+            gym_level: 18,
+            heal_below_percent: 60,
+        };
+        let set = |options: &[&str]| {
+            let options = options.iter().map(|text| (*text).to_string());
+            road_settings(&parse_options("reach", options).unwrap(), base)
+        };
+        assert_eq!(set(&[]).unwrap(), base);
+        let changed = set(&["--gym-level", "16", "--heal-below", "0"]).unwrap();
+        assert_eq!((changed.gym_level, changed.heal_below_percent), (16, 0));
+        for wrong in [
+            ["--gym-level", "0"],
+            ["--gym-level", "high"],
+            ["--heal-below", "101"],
+        ] {
+            assert!(set(&wrong).is_err(), "{wrong:?}");
+        }
         let refused = reach_until(Some("league")).unwrap_err().to_string();
         assert!(refused.contains("day-care"), "{refused}");
     }
