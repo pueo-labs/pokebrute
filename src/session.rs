@@ -41,7 +41,8 @@ pub struct Parent {
 pub const SCHEMA_VERSION: u32 = 3;
 /// Export receipt. Schema 1 named the session and the save summary.
 /// Schema 2 also names the game, the cartridge length, and clock handling.
-const EXPORT_RECEIPT_SCHEMA: u32 = 2;
+/// Schema 3 also names the SRAM the session started from.
+const EXPORT_RECEIPT_SCHEMA: u32 = 3;
 
 /// What happened to an emulator clock footer. The cartridge file is SRAM only.
 fn clock_note(directory: &Path) -> Result<&'static str> {
@@ -73,6 +74,8 @@ fn manifest_game(manifest: &Manifest) -> Result<Game> {
 fn prefix(game: Game) -> &'static str {
     match game {
         Game::Yellow => "yellow",
+        Game::Blue => "blue",
+        Game::Red => "red",
         Game::Crystal => "crystal",
     }
 }
@@ -213,7 +216,51 @@ pub fn remove_branch(directory: &Path) -> Result<()> {
     if manifest.parent.is_none() {
         return Err("Refusing to remove a session that is not a branch".into());
     }
+    // A branch a worker still has open may publish while it is removed.
+    // Its writer lock is held for the checks and, where the platform allows
+    // removing an open file, for the removal too.
+    let lock_path = directory.join("writer.lock");
+    let lock = if lock_path.is_file() {
+        let lock = OpenOptions::new().read(true).write(true).open(&lock_path)?;
+        match lock.try_lock() {
+            Ok(()) => Some(lock),
+            Err(TryLockError::WouldBlock) => {
+                return Err(format!(
+                    "Refusing to remove branch {}: a worker still has it open",
+                    directory.display()
+                )
+                .into());
+            }
+            Err(TryLockError::Error(error)) => return Err(error.into()),
+        }
+    } else {
+        None
+    };
+    // A branch whose game was saved, or that holds an export or a keep, may
+    // hold the only copy of a result. It stays until someone removes it.
+    for (folder, what) in [
+        ("revisions", "saved progress"),
+        ("exports", "an export"),
+        ("keeps", "a keep"),
+    ] {
+        let held = match fs::read_dir(directory.join(folder)) {
+            Ok(mut entries) => entries.next().is_some(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
+        if held {
+            return Err(format!(
+                "Refusing to remove branch {}: it holds {what}",
+                directory.display()
+            )
+            .into());
+        }
+    }
+    #[cfg(windows)]
+    drop(lock);
     fs::remove_dir_all(directory)?;
+    #[cfg(not(windows))]
+    drop(lock);
     Ok(())
 }
 
@@ -397,6 +444,19 @@ impl Session {
         })
     }
 
+    /// Whether the session's newest save has progress a checkpoint's SRAM,
+    /// taken at revision `revision`, does not. Restoring it and saving would
+    /// make that newest save go backwards.
+    pub fn moved_past(&self, save: &[u8], revision: u64) -> bool {
+        self.store.moved_past(save, revision)
+    }
+
+    /// Whether `save` holds an in-game save the newest revision does not:
+    /// its main save block differs.
+    pub fn unpublished(&self, save: &[u8]) -> bool {
+        self.store.unpublished(save)
+    }
+
     pub fn revision(&self) -> u64 {
         self.store.sequence()
     }
@@ -420,6 +480,20 @@ impl Session {
     /// the file to a cartridge.
     pub fn export(&self, save: &[u8]) -> Result<PathBuf> {
         let summary = self.game.inspect_save(save)?;
+        // The SRAM this session started from: its imported save, or for a
+        // branch the parent checkpoint's. cart-write compares it with the
+        // cartridge, so progress made on hardware since is not replaced
+        // unnoticed. None for a new game.
+        let source = self.directory.join("source.sav");
+        let source_sram_sha256 = if source.is_file() {
+            let bytes = game::read_bounded(&source, game::MAX_IMPORTED_SAVE, "source save")?;
+            Some(game::sha256(game::cartridge_sram(&bytes)?))
+        } else {
+            self.manifest
+                .parent
+                .as_ref()
+                .map(|parent| parent.save_sha256.clone())
+        };
         let directory = self.directory.join("exports");
         let receipt = serde_json::to_vec_pretty(&serde_json::json!({
             "schema_version": EXPORT_RECEIPT_SCHEMA,
@@ -428,10 +502,11 @@ impl Session {
             "rom_sha256": self.manifest.rom_sha256,
             "revision": self.revision(),
             "bytes": save.len(),
+            "source_sram_sha256": source_sram_sha256,
             "clock": clock_note(&self.directory)?,
             "save": summary,
             "kind": "cartridge_sram",
-            "note": "This file is cartridge SRAM. The application does not write it to a cartridge.",
+            "note": "This file is cartridge SRAM. Exporting does not write a cartridge; pokebrute cart-write does, only when asked, after a backup.",
         }))?;
         Ok(store::publish(
             &directory,
@@ -854,7 +929,15 @@ mod tests {
         assert_eq!(branches, vec![fs::canonicalize(&branch).unwrap()]);
         assert!(branches_size(&parent).unwrap() >= 1024);
 
-        // Branch session is safely removed
+        // A branch holding an export stays.
+        fs::create_dir_all(branch.join("exports/only-copy")).unwrap();
+        let err = remove_branch(&branch).unwrap_err();
+        assert!(err.to_string().contains("it holds an export"), "{err}");
+        assert!(branch.join("exports/only-copy").exists());
+        fs::remove_dir_all(branch.join("exports")).unwrap();
+        fs::create_dir_all(branch.join("revisions")).unwrap();
+
+        // An empty revisions folder holds nothing; the branch is removed.
         remove_branch(&branch).unwrap();
         assert!(!branch.exists());
         assert!(branches_for(&parent).unwrap().is_empty());
@@ -902,7 +985,7 @@ mod tests {
             "No imported save. There is no clock footer on this export."
         );
         let note = receipt["note"].as_str().unwrap();
-        assert!(note.contains("does not write it to a cartridge"));
+        assert!(note.contains("Exporting does not write a cartridge"));
         assert!(!note.to_lowercase().contains("legal"));
         assert_eq!(fs::read(&exported).unwrap().len(), game::SAVE_SIZE);
 
@@ -916,6 +999,9 @@ mod tests {
             plain_receipt["clock"],
             "The imported save had no clock footer. This file is the 32768-byte cartridge SRAM."
         );
+        assert_eq!(receipt["source_sram_sha256"], serde_json::Value::Null);
+        let blank = game::sha256(&vec![0u8; game::SAVE_SIZE]);
+        assert_eq!(plain_receipt["source_sram_sha256"], blank.as_str());
 
         let mut imported = vec![0u8; game::MAX_IMPORTED_SAVE];
         imported[game::SAVE_SIZE] = 0xab;
@@ -925,6 +1011,8 @@ mod tests {
             &fs::read(again.parent().unwrap().join("receipt.json")).unwrap(),
         )
         .unwrap();
+        // The clock footer is not part of the SRAM the cartridge compares.
+        assert_eq!(labeled["source_sram_sha256"], blank.as_str());
         assert_eq!(
             labeled["clock"],
             "The imported save had a 48-byte clock footer. That footer stays on source.sav and is not in this file."

@@ -307,7 +307,10 @@ fn short_help_matches_long_help_and_names_defaults() {
     assert!(search.status.success(), "{}", text(&search.stderr));
     let search_text = text(&search.stdout);
     for phrase in [
-        "Default: 64",
+        "Default: perfect",
+        "through\n                5000000 delays",
+        "--from-delay N",
+        "64 with --target best",
         "0-15",
         "shiny",
         "cyndaquil",

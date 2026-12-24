@@ -4,6 +4,10 @@ Updated: 2026-09-24. Status: product design with an experimental Rust/Slint/mGBA
 
 PokéBrute lets you hand your own Pokémon game to a co-player, watch it make progress, and take the controller back. Starter selection and shiny hunting use the same session, viewing, control, and save system.
 
+## The hunting principle
+
+Every hunt, in every game, is the player's own loop run faster: save before the moment that decides the result, play it, read what the game produced, and go back and repeat until the target appears. PokéBrute never edits save data to create a result, never injects values into memory to change an outcome, and never steers the random number generator. Reading memory to check a result is allowed; writing it to make one is not. A kept result is replayed through ordinary input and saved through the in-game menu, so the save holds what the game itself made. When a game cannot produce a target through play, the hunt says so. For a new game, the work is finding the save-and-retry point and the check, not a shortcut around them.
+
 ## Shared design decisions
 
 | Area | Direction |

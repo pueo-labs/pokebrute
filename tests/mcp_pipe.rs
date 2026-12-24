@@ -146,7 +146,9 @@ fn text(result: &Value) -> &str {
 
 #[test]
 fn an_agent_discovers_lists_reads_and_is_refused_over_pipes() {
-    let root = scratch("read");
+    let mut agent = Agent::start();
+    // The server only reads folders inside its sessions directory.
+    let root = agent.sessions.join("read");
     // A manifest that names Crystal beside a file that is not that ROM.
     let session = root.join("one");
     fs::create_dir_all(session.join("keeps/keep-00000000000000000001")).unwrap();
@@ -161,7 +163,6 @@ fn an_agent_discovers_lists_reads_and_is_refused_over_pipes() {
         r#"{"schema_version":1,"note":"synthetic"}"#,
     )
     .unwrap();
-    let mut agent = Agent::start();
 
     let discovered = agent.ask(1, "server/discover", json!({}));
     let result = &discovered["result"];
@@ -283,16 +284,17 @@ fn an_agent_discovers_lists_reads_and_is_refused_over_pipes() {
         "complete"
     );
 
-    agent.finish();
     // The reads left nothing behind. The refused export opened the session
-    // the way every writer does, which is what leaves the lock file.
+    // the way every writer does, which is what leaves the lock file. Read
+    // before finishing: the agent's sessions directory, which holds this
+    // session, is removed when it finishes.
     let mut names: Vec<_> = fs::read_dir(&session)
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
         .collect();
     names.sort();
     assert_eq!(names, ["game.gb", "keeps", "session.json", "writer.lock"]);
-    fs::remove_dir_all(root).unwrap();
+    agent.finish();
 }
 
 #[test]

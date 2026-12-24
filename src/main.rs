@@ -9,6 +9,8 @@ mod doctor;
 mod hostmem;
 mod mcp;
 pub(crate) mod runtime;
+#[cfg(unix)]
+mod serial;
 mod worker;
 
 fn main() {
@@ -27,7 +29,8 @@ fn main() {
     }
     match command.as_str() {
         "inspect" | "prepare" | "worker" | "smoke" | "starter-search" | "grind" | "hunt"
-        | "reach" | "travel" | "doctor" | "library" | "export" | "mcp" => {}
+        | "reach" | "travel" | "doctor" | "library" | "export" | "mcp" | "hunt-stats"
+        | "hunt-charts" | "cart-info" | "cart-dump" | "cart-verify" | "cart-write" => {}
         #[cfg(feature = "desktop")]
         "play" => {}
         #[cfg(not(feature = "desktop"))]
@@ -95,7 +98,17 @@ fn run(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
             }
         }
         "smoke" => smoke(Path::new(option("--session")?), &options)?,
+        "cart-info" => cart_info(&options)?,
+        "cart-dump" => cart_dump(Path::new(option("--out")?), &options)?,
+        "cart-verify" => cart_verify(Path::new(option("--save")?), &options)?,
+        "cart-write" => cart_write(
+            Path::new(option("--save")?),
+            Path::new(option("--backup")?),
+            &options,
+        )?,
         "starter-search" => starter_search(&options)?,
+        "hunt-stats" => hunt_stats(Path::new(option("--report")?))?,
+        "hunt-charts" => hunt_charts(option("--reports")?, Path::new(option("--out")?))?,
         "grind" => grind(&options)?,
         "hunt" => hunt(&options)?,
         "reach" => reach(&options)?,
@@ -174,6 +187,8 @@ Start here:
 
 Search:
   starter-search  Search starter DVs across parallel worker sessions
+  hunt-stats      Speed, luck, and DV fairness of a starter-search report
+  hunt-charts     Charts and a table comparing starter-search reports
   hunt            Walk Crystal grass on one map and print the trial log
   reach           Walk Crystal to Route 29 grass and save there
 
@@ -186,6 +201,12 @@ Tools:
   inspect         Read ROM and save files, emitting JSON summary
   export          Write the newest saved revision as a labeled save file
   smoke           Exercise basic title, menu, and save cycles in a worker
+
+Cartridge reader (GB Operator):
+  cart-info       Show the reader firmware and the inserted cartridge
+  cart-dump       Read a cartridge's ROM, save, and clock into new files
+  cart-verify     Check that the cartridge holds a given save, byte for byte
+  cart-write      Replace a cartridge's save after a backup, and read it back
 
 Agents:
   mcp             Serve these commands to a local agent over stdin and stdout
@@ -272,8 +293,23 @@ const COMMANDS: &[CommandSpec] = &[
         ],
     },
     CommandSpec {
+        name: "hunt-stats",
+        usage: "Usage: pokebrute hunt-stats --report FILE\n  --report FILE  A starter-search report, as it printed it.\nSpeed, luck, and whether the rolled DVs look like fair dice.",
+        options: &[value("--report"), flag("--help"), flag("-h")],
+    },
+    CommandSpec {
+        name: "hunt-charts",
+        usage: "Usage: pokebrute hunt-charts --reports LIST --out DIRECTORY\n  --reports LIST  LABEL=FILE pairs, comma separated: starter-search\n                  reports and the label to show for each.\n  --out DIRECTORY  Where to write the SVG charts, summary.json, table.md.\nCharts of time to target, luck, speed, repeated DVs, and DV values.",
+        options: &[
+            value("--reports"),
+            value("--out"),
+            flag("--help"),
+            flag("-h"),
+        ],
+    },
+    CommandSpec {
         name: "starter-search",
-        usage: "Usage: pokebrute starter-search --session DIRECTORY [options]\n  --session DIRECTORY  Session to search. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --attempts N  Attempts to run. Default: 64. Not used with --delay.\n  --target SPEC  ATK,DEF,SPD,SPC (0-15 each) or shiny. Default: best found.\n  --starter NAME  chikorita, cyndaquil, or totodile. Default: cyndaquil.\n  --checkpoint ID  Checkpoint to replay. Default: walk to the starter first.\n  --delay N  Replay one delay. Requires --checkpoint. Default: none.\n  --workers N  Parallel workers, 1 to 64. Default: 1.\n  --admission MODE  measured or fixed. Default: measured.\n  --save VALUE  Only best writes the starter into the game. Default: off.\nSearch starter DVs across parallel worker sessions.",
+        usage: "Usage: pokebrute starter-search --session DIRECTORY [options]\n  --session DIRECTORY  Session to search. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --attempts N  Attempts to run. Default: until the target is met, through\n                5000000 delays; 64 with --target best. Not with --delay.\n  --target SPEC  perfect, shiny, best, ATK,DEF,SPD,SPC (0-15 each), or\n                 shiny:ATK,DEF,SPD,SPC (at least these DVs and shiny).\n                 perfect is the game's best: Crystal 15/10/10/10 shiny,\n                 Red, Blue, and Yellow 15/15/15/15. best keeps the best in\n                 the budget. Default: perfect.\n  --starter NAME  Crystal: chikorita, cyndaquil, or totodile (default\n                  cyndaquil). Red, Blue: charmander, squirtle, bulbasaur\n                  (default charmander).\n  --checkpoint ID  Checkpoint to replay. Default: walk to the starter first.\n  --from-delay N  First delay to try, to continue an earlier hunt. Default: 0.\n  --delay N  Replay one delay. Requires --checkpoint. Default: none.\n  --workers N  Parallel workers, 1 to 64. Default: 1.\n  --admission MODE  measured or fixed. Default: measured.\n  --save VALUE  Only best writes the starter into the game. Default: off.\nSearch starter DVs across parallel worker sessions.",
         options: &[
             value("--session"),
             value("--backend"),
@@ -281,6 +317,7 @@ const COMMANDS: &[CommandSpec] = &[
             value("--target"),
             value("--starter"),
             value("--checkpoint"),
+            value("--from-delay"),
             value("--delay"),
             value("--workers"),
             value("--admission"),
@@ -291,7 +328,7 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "hunt",
-        usage: "Usage: pokebrute hunt --session DIRECTORY --map NAME [options]\n  --session DIRECTORY  English Crystal 1.1 session. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --map NAME  Observation map, such as ROUTE_29. Required, except odd-egg.\n  --method NAME  grass, fish, headbutt, or odd-egg. Default: grass.\n  --target SPEC  shiny, perfect, species:N, or item:N. Default: shiny.\n  --frames N  Frames after the continue screen. Default: 20000.\n  --catch  On a match, throw balls from the bag, save in the game, and seal.\n  --trace  Write scene, place, battle, and text changes to standard error.\nWalk visible grass on that map and print each trial. A match stops\nbefore any further button. The report names the published save revision\nthe hunt started from. Without --catch this does not save and does not seal.\nWith --catch a match is followed by balls from the Balls pocket. It never\nchooses FIGHT or RUN. A catch is saved in the game, and the keep record\nnames the revision before the encounter, the revision after that save,\nand the four DVs. A Pokemon that breaks out of every ball is not a keep.\nThe save must already be on that map.\nfish casts the rod registered on SELECT at the water the player faces.\nheadbutt answers YES at the tree the player faces. Neither walks, and\neach stops before a button unless the tile in front is water, or a\nheadbutt tree. A headbutt trial names the tree's score and its table.\nThe reach command's old-rod and headbutt stops are where they start.\nodd-egg starts in the Day Care facing the Day-Care Man, where the reach\ncommand's day-care stop ends. Each attempt restores that point, waits its\nown number of frames, talks to him, and reads the egg. An egg that does not\nmatch is never saved. --catch keeps a match: it lets him finish, saves in\nthe game, and seals. Without it a match is reported and not kept.\nThe Odd Egg is 14 in 100 shiny, not one in 8192.",
+        usage: "Usage: pokebrute hunt --session DIRECTORY --map NAME [options]\n  --session DIRECTORY  English Crystal 1.1 session. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --map NAME  Observation map, such as ROUTE_29. Required, except odd-egg.\n  --method NAME  grass, fish, headbutt, or odd-egg. Default: grass.\n  --target SPEC  perfect, shiny, perfect-dvs, species:N, or item:N.\n                 perfect is the best shiny, 15/10/10/10; shiny is any;\n                 perfect-dvs is 15/15/15/15. Default: perfect (shiny\n                 for odd-egg).\n  --frames N  Frames after the continue screen. Default: 20000.\n  --catch  On a match, throw balls from the bag, save in the game, and seal.\n  --trace  Write scene, place, battle, and text changes to standard error.\nWalk visible grass on that map and print each trial. A match stops\nbefore any further button. The report names the published save revision\nthe hunt started from. Without --catch this does not save and does not seal.\nWith --catch a match is followed by balls from the Balls pocket. It never\nchooses FIGHT or RUN. A catch is saved in the game, and the keep record\nnames the revision before the encounter, the revision after that save,\nand the four DVs. A Pokemon that breaks out of every ball is not a keep.\nThe save must already be on that map.\nfish casts the rod registered on SELECT at the water the player faces.\nheadbutt answers YES at the tree the player faces. Neither walks, and\neach stops before a button unless the tile in front is water, or a\nheadbutt tree. A headbutt trial names the tree's score and its table.\nThe reach command's old-rod and headbutt stops are where they start.\nodd-egg starts in the Day Care facing the Day-Care Man, where the reach\ncommand's day-care stop ends. Each attempt restores that point, waits its\nown number of frames, talks to him, and reads the egg. An egg that does not\nmatch is never saved. --catch keeps a match: it lets him finish, saves in\nthe game, and seals. Without it a match is reported and not kept.\nThe Odd Egg is 14 in 100 shiny, not one in 8192.",
         options: &[
             value("--session"),
             value("--backend"),
@@ -349,6 +386,34 @@ const COMMANDS: &[CommandSpec] = &[
         ],
     },
     CommandSpec {
+        name: "cart-info",
+        usage: "Usage: pokebrute cart-info [--port DEVICE]\n  --port DEVICE  Serial device of the reader.\n                 Default: the GB Operator found on USB (Linux).\nAsk a GB Operator for its firmware and the inserted cartridge.\nRead only.",
+        options: &[value("--port"), flag("--help"), flag("-h")],
+    },
+    CommandSpec {
+        name: "cart-dump",
+        usage: "Usage: pokebrute cart-dump --out DIRECTORY [--port DEVICE]\n  --out DIRECTORY  New directory for game.gb, save.sav, and receipt.json.\n                   It must not exist.\n  --port DEVICE  Serial device of the reader.\n                 Default: the GB Operator found on USB (Linux).\nRead the ROM, save, and clock of a Game Boy cartridge in a GB Operator.\nThe save is read twice and must agree. Nothing is written to the cartridge.",
+        options: &[value("--out"), value("--port"), flag("--help"), flag("-h")],
+    },
+    CommandSpec {
+        name: "cart-write",
+        usage: "Usage: pokebrute cart-write --save FILE --backup DIRECTORY [--confirm CODE]\n  --save FILE  Save to put on the cartridge, such as an export.\n  --backup DIRECTORY  New directory for the cartridge's current save.\n  --confirm CODE  The code a run without it printed. Without it,\n                  nothing is written: the plan and the code are shown.\n  --replace-progress  Write even though the cartridge has moved on from\n                  the save the file was made from. Default: refuse.\n  --port DEVICE  Serial device of the reader.\nReplace a cartridge's save. The cartridge ROM must be the save's game,\nthe current save is backed up first, and the result is read back.\nThe clock and the ROM are never written.",
+        options: &[
+            value("--save"),
+            value("--backup"),
+            value("--confirm"),
+            flag("--replace-progress"),
+            value("--port"),
+            flag("--help"),
+            flag("-h"),
+        ],
+    },
+    CommandSpec {
+        name: "cart-verify",
+        usage: "Usage: pokebrute cart-verify --save FILE [--port DEVICE]\n  --save FILE  Save file the cartridge should now hold, such as an export.\n  --port DEVICE  Serial device of the reader.\n                 Default: the GB Operator found on USB (Linux).\nRead the cartridge save twice and compare it with FILE, byte for byte.\nA clock footer in FILE is not cartridge memory and is not compared.\nUse it after writing a save with Playback. Nothing is written.",
+        options: &[value("--save"), value("--port"), flag("--help"), flag("-h")],
+    },
+    CommandSpec {
         name: "inspect",
         usage: "Usage: pokebrute inspect --rom FILE --save FILE\nRead ROM and save files, emitting JSON summary.",
         options: &[value("--rom"), value("--save"), flag("--help"), flag("-h")],
@@ -376,6 +441,592 @@ const COMMANDS: &[CommandSpec] = &[
         ],
     },
 ];
+
+#[cfg(unix)]
+fn cart_reader(
+    options: &BTreeMap<String, String>,
+) -> Result<pokebrute::cart::Operator<serial::Serial>> {
+    let port = match options.get("--port") {
+        Some(port) => PathBuf::from(port),
+        None => serial::find()?,
+    };
+    Ok(pokebrute::cart::Operator::new(serial::Serial::open(&port)?))
+}
+
+#[cfg(not(unix))]
+fn cart_reader(_: &BTreeMap<String, String>) -> Result<pokebrute::cart::Operator<NoSerial>> {
+    Err("The cartridge reader commands support Linux and macOS for now.".into())
+}
+
+#[cfg(not(unix))]
+struct NoSerial;
+
+#[cfg(not(unix))]
+mod serial {
+    pub fn signals_held<T>(f: impl FnOnce() -> T) -> T {
+        f()
+    }
+}
+
+#[cfg(not(unix))]
+impl pokebrute::cart::Transport for NoSerial {
+    fn write(&mut self, _: &[u8], _: std::time::Duration) -> Result<()> {
+        Err("unsupported".into())
+    }
+    fn read(&mut self, _: usize, _: std::time::Duration) -> Result<Vec<u8>> {
+        Err("unsupported".into())
+    }
+}
+
+fn cart_info(options: &BTreeMap<String, String>) -> Result<()> {
+    let mut reader = cart_reader(options)?;
+    let signature = reader.signature()?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "protocol": reader.protocol(),
+            "signature": signature,
+            "reads_clock": signature.reads_clock(),
+        }))?
+    );
+    Ok(())
+}
+
+/// The reader and the inserted cartridge, Game Boy or Game Boy Advance.
+fn any_cartridge(
+    options: &BTreeMap<String, String>,
+) -> Result<(
+    pokebrute::cart::Operator<impl pokebrute::cart::Transport>,
+    pokebrute::cart::Signature,
+    pokebrute::cart::Cartridge,
+)> {
+    let mut reader = cart_reader(options)?;
+    let signature = reader.signature()?;
+    let cartridge = signature
+        .cartridge
+        .clone()
+        .ok_or("No cartridge is inserted in the reader")?;
+    if !matches!(cartridge.platform, "gb" | "gba") {
+        return Err(format!(
+            "This reads Game Boy, Game Boy Color, and Game Boy Advance cartridges; the reader reports {}",
+            cartridge.platform
+        )
+        .into());
+    }
+    // Measured on an Emerald cartridge with poor contact: no logo, a zero
+    // key, and data packets that carry the reader's unstable marker.
+    if cartridge.platform == "gba" && !cartridge.nintendo_logo {
+        return Err(
+            "The reader cannot see the cartridge's Nintendo logo: reseat it and clean its contacts"
+                .into(),
+        );
+    }
+    Ok((reader, signature, cartridge))
+}
+
+/// The reader and the inserted Game Boy cartridge.
+fn gb_cartridge(
+    options: &BTreeMap<String, String>,
+) -> Result<(
+    pokebrute::cart::Operator<impl pokebrute::cart::Transport>,
+    pokebrute::cart::Signature,
+    pokebrute::cart::Cartridge,
+)> {
+    let mut reader = cart_reader(options)?;
+    let signature = reader.signature()?;
+    let cartridge = signature
+        .cartridge
+        .clone()
+        .ok_or("No cartridge is inserted in the reader")?;
+    if cartridge.platform != "gb" {
+        return Err(format!(
+            "This reads Game Boy and Game Boy Color cartridges; the reader reports {}",
+            cartridge.platform
+        )
+        .into());
+    }
+    Ok((reader, signature, cartridge))
+}
+
+/// The save, read twice; the reads must agree byte for byte.
+fn read_save_twice(
+    reader: &mut pokebrute::cart::Operator<impl pokebrute::cart::Transport>,
+    cartridge: &pokebrute::cart::Cartridge,
+) -> Result<Vec<u8>> {
+    let first = reader.read_save(cartridge)?;
+    let second = reader.read_save(cartridge)?;
+    if first != second {
+        return Err(
+            "Two reads of the save differ; reseat the cartridge and clean its contacts".into(),
+        );
+    }
+    Ok(first)
+}
+
+/// Replace a cartridge's save after identifying the destination and backing
+/// it up. A run without `--confirm` writes nothing and prints the code that
+/// authorizes this exact change: it covers the cartridge's current save and
+/// the new one, so a changed cartridge or file stops the write.
+fn cart_write(file: &Path, backup: &Path, options: &BTreeMap<String, String>) -> Result<()> {
+    let bytes = game::read_bounded(file, game::MAX_IMPORTED_SAVE, "save")?;
+    let new = game::cartridge_sram(&bytes)?.to_vec();
+    if backup.exists() {
+        return Err(format!(
+            "{} already exists; name a new backup directory",
+            backup.display()
+        )
+        .into());
+    }
+    let (mut reader, signature, cartridge) = gb_cartridge(options)?;
+    if !signature.streaming() {
+        return Err(
+            "Writing a save needs reader firmware 9.5.1 or later; nothing was written".into(),
+        );
+    }
+    if usize::try_from(cartridge.save_size)? != new.len() {
+        return Err(format!(
+            "The cartridge has {} bytes of save memory and the file {}; nothing was written",
+            cartridge.save_size,
+            new.len()
+        )
+        .into());
+    }
+    // A ROM that fails to identify is refused below, so one read is enough.
+    let rom = reader.read_game(&cartridge)?;
+    let game = game::Game::identify(&rom)
+        .map_err(|error| format!("The cartridge is not a supported game build: {error}"))?;
+    // An export or a cart-write backup names the ROM it belongs to, and a
+    // backup names its own hash.
+    let receipt_path = file.with_file_name("receipt.json");
+    let receipt: Option<serde_json::Value> = if receipt_path.exists() {
+        let text = game::read_bounded(&receipt_path, 1 << 20, "receipt")?;
+        Some(serde_json::from_slice(&text)?)
+    } else {
+        None
+    };
+    if let Some(made_with) = receipt.as_ref().and_then(|r| r["rom_sha256"].as_str())
+        && made_with != game::sha256(&rom)
+    {
+        return Err("The file's receipt names a different ROM than this cartridge".into());
+    }
+    let current = read_save_twice(&mut reader, &cartridge)?;
+    // A cart-write backup is a restore only while the cartridge still holds
+    // the save that replaced it: then restoring loses nothing but that
+    // write. Only then may it hold a save that does not pass the checks (a
+    // blank or damaged cartridge save). A receipt alone proves nothing.
+    let restoring = receipt.as_ref().is_some_and(|r| {
+        r["replaced_by_sha256"].as_str() == Some(game::sha256(&current).as_str())
+            && r["sram_sha256"].as_str() == Some(game::sha256(&new).as_str())
+    });
+    let new_summary = match game.inspect_save(&new) {
+        Ok(summary) => serde_json::to_value(summary)?,
+        Err(error) if restoring => serde_json::json!({
+            "restoring_backup": true,
+            "check": error.to_string(),
+        }),
+        Err(error) => {
+            return Err(format!("The file is not a valid {} save: {error}", game.name()).into());
+        }
+    };
+    // An export names the save its session started from. A cartridge that
+    // no longer holds it has progress the export does not: play on the Game
+    // Boy since the dump, or another write. Replacing that needs saying so.
+    let started_from = receipt
+        .as_ref()
+        .and_then(|r| r["source_sram_sha256"].as_str())
+        .map(str::to_owned);
+    let moved_on = started_from
+        .as_deref()
+        .is_some_and(|hash| hash != game::sha256(&current))
+        && current != new;
+    if moved_on && !restoring && !options.contains_key("--replace-progress") {
+        return Err("The cartridge no longer holds the save this file was made from: it has progress since (play on the Game Boy, or another write), and writing would replace it. Nothing was written. Dump the cartridge and hunt from that save, or run again with --replace-progress to replace it anyway (it is still backed up first).".into());
+    }
+    // A file that does not say what it was made from (no receipt, or a new
+    // game) cannot show the cartridge's save is not newer. A valid save on
+    // the cartridge is then replaced only when asked.
+    let unknown_origin = started_from.is_none()
+        && !restoring
+        && current != new
+        && game.inspect_save(&current).is_ok();
+    if unknown_origin && !options.contains_key("--replace-progress") {
+        return Err("Nothing says which save this file was made from, so it cannot be shown that the cartridge's save is not newer, and writing would replace it. Nothing was written. Write an export made from a dump of this cartridge, or run again with --replace-progress to replace it anyway (it is still backed up first).".into());
+    }
+    if current == new {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "written": false,
+                "reason": "The cartridge already holds this save.",
+            }))?
+        );
+        return Ok(());
+    }
+    // The code covers this cartridge (its ROM and the reader's key for it)
+    // and both saves, so it cannot authorize a write to another cartridge.
+    let code = game::sha256(
+        &[
+            game::sha256(&rom).as_bytes(),
+            cartridge.key.as_bytes(),
+            current.as_slice(),
+            new.as_slice(),
+        ]
+        .concat(),
+    )[..12]
+        .to_owned();
+    let current_summary = match game.inspect_save(&current) {
+        Ok(summary) => serde_json::to_value(summary)?,
+        Err(error) => serde_json::json!({ "error": error.to_string() }),
+    };
+    let mut plan = serde_json::json!({
+        "game": game.id(),
+        "firmware": signature.firmware,
+        "cartridge_now": current_summary,
+        "cartridge_now_sha256": game::sha256(&current),
+        "file_made_from_sha256": started_from,
+        "replaces_newer_progress": moved_on,
+        "origin_unknown": unknown_origin,
+        "will_hold": new_summary,
+        "will_hold_sha256": game::sha256(&new),
+        "backup": backup.display().to_string(),
+        "confirm": code,
+    });
+    match options.get("--confirm") {
+        None => {
+            plan["written"] = serde_json::json!(false);
+            plan["next"] = serde_json::json!(format!(
+                "Nothing was written. To replace the cartridge's save, run again with --confirm {code}"
+            ));
+            println!("{}", serde_json::to_string_pretty(&plan)?);
+            return Ok(());
+        }
+        Some(given) if *given != code => {
+            return Err("The confirm code does not match: the cartridge or the file changed. Run again without --confirm.".into());
+        }
+        Some(_) => {}
+    }
+    // Back up before any byte is written, with the clock when it reads.
+    let mut kept = current.clone();
+    let clock = if game == game::Game::Crystal && signature.reads_clock() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        let packet = reader.read_clock_packet().map_err(|error| {
+            format!("The clock did not read ({error}); nothing was written. Run again.")
+        })?;
+        match pokebrute::cart::clock_footer(&packet, i64::try_from(now)?) {
+            Ok(footer) => {
+                kept.extend_from_slice(&footer);
+                "footer appended".to_owned()
+            }
+            Err(error) => format!("not appended: {error}"),
+        }
+    } else {
+        "none".to_owned()
+    };
+    let made = (|| -> Result<()> {
+        std::fs::create_dir(backup)?;
+        session::write_new(&backup.join("cart-before.sav"), &kept)?;
+        session::write_new(
+        &backup.join("receipt.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "game": game.id(),
+            "rom_sha256": game::sha256(&rom),
+            "sram_sha256": game::sha256(&current),
+            "clock": clock,
+            "replaced_by_sha256": game::sha256(&new),
+            "note": "The cartridge's save before cart-write, made before the write was sent; the cart-write output says whether it was. Restore it with cart-write --save cart-before.sav --backup NEW_DIRECTORY.",
+        }))?
+        .as_bytes(),
+        )
+    })();
+    if let Err(error) = made {
+        return Err(format!(
+            "The backup could not be made in {} ({error}); nothing was written to the cartridge",
+            backup.display()
+        )
+        .into());
+    }
+    // The backup must survive a crash or power loss during the write.
+    let parent = backup
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let durable = (|| -> Result<()> {
+        for directory in [backup, parent] {
+            std::fs::File::open(directory)?.sync_all()?;
+        }
+        // The backup on disk, not the copy in memory, is what a restore uses.
+        let on_disk = std::fs::read(backup.join("cart-before.sav"))?;
+        if on_disk.get(..current.len()) != Some(current.as_slice()) {
+            return Err("the backup file does not read back as the cartridge's save".into());
+        }
+        Ok(())
+    })();
+    if let Err(error) = durable {
+        return Err(format!(
+            "The backup in {} could not be confirmed ({error}); nothing was written to the cartridge",
+            backup.display()
+        )
+        .into());
+    }
+    // The result is printed before held signals are let through, so a
+    // Ctrl-C pressed during the write cannot hide whether it succeeded.
+    serial::signals_held(|| -> Result<()> {
+        reader
+            .write_save(&cartridge, &new, &current)
+            .map_err(|error| {
+                format!(
+                    "{error}. The previous save is in {}",
+                    backup.join("cart-before.sav").display()
+                )
+            })?;
+        plan["written"] = serde_json::json!(true);
+        plan["verified"] = serde_json::json!("read back twice and equal to the file");
+        println!("{}", serde_json::to_string_pretty(&plan)?);
+        Ok(())
+    })
+}
+
+/// Compare the cartridge's save with a file it should now hold.
+fn cart_verify(file: &Path, options: &BTreeMap<String, String>) -> Result<()> {
+    let expected = game::read_bounded(file, game::MAX_IMPORTED_SAVE, "save")?;
+    let expected = game::cartridge_sram(&expected)?;
+    let (mut reader, _, cartridge) = gb_cartridge(options)?;
+    let actual = read_save_twice(&mut reader, &cartridge)?;
+    let differing: Vec<usize> = (0..actual.len().max(expected.len()))
+        .filter(|&index| actual.get(index) != expected.get(index))
+        .collect();
+    let report = serde_json::json!({
+        "matches": differing.is_empty(),
+        "cartridge_sram_sha256": game::sha256(&actual),
+        "file_sram_sha256": game::sha256(expected),
+        "differing_bytes": differing.len(),
+        "first_difference": differing.first(),
+        "note": "Read only. A clock footer is not cartridge memory and is not compared.",
+    });
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    if !differing.is_empty() {
+        return Err("The cartridge does not hold this save".into());
+    }
+    Ok(())
+}
+
+/// Read a Game Boy cartridge into a new directory. The save is read twice
+/// and the two reads must match byte for byte; a clock cartridge also gets
+/// the 48-byte footer emulators expect. Only read commands exist.
+fn cart_dump(out: &Path, options: &BTreeMap<String, String>) -> Result<()> {
+    use pokebrute::cart::Header;
+    let started = std::time::Instant::now();
+    if out.exists() {
+        return Err(format!("{} already exists; name a new directory", out.display()).into());
+    }
+    let parent = out
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if !parent.is_dir() {
+        return Err(format!("{} is not a directory", parent.display()).into());
+    }
+    let (mut reader, signature, cartridge) = any_cartridge(options)?;
+    let (rom, rom_read) = reader.read_game_agreed(&cartridge, 4)?;
+    if cartridge.platform == "gba" {
+        return gba_dump(out, reader, signature, cartridge, (rom, rom_read), started);
+    }
+    let header = Header::parse(&rom)?;
+    let identified = game::Game::identify(&rom).ok();
+    if identified.is_none() && !header.header_checksum_ok {
+        return Err(
+            "The ROM header check failed: reseat the cartridge and clean its contacts".into(),
+        );
+    }
+    // A cartridge without save memory still dumps its ROM.
+    let mut save = if cartridge.save_size == 0 {
+        Vec::new()
+    } else {
+        read_save_twice(&mut reader, &cartridge)?
+    };
+    let sram_len = save.len();
+    // A clock that cannot be trusted is recorded, and the save is kept
+    // without a footer instead of losing the dump.
+    let clock = if header.has_clock && signature.reads_clock() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        match reader.read_clock_packet() {
+            Err(error) => serde_json::json!({
+                "state": "not appended: the clock did not read",
+                "reason": error.to_string(),
+            }),
+            Ok(packet) => {
+                let registers = pokebrute::cart::clock_registers(&packet);
+                match pokebrute::cart::clock_footer(&packet, i64::try_from(now)?) {
+                    Ok(footer) => {
+                        save.extend_from_slice(&footer);
+                        let (halted, day_overflow) =
+                            pokebrute::cart::clock_flags(&packet).unwrap_or_default();
+                        serde_json::json!({
+                            "state": "footer appended: MBC3 registers and the host time",
+                            "registers": registers,
+                            "halted": halted,
+                            "day_overflow": day_overflow,
+                        })
+                    }
+                    Err(error) => serde_json::json!({
+                        "state": "not appended: the clock reading is not valid",
+                        "reason": error.to_string(),
+                        "registers": registers,
+                    }),
+                }
+            }
+        }
+    } else if header.has_clock {
+        serde_json::json!({ "state": "not read: reader firmware older than 9.5" })
+    } else {
+        serde_json::json!({ "state": "none: the cartridge has no clock" })
+    };
+    let summary = match identified {
+        Some(game) if sram_len > 0 => Some(game.inspect_save(game::cartridge_sram(&save)?)),
+        _ => None,
+    };
+
+    let receipt = serde_json::json!({
+        "reader": "GB Operator",
+        "firmware": signature.firmware,
+        "protocol": reader.protocol(),
+        "cartridge": cartridge,
+        "header": header,
+        "rom_read": rom_read,
+        "rom_bytes": rom.len(),
+        "rom_sha256": game::sha256(&rom),
+        "game": identified.map(game::Game::id),
+        "save_bytes": save.len(),
+        "save_sha256": game::sha256(&save),
+        "sram_sha256": game::sha256(&save[..sram_len]),
+        "save_reads_agree": sram_len > 0,
+        "clock": clock,
+        "save": match &summary {
+            Some(Ok(summary)) => serde_json::to_value(summary)?,
+            Some(Err(error)) => serde_json::json!({ "error": error.to_string() }),
+            None => serde_json::Value::Null,
+        },
+        "elapsed_ms": started.elapsed().as_millis(),
+        "note": "Read only. Nothing was written to the cartridge.",
+    });
+    let text = serde_json::to_string_pretty(&receipt)?;
+    publish_dump(
+        out,
+        &[
+            ("game.gb", &rom),
+            ("save.sav", &save),
+            ("receipt.json", text.as_bytes()),
+        ],
+    )?;
+    println!("{text}");
+    Ok(())
+}
+
+/// Write a dump's files into a hidden staging directory beside `out`, then
+/// rename it into place: a failed dump leaves no half-written directory, and
+/// `out` appears only once every file is complete and synced.
+fn publish_dump(out: &Path, files: &[(&str, &[u8])]) -> Result<()> {
+    let name = out
+        .file_name()
+        .ok_or("Name a directory for the dump")?
+        .to_string_lossy();
+    let parent = out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let staging = parent.join(format!(".{name}.partial-{}", std::process::id()));
+    std::fs::create_dir(&staging)?;
+    let written = files
+        .iter()
+        .try_for_each(|(file, bytes)| session::write_new(&staging.join(file), bytes))
+        .and_then(|()| Ok(std::fs::File::open(&staging)?.sync_all()?));
+    if let Err(error) = written {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(error);
+    }
+    if out.exists() {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(format!(
+            "{} appeared during the dump; it was not replaced",
+            out.display()
+        )
+        .into());
+    }
+    std::fs::rename(&staging, out)?;
+    std::fs::File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
+/// The GBA half of `cart-dump`: header, save chip from the ROM, the save
+/// read twice. The cartridge clock (Emerald has one) is not read yet.
+fn gba_dump(
+    out: &Path,
+    mut reader: pokebrute::cart::Operator<impl pokebrute::cart::Transport>,
+    signature: pokebrute::cart::Signature,
+    mut cartridge: pokebrute::cart::Cartridge,
+    (rom, rom_read): (Vec<u8>, pokebrute::cart::RomRead),
+    started: std::time::Instant,
+) -> Result<()> {
+    let header = pokebrute::cart::GbaHeader::parse(&rom)?;
+    if !header.header_checksum_ok {
+        return Err(
+            "The ROM header check failed: reseat the cartridge and clean its contacts".into(),
+        );
+    }
+    let (chip, implied, library) = pokebrute::cart::gba_save_chip(&rom)
+        .ok_or("The ROM names no save library, so its save chip is unknown")?;
+    if implied.is_some_and(|size| size != cartridge.save_size) {
+        return Err(format!(
+            "{library} implies {} bytes of save, but the reader reports {}; nothing was read",
+            implied.unwrap_or_default(),
+            cartridge.save_size
+        )
+        .into());
+    }
+    if chip == pokebrute::cart::SaveChip::Eeprom && !matches!(cartridge.save_size, 512 | 8192) {
+        return Err(format!(
+            "{library} is EEPROM, which holds 512 or 8192 bytes, but the reader reports {}; nothing was read",
+            cartridge.save_size
+        )
+        .into());
+    }
+    cartridge.save_chip = Some(chip);
+    let save = read_save_twice(&mut reader, &cartridge)?;
+
+    let receipt = serde_json::json!({
+        "reader": "GB Operator",
+        "firmware": signature.firmware,
+        "protocol": reader.protocol(),
+        "cartridge": cartridge,
+        "header": header,
+        "save_library": library,
+        "rom_read": rom_read,
+        "rom_bytes": rom.len(),
+        "rom_sha256": game::sha256(&rom),
+        "game": serde_json::Value::Null,
+        "save_bytes": save.len(),
+        "save_sha256": game::sha256(&save),
+        "save_reads_agree": true,
+        "clock": { "state": "not read: GBA cartridge clocks are not handled yet" },
+        "elapsed_ms": started.elapsed().as_millis(),
+        "note": "Read only. Nothing was written to the cartridge.",
+    });
+    let text = serde_json::to_string_pretty(&receipt)?;
+    publish_dump(
+        out,
+        &[
+            ("game.gba", &rom),
+            ("save.sav", &save),
+            ("receipt.json", text.as_bytes()),
+        ],
+    )?;
+    println!("{text}");
+    Ok(())
+}
 
 fn command_spec(command: &str) -> Option<&'static CommandSpec> {
     COMMANDS.iter().find(|spec| spec.name == command)
@@ -553,7 +1204,7 @@ fn smoke(directory: &Path, options: &BTreeMap<String, String>) -> Result<()> {
         ppm.extend_from_slice(&pixel[..3]);
     }
     let image_path = directory.join("smoke-frame.ppm");
-    std::fs::write(&image_path, ppm)?;
+    game::write_no_follow(&image_path, &ppm)?;
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
@@ -571,6 +1222,58 @@ fn smoke(directory: &Path, options: &BTreeMap<String, String>) -> Result<()> {
 /// driven to the starter (Oak's lab in a new Yellow game, or Elm's lab from a
 /// Crystal save) and a pre-starter checkpoint is created. --delay replays one
 /// known attempt from an existing checkpoint, such as a hunt report's best.
+/// Analyze a starter-search report: the printed output or the bare report.
+fn hunt_stats(file: &Path) -> Result<()> {
+    let report = read_report(file)?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&pokebrute::stats::analyze(&report))?
+    );
+    Ok(())
+}
+
+fn read_report(file: &Path) -> Result<pokebrute::search::Report> {
+    let text = game::read_bounded(file, 256 * 1024 * 1024, "report")?;
+    let value: serde_json::Value = serde_json::from_slice(&text)?;
+    let report = value.get("report").cloned().unwrap_or(value);
+    Ok(serde_json::from_value(report)
+        .map_err(|error| format!("{} is not a starter-search report: {error}", file.display()))?)
+}
+
+fn hunt_charts(list: &str, out: &Path) -> Result<()> {
+    use pokebrute::charts;
+    let mut hunts = Vec::new();
+    for entry in list.split(',').filter(|entry| !entry.trim().is_empty()) {
+        let (label, file) = entry
+            .split_once('=')
+            .ok_or_else(|| format!("'{entry}' is not LABEL=FILE"))?;
+        hunts.push(charts::summarize(
+            label.trim(),
+            &read_report(Path::new(file.trim()))?,
+        ));
+    }
+    if hunts.is_empty() {
+        return Err("--reports names no reports".into());
+    }
+    std::fs::create_dir_all(out)?;
+    let mut written = Vec::new();
+    for chart in charts::draw(&hunts) {
+        std::fs::write(out.join(&chart.name), chart.svg)?;
+        written.push(chart.name);
+    }
+    std::fs::write(
+        out.join("summary.json"),
+        serde_json::to_string_pretty(&hunts)? + "\n",
+    )?;
+    std::fs::write(out.join("table.md"), charts::table(&hunts))?;
+    written.extend(["summary.json".to_owned(), "table.md".to_owned()]);
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({"out": out, "written": written}))?
+    );
+    Ok(())
+}
+
 fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
     use pokebrute::{client::Client, routine::WorkerDriver, search};
     let game = session_game(Path::new(
@@ -579,22 +1282,51 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
     let get = |key: &str| options.get(key).map(String::as_str);
     let directory = Path::new(get("--session").ok_or("Missing --session")?);
     let backend = &backend(options)?;
-    let attempts = get("--attempts").map_or(Ok(64), str::parse::<u32>)?;
+    // The default target is the game's perfect starter, and the search runs
+    // until it is met, through every delay unless --attempts is given.
+    // `--target best` keeps the best found within the budget instead.
+    // --from-delay continues a hunt past the delays an earlier one tried.
+    let first_delay = get("--from-delay").map_or(Ok(0), str::parse::<u32>)?;
+    if first_delay >= search::MAX_ATTEMPTS {
+        return Err(format!("--from-delay must be below {}", search::MAX_ATTEMPTS).into());
+    }
+    let attempts = get("--attempts").map_or(
+        Ok(if get("--target") == Some("best") {
+            64
+        } else {
+            search::MAX_ATTEMPTS - first_delay
+        }),
+        str::parse::<u32>,
+    )?;
     let workers = get("--workers").map_or(Ok(1), str::parse::<usize>)?;
     if !(1..=64).contains(&workers) {
         return Err("--workers must be from 1 to 64".into());
     }
-    let target = get("--target").map(search::Target::parse).transpose()?;
-    if game == game::Game::Yellow && target.is_some_and(|target| target.shiny) {
-        return Err("Yellow has no shiny Pokemon; use a DV target".into());
-    }
+    let target = match get("--target") {
+        None | Some("perfect") => Some(search::Target::perfect(game)),
+        Some("best") => None,
+        Some(text) => Some(search::Target::parse(text)?),
+    };
     if game == game::Game::Yellow && get("--starter").is_some() {
-        return Err("--starter applies to Crystal; Yellow's starter is Pikachu".into());
+        return Err(
+            "--starter applies to Crystal, Red, and Blue; Yellow's starter is Pikachu".into(),
+        );
     }
-    let starter = get("--starter")
-        .map(search::CrystalStarter::parse)
-        .transpose()?
-        .unwrap_or(search::CrystalStarter::Cyndaquil);
+    // Crystal's starter is chosen on Elm's table, Red and Blue's on Oak's.
+    let starter = match game {
+        game::Game::Crystal => get("--starter")
+            .map(search::CrystalStarter::parse)
+            .transpose()?
+            .unwrap_or(search::CrystalStarter::Cyndaquil),
+        _ => search::CrystalStarter::Cyndaquil,
+    };
+    let kanto_starter = match game {
+        game::Game::Red | game::Game::Blue => get("--starter")
+            .map(search::KantoStarter::parse)
+            .transpose()?
+            .unwrap_or(search::KantoStarter::Charmander),
+        _ => search::KantoStarter::Charmander,
+    };
     let admission = match get("--admission") {
         None | Some("measured") => search::Admission::Measured,
         Some("fixed") => search::Admission::Fixed,
@@ -620,6 +1352,9 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
             match game {
                 game::Game::Yellow => search::route_to_starter(&mut driver)?,
                 game::Game::Crystal => search::route_to_crystal_starter(&mut driver, starter)?,
+                game::Game::Red | game::Game::Blue => {
+                    search::route_to_kanto_starter(&mut driver, kanto_starter)?
+                }
             };
             driver.checkpoint(search::BASE_LABEL)?
         }
@@ -637,7 +1372,7 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
             base: &base,
             workers,
             admission,
-            first_delay: 0,
+            first_delay,
             attempts,
             target,
             memory: Some(hostmem::sample),
@@ -652,8 +1387,16 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
         })?
     };
     client.stop()?;
-    let export = match (&report.best, save_best) {
-        (Some(best), true) => Some(finish_best(
+    // A target that was not met in the budget saves nothing, but the report
+    // and the best candidate are still printed: a long hunt is never lost.
+    let missed = target.filter(|target| {
+        report
+            .best
+            .as_ref()
+            .is_none_or(|best| !target.met(&best.dvs))
+    });
+    let export = match (&report.best, save_best, missed) {
+        (Some(best), true, None) => Some(finish_best(
             &executable,
             backend,
             best.session.as_deref().map_or(directory, Path::new),
@@ -662,10 +1405,35 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
         )?),
         _ => None,
     };
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&serde_json::json!({ "report": report, "export": export }))?
-    );
+    let mut output = serde_json::json!({ "report": report, "export": export });
+    if missed.is_some() {
+        output["note"] = serde_json::json!(match &report.best {
+            Some(best) => format!(
+                "The target was not met in {} attempts, so nothing was saved. The best was {}/{}/{}/{} at delay {}. To keep it: pokebrute starter-search --session {} --checkpoint {} --delay {} --target best --save best",
+                report.attempts.len(),
+                best.dvs.attack,
+                best.dvs.defense,
+                best.dvs.speed,
+                best.dvs.special,
+                best.delay,
+                directory.display(),
+                report.base_checkpoint,
+                best.delay
+            ),
+            None => format!(
+                "The target was not met in {} attempts, and no attempt gave a starter.",
+                report.attempts.len()
+            ),
+        });
+        println!("{}", serde_json::to_string_pretty(&output)?);
+        return Err("The target was not met; the report is printed and nothing was saved".into());
+    }
+    if game.gen1() && target.is_some_and(|target| target.shiny) {
+        output["note"] = serde_json::json!(
+            "Red, Blue, and Yellow show no shinies. These DVs are shiny once the Pokemon is traded to Gold, Silver, or Crystal through the Time Capsule, which keeps DVs as they are."
+        );
+    }
+    println!("{}", serde_json::to_string_pretty(&output)?);
     Ok(())
 }
 
@@ -740,7 +1508,8 @@ fn finish_best(
 }
 
 /// The native bridge from --backend, or else next to the executable, or else
-/// in the build/native tree when running from target/<profile>/.
+/// in the build/native tree when running from target/<profile>/, or in the
+/// source tree it was built from. Never the working directory.
 fn backend(options: &BTreeMap<String, String>) -> Result<PathBuf> {
     if let Some(path) = options.get("--backend") {
         return Ok(PathBuf::from(path));
@@ -766,8 +1535,8 @@ fn backend(options: &BTreeMap<String, String>) -> Result<PathBuf> {
             candidates.push(project.join("build/native").join(&name));
         }
     }
-    candidates.push(PathBuf::from("build/native/Release").join(&name));
-    candidates.push(PathBuf::from("build/native").join(&name));
+    // No path relative to the working directory: a library planted in the
+    // folder pokebrute is run from would otherwise be loaded and run.
     if let Some(manifest_dir) = option_env!("CARGO_MANIFEST_DIR") {
         let base = Path::new(manifest_dir);
         candidates.push(base.join("build/native/Release").join(&name));
@@ -799,7 +1568,6 @@ fn grind(options: &BTreeMap<String, String>) -> Result<()> {
         client::Client,
         grind,
         routine::{self, WorkerDriver},
-        search,
     };
     let get = |key: &str| options.get(key).map(String::as_str);
     let directory = Path::new(get("--session").ok_or("Missing --session")?);
@@ -839,7 +1607,7 @@ fn grind(options: &BTreeMap<String, String>) -> Result<()> {
         },
     )?;
     let export = if save {
-        search::save_in_game(&mut driver)?;
+        driver.save_and_confirm()?;
         Some(driver.export()?)
     } else {
         None
@@ -859,7 +1627,6 @@ fn travel(options: &BTreeMap<String, String>) -> Result<()> {
         client::Client,
         journey::{self, Walked, Wild},
         routine::{self, Traced, WorkerDriver},
-        search,
     };
     let get = |key: &str| options.get(key).map(String::as_str);
     let directory = Path::new(get("--session").ok_or("Missing --session")?);
@@ -899,7 +1666,7 @@ fn travel(options: &BTreeMap<String, String>) -> Result<()> {
     };
     // A handback leaves a battle or a prompt open, and that is not saved.
     let saved = if save && handback.is_none() {
-        search::save_in_game(&mut driver)?;
+        driver.save_and_confirm()?;
         true
     } else {
         false
@@ -940,12 +1707,13 @@ fn session_game(session: &Path) -> Result<game::Game> {
     game::Game::from_id(&manifest.game_id).ok_or_else(|| "Unsupported session game".into())
 }
 
-/// Co-play routines use Yellow's maps, text, and memory.
+/// Co-play routines use Gen 1 maps, text, and memory, which Yellow and
+/// Blue share (Blue's memory is read in Yellow's layout).
 fn require_yellow(session: &Path) -> Result<()> {
     let game = session_game(session)?;
-    if game != game::Game::Yellow {
+    if !game.gen1() {
         return Err(format!(
-            "This command supports Yellow sessions; this session is {}",
+            "This command supports Yellow and Blue sessions; this session is {}",
             game.id()
         )
         .into());
@@ -984,6 +1752,9 @@ fn hunt_target(spec: &str) -> Result<pokebrute::hunt::Target> {
         return Ok(Target::Shiny);
     }
     if spec == "perfect" {
+        return Ok(Target::PerfectShiny);
+    }
+    if spec == "perfect-dvs" {
         return Ok(Target::PerfectDvs);
     }
     if let Some(rest) = spec.strip_prefix("species:") {
@@ -1004,7 +1775,7 @@ fn hunt_target(spec: &str) -> Result<pokebrute::hunt::Target> {
         }
         return Err("item target must be from 0 to 255".into());
     }
-    Err("--target accepts shiny, perfect, species:N, or item:N".into())
+    Err("--target accepts perfect, shiny, perfect-dvs, species:N, or item:N".into())
 }
 
 fn hunt_frames(spec: Option<&str>) -> Result<u64> {
@@ -1136,7 +1907,7 @@ fn reach(options: &BTreeMap<String, String>) -> Result<()> {
         )
         .into());
     }
-    let saved = search::save_in_game(&mut driver)?;
+    let saved = driver.save_and_confirm()?;
     client.stop()?;
     let location = saved.location.as_ref().ok_or("No position after saving")?;
     if !on_stop_map(&saved) {
@@ -1315,7 +2086,8 @@ fn target_label(target: pokebrute::hunt::Target) -> String {
     use pokebrute::hunt::Target;
     match target {
         Target::Shiny => "shiny".into(),
-        Target::PerfectDvs => "perfect".into(),
+        Target::PerfectShiny => "perfect".into(),
+        Target::PerfectDvs => "perfect-dvs".into(),
         Target::Species(index) => format!("species:{index}"),
         Target::HeldItem(item) => format!("item:{item}"),
     }
@@ -1352,7 +2124,8 @@ fn hunt(options: &BTreeMap<String, String>) -> Result<()> {
         options
             .get("--target")
             .map(String::as_str)
-            .unwrap_or("shiny"),
+            // The Odd Egg's best is the shiny 2/10/10/10.
+            .unwrap_or(if odd_egg { "shiny" } else { "perfect" }),
     )?;
     let frames = hunt_frames(options.get("--frames").map(String::as_str))?;
     let catch = options.contains_key("--catch");
@@ -1681,6 +2454,10 @@ mod tests {
         ));
         assert!(matches!(
             hunt_target("perfect").unwrap(),
+            pokebrute::hunt::Target::PerfectShiny
+        ));
+        assert!(matches!(
+            hunt_target("perfect-dvs").unwrap(),
             pokebrute::hunt::Target::PerfectDvs
         ));
         assert!(matches!(

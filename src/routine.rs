@@ -145,6 +145,31 @@ impl<'a> WorkerDriver<'a> {
         Ok(())
     }
 
+    /// Publish the game's save if it is valid and has new progress, and
+    /// return the session's newest revision.
+    pub fn flush(&mut self) -> Result<u64> {
+        let reply = self.client.request(Command::Flush)?;
+        if let Some(error) = reply.header.error.or(reply.header.save_error) {
+            return Err(error.into());
+        }
+        Ok(reply.header.revision)
+    }
+
+    /// Save in the game and confirm that a new revision was published, so
+    /// "saved" is never claimed from the screen alone.
+    pub fn save_and_confirm(&mut self) -> Result<Observation> {
+        let before = self.flush()?;
+        let observation = crate::search::save_in_game(self)?;
+        let after = self.flush()?;
+        if after <= before {
+            return Err(format!(
+                "The game showed its save message, but no new save was published (still revision {before}); earlier saves are intact"
+            )
+            .into());
+        }
+        Ok(observation)
+    }
+
     /// Persist current SRAM and publish a checked export.
     pub fn export(&mut self) -> Result<String> {
         let reply = self.client.request(Command::Export)?;

@@ -45,6 +45,28 @@ pub struct Target {
 }
 
 impl Target {
+    /// What "perfect" means for a game's starter. Crystal: the best shiny
+    /// there is, 15/10/10/10, because a shiny's Defense, Speed, and Special
+    /// are always 10. Yellow has no shinies: 15 in all four DVs.
+    pub fn perfect(game: crate::game::Game) -> Self {
+        match game {
+            crate::game::Game::Crystal => Self {
+                attack: 15,
+                defense: 10,
+                speed: 10,
+                special: 10,
+                shiny: true,
+            },
+            _ => Self {
+                attack: 15,
+                defense: 15,
+                speed: 15,
+                special: 15,
+                shiny: false,
+            },
+        }
+    }
+
     pub fn parse(text: &str) -> Result<Self> {
         if text == "shiny" {
             return Ok(Self {
@@ -55,20 +77,37 @@ impl Target {
                 shiny: true,
             });
         }
+        // `shiny:ATK,DEF,SPD,SPC` asks for a Gen 2 shiny with at least these
+        // DVs, such as shiny:15,10,10,10 for the strongest shiny there is.
+        let (shiny, text) = match text.strip_prefix("shiny:") {
+            Some(rest) => (true, rest),
+            None => (false, text),
+        };
         let values: Vec<u8> = text
             .split(',')
             .map(|value| value.trim().parse::<u8>())
             .collect::<std::result::Result<_, _>>()?;
-        match values[..] {
-            [attack, defense, speed, special] if values.iter().all(|&v| v <= 15) => Ok(Self {
+        let target = match values[..] {
+            [attack, defense, speed, special] if values.iter().all(|&v| v <= 15) => Self {
                 attack,
                 defense,
                 speed,
                 special,
-                shiny: false,
-            }),
-            _ => Err("Target must be shiny or four DVs from 0 to 15: ATK,DEF,SPD,SPC".into()),
+                shiny,
+            },
+            _ => {
+                return Err(
+                    "Target must be shiny, four DVs from 0 to 15 (ATK,DEF,SPD,SPC), or shiny:ATK,DEF,SPD,SPC"
+                        .into(),
+                );
+            }
+        };
+        // A Gen 2 shiny has Defense, Speed, and Special of exactly 10, so a
+        // shiny target above that could never be met.
+        if shiny && (target.defense > 10 || target.speed > 10 || target.special > 10) {
+            return Err("No Gen 2 shiny has Defense, Speed, or Special above 10; the strongest is shiny:15,10,10,10".into());
         }
+        Ok(target)
     }
 
     pub fn met(&self, dvs: &Dvs) -> bool {
@@ -285,6 +324,30 @@ fn require_empty_party(observation: &Observation) -> Result<()> {
 /// it starts a new game; in Red's house, Pallet Town, or Oak's lab without a
 /// Pokemon it continues from there.
 pub fn route_to_starter(driver: &mut impl Driver) -> Result<Observation> {
+    route_to_ball(driver, 7)
+}
+
+/// Play a new Red or Blue game to Oak's table and stop at the YES/NO prompt
+/// for `starter`, with an empty party. An attempt's A is YES, as in Crystal.
+pub fn route_to_kanto_starter(
+    driver: &mut impl Driver,
+    starter: KantoStarter,
+) -> Result<Observation> {
+    route_to_ball(driver, starter.ball_x())?;
+    driver.run(&press(A))?;
+    let prompt = routine::advance_until(driver, 6000, |o| {
+        o.menu
+            .as_ref()
+            .is_some_and(|menu| menu.cursor_line.contains("YES"))
+    })?;
+    if prompt.party.as_ref().is_none_or(|party| !party.is_empty()) {
+        return Err("Route did not end at the starter prompt with an empty party".into());
+    }
+    Ok(prompt)
+}
+
+/// Play to Oak's lab and stand below the Poke Ball at `ball_x`, facing it.
+fn route_to_ball(driver: &mut impl Driver, ball_x: u8) -> Result<Observation> {
     let stages = [
         (routine::REDS_HOUSE_2F, 7, 1),
         // One step past the door tile leaves the house.
@@ -315,7 +378,7 @@ pub fn route_to_starter(driver: &mut impl Driver) -> Result<Observation> {
                 && routine::position(o).is_some_and(|p| p.0 == routine::OAKS_LAB)
         })?;
     }
-    routine::navigate_to(driver, routine::OAKS_LAB, 7, 4, 3000)?;
+    routine::navigate_to(driver, routine::OAKS_LAB, ball_x, 4, 3000)?;
     let observation = driver.run(&[
         Segment {
             keys: UP,
@@ -326,7 +389,7 @@ pub fn route_to_starter(driver: &mut impl Driver) -> Result<Observation> {
             frames: 20,
         },
     ])?;
-    if routine::position(&observation) != Some((routine::OAKS_LAB, 7, 4))
+    if routine::position(&observation) != Some((routine::OAKS_LAB, ball_x, 4))
         || observation.scene != Scene::Overworld
         || observation
             .party
@@ -354,8 +417,65 @@ fn is_starter(observation: &Observation, species: u8) -> bool {
         CRYSTAL_STARTERS
             .iter()
             .any(|starter| starter.species() == species)
+    } else if crate::game::Game::from_id(&observation.game_id)
+        .is_some_and(crate::game::Game::red_or_blue)
+    {
+        KANTO_STARTERS
+            .iter()
+            .any(|starter| starter.species() == species)
     } else {
         species == PIKACHU
+    }
+}
+
+/// Red and Blue starter Poke Balls on Oak's table (pret pokered
+/// data/maps/objects/OaksLab.asm), with internal species ids
+/// (constants/pokemon_constants.asm).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum KantoStarter {
+    Charmander,
+    Squirtle,
+    Bulbasaur,
+}
+
+pub const KANTO_STARTERS: [KantoStarter; 3] = [
+    KantoStarter::Charmander,
+    KantoStarter::Squirtle,
+    KantoStarter::Bulbasaur,
+];
+
+impl KantoStarter {
+    pub fn parse(text: &str) -> Result<Self> {
+        match text {
+            "charmander" => Ok(Self::Charmander),
+            "squirtle" => Ok(Self::Squirtle),
+            "bulbasaur" => Ok(Self::Bulbasaur),
+            _ => Err("Starter must be charmander, squirtle, or bulbasaur".into()),
+        }
+    }
+
+    pub fn species(self) -> u8 {
+        match self {
+            Self::Charmander => 0xb0,
+            Self::Squirtle => 0xb1,
+            Self::Bulbasaur => 0x99,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Charmander => "Charmander",
+            Self::Squirtle => "Squirtle",
+            Self::Bulbasaur => "Bulbasaur",
+        }
+    }
+
+    fn ball_x(self) -> u8 {
+        match self {
+            Self::Charmander => 6,
+            Self::Squirtle => 7,
+            Self::Bulbasaur => 8,
+        }
     }
 }
 
@@ -1017,7 +1137,11 @@ pub fn search_one(driver: &mut impl SearchDriver, base: &str, delay: u32) -> Res
     obtain(driver, &mut None)
 }
 
-pub const MAX_ATTEMPTS: u32 = 200_000;
+/// The longest delay a search tries, which bounds a hunt that never meets
+/// its target. At 1 in 65,536 odds, a combination the game can roll is
+/// missed in this many attempts with a chance of about e^-76; a target
+/// still unmet here is one the game does not roll for that starter.
+pub const MAX_ATTEMPTS: u32 = 5_000_000;
 
 /// What a search needs from a worker beyond running input. `WorkerDriver`
 /// implements it; tests substitute a scripted driver.
@@ -2239,6 +2363,40 @@ mod tests {
         let minimums = Target::parse("15,15,15,14").unwrap();
         assert!(!minimums.shiny && minimums.met(&strong) && !minimums.met(&shiny));
         assert!(Target::parse("16,0,0,0").is_err());
+        // Shiny with minimums: the strongest shiny, and an impossible one.
+        let best = Target::parse("shiny:15,10,10,10").unwrap();
+        let strong = |attack| Dvs {
+            attack,
+            defense: 10,
+            speed: 10,
+            special: 10,
+            hp: 0,
+        };
+        assert!(best.met(&strong(15)));
+        assert!(!best.met(&strong(14)), "14 is shiny but below the minimum");
+        assert!(!best.met(&Dvs {
+            attack: 15,
+            defense: 12,
+            speed: 10,
+            special: 10,
+            hp: 0
+        }));
+        assert!(Target::parse("shiny:15,15,15,15").is_err());
+        assert_eq!(KantoStarter::parse("squirtle").unwrap().species(), 0xb1);
+        assert_eq!(KantoStarter::parse("bulbasaur").unwrap().ball_x(), 8);
+        assert!(KantoStarter::parse("pikachu").is_err());
+        assert_eq!(
+            Target::perfect(crate::game::Game::Blue),
+            Target::parse("15,15,15,15").unwrap()
+        );
+        assert_eq!(
+            Target::perfect(crate::game::Game::Crystal),
+            Target::parse("shiny:15,10,10,10").unwrap()
+        );
+        assert_eq!(
+            Target::perfect(crate::game::Game::Yellow),
+            Target::parse("15,15,15,15").unwrap()
+        );
         assert_eq!(CrystalStarter::parse("totodile").unwrap().species(), 158);
         assert!(CrystalStarter::parse("pikachu").is_err());
     }

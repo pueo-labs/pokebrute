@@ -14,12 +14,25 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// How long an ordinary request may take before the worker is ended.
+const REQUEST_LIMIT: Duration = Duration::from_secs(5);
+/// How long a request that publishes files may take.
+const PUBLISH_LIMIT: Duration = Duration::from_secs(60);
+/// How long a checkpoint may take: native state capture, then one publish.
+const CHECKPOINT_LIMIT: Duration = Duration::from_secs(20);
+/// How long a dropped client waits for the worker to save and exit: as long
+/// as a publish may take, so slow storage is not cut off partway.
+const EXIT_LIMIT: Duration = PUBLISH_LIMIT;
+
 pub struct Client {
     session: std::path::PathBuf,
     child: Arc<Mutex<Child>>,
-    input: ChildStdin,
-    output: BufReader<ChildStdout>,
-    pending: Arc<Mutex<Option<Instant>>>,
+    /// None once closed, which asks the worker to save and exit.
+    input: Option<ChildStdin>,
+    /// None once dropped, so a worker blocked writing a reply is not stuck.
+    output: Option<BufReader<ChildStdout>>,
+    /// When the outstanding request started, and how long it may take.
+    pending: Arc<Mutex<Option<(Instant, Duration)>>>,
     running: Arc<AtomicBool>,
     watchdog: Option<thread::JoinHandle<()>>,
 }
@@ -90,7 +103,7 @@ impl Client {
         let input = child.stdin.take().ok_or("Missing worker input pipe")?;
         let output = BufReader::new(child.stdout.take().ok_or("Missing worker output pipe")?);
         let child = Arc::new(Mutex::new(child));
-        let pending = Arc::new(Mutex::new(None::<Instant>));
+        let pending = Arc::new(Mutex::new(None::<(Instant, Duration)>));
         let running = Arc::new(AtomicBool::new(true));
         let watchdog = {
             let child = Arc::clone(&child);
@@ -101,7 +114,7 @@ impl Client {
                     let expired = pending
                         .lock()
                         .unwrap()
-                        .is_some_and(|start| start.elapsed() > Duration::from_secs(5));
+                        .is_some_and(|(start, limit)| start.elapsed() > limit);
                     if expired {
                         let _ = child.lock().unwrap().kill();
                         break;
@@ -113,8 +126,8 @@ impl Client {
         Ok(Self {
             session: session.unwrap_or(Path::new("")).to_owned(),
             child,
-            input,
-            output,
+            input: Some(input),
+            output: Some(output),
             pending,
             running,
             watchdog: Some(watchdog),
@@ -127,12 +140,21 @@ impl Client {
     }
 
     pub fn request(&mut self, command: Command) -> Result<Reply> {
-        *self.pending.lock().unwrap() = Some(Instant::now());
+        // Commands that publish files fsync several times; on slow storage
+        // they get longer before the watchdog ends the worker mid-publish.
+        let limit = match command {
+            Command::Stop | Command::Export | Command::Flush => PUBLISH_LIMIT,
+            // Mostly native work, then one publish.
+            Command::Checkpoint { .. } => CHECKPOINT_LIMIT,
+            _ => REQUEST_LIMIT,
+        };
+        *self.pending.lock().unwrap() = Some((Instant::now(), limit));
         let result = (|| {
-            serde_json::to_writer(&mut self.input, &command)?;
-            self.input.write_all(b"\n")?;
-            self.input.flush()?;
-            read_reply(&mut self.output)
+            let input = self.input.as_mut().ok_or("Worker input is closed")?;
+            serde_json::to_writer(&mut *input, &command)?;
+            input.write_all(b"\n")?;
+            input.flush()?;
+            read_reply(self.output.as_mut().ok_or("Worker output is closed")?)
         })();
         *self.pending.lock().unwrap() = None;
         result
@@ -145,7 +167,7 @@ impl Client {
         }
         // Keep the watchdog active until the process exits, including native
         // deinitialization. Drop remains the bounded crash fallback.
-        *self.pending.lock().unwrap() = Some(Instant::now());
+        *self.pending.lock().unwrap() = Some((Instant::now(), REQUEST_LIMIT));
         loop {
             let status = self.child.lock().unwrap().try_wait()?;
             if let Some(status) = status {
@@ -163,7 +185,21 @@ impl Client {
 impl Drop for Client {
     fn drop(&mut self) {
         self.running.store(false, Ordering::Release);
+        // Closing input asks the worker to publish a valid in-game save and
+        // exit; killing it at once would lose a save made moments ago. A
+        // worker that does not exit in time is killed.
+        drop(self.input.take());
+        // A worker blocked writing a reply nobody reads gets a broken pipe
+        // instead, and still publishes on its error path.
+        drop(self.output.take());
+        let deadline = Instant::now() + EXIT_LIMIT;
         let mut child = self.child.lock().unwrap();
+        while Instant::now() < deadline {
+            match child.try_wait() {
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) => thread::sleep(Duration::from_millis(10)),
+            }
+        }
         let _ = child.kill();
         let _ = child.wait();
         drop(child);

@@ -68,6 +68,8 @@ enum Choice {
 struct HuntRequest {
     target: Option<search::Target>,
     starter: search::CrystalStarter,
+    /// The Red and Blue choice, from the same picker (fire, water, grass).
+    kanto: search::KantoStarter,
     attempts: u32,
     workers: usize,
     generation: u64,
@@ -79,6 +81,8 @@ struct HuntView {
     started: Instant,
     attempts: u32,
     shiny: bool,
+    /// Only the best shiny, Attack 15: one in 65,536 instead of 8,192.
+    perfect_shiny: bool,
     workers: usize,
     prior_finished: u32,
     prior_readable: u32,
@@ -223,7 +227,7 @@ impl State {
             return;
         }
         if let Some(lead) = observation.party.as_ref().and_then(|party| party.first())
-            && self.game == Some(Game::Yellow)
+            && self.game.is_some_and(Game::gen1)
             && let Some(experience) = lead.experience
             && let Some(fraction) =
                 pokebrute::game::yellow_level_progress(lead.species_index, lead.level, experience)
@@ -340,20 +344,22 @@ fn tasks(
     // the save and checks the party itself.
     let no_team = team.is_some_and(<[Member]>::is_empty);
     let grind = match (game, no_team) {
-        (Game::Yellow, false) => (
+        (Game::Yellow | Game::Blue | Game::Red, false) => (
             "Walks to Route 1, battles with the best moves, heals at home, and stops one level up."
                 .to_owned(),
             true,
         ),
-        (Game::Yellow, true) => ("Needs a Pokémon first.".to_owned(), false),
+        (Game::Yellow | Game::Blue | Game::Red, true) => {
+            ("Needs a Pokémon first.".to_owned(), false)
+        }
         (Game::Crystal, _) => (
-            "Co-play routes are written for Yellow so far.".to_owned(),
+            "Co-play routes are written for Yellow and Blue so far.".to_owned(),
             false,
         ),
     };
     let starter = if has_team {
         (
-            "This game already has a Pokémon. Start from a new game (Yellow) or a save before the starter (Crystal).".to_owned(),
+            "This game already has a Pokémon. Start from a new game (Yellow, Blue) or a save before the starter (Crystal).".to_owned(),
             false,
         )
     } else {
@@ -362,7 +368,7 @@ fn tasks(
                 "Tries many timings for Pikachu's hidden stats in background copies, then lets you keep the best.".to_owned(),
                 true,
             ),
-            Game::Crystal => (
+            Game::Crystal | Game::Blue | Game::Red => (
                 "Tries many timings for the starter's hidden stats or a shiny in background copies, then lets you keep it.".to_owned(),
                 true,
             ),
@@ -415,9 +421,10 @@ pub fn run(session: &Path, backend: &Path) -> Result<()> {
         &pokebrute::game::read_bounded(&session.join("session.json"), 16384, "session manifest")?,
     )?;
     let game = Game::from_id(&manifest.game_id).ok_or("Unsupported session game")?;
-    // Only Crystal has shiny Pokémon and a choice of starter.
+    // Only Crystal shows shiny Pokémon; Crystal and Blue offer three starters.
     app.set_shiny_supported(game == Game::Crystal);
-    app.set_choose_starter(game == Game::Crystal);
+    app.set_choose_starter(matches!(game, Game::Crystal | Game::Blue | Game::Red));
+    app.set_kanto_starters(game.red_or_blue());
     let state = Arc::new(Mutex::new(State::new()));
     state.lock().unwrap().game = Some(game);
     // The stream stays on this thread; the supervisor only feeds its queue.
@@ -642,7 +649,7 @@ fn connect(app: &App, state: &Arc<Mutex<State>>, game: Game, session: &Path) {
                         state.panel = Some("result");
                         let name = match game {
                             Game::Yellow => "Pikachu",
-                            Game::Crystal => "Starter",
+                            Game::Crystal | Game::Blue | Game::Red => "Starter",
                         };
                         state.activity = Activity {
                             title: if saved.shiny {
@@ -681,19 +688,30 @@ fn connect(app: &App, state: &Arc<Mutex<State>>, game: Game, session: &Path) {
             let Some(app) = weak.upgrade() else {
                 return;
             };
-            const BUDGETS: [u32; 4] = [500, 5_000, 50_000, 200_000];
-            let target =
-                (game == Game::Crystal && app.get_hunt_target() == 1).then_some(search::Target {
+            // The last budget is "Until found": every delay the search tries.
+            const BUDGETS: [u32; 4] = [500, 5_000, 50_000, search::MAX_ATTEMPTS];
+            // The first goal is the game's perfect starter; the search stops
+            // when it is found, so the default budget is the largest.
+            let target = match (game == Game::Crystal, app.get_hunt_target()) {
+                (_, 0) => Some(search::Target::perfect(game)),
+                (true, 1) => Some(search::Target {
                     attack: 0,
                     defense: 0,
                     speed: 0,
                     special: 0,
                     shiny: true,
-                });
+                }),
+                _ => None,
+            };
             let starter = match app.get_hunt_starter() {
                 1 => search::CrystalStarter::Totodile,
                 2 => search::CrystalStarter::Chikorita,
                 _ => search::CrystalStarter::Cyndaquil,
+            };
+            let kanto = match app.get_hunt_starter() {
+                1 => search::KantoStarter::Squirtle,
+                2 => search::KantoStarter::Bulbasaur,
+                _ => search::KantoStarter::Charmander,
             };
             let attempts = usize::try_from(app.get_hunt_budget())
                 .ok()
@@ -706,6 +724,7 @@ fn connect(app: &App, state: &Arc<Mutex<State>>, game: Game, session: &Path) {
                 state.hunt_requested = Some(HuntRequest {
                     target,
                     starter,
+                    kanto,
                     attempts,
                     workers,
                     generation,
@@ -765,17 +784,22 @@ fn search_activity(hunt: &HuntView, title: &str) -> Activity {
         hunt.workers
     )];
     if hunt.shiny {
+        let (odds, label, what) = if hunt.perfect_shiny {
+            (65_536.0f64, "65,536", "the perfect shiny")
+        } else {
+            (8_192.0f64, "8,192", "a shiny")
+        };
         if total_readable > 0 {
-            let chance = 1.0 - (1.0 - 1.0 / 8192.0f64).powf(f64::from(total_readable));
+            let chance = 1.0 - (1.0 - 1.0 / odds).powf(f64::from(total_readable));
             facts.push(format!(
-                "Game-rule baseline: 1 in 8,192 per attempt. Assuming independent uniform trials, {} readable attempts would find a shiny in {:.0}% of searches; timings may not be independent.",
+                "Game-rule baseline: 1 in {label} per attempt. Assuming independent uniform trials, {} readable attempts would find {what} in {:.0}% of searches; timings may not be independent.",
                 thousands(u64::from(total_readable)),
                 100.0 * chance
             ));
         } else {
-            facts.push(
-                "Game-rule baseline: 1 in 8,192 per attempt. Unreadable attempts are not confirmed non-shinies.".into(),
-            );
+            facts.push(format!(
+                "Game-rule baseline: 1 in {label} per attempt. Unreadable attempts are not confirmed non-shinies."
+            ));
         }
     }
     if total_unreadable > 0 {
@@ -1507,6 +1531,7 @@ mod tests {
                         started: Instant::now() - Duration::from_secs(131),
                         attempts: 50_000,
                         shiny: true,
+                        perfect_shiny: false,
                         workers: 12,
                         prior_finished: 0,
                         prior_readable: 0,
@@ -1665,6 +1690,7 @@ mod tests {
             started: Instant::now() - Duration::from_secs(100),
             attempts: 50_000,
             shiny: true,
+            perfect_shiny: false,
             workers: 8,
             prior_finished: 0,
             prior_readable: 0,
@@ -1698,6 +1724,7 @@ mod tests {
             started: Instant::now() - Duration::from_secs(10),
             attempts: 1000,
             shiny: true,
+            perfect_shiny: false,
             workers: 4,
             prior_finished: 0,
             prior_readable: 0,
@@ -1739,6 +1766,7 @@ mod tests {
             started: Instant::now() - Duration::from_secs(5),
             attempts: 100,
             shiny: false,
+            perfect_shiny: false,
             workers: 2,
             prior_finished: 10,
             prior_readable: 8,

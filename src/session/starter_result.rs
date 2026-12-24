@@ -6,7 +6,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, File},
+    fs,
     io::Write,
     path::{Path, PathBuf},
 };
@@ -76,9 +76,19 @@ impl StarterResultReceipt {
 pub fn save(directory: &Path, receipt: &StarterResultReceipt) -> Result<PathBuf> {
     fs::create_dir_all(directory)?;
     let target = directory.join("starter-result.json");
-    let temp = directory.join(format!(".pending-starter-result-{}", std::process::id()));
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    let temp = directory.join(format!(
+        ".pending-starter-result-{}-{nanos}",
+        std::process::id()
+    ));
     let bytes = serde_json::to_vec_pretty(receipt)?;
-    let mut file = File::create(&temp)?;
+    // Created new, so a link planted at the name is never followed.
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)?;
     file.write_all(&bytes)?;
     file.sync_all()?;
     fs::rename(&temp, &target)?;
@@ -90,7 +100,7 @@ pub fn load(directory: &Path) -> Result<Option<StarterResultReceipt>> {
     if !path.is_file() {
         return Ok(None);
     }
-    let bytes = match fs::read(&path) {
+    let bytes = match crate::game::read_bounded(&path, 1 << 20, "starter result") {
         Ok(b) => b,
         Err(e) => return Err(format!("Cannot read starter result {}: {e}", path.display()).into()),
     };

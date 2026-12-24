@@ -9,10 +9,16 @@ pub mod observe_crystal;
 mod tables;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{fs::File, io::Read, path::Path};
+use std::{io::Read, path::Path};
 
 pub const YELLOW_SHA256: &str = "8cbaa499397e4f1a679c992ea9382a2dd7942ab398b48c19829c2d9529de47bf";
 /// Crystal (USA, Europe) Rev A, built as pokecrystal11.gbc by pret/pokecrystal.
+/// English Pokemon Blue (UE), the build pret/pokered reproduces (SHA-1
+/// d7037c83e1ae5b39bde3c30787637ba1d4c48ce2).
+pub const BLUE_SHA256: &str = "2a951313c2640e8c2cb21f25d1db019ae6245d9c7121f754fa61afd7bee6452d";
+/// English Pokemon Red (UE), the build pret/pokered reproduces (SHA-1
+/// ea9bcae617fdf159b045185467ae58b2e4a48b9a).
+pub const RED_SHA256: &str = "5ca7ba01642a3b27b0cc0b5349b52792795b62d3ed977e98a09390659af96b7b";
 pub const CRYSTAL_SHA256: &str = "fdcc3c8c43813cf8731fc037d2a6d191bac75439c34b24ba1c27526e6acdc8a2";
 pub const SAVE_SIZE: usize = 32_768;
 pub const ROM_SIZE: usize = 1_048_576;
@@ -27,10 +33,22 @@ pub const MAX_IMPORTED_SAVE: usize = SAVE_SIZE + RTC_FOOTER_SIZE;
 pub enum Game {
     Yellow,
     Crystal,
+    Blue,
+    Red,
 }
 
 impl Game {
-    pub const ALL: [Game; 2] = [Game::Yellow, Game::Crystal];
+    pub const ALL: [Game; 4] = [Game::Yellow, Game::Crystal, Game::Blue, Game::Red];
+
+    /// Red, Blue, and Yellow: no shinies, one Special DV, and the Gen 1 save.
+    pub fn gen1(self) -> bool {
+        matches!(self, Game::Yellow | Game::Blue | Game::Red)
+    }
+
+    /// Red and Blue: one memory layout, and three starters on Oak's table.
+    pub fn red_or_blue(self) -> bool {
+        matches!(self, Game::Red | Game::Blue)
+    }
 
     /// SRAM the game uses as scratch memory rather than saved progress. Gen 1
     /// decompresses Pokemon pictures into three sprite buffers at the start of
@@ -38,9 +56,25 @@ impl Game {
     /// and padding before sHallOfFame); Crystal keeps sScratch there.
     pub fn scratch_sram(self) -> std::ops::Range<usize> {
         match self {
-            Game::Yellow => 0..0x598,
+            Game::Yellow | Game::Blue | Game::Red => 0..0x598,
             Game::Crystal => 0..0x600,
         }
+    }
+
+    /// The main save block an in-game save rewrites, with its check values
+    /// and checksum. Other writes, such as Crystal's party mail when an egg is
+    /// handed over, leave it alone.
+    pub fn save_block(self) -> std::ops::Range<usize> {
+        match self {
+            Game::Yellow | Game::Blue | Game::Red => 0x2598..0x3524,
+            Game::Crystal => bank1(0xa008)..bank1(0xad10),
+        }
+    }
+
+    /// Whether two SRAM images hold the same main save block.
+    pub fn same_save_block(self, a: &[u8], b: &[u8]) -> bool {
+        let block = self.save_block();
+        a.len() == b.len() && a.len() >= block.end && a[block.clone()] == b[block]
     }
 
     /// Whether two SRAM images hold the same saved progress: equal outside
@@ -57,6 +91,8 @@ impl Game {
     pub fn id(self) -> &'static str {
         match self {
             Game::Yellow => "yellow-en-canonical",
+            Game::Blue => "blue-en",
+            Game::Red => "red-en",
             Game::Crystal => "crystal-en-1.1",
         }
     }
@@ -64,6 +100,8 @@ impl Game {
     pub fn name(self) -> &'static str {
         match self {
             Game::Yellow => "Yellow",
+            Game::Blue => "Blue",
+            Game::Red => "Red",
             Game::Crystal => "Crystal",
         }
     }
@@ -71,6 +109,8 @@ impl Game {
     pub fn rom_sha256(self) -> &'static str {
         match self {
             Game::Yellow => YELLOW_SHA256,
+            Game::Blue => BLUE_SHA256,
+            Game::Red => RED_SHA256,
             Game::Crystal => CRYSTAL_SHA256,
         }
     }
@@ -86,7 +126,7 @@ impl Game {
             .into_iter()
             .find(|game| game.rom_sha256() == hash)
             .ok_or_else(|| {
-                "Unsupported ROM: no adapter exists for this exact build (supported: English Yellow, Crystal 1.1)"
+                "Unsupported ROM: no adapter exists for this exact build (supported: English Red, Blue, Yellow, Crystal 1.1)"
                     .into()
             })
     }
@@ -112,7 +152,26 @@ impl Game {
                 ),
                 can("co-play", "Route 1, Viridian City, and its Pokemon Center."),
                 can("starter search", "Pikachu's DVs."),
-                cannot("shiny hunt", "Yellow has no shiny Pokemon."),
+                can(
+                    "shiny hunt",
+                    "Pikachu DVs that are shiny once traded to Gen 2 through the Time Capsule.",
+                ),
+                can("export", "A 32,768-byte cartridge save with a receipt."),
+            ],
+            Game::Red | Game::Blue => [
+                can(
+                    "play",
+                    "Keyboard or gamepad, with in-game saves kept as revisions.",
+                ),
+                can("co-play", "Route 1, Viridian City, and its Pokemon Center."),
+                can(
+                    "starter search",
+                    "Charmander, Squirtle, or Bulbasaur from Oak's table.",
+                ),
+                can(
+                    "shiny hunt",
+                    "Starter DVs that are shiny once traded to Gen 2 through the Time Capsule.",
+                ),
                 can("export", "A 32,768-byte cartridge save with a receipt."),
             ],
             Game::Crystal => [
@@ -120,7 +179,10 @@ impl Game {
                     "play",
                     "Keyboard or gamepad, with in-game saves kept as revisions.",
                 ),
-                cannot("co-play", "Co-play routes are written for Yellow so far."),
+                cannot(
+                    "co-play",
+                    "Co-play routes are written for Yellow and Blue so far.",
+                ),
                 can("starter search", "The starter's DVs in Elm's lab."),
                 can(
                     "shiny hunt",
@@ -134,7 +196,9 @@ impl Game {
     /// Validate cartridge SRAM for this game.
     pub fn inspect_save(self, save: &[u8]) -> Result<SaveSummary> {
         match self {
-            Game::Yellow => inspect_yellow_save(save),
+            // Red and Blue keep the same save layout as Yellow (pret
+            // ram/sram.asm), checked symbol by symbol.
+            Game::Yellow | Game::Blue | Game::Red => inspect_yellow_save(save),
             Game::Crystal => inspect_crystal_save(save),
         }
     }
@@ -161,6 +225,16 @@ pub fn observe(
 ) -> crate::observation::Observation {
     match game {
         Game::Yellow => observe::observe(rom, previous, current, frame),
+        Game::Red | Game::Blue => {
+            let mut observation = observe::observe(
+                rom,
+                &observe::from_red_blue(previous),
+                &observe::from_red_blue(current),
+                frame,
+            );
+            observation.game_id = game.id().into();
+            observation
+        }
         Game::Crystal => observe_crystal::observe(rom, previous, current, frame),
     }
 }
@@ -194,7 +268,21 @@ pub fn sha256(bytes: &[u8]) -> String {
 /// `Cannot read ROM /tmp/missing.gb: No such file or directory`.
 pub fn read_bounded(path: &Path, limit: usize, role: &str) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    let file = File::open(path).map_err(|error| cannot_read(role, path, &error))?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    // A named pipe or device would block the open or the read forever.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    let file = options
+        .open(path)
+        .map_err(|error| cannot_read(role, path, &error))?;
+    if !file
+        .metadata()
+        .map_err(|error| cannot_read(role, path, &error))?
+        .is_file()
+    {
+        return Err(format!("Cannot read {role} {}: not a regular file", path.display()).into());
+    }
     file.take(limit as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| cannot_read(role, path, &error))?;
@@ -206,6 +294,26 @@ pub fn read_bounded(path: &Path, limit: usize, role: &str) -> Result<Vec<u8>> {
         .into());
     }
     Ok(bytes)
+}
+
+/// Write a file, replacing an earlier one, without following a symlink at
+/// `path`: a planted link must not redirect the write to another file.
+pub fn write_no_follow(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
+    #[cfg(not(unix))]
+    if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(format!("Refusing to write through the link {}", path.display()).into());
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|error| format!("Cannot write {}: {error}", path.display()))?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
 }
 
 fn cannot_read(
@@ -286,7 +394,7 @@ pub struct SaveSummary {
 pub fn inspect_yellow_save(save: &[u8]) -> Result<SaveSummary> {
     if save.len() != SAVE_SIZE {
         return Err(
-            "Yellow SRAM must be exactly 32768 bytes; RTC/container conversion is not implemented"
+            "A Red, Blue, or Yellow save must be exactly 32768 bytes; RTC/container conversion is not implemented"
                 .into(),
         );
     }
@@ -294,11 +402,11 @@ pub fn inspect_yellow_save(save: &[u8]) -> Result<SaveSummary> {
         .iter()
         .fold(0u8, |sum, byte| sum.wrapping_add(*byte));
     if checksum != save[0x3523] {
-        return Err("Yellow main save checksum does not match".into());
+        return Err("The Gen 1 main save checksum does not match".into());
     }
     let count = save[0x2f2c] as usize;
     if !(1..=6).contains(&count) || save[0x2f2d + count] != 0xff {
-        return Err("Invalid Yellow party count or terminator".into());
+        return Err("Invalid Gen 1 party count or terminator".into());
     }
     let mut party = Vec::with_capacity(count);
     for index in 0..count {
@@ -314,7 +422,7 @@ pub fn inspect_yellow_save(save: &[u8]) -> Result<SaveSummary> {
             || hp > max_hp
             || max_hp == 0
         {
-            return Err(format!("Invalid Yellow party record {}", index + 1).into());
+            return Err(format!("Invalid Gen 1 party record {}", index + 1).into());
         }
         party.push(PartyMember {
             species_index: record[0],
@@ -504,7 +612,9 @@ pub struct MoveData {
 /// numbers species by Pokedex where Yellow uses its internal order.
 pub fn move_data(game: Game, id: u8) -> Option<MoveData> {
     let table: &[Option<tables::MoveRow>] = match game {
-        Game::Yellow => &tables::MOVES,
+        // Blue's move table and type chart are byte-identical to Yellow's
+        // in the two ROMs, and so are the species types in its base stats.
+        Game::Yellow | Game::Blue | Game::Red => &tables::MOVES,
         Game::Crystal => &battle_tables::CRYSTAL_MOVES,
     };
     let (name, effect, power, kind, accuracy, pp) =
@@ -521,7 +631,7 @@ pub fn move_data(game: Game, id: u8) -> Option<MoveData> {
 
 pub fn species_types(game: Game, species: u8) -> Option<[u8; 2]> {
     let table: &[Option<[u8; 2]>] = match game {
-        Game::Yellow => &tables::SPECIES_TYPES,
+        Game::Yellow | Game::Blue | Game::Red => &tables::SPECIES_TYPES,
         Game::Crystal => &battle_tables::CRYSTAL_SPECIES_TYPES,
     };
     table.get(usize::from(species)).copied().flatten()
@@ -531,7 +641,7 @@ pub fn species_types(game: Game, species: u8) -> Option<[u8; 2]> {
 /// defender's types; a single-type defender lists its type twice.
 pub fn effectiveness(game: Game, kind: u8, defender: [u8; 2]) -> u32 {
     let chart: &[(u8, u8, u8)] = match game {
-        Game::Yellow => &tables::TYPE_MATCHUPS,
+        Game::Yellow | Game::Blue | Game::Red => &tables::TYPE_MATCHUPS,
         Game::Crystal => &battle_tables::CRYSTAL_TYPE_MATCHUPS,
     };
     let one = |target: u8| {

@@ -247,8 +247,14 @@ fn sessions_check() -> Check {
             format!("not writable {}: {}", root.display(), game::io_text(&error)),
         );
     }
-    let probe_file = root.join(".doctor-write");
-    if let Err(error) = fs::write(&probe_file, b"ok") {
+    // A fresh name, created new: a link planted at the name is never followed.
+    let probe_file = root.join(format!(".doctor-write-{}", std::process::id()));
+    let created = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe_file)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, b"ok"));
+    if let Err(error) = created {
         return Check::fail(
             "sessions",
             format!("not writable {}: {}", root.display(), game::io_text(&error)),

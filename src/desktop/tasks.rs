@@ -521,6 +521,7 @@ fn describe(dvs: &Dvs, game: Game) -> String {
 fn species(game: Game, request: &HuntRequest) -> &'static str {
     match game {
         Game::Yellow => "Pikachu",
+        Game::Red | Game::Blue => request.kanto.name(),
         Game::Crystal => match request.starter {
             search::CrystalStarter::Cyndaquil => "Cyndaquil",
             search::CrystalStarter::Totodile => "Totodile",
@@ -623,6 +624,7 @@ fn run_hunt(
     match game {
         Game::Yellow => search::route_to_starter(driver)?,
         Game::Crystal => search::route_to_crystal_starter(driver, request.starter)?,
+        Game::Red | Game::Blue => search::route_to_kanto_starter(driver, request.kanto)?,
     };
     let base = driver.checkpoint(search::BASE_LABEL)?;
     let executable = std::env::current_exe()?;
@@ -649,6 +651,9 @@ fn run_hunt(
                 started: Instant::now(),
                 attempts: request.attempts,
                 shiny: request.target.is_some_and(|target| target.shiny),
+                perfect_shiny: request
+                    .target
+                    .is_some_and(|target| target.shiny && target.attack == 15),
                 workers: request.workers,
                 prior_finished,
                 prior_readable,
@@ -710,10 +715,12 @@ fn run_hunt(
         {
             kept = Some(best);
         }
-        if progress.cancel.load(Ordering::Acquire) {
-            return Err(TAKEN_OVER.into());
-        }
+        // A takeover or close still records the best found so far first.
+        let cancelled = progress.cancel.load(Ordering::Acquire);
         let Some(best) = kept.clone() else {
+            if cancelled {
+                return Err(TAKEN_OVER.into());
+            }
             return Err(format!("no attempt produced a starter ({})", report.stop_reason).into());
         };
         // Persist receipt so it is discoverable even if user closes or takes control.
@@ -725,10 +732,16 @@ fn run_hunt(
                 branch_session: best.session.clone(),
                 game,
                 engine: "mGBA",
-                goal: if request.target.is_some_and(|t| t.shiny) {
-                    "A shiny"
-                } else {
-                    "Best stats in the budget"
+                goal: match request.target {
+                    Some(target) if target == search::Target::perfect(game) => {
+                        if target.shiny {
+                            "The perfect shiny"
+                        } else {
+                            "Perfect stats"
+                        }
+                    }
+                    Some(target) if target.shiny => "A shiny",
+                    _ => "Best stats in the budget",
                 },
                 delay: best.delay,
                 dvs: best.dvs,
@@ -737,8 +750,16 @@ fn run_hunt(
                 save_revision: driver.state.lock().unwrap().revision.unwrap_or(0),
             },
         );
-        let _ = pokebrute::session::starter_result::save(files.session, &receipt);
+        if let Err(error) = pokebrute::session::starter_result::save(files.session, &receipt) {
+            state.lock().unwrap().event(&format!(
+                "The search result could not be recorded ({error}); the starter stays in {}",
+                best.session.as_deref().unwrap_or("its search copy")
+            ));
+        }
         driver.state.lock().unwrap().saved_starter = Some(receipt);
+        if cancelled {
+            return Err(TAKEN_OVER.into());
+        }
         let beaten = scores
             .iter()
             .filter(|&&score| score < search::score(&best.dvs))
@@ -839,6 +860,33 @@ fn run_hunt(
                 }
                 driver.activity = "Saving in the game";
                 search::save_in_game(driver)?;
+                // The search copy may hold the only other copy of this
+                // starter. It is removed only once the game's save is
+                // published and an export of it holds these exact DVs.
+                let kept_copy = best.session.as_deref().unwrap_or("its search copy");
+                let reply = driver.agent_request(Command::Export)?;
+                let export = reply.header.export.ok_or_else(|| {
+                    format!("the save was not confirmed, so the found starter stays in {kept_copy}")
+                })?;
+                let saved = pokebrute::game::read_bounded(
+                    Path::new(&export),
+                    pokebrute::game::SAVE_SIZE,
+                    "export",
+                )
+                .and_then(|bytes| game.inspect_save(&bytes));
+                let confirmed = saved
+                    .as_ref()
+                    // The starter is the first member, as the command line checks.
+                    .is_ok_and(|saved| {
+                        saved.party.first().map(|member| member.dvs) == Some(best.dvs)
+                    });
+                if !confirmed {
+                    return Err(format!(
+                        "the saved game does not show the starter with {}; it stays in {kept_copy}",
+                        describe(&best.dvs, game)
+                    )
+                    .into());
+                }
                 if let Ok(Some(mut receipt)) =
                     pokebrute::session::starter_result::load(files.session)
                 {
@@ -846,13 +894,18 @@ fn run_hunt(
                     let _ = pokebrute::session::starter_result::save(files.session, &receipt);
                     driver.state.lock().unwrap().saved_starter = Some(receipt);
                 }
-                if let Some(session_path) = best.session.as_deref() {
-                    let _ = pokebrute::session::remove_branch(Path::new(session_path));
+                if let Some(session_path) = best.session.as_deref()
+                    && let Err(error) = pokebrute::session::remove_branch(Path::new(session_path))
+                {
+                    state
+                        .lock()
+                        .unwrap()
+                        .event(&format!("The search copy was kept: {error}"));
                 }
                 return Ok((
                     format!("{name} is yours"),
                     format!(
-                        "Kept {} and saved it in the game. You have the controller.",
+                        "Kept {} and saved it in the game; the save was checked. A copy is in {export}. You have the controller.",
                         describe(&best.dvs, game)
                     ),
                 ));

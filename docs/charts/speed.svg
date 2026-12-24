@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="804.5999999999999" height="402" viewBox="0 0 804.5999999999999 402" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" role="img" aria-label="Attempts per second for each hunt">
+<title>Attempts per second for each hunt</title>
+<rect width="804.5999999999999" height="402" rx="8" fill="#ffffff"/>
+<text x="24.0" y="32.0" font-size="17" fill="#191919" text-anchor="start" font-weight="600">Attempts per second</text>
+<text x="24.0" y="54.0" font-size="13" fill="#666666" text-anchor="start" font-weight="400">12 game workers on one PC. By hand, one attempt takes about 45 seconds.</text>
+<line x1="294.6" y1="82.0" x2="294.6" y2="358.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="294.6" y="376.0" font-size="12" fill="#666666" text-anchor="middle" font-weight="400">0</text>
+<line x1="514.6" y1="82.0" x2="514.6" y2="358.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="514.6" y="376.0" font-size="12" fill="#666666" text-anchor="middle" font-weight="400">50</text>
+<line x1="734.6" y1="82.0" x2="734.6" y2="358.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="734.6" y="376.0" font-size="12" fill="#666666" text-anchor="middle" font-weight="400">100</text>
+<text x="282.6" y="107.0" font-size="12" fill="#191919" text-anchor="end" font-weight="400">Crystal Cyndaquil (shiny)</text>
+<path d="M294.6,95.0H523.8A4.0,4.0 0 0 1 527.8,99.0V107.0A4.0,4.0 0 0 1 523.8,111.0H294.6Z" fill="#257de0"/>
+<text x="535.8" y="107.0" font-size="12" fill="#191919" text-anchor="start" font-weight="400">53.0</text>
+<text x="282.6" y="137.0" font-size="12" fill="#191919" text-anchor="end" font-weight="400">Crystal Chikorita (shiny)</text>
+<path d="M294.6,125.0H632.7A4.0,4.0 0 0 1 636.7,129.0V137.0A4.0,4.0 0 0 1 632.7,141.0H294.6Z" fill="#257de0"/>
+<text x="644.7" y="137.0" font-size="12" fill="#191919" text-anchor="start" font-weight="400">77.7</text>
+<text x="282.6" y="167.0" font-size="12" fill="#191919" text-anchor="end" font-weight="400">Crystal Totodile (perfect shiny)</text>
+<path d="M294.6,155.0H611.6A4.0,4.0 0 0 1 615.6,159.0V167.0A4.0,4.0 0 0 1 611.6,171.0H294.6Z" fill="#257de0"/>
+<text x="623.6" y="167.0" font-size="12" fill="#191919" text-anchor="start" font-weight="400">73.0</text>
+<text x="282.6" y="197.0" font-size="12" fill="#191919" text-anchor="end" font-weight="400">Crystal Cyndaquil (perfect shiny)</text>
+<path d="M294.6,185.0H608.3A4.0,4.0 0 0 1 612.3,189.0V197.0A4.0,4.0 0 0 1 608.3,201.0H294.6Z" fill="#257de0"/>
+<text x="620.3" y="197.0" font-size="12" fill="#191919" text-anchor="start" font-weight="400">72.2</text>
+<text x="282.6" y="227.0" font-size="12" fill="#191919" text-anchor="end" font-weight="400">Crystal Chikorita (perfect shiny resumed)</text>
+<path d="M294.6,215.0H516.6A4.0,4.0 0 0 1 520.6,219.0V227.0A4.0,4.0 0 0 1 516.6,231.0H294.6Z" fill="#257de0"/>
+<text x="528.6" y="227.0" font-size="12" fill="#191919" text-anchor="start" font-weight="400">51.4</text>
+<text x="282.6" y="257.0" font-size="12" fill="#191919" text-anchor="end" font-weight="400">Yellow Pikachu (Gen 2 perfect shiny)</text>
+<path d="M294.6,245.0H363.1A4.0,4.0 0 0 1 367.1,249.0V257.0A4.0,4.0 0 0 1 363.1,261.0H294.6Z" fill="#257de0"/>
+<text x="375.1" y="257.0" font-size="12" fill="#191919" text-anchor="start" font-weight="400">16.5</text>
+<text x="282.6" y="287.0" font-size="12" fill="#191919" text-anchor="end" font-weight="400">Blue Charmander (perfect)</text>
+<path d="M294.6,275.0H613.8A4.0,4.0 0 0 1 617.8,279.0V287.0A4.0,4.0 0 0 1 613.8,291.0H294.6Z" fill="#257de0"/>
+<text x="625.8" y="287.0" font-size="12" fill="#191919" text-anchor="start" font-weight="400">73.5</text>
+<text x="282.6" y="317.0" font-size="12" fill="#191919" text-anchor="end" font-weight="400">Blue Squirtle (perfect)</text>
+<path d="M294.6,305.0H595.1A4.0,4.0 0 0 1 599.1,309.0V317.0A4.0,4.0 0 0 1 595.1,321.0H294.6Z" fill="#257de0"/>
+<text x="607.1" y="317.0" font-size="12" fill="#191919" text-anchor="start" font-weight="400">69.2</text>
+<text x="282.6" y="347.0" font-size="12" fill="#191919" text-anchor="end" font-weight="400">Blue Bulbasaur (perfect resumed)</text>
+<path d="M294.6,335.0H478.2A4.0,4.0 0 0 1 482.2,339.0V347.0A4.0,4.0 0 0 1 478.2,351.0H294.6Z" fill="#257de0"/>
+<text x="490.2" y="347.0" font-size="12" fill="#191919" text-anchor="start" font-weight="400">42.6</text>
+<line x1="294.6" y1="82.0" x2="294.6" y2="358.0" stroke="#bdbdbd" stroke-width="1"/>
+</svg>

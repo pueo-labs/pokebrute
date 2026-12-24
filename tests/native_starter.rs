@@ -458,3 +458,191 @@ fn hunted_shiny_starter_survives_a_fresh_boot() {
     client.stop().unwrap();
     assert_eq!(fs::read(&save).unwrap(), original);
 }
+
+#[test]
+#[ignore = "Requires the private Blue ROM and built native bridge; see docs/development.md"]
+fn blue_squirtle_search_saves_and_survives_a_fresh_boot() {
+    let project = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let rom = project.join(".local/fixtures/blue/blue.gb");
+    let original_rom = fs::read(&rom).unwrap();
+    let scratch = Scratch::new();
+    let directory = session::prepare(&rom, None, &scratch.0).unwrap();
+    let executable = Path::new(env!("CARGO_BIN_EXE_pokebrute"));
+    let backend = native_backend(&project);
+    let mut client = Client::spawn_headless(executable, &directory, &backend).unwrap();
+    let mut driver = WorkerDriver::start(&mut client).unwrap();
+
+    // A new game, played to Oak's table, stops at Squirtle's YES/NO prompt.
+    let prompt =
+        search::route_to_kanto_starter(&mut driver, search::KantoStarter::Squirtle).unwrap();
+    assert_eq!(prompt.game_id, game::Game::Blue.id());
+    assert_eq!(prompt.party, Some(vec![]));
+    assert_eq!(
+        routine::position(&prompt).map(|p| p.0),
+        Some(routine::OAKS_LAB)
+    );
+    let base = driver.checkpoint(search::BASE_LABEL).unwrap();
+    let report = search::search(&mut driver, &base, 16, None).unwrap();
+    assert_eq!(report.completed, 16, "{:?}", report.attempts);
+    assert!(
+        report.distinct_outcomes > 1,
+        "input timing did not vary DVs"
+    );
+    let best = report.best.clone().unwrap();
+
+    // The same delay reproduces the same DVs.
+    let replay = search::search_one(&mut driver, &base, best.delay).unwrap();
+    assert_eq!(replay, best.dvs);
+
+    // Save in the game and export: one level 5 Squirtle with those DVs.
+    driver.restore(&best.checkpoint).unwrap();
+    let saved_view = search::save_in_game(&mut driver).unwrap();
+    assert_eq!(
+        saved_view.party.as_ref().unwrap()[0].nickname.as_deref(),
+        Some("SQUIRTLE")
+    );
+    let export = driver.export().unwrap();
+    let saved = game::Game::Blue
+        .inspect_save(&fs::read(&export).unwrap())
+        .unwrap();
+    assert_eq!(saved.party.len(), 1);
+    assert_eq!(saved.party[0].species_index, 0xb1);
+    assert_eq!(saved.party[0].level, 5);
+    assert_eq!(saved.party[0].dvs, best.dvs);
+    client.stop().unwrap();
+    drop(client);
+
+    // A fresh worker continues the saved game in Oak's lab.
+    let mut client = Client::spawn(executable, &directory, &backend).unwrap();
+    let mut driver = WorkerDriver::start(&mut client).unwrap();
+    let resumed = routine::continue_saved_game(&mut driver, 6000).unwrap();
+    assert_eq!(resumed.party.as_ref().unwrap()[0].dvs, best.dvs);
+    assert_eq!(
+        routine::position(&resumed).map(|p| p.0),
+        Some(routine::OAKS_LAB)
+    );
+    client.stop().unwrap();
+    assert_eq!(fs::read(&rom).unwrap(), original_rom);
+}
+
+#[test]
+#[ignore = "Requires the private Blue fixtures under .local/fixtures/blue"]
+fn a_finished_blue_save_reads_as_blue() {
+    let project = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let rom = fs::read(project.join(".local/fixtures/blue/blue.gb")).unwrap();
+    let save = fs::read(project.join(".local/fixtures/blue/progress.sav")).unwrap();
+    assert_eq!(game::Game::identify(&rom).unwrap(), game::Game::Blue);
+    let summary = game::Game::Blue.inspect_save(&save).unwrap();
+    assert_eq!(summary.party.len(), 6);
+    let seen = game::Game::Blue.collection(&save).unwrap();
+    assert_eq!(seen.species_total, 151);
+    assert!(seen.player.is_some(), "player name did not decode");
+    assert!(seen.location.is_some(), "map is not in the table");
+    assert!(seen.held.len() >= 6);
+    // Gen 1 shows no shinies: unknown, never "not shiny".
+    assert!(seen.held.iter().all(|held| held.shiny.is_none()));
+    assert!(!seen.owned.is_empty());
+    println!(
+        "player {:?} at {:?}: {} held, {} owned, boxes read {:?}, unread {:?}",
+        seen.player,
+        seen.location,
+        seen.held.len(),
+        seen.owned.len(),
+        seen.boxes_read,
+        seen.boxes_unread
+    );
+}
+
+#[test]
+#[ignore = "Requires the private Red ROM and built native bridge; see docs/development.md"]
+fn red_bulbasaur_search_saves_and_survives_a_fresh_boot() {
+    let project = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let rom = project.join(".local/fixtures/red/red.gb");
+    let original_rom = fs::read(&rom).unwrap();
+    let scratch = Scratch::new();
+    let directory = session::prepare(&rom, None, &scratch.0).unwrap();
+    let executable = Path::new(env!("CARGO_BIN_EXE_pokebrute"));
+    let backend = native_backend(&project);
+    let mut client = Client::spawn_headless(executable, &directory, &backend).unwrap();
+    let mut driver = WorkerDriver::start(&mut client).unwrap();
+
+    // A new game, played to Oak's table, stops at Bulbasaur's YES/NO prompt.
+    let prompt =
+        search::route_to_kanto_starter(&mut driver, search::KantoStarter::Bulbasaur).unwrap();
+    assert_eq!(prompt.game_id, game::Game::Red.id());
+    assert_eq!(prompt.party, Some(vec![]));
+    assert_eq!(
+        routine::position(&prompt).map(|p| p.0),
+        Some(routine::OAKS_LAB)
+    );
+    let base = driver.checkpoint(search::BASE_LABEL).unwrap();
+    let report = search::search(&mut driver, &base, 16, None).unwrap();
+    assert_eq!(report.completed, 16, "{:?}", report.attempts);
+    assert!(
+        report.distinct_outcomes > 1,
+        "input timing did not vary DVs"
+    );
+    let best = report.best.clone().unwrap();
+
+    // The same delay reproduces the same DVs.
+    let replay = search::search_one(&mut driver, &base, best.delay).unwrap();
+    assert_eq!(replay, best.dvs);
+
+    // Save in the game and export: one level 5 Bulbasaur with those DVs.
+    driver.restore(&best.checkpoint).unwrap();
+    let saved_view = search::save_in_game(&mut driver).unwrap();
+    assert_eq!(
+        saved_view.party.as_ref().unwrap()[0].nickname.as_deref(),
+        Some("BULBASAUR")
+    );
+    let export = driver.export().unwrap();
+    let saved = game::Game::Red
+        .inspect_save(&fs::read(&export).unwrap())
+        .unwrap();
+    assert_eq!(saved.party.len(), 1);
+    assert_eq!(saved.party[0].species_index, 0x99);
+    assert_eq!(saved.party[0].level, 5);
+    assert_eq!(saved.party[0].dvs, best.dvs);
+    client.stop().unwrap();
+    drop(client);
+
+    // A fresh worker continues the saved game in Oak's lab.
+    let mut client = Client::spawn(executable, &directory, &backend).unwrap();
+    let mut driver = WorkerDriver::start(&mut client).unwrap();
+    let resumed = routine::continue_saved_game(&mut driver, 6000).unwrap();
+    assert_eq!(resumed.party.as_ref().unwrap()[0].dvs, best.dvs);
+    assert_eq!(
+        routine::position(&resumed).map(|p| p.0),
+        Some(routine::OAKS_LAB)
+    );
+    client.stop().unwrap();
+    assert_eq!(fs::read(&rom).unwrap(), original_rom);
+}
+
+#[test]
+#[ignore = "Requires the private Red fixtures under .local/fixtures/blue"]
+fn a_red_save_reads_as_red() {
+    let project = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let rom = fs::read(project.join(".local/fixtures/red/red.gb")).unwrap();
+    let save = fs::read(project.join(".local/fixtures/red/progress.sav")).unwrap();
+    assert_eq!(game::Game::identify(&rom).unwrap(), game::Game::Red);
+    let summary = game::Game::Red.inspect_save(&save).unwrap();
+    assert!(!summary.party.is_empty());
+    let seen = game::Game::Red.collection(&save).unwrap();
+    assert_eq!(seen.species_total, 151);
+    assert!(seen.player.is_some(), "player name did not decode");
+    assert!(seen.location.is_some(), "map is not in the table");
+    assert!(seen.held.len() >= summary.party.len());
+    // Gen 1 shows no shinies: unknown, never "not shiny".
+    assert!(seen.held.iter().all(|held| held.shiny.is_none()));
+    assert!(!seen.owned.is_empty());
+    println!(
+        "player {:?} at {:?}: {} held, {} owned, boxes read {:?}, unread {:?}",
+        seen.player,
+        seen.location,
+        seen.held.len(),
+        seen.owned.len(),
+        seen.boxes_read,
+        seen.boxes_unread
+    );
+}

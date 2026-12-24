@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="804.5999999999999" height="418" viewBox="0 0 804.5999999999999 418" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" role="img" aria-label="Luck of each hunt as the chance of a hit by then">
+<title>Luck of each hunt as the chance of a hit by then</title>
+<rect width="804.5999999999999" height="418" rx="8" fill="#ffffff"/>
+<text x="24.0" y="32.0" font-size="17" fill="#191919" text-anchor="start" font-weight="600">How lucky each hunt was</text>
+<text x="24.0" y="54.0" font-size="13" fill="#666666" text-anchor="start" font-weight="400">Chance that fair dice hit the target by the attempt where the hunt did. Left of 50% is luckier than typical.</text>
+<line x1="294.6" y1="84.0" x2="294.6" y2="362.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="294.6" y="382.0" font-size="12" fill="#666666" text-anchor="middle" font-weight="400">0%</text>
+<line x1="412.1" y1="84.0" x2="412.1" y2="362.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="412.1" y="382.0" font-size="12" fill="#666666" text-anchor="middle" font-weight="400">25%</text>
+<line x1="529.6" y1="84.0" x2="529.6" y2="362.0" stroke="#bdbdbd" stroke-width="1" stroke-dasharray="4 4"/>
+<text x="529.6" y="382.0" font-size="12" fill="#666666" text-anchor="middle" font-weight="400">50%</text>
+<line x1="647.1" y1="84.0" x2="647.1" y2="362.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="647.1" y="382.0" font-size="12" fill="#666666" text-anchor="middle" font-weight="400">75%</text>
+<line x1="764.6" y1="84.0" x2="764.6" y2="362.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="764.6" y="382.0" font-size="12" fill="#666666" text-anchor="middle" font-weight="400">100%</text>
+<text x="529.6" y="406.0" font-size="12" fill="#666666" text-anchor="middle" font-weight="400">Typical</text>
+<text x="282.6" y="111.0" font-size="12" fill="#191919" text-anchor="end" font-weight="400">Crystal Cyndaquil (shiny)</text>
+<line x1="294.6" y1="107.0" x2="621.5" y2="107.0" stroke="#e6e6e6" stroke-width="2"/>
+<circle cx="621.5" cy="107.0" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="631.5" y="111.0" font-size="12" fill="#666666" text-anchor="start" font-weight="400">70%</text>
+<text x="282.6" y="141.0" font-size="12" fill="#191919" text-anchor="end" font-weight="400">Crystal Chikorita (shiny)</text>
+<line x1="294.6" y1="137.0" x2="459.2" y2="137.0" stroke="#e6e6e6" stroke-width="2"/>
+<circle cx="459.2" cy="137.0" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="469.2" y="141.0" font-size="12" fill="#666666" text-anchor="start" font-weight="400">35%</text>
+<text x="282.6" y="171.0" font-size="12" fill="#191919" text-anchor="end" font-weight="400">Crystal Totodile (perfect shiny)</text>
+<line x1="294.6" y1="167.0" x2="400.0" y2="167.0" stroke="#e6e6e6" stroke-width="2"/>
+<circle cx="400.0" cy="167.0" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="410.0" y="171.0" font-size="12" fill="#666666" text-anchor="start" font-weight="400">22%</text>
+<text x="282.6" y="201.0" font-size="12" fill="#191919" text-anchor="end" font-weight="400">Crystal Cyndaquil (perfect shiny)</text>
+<line x1="294.6" y1="197.0" x2="548.0" y2="197.0" stroke="#e6e6e6" stroke-width="2"/>
+<circle cx="548.0" cy="197.0" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="558.0" y="201.0" font-size="12" fill="#666666" text-anchor="start" font-weight="400">54%</text>
+<text x="282.6" y="231.0" font-size="12" fill="#191919" text-anchor="end" font-weight="400">Crystal Chikorita (perfect shiny resumed)</text>
+<line x1="294.6" y1="227.0" x2="755.9" y2="227.0" stroke="#e6e6e6" stroke-width="2"/>
+<circle cx="755.9" cy="227.0" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="765.9" y="231.0" font-size="12" fill="#666666" text-anchor="start" font-weight="400">98%</text>
+<text x="282.6" y="261.0" font-size="12" fill="#191919" text-anchor="end" font-weight="400">Yellow Pikachu (Gen 2 perfect shiny)</text>
+<line x1="294.6" y1="257.0" x2="550.6" y2="257.0" stroke="#e6e6e6" stroke-width="2"/>
+<circle cx="550.6" cy="257.0" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="560.6" y="261.0" font-size="12" fill="#666666" text-anchor="start" font-weight="400">54%</text>
+<text x="282.6" y="291.0" font-size="12" fill="#191919" text-anchor="end" font-weight="400">Blue Charmander (perfect)</text>
+<line x1="294.6" y1="287.0" x2="378.1" y2="287.0" stroke="#e6e6e6" stroke-width="2"/>
+<circle cx="378.1" cy="287.0" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="388.1" y="291.0" font-size="12" fill="#666666" text-anchor="start" font-weight="400">18%</text>
+<text x="282.6" y="321.0" font-size="12" fill="#191919" text-anchor="end" font-weight="400">Blue Squirtle (perfect)</text>
+<line x1="294.6" y1="317.0" x2="632.0" y2="317.0" stroke="#e6e6e6" stroke-width="2"/>
+<circle cx="632.0" cy="317.0" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="642.0" y="321.0" font-size="12" fill="#666666" text-anchor="start" font-weight="400">72%</text>
+<text x="282.6" y="351.0" font-size="12" fill="#191919" text-anchor="end" font-weight="400">Blue Bulbasaur (perfect resumed)</text>
+<line x1="294.6" y1="347.0" x2="747.1" y2="347.0" stroke="#e6e6e6" stroke-width="2"/>
+<circle cx="747.1" cy="347.0" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="757.1" y="351.0" font-size="12" fill="#666666" text-anchor="start" font-weight="400">96%</text>
+</svg>

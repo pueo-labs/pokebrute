@@ -106,6 +106,12 @@ PB_API struct pb_runtime* pb_create(const unsigned char* rom, size_t rom_size,
     /* Full-scale output; without a config file mGBA's master volume maps to 0. */
     mCoreConfigSetDefaultIntValue(&runtime->core->config, "volume", 0x100);
     mCoreConfigSetDefaultIntValue(&runtime->core->config, "mute", 0);
+    /* A Game Boy cartridge with Super Game Boy support (Red, Blue) would
+     * otherwise run as a Super Game Boy, whose 256x224 border frame is not the
+     * 160x144 screen. Run it, and a plain Game Boy cartridge, on a Game Boy
+     * Color, as Color-capable cartridges (Yellow, Crystal) already run. */
+    mCoreConfigSetDefaultValue(&runtime->core->config, "sgb.model", "CGB");
+    mCoreConfigSetDefaultValue(&runtime->core->config, "gb.model", "CGB");
     /* Map only these explicit defaults. mCoreLoadConfig would also read a user's
      * installed mGBA configuration (BIOS, model, buffers) and change emulation. */
     mCoreLoadForeignConfig(runtime->core, &runtime->core->config);
