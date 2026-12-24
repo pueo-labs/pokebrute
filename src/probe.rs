@@ -17,7 +17,8 @@ pub const WRAM_SIGNATURE: u8 = 0xA5;
 pub const KEY_LATCH: usize = 2;
 /// Frame count the doctor and the probe test execute before hashing the screen.
 pub const DOCTOR_FRAMES: u16 = 120;
-/// SHA-256 of the RGBA frame after [`DOCTOR_FRAMES`] on the pinned mGBA 0.10.5 bridge.
+/// SHA-256 of the RGBA frame after [`DOCTOR_FRAMES`] on the pinned mGBA bridge. The
+/// value is the same on mGBA 0.10.5 and 0.11.0.
 pub const FRAME_SHA256: &str = "fc25121efb4a45f650f86e5ba6acb8f0916478fe3c99ae04f5dbf1102a650462";
 
 const ROM_BYTES: usize = 1024 * 1024;

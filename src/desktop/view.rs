@@ -139,7 +139,7 @@ slint::slint! {
         callback take-control();
         callback keep-result();
         callback search-more();
-        callback discard-result();
+        callback later-result();
 
         focus-game => { game-input.focus(); }
         init => { Palette.color-scheme = root.theme-dark ? ColorScheme.dark : ColorScheme.light; }
@@ -426,7 +426,7 @@ slint::slint! {
                                 HorizontalLayout {
                                     spacing: 8px;
                                     Button { text: "Search more"; height: 36px; horizontal-stretch: 1; clicked => { root.search-more(); root.focus-game(); } }
-                                    Button { text: "Discard"; height: 36px; horizontal-stretch: 1; clicked => { root.discard-result(); root.focus-game(); } }
+                                    Button { text: "Not now"; accessible-label: "Not now: leave this result recorded and return to the game"; height: 36px; horizontal-stretch: 1; clicked => { root.later-result(); root.focus-game(); } }
                                 }
                             }
                         }

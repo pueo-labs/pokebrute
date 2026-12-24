@@ -1,6 +1,6 @@
 # Cargo supply-chain policy, enforced in CI with cargo-deny 0.20.
-# Native components built through CMake (mGBA MPL-2.0, blip_buf LGPL-2.1,
-# inih BSD) are outside this graph; THIRD_PARTY_NOTICES.md covers them.
+# Native components built through CMake (mGBA MPL-2.0, inih BSD)
+# are outside this graph; THIRD_PARTY_NOTICES.md covers them.
 [graph]
 targets = [
   "x86_64-pc-windows-msvc",

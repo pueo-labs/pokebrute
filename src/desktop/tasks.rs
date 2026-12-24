@@ -3,7 +3,8 @@
 //! controller epoch; any user input revokes it and the task stops.
 
 use super::{
-    Activity, Choice, HuntRequest, HuntView, State, audio, gamepad::GamepadBackend, thousands,
+    Activity, Choice, HuntRequest, HuntView, State, audio, gamepad::GamepadBackend, notify,
+    thousands,
 };
 use pokebrute::{
     Result,
@@ -13,6 +14,7 @@ use pokebrute::{
     observation::Observation,
     protocol::{Command, MAX_RUN_FRAMES, Reply, Segment},
     search,
+    session::starter_result,
 };
 use std::{
     path::Path,
@@ -27,6 +29,8 @@ pub struct SessionFiles<'a> {
     pub backend: &'a Path,
     /// The verified session ROM, for decoders such as the Crystal map view.
     pub rom: Option<&'a [u8]>,
+    /// The program background workers run: this one, outside tests.
+    pub program: &'a Path,
 }
 
 /// Error text marking a user takeover, which ends a task without failure.
@@ -61,6 +65,11 @@ impl UiDriver<'_> {
             let fresh = pad_keys & !self.held_pad_mask;
             if fresh != 0 {
                 let mut state = self.state.lock().unwrap();
+                if state.choosing {
+                    // Held now, so it is not a new press after the answer.
+                    self.held_pad_mask |= fresh;
+                    return;
+                }
                 state.input_seen = true;
                 state.owner = Owner::Manual;
                 state.keys = pad_keys;
@@ -532,7 +541,7 @@ fn species(game: Game, request: &HuntRequest) -> &'static str {
 
 /// Search for a starter from this session: walk to it live, search in
 /// admitted background workers branched from that point, then let the player
-/// keep, extend, or discard the best result. Keeping replays the attempt here
+/// keep, extend, or set aside the best result. Keeping replays the attempt here
 /// and saves it in the game. Any key, pausing, or closing stops the search.
 /// Returns the controller owner and epoch the supervisor continues with.
 pub fn hunt(
@@ -595,22 +604,177 @@ pub fn hunt(
     Ok((worker_owner, epoch))
 }
 
-/// Wait for Keep, Search more, or Discard. Input from the player, pausing, or
-/// closing counts as Discard, and the controller goes back to them.
+/// Wait for Keep, Search more, or Not now. Nothing is being played, so a
+/// stray key or pad press is not an answer and cannot set a find aside.
+/// Pausing or closing is, and hands the controller back; the result stays
+/// recorded either way.
 fn choose(driver: &mut UiDriver<'_>) -> Choice {
-    loop {
+    {
+        let mut state = driver.state.lock().unwrap();
+        // An answer to an earlier question does not answer this one.
+        state.choice = None;
+        state.choosing = true;
+        state.reviewing = false;
+    }
+    let choice = loop {
         driver.poll_takeover();
         {
             let mut state = driver.state.lock().unwrap();
             if let Some(choice) = state.choice.take() {
-                return choice;
+                break choice;
             }
             if state.owner != Owner::Agent || state.closed {
-                return Choice::Discard;
+                break Choice::Later;
             }
         }
         thread::sleep(Duration::from_millis(50));
+    };
+    driver.state.lock().unwrap().choosing = false;
+    choice
+}
+
+/// Receive a found starter in the player's own game: replay its attempt from
+/// `base`, save in the game, check the published save, and only then remove
+/// the search copy at `copy`.
+fn keep(
+    driver: &mut UiDriver,
+    files: &SessionFiles,
+    name: &str,
+    base: &str,
+    delay: u32,
+    found: Dvs,
+    copy: Option<&str>,
+) -> Result<(String, String)> {
+    let game = driver.game;
+    let state = driver.state;
+    // The branch worker's result is reproduced here through
+    // ordinary play: the same delay from the same checkpoint gives
+    // the same DVs.
+    driver.activity = "Receiving the starter";
+    let dvs = search::search_one(driver, base, delay)?;
+    if dvs != found {
+        return Err(format!(
+            "replaying attempt {} gave {} instead; the found starter stays in {}",
+            delay,
+            describe(&dvs, game),
+            copy.unwrap_or("its search copy")
+        )
+        .into());
     }
+    driver.activity = "Saving in the game";
+    search::save_in_game(driver)?;
+    // The search copy may hold the only other copy of this
+    // starter. It is removed only once the game's save is
+    // published and an export of it holds these exact DVs.
+    let kept_copy = copy.unwrap_or("its search copy");
+    let reply = driver.agent_request(Command::Export)?;
+    let export = reply.header.export.ok_or_else(|| {
+        format!("the save was not confirmed, so the found starter stays in {kept_copy}")
+    })?;
+    let saved =
+        pokebrute::game::read_bounded(Path::new(&export), pokebrute::game::SAVE_SIZE, "export")
+            .and_then(|bytes| game.inspect_save(&bytes));
+    let confirmed = saved
+        .as_ref()
+        // The starter is the first member, as the command line checks.
+        .is_ok_and(|saved| saved.party.first().map(|member| member.dvs) == Some(found));
+    if !confirmed {
+        return Err(format!(
+            "the saved game does not show the starter with {}; it stays in {kept_copy}",
+            describe(&found, game)
+        )
+        .into());
+    }
+    if let Ok(Some(mut receipt)) = starter_result::load(files.session) {
+        receipt.kept = true;
+        let _ = starter_result::save(files.session, &receipt);
+        driver.state.lock().unwrap().saved_starter = None;
+    }
+    if let Some(session_path) = copy
+        && let Err(error) = pokebrute::session::remove_branch(Path::new(session_path))
+    {
+        state
+            .lock()
+            .unwrap()
+            .event(&format!("The search copy was kept: {error}"));
+    }
+    Ok((
+        format!("{name} is yours"),
+        format!(
+            "Kept {} and saved it in the game; the save was checked. A copy is in {export}. You have the controller.",
+            describe(&found, game)
+        ),
+    ))
+}
+
+/// Keep the result an earlier search recorded in this session. The attempt is
+/// replayed from the checkpoint its search copy was branched from.
+pub fn keep_recorded(
+    client: &mut Client,
+    state: &Arc<Mutex<State>>,
+    pads: &mut dyn GamepadBackend,
+    audio: Option<&(u32, audio::Sink)>,
+    audio_rate: u32,
+    files: &SessionFiles<'_>,
+    generation: u64,
+) -> Result<(Owner, u64)> {
+    let (held_pad_mask, _) = pads.poll();
+    let Some((epoch, game)) = begin(
+        client,
+        state,
+        generation,
+        "Receiving the starter",
+        "Replaying the recorded attempt in your game.",
+    )?
+    else {
+        let owner = restore_owner_after_cancelled_begin(state);
+        let reply = client.request(Command::Control { owner })?;
+        return Ok((reply.header.owner, reply.header.epoch));
+    };
+    let mut driver = UiDriver {
+        client: Some(client),
+        state,
+        pads: Some(pads),
+        held_pad_mask,
+        audio,
+        audio_rate,
+        epoch,
+        worker_owner: Owner::Agent,
+        frames: 0,
+        game,
+        rom: files.rom,
+        activity: "Receiving the starter",
+    };
+    let result = (|| -> Result<(String, String)> {
+        let receipt = starter_result::load(files.session)?
+            .filter(|receipt| !receipt.kept)
+            .ok_or("no unkept result is recorded in this session")?;
+        let base = receipt.base_checkpoint(files.session)?;
+        keep(
+            &mut driver,
+            files,
+            "Your starter",
+            &base,
+            receipt.delay,
+            receipt.dvs,
+            receipt.branch_session.as_deref(),
+        )
+    })();
+    let (epoch, worker_owner) = (driver.epoch, driver.worker_owner);
+    match result {
+        Ok((title, text)) => finish(state, &title, text),
+        Err(error) if error.to_string() == TAKEN_OVER => finish(
+            state,
+            "You took the controller",
+            "The starter was not kept. It is still recorded; open it from Hand over.".into(),
+        ),
+        Err(error) => finish(
+            state,
+            "The starter was not kept",
+            format!("{error}. It is still recorded; nothing was removed."),
+        ),
+    }
+    Ok((worker_owner, epoch))
 }
 
 fn run_hunt(
@@ -627,7 +791,6 @@ fn run_hunt(
         Game::Red | Game::Blue => search::route_to_kanto_starter(driver, request.kanto)?,
     };
     let base = driver.checkpoint(search::BASE_LABEL)?;
-    let executable = std::env::current_exe()?;
     let state = driver.state;
     let mut first_delay = 0;
     let mut searched = 0;
@@ -662,7 +825,7 @@ fn run_hunt(
             });
         }
         let options = search::Parallel {
-            executable: &executable,
+            executable: files.program,
             backend: files.backend,
             parent: files.session,
             base: &base,
@@ -724,8 +887,8 @@ fn run_hunt(
             return Err(format!("no attempt produced a starter ({})", report.stop_reason).into());
         };
         // Persist receipt so it is discoverable even if user closes or takes control.
-        let receipt = pokebrute::session::starter_result::StarterResultReceipt::from_params(
-            pokebrute::session::starter_result::StarterCandidateParams {
+        let receipt = starter_result::StarterResultReceipt::from_params(
+            starter_result::StarterCandidateParams {
                 session_id: best.session.as_deref().unwrap_or("current"),
                 parent_session: files.session.to_str().unwrap_or(""),
                 candidate_checkpoint: &best.checkpoint,
@@ -750,7 +913,7 @@ fn run_hunt(
                 save_revision: driver.state.lock().unwrap().revision.unwrap_or(0),
             },
         );
-        if let Err(error) = pokebrute::session::starter_result::save(files.session, &receipt) {
+        if let Err(error) = starter_result::save(files.session, &receipt) {
             state.lock().unwrap().event(&format!(
                 "The search result could not be recorded ({error}); the starter stays in {}",
                 best.session.as_deref().unwrap_or("its search copy")
@@ -798,7 +961,7 @@ fn run_hunt(
                 facts: [
                     shiny.then(|| "Shiny because Defense, Speed, and Special are 10 and Attack is 2, 3, 6, 7, 10, 11, 14, or 15.".to_owned()),
                     Some("Keep it replays this attempt and saves it in your game.".to_owned()),
-                    Some("Discard leaves your game just before the starter; the candidate stays in its search copy.".to_owned()),
+                    Some("Not now leaves your game just before the starter. This result stays recorded; open it from Hand over.".to_owned()),
                 ]
                 .into_iter()
                 .flatten()
@@ -806,6 +969,11 @@ fn run_hunt(
                 ..Activity::default()
             };
         }
+        notify::show(&if shiny {
+            format!("Found a shiny {name}. It waits for you to keep it.")
+        } else {
+            format!("The {name} search finished. The result waits for you.")
+        });
         match choose(driver) {
             Choice::More => {
                 if first_delay >= search::MAX_ATTEMPTS {
@@ -823,11 +991,11 @@ fn run_hunt(
                 state.lock().unwrap().panel = Some("task");
                 continue;
             }
-            Choice::Discard => {
+            Choice::Later => {
                 return Ok((
-                    "Result discarded".into(),
+                    "Set aside for now".into(),
                     format!(
-                        "Your game waits just before the starter. The best, {}, stays in {}. You have the controller.",
+                        "Your game waits just before the starter. The best, {}, stays recorded in {}; open it from Hand over. You have the controller.",
                         describe(&best.dvs, game),
                         best.session.as_deref().unwrap_or("its search copy")
                     ),
@@ -844,71 +1012,15 @@ fn run_hunt(
                         ..Activity::default()
                     };
                 }
-                // The branch worker's result is reproduced here through
-                // ordinary play: the same delay from the same checkpoint gives
-                // the same DVs.
-                driver.activity = "Receiving the starter";
-                let dvs = search::search_one(driver, &base, best.delay)?;
-                if dvs != best.dvs {
-                    return Err(format!(
-                        "replaying attempt {} gave {} instead; the found starter stays in {}",
-                        best.delay,
-                        describe(&dvs, game),
-                        best.session.as_deref().unwrap_or("its search copy")
-                    )
-                    .into());
-                }
-                driver.activity = "Saving in the game";
-                search::save_in_game(driver)?;
-                // The search copy may hold the only other copy of this
-                // starter. It is removed only once the game's save is
-                // published and an export of it holds these exact DVs.
-                let kept_copy = best.session.as_deref().unwrap_or("its search copy");
-                let reply = driver.agent_request(Command::Export)?;
-                let export = reply.header.export.ok_or_else(|| {
-                    format!("the save was not confirmed, so the found starter stays in {kept_copy}")
-                })?;
-                let saved = pokebrute::game::read_bounded(
-                    Path::new(&export),
-                    pokebrute::game::SAVE_SIZE,
-                    "export",
-                )
-                .and_then(|bytes| game.inspect_save(&bytes));
-                let confirmed = saved
-                    .as_ref()
-                    // The starter is the first member, as the command line checks.
-                    .is_ok_and(|saved| {
-                        saved.party.first().map(|member| member.dvs) == Some(best.dvs)
-                    });
-                if !confirmed {
-                    return Err(format!(
-                        "the saved game does not show the starter with {}; it stays in {kept_copy}",
-                        describe(&best.dvs, game)
-                    )
-                    .into());
-                }
-                if let Ok(Some(mut receipt)) =
-                    pokebrute::session::starter_result::load(files.session)
-                {
-                    receipt.kept = true;
-                    let _ = pokebrute::session::starter_result::save(files.session, &receipt);
-                    driver.state.lock().unwrap().saved_starter = Some(receipt);
-                }
-                if let Some(session_path) = best.session.as_deref()
-                    && let Err(error) = pokebrute::session::remove_branch(Path::new(session_path))
-                {
-                    state
-                        .lock()
-                        .unwrap()
-                        .event(&format!("The search copy was kept: {error}"));
-                }
-                return Ok((
-                    format!("{name} is yours"),
-                    format!(
-                        "Kept {} and saved it in the game; the save was checked. A copy is in {export}. You have the controller.",
-                        describe(&best.dvs, game)
-                    ),
-                ));
+                return keep(
+                    driver,
+                    files,
+                    name,
+                    &base,
+                    best.delay,
+                    best.dvs,
+                    best.session.as_deref(),
+                );
             }
         }
     }
@@ -989,38 +1101,69 @@ mod tests {
         assert_eq!(state.lock().unwrap().owner, Owner::Manual);
     }
 
-    #[test]
-    fn result_choice_wait_takeover_by_gamepad_press() {
-        let state = Arc::new(Mutex::new(State::new()));
-        state.lock().unwrap().owner = Owner::Agent;
-        let (mut pad, pad_keys) = TestPad::new();
-
-        let mut driver = test_driver(&state, &mut pad, 0);
-
-        // Before pad press, choose would block. Press B button.
-        pad_keys.store(B, Ordering::Relaxed);
-        let choice = choose(&mut driver);
-        assert_eq!(choice, Choice::Discard);
-        assert_eq!(state.lock().unwrap().owner, Owner::Manual);
+    /// Answer the open question from another thread after a while, so the
+    /// test sees what happened before the answer.
+    fn answer_later(state: &Arc<Mutex<State>>, choice: Choice) -> thread::JoinHandle<bool> {
+        let state = Arc::clone(state);
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(400));
+            let mut state = state.lock().unwrap();
+            let waiting = state.choosing && state.owner == Owner::Agent;
+            state.choice = Some(choice);
+            waiting
+        })
     }
 
     #[test]
-    fn result_choice_wait_takeover_by_keyboard_press() {
+    fn a_pad_press_does_not_answer_a_result() {
         let state = Arc::new(Mutex::new(State::new()));
         state.lock().unwrap().owner = Owner::Agent;
-        let (mut pad, _pad_keys) = TestPad::new();
-
+        let (mut pad, pad_keys) = TestPad::new();
         let mut driver = test_driver(&state, &mut pad, 0);
+        pad_keys.store(B, Ordering::Relaxed);
+        let answer = answer_later(&state, Choice::Keep);
+        assert_eq!(choose(&mut driver), Choice::Keep);
+        assert!(
+            answer.join().unwrap(),
+            "the press must not end the question"
+        );
+        // The button is still down and is not a new press that takes over.
+        assert!(driver.still_agent().is_ok());
+        pad_keys.store(0, Ordering::Relaxed);
+        assert!(driver.still_agent().is_ok());
+        pad_keys.store(B, Ordering::Relaxed);
+        assert!(driver.still_agent().is_err());
+    }
 
-        // Simulate keyboard event setting owner to Manual.
+    #[test]
+    fn an_old_answer_does_not_answer_a_new_result() {
+        let state = Arc::new(Mutex::new(State::new()));
         {
-            let mut guard = state.lock().unwrap();
-            guard.owner = Owner::Manual;
-            guard.input_seen = true;
+            let mut state = state.lock().unwrap();
+            state.owner = Owner::Agent;
+            state.choice = Some(Choice::Later);
         }
+        let (mut pad, _) = TestPad::new();
+        let mut driver = test_driver(&state, &mut pad, 0);
+        let answer = answer_later(&state, Choice::Keep);
+        assert_eq!(choose(&mut driver), Choice::Keep);
+        assert!(answer.join().unwrap());
+        assert!(!state.lock().unwrap().choosing);
+    }
 
-        let choice = choose(&mut driver);
-        assert_eq!(choice, Choice::Discard);
+    #[test]
+    fn pausing_or_closing_sets_a_result_aside() {
+        for close in [false, true] {
+            let state = Arc::new(Mutex::new(State::new()));
+            {
+                let mut state = state.lock().unwrap();
+                state.owner = if close { Owner::Agent } else { Owner::Paused };
+                state.closed = close;
+            }
+            let (mut pad, _) = TestPad::new();
+            let mut driver = test_driver(&state, &mut pad, 0);
+            assert_eq!(choose(&mut driver), Choice::Later);
+        }
     }
 
     #[test]
@@ -1175,5 +1318,94 @@ mod tests {
         assert!(!guard.task_running);
         drop(guard);
         assert_eq!(restore_owner_after_cancelled_begin(&state), Owner::Manual);
+    }
+
+    /// The whole path on the commercial ROM: search, press a pad button at the
+    /// result, choose Not now, then keep the recorded result later.
+    #[test]
+    #[ignore = "Requires the private Crystal fixture, the native bridge, and a built pokebrute; see docs/development.md"]
+    fn a_result_set_aside_can_be_kept_later() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let fixtures = root.join(".local/fixtures/crystal");
+        let built = |name: &str, fallback: &str| {
+            std::env::var_os(name).map_or_else(|| root.join(fallback), std::path::PathBuf::from)
+        };
+        let backend = built("POKEBRUTE_BACKEND", "build/native/libpokebrute_runtime.so");
+        let program = built("POKEBRUTE_PROGRAM", "target/release/pokebrute");
+        let scratch = std::env::temp_dir().join(format!("pokebrute-keep-{}", std::process::id()));
+        let session = pokebrute::session::prepare(
+            &fixtures.join("crystal.gbc"),
+            Some(&fixtures.join("progress.sav")),
+            &scratch,
+        )
+        .unwrap();
+        let rom = std::fs::read(session.join("game.gb")).unwrap();
+        let files = SessionFiles {
+            session: &session,
+            backend: &backend,
+            rom: Some(&rom),
+            program: &program,
+        };
+        let state = Arc::new(Mutex::new(State::new()));
+        state.lock().unwrap().speed = 120;
+        let mut client = Client::spawn(&program, &session, &backend).unwrap();
+        let (mut pad, pad_keys) = TestPad::new();
+        let request = HuntRequest {
+            target: None,
+            starter: search::CrystalStarter::Totodile,
+            kanto: search::KantoStarter::Squirtle,
+            attempts: 12,
+            workers: 2,
+            generation: state.lock().unwrap().intent_generation,
+        };
+        let answer = {
+            let state = Arc::clone(&state);
+            thread::spawn(move || {
+                while !state.lock().unwrap().choosing {
+                    assert!(state.lock().unwrap().panel != Some("play"), "ended early");
+                    thread::sleep(Duration::from_millis(20));
+                }
+                pad_keys.store(B, Ordering::Relaxed);
+                thread::sleep(Duration::from_millis(300));
+                pad_keys.store(0, Ordering::Relaxed);
+                thread::sleep(Duration::from_millis(100));
+                let mut state = state.lock().unwrap();
+                assert!(state.choosing, "the pad press ended the question");
+                state.choice = Some(Choice::Later);
+            })
+        };
+        state.lock().unwrap().panel = None;
+        hunt(&mut client, &state, &mut pad, None, 0, &files, request).unwrap();
+        answer.join().unwrap();
+        let recorded = starter_result::load(&session).unwrap().unwrap();
+        assert!(!recorded.kept);
+        assert_eq!(pokebrute::session::branches_for(&session).unwrap().len(), 1);
+
+        let generation = state.lock().unwrap().intent_generation;
+        keep_recorded(&mut client, &state, &mut pad, None, 0, &files, generation).unwrap();
+        let shown = state.lock().unwrap().activity.title.clone();
+        assert_eq!(
+            shown,
+            "Your starter is yours",
+            "{}",
+            state.lock().unwrap().activity.text
+        );
+        assert!(starter_result::load(&session).unwrap().unwrap().kept);
+        assert!(state.lock().unwrap().saved_starter.is_none());
+        client.stop().unwrap();
+        // A fresh opening of the session holds exactly the recorded starter.
+        let reopened = pokebrute::session::Session::open(&session).unwrap();
+        let saved = Game::Crystal.inspect_save(&reopened.save).unwrap();
+        assert_eq!(saved.party.len(), 1);
+        assert_eq!(saved.party[0].species_index, 158);
+        assert_eq!(saved.party[0].dvs, recorded.dvs);
+        // The search copy went only after that save was checked.
+        assert!(
+            pokebrute::session::branches_for(&session)
+                .unwrap()
+                .is_empty()
+        );
+        drop(reopened);
+        std::fs::remove_dir_all(scratch).unwrap();
     }
 }

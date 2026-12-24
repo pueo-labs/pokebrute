@@ -281,7 +281,7 @@ pub(super) fn publish(root: &Path, name: &str, files: &[(&str, &[u8])]) -> Resul
     Ok(target)
 }
 
-fn sync_directory(path: &Path) -> Result<()> {
+pub(super) fn sync_directory(path: &Path) -> Result<()> {
     #[cfg(unix)]
     fs::File::open(path)?.sync_all()?;
     // Rust has no portable Windows directory-flush primitive. File contents are

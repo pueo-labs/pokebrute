@@ -70,7 +70,7 @@ Primary-source research for the next milestones. Local results are marked as obs
 
 ### mGBA embedding
 
-- 0.10.5 (2025-03-09) is still the latest stable release. Master's unreleased 0.11 changes GBC WRAM/HRAM initialization when the BIOS is skipped and replaces the audio API, so results can differ across versions. [Releases](https://github.com/mgba-emu/mgba/releases)
+- On 2026-09-24, 0.10.5 (2025-03-09) was the latest stable release. 0.11.0 followed on 2026-12-23 and is what the application now uses; the notes in this section were made on 0.10.5 and remain true unless they say otherwise. 0.11 replaces the audio API and no longer uses blip_buf: the core hands out samples at its own rate and the bridge resamples them. [Releases](https://github.com/mgba-emu/mgba/releases)
 - Raw GB state (`stateSize`/`saveState`/`loadState`) is fixed at 0x11800 bytes with a version 3 header and excludes SRAM. `mCoreLoadStateNamed` always applies embedded SRAM, masking live save data without writing it back. PokéBrute therefore stores raw state and SRAM as a pair and restores SRAM with write-back. [serialize.c](https://github.com/mgba-emu/mgba/blob/0.10.5/src/core/serialize.c), [gb/core.c](https://github.com/mgba-emu/mgba/blob/0.10.5/src/gb/core.c)
 - `busRead8` runs IO read handlers and returns 0xFF during OAM DMA. `rawRead8` reads backing arrays without side effects and is used for observation.
 - blip_buf accepts samples only while fewer than the configured buffer are pending, so audio must be drained every frame. Observed: an undrained version lost over 80% of samples.

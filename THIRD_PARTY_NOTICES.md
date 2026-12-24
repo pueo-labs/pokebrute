@@ -3,13 +3,12 @@
 PokéBrute's Apache-2.0 license applies to its original code and documentation.
 It does not relicense any third-party component.
 
-The native bridge builds an unmodified mGBA 0.10.5 source tree at commit
-`26b7884bc25a5933960f3cdcd98bac1ae14d42e2`. Its source and retained notices are
-available from the [pinned repository](https://github.com/mgba-emu/mgba/tree/26b7884bc25a5933960f3cdcd98bac1ae14d42e2).
+The native bridge builds an unmodified mGBA 0.11.0 source tree at commit
+`d93e4449b8b2ed334e70bd1eb629d3a4484851cb`. Its source and retained notices are
+available from the [pinned repository](https://github.com/mgba-emu/mgba/tree/d93e4449b8b2ed334e70bd1eb629d3a4484851cb).
 
 - mGBA: [Mozilla Public License 2.0](legal/mgba-MPL-2.0.txt).
 - Included inih parser: [BSD license and copyright](legal/inih-BSD.txt).
-- Included blip_buf: [GNU Lesser General Public License 2.1](legal/blip-buf-LGPL.txt).
 
 The source cache retains the original copyright headers and other notices.
 The optional Slint 1.19.1 desktop toolkit offers GPLv3, royalty-free, and
