@@ -197,6 +197,16 @@ pub fn tell_once(directory: &Path, report: &Value) -> Result<()> {
 }
 
 impl Standing {
+    /// Nothing new waits for a decision, and no save was made.
+    fn still(&self, now: &[Entry], head: u64) -> bool {
+        let known = |entry: &Entry| {
+            let id = &entry.find.checkpoint;
+            self.undecided().any(|known| &known.find.checkpoint == id)
+        };
+        let mut open = now.iter().filter(|entry| entry.state == State::Undecided);
+        head == self.head && open.all(known)
+    }
+
     fn undecided(&self) -> impl Iterator<Item = &Entry> {
         self.entries
             .iter()
@@ -1180,15 +1190,10 @@ pub fn first_wait(
 /// Whether the session is still as `standing` had it, once a worker holds it.
 /// Another hunt may have run between the look and that.
 pub fn unchanged(directory: &Path, standing: &Standing) -> Result<()> {
-    let known: BTreeSet<_> = standing
-        .entries
-        .iter()
-        .map(|entry| &entry.find.checkpoint)
-        .collect();
-    let new = finds::list(directory)?
-        .into_iter()
-        .any(|entry| entry.state == State::Undecided && !known.contains(&entry.find.checkpoint));
-    if new || session::newest_revision(directory)? != standing.head {
+    if !standing.still(
+        &finds::list(directory)?,
+        session::newest_revision(directory)?,
+    ) {
         return Err(
             "Another hunt or game used this session in the meantime. Nothing was pressed. Run the command again."
                 .into(),
@@ -1426,6 +1431,20 @@ mod tests {
         assert!(admitted(&gone, None, true).is_err());
         let other = standing(find(), vec![plan(OLD)]);
         assert_eq!(admitted(&other, Some("checkpoint-1-2-3"), true), Ok(()));
+    }
+
+    /// Between the look and the hunt another one can find something or save.
+    #[test]
+    fn a_session_that_another_hunt_used_is_looked_at_again() {
+        let caught = entry("checkpoint-1-2-3", State::Caught { revision: 3 });
+        let open = entry("checkpoint-1-2-4", State::Undecided);
+        let before = standing(vec![caught.clone(), open.clone()], Vec::new());
+        assert!(before.still(&[caught.clone(), open.clone()], 3));
+        assert!(!before.still(&[caught.clone(), open.clone()], 4));
+        let new = entry("checkpoint-1-2-5", State::Undecided);
+        assert!(!before.still(&[caught.clone(), open.clone(), new], 3));
+        let again = entry("checkpoint-1-2-3", State::Undecided);
+        assert!(!before.still(&[again, open], 3));
     }
 
     /// The command that meets something again names the save it was met on
