@@ -100,8 +100,17 @@ it took, so everything about it is on disk before anything goes on:
 6. The next `hunt`, or `hunt --finds`, first settles what a killed hunt left.
    A session touches only the branches that its own plans name and that were
    started from the save the plan names. Others, such as those of a copied
-   session, are named and left alone. If the session was moved, the branches
-   are looked for where the plan says it was, too.
+   session, are named and left alone. If the session was moved, the finds of
+   its branches are copied home from where the plan says it was, and the
+   folders there are named and never removed. A session that is opened through
+   another mount or link is the same session, not a copy: on Linux and macOS the
+   device and the inode are compared, on Windows the resolved paths.
+   A plan is only a file, so it never leads to a deletion by itself. A folder
+   is removed only from beside the session, under a name this program gives
+   branches, and only when its own manifest ties it to the plan. Without a
+   manifest it must have the `removing-` name and hold nothing but what a
+   worker writes, with no link in it: that is what a removal, or the making of a
+   branch, leaves when it is cut short. Anything else is named and stays.
 7. A hunt that was cut short is named in `unfinished_hunts`, with the command
    that plays it again, until another hunt is planned. If folders of its workers
    are gone without being settled, `folders_were_in` says where they were, and

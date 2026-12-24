@@ -409,6 +409,12 @@ pub(super) fn unique_name() -> Result<String> {
     ))
 }
 
+/// Whether `name` is what `unique_name` makes: three numbers.
+pub(super) fn is_unique(name: &str) -> bool {
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    name.split('-').count() == 3 && name.split('-').all(digits)
+}
+
 /// Stage on the same filesystem, flush/read back every file, then publish the
 /// complete directory. Never mutate committed directories or clean up evidence.
 /// Returns the published directory.

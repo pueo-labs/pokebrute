@@ -645,7 +645,7 @@ fn run_with<S: Stage>(
         let branch = root
             .ok_or("The session has no containing directory")?
             .join(&plan.seats[worker].branch);
-        if !branch.exists() {
+        if std::fs::symlink_metadata(&branch).is_err() {
             continue;
         }
         if let Some(lost) = report.lost.iter().find(|lost| lost.worker == worker) {
@@ -661,7 +661,11 @@ fn run_with<S: Stage>(
             },
         );
         match settled {
-            Ok(found) => kept.extend(found),
+            Ok(home) => {
+                kept.extend(home.finds);
+                let stays = home.stays.map(|why| (branch, why.to_owned()));
+                report.branches.extend(stays);
+            }
             Err(error) => report.branches.push((branch, error.to_string())),
         }
     }

@@ -352,13 +352,15 @@ impl Standing {
                     "folder": left.folder.display().to_string(),
                     "why": left.why,
                     "hunt": left.hunt,
-                    "what_to_do": if left.busy {
+                    "what_to_do": if left.home {
+                        "Everything it had found is in this session, and nothing waits for it. It is not removed here. Delete it when you do not need it."
+                    } else if left.busy {
                         "Wait for that worker, or end its process. Then run hunt --finds."
                     } else {
                         "Make room on the disk, or repair the folder, and run hunt --finds. look lists what the folder holds. set_aside leaves it where it is and lets this session hunt."
                     },
                     "look": look_inside(&left.folder),
-                    "set_aside": format!("{} --set-aside {}", self.hunt(), left.hunt),
+                    "set_aside": left.open().then(|| format!("{} --set-aside {}", self.hunt(), left.hunt)),
                 })
             })
             .collect()
@@ -456,7 +458,7 @@ impl Standing {
             self.recovered
                 .branches
                 .iter()
-                .filter(|left| !left.set_aside)
+                .filter(|left| left.open())
                 .map(|left| &left.hunt),
         );
         hunts.dedup();
@@ -473,6 +475,7 @@ impl Standing {
             .recovered
             .branches
             .iter()
+            .filter(|left| left.open())
             .map(|left| format!("{}: {}", left.folder.display(), left.why))
             .chain(
                 self.recovered

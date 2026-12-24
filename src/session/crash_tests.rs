@@ -284,7 +284,7 @@ fn a_hunt(scratch: &Scratch) -> Run {
             plan: &plan,
             worker,
         };
-        let settled = hunts::settle(&parent, &worker).unwrap();
+        let settled = hunts::settle(&parent, &worker).unwrap().finds;
         assert!(!branch.exists() && settled.len() == 1);
         run.ack(Ack::Found(
             home.clone(),

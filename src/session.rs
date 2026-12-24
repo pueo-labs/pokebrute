@@ -230,6 +230,29 @@ pub fn branch_name(game: Game) -> Result<String> {
     Ok(format!("{}-branch-{}", prefix(game), store::unique_name()?))
 }
 
+/// Whether `name` is one that `branch_name` makes. A name that was read from
+/// disk leads to a folder only when it is.
+fn is_branch_name(game: Game, name: &str) -> bool {
+    name.strip_prefix(prefix(game))
+        .and_then(|rest| rest.strip_prefix("-branch-"))
+        .is_some_and(store::is_unique)
+}
+
+/// Whether two paths lead to one folder. A session that is opened through
+/// another mount has another path and is the same one. Where the system's
+/// file number is not to be had from the standard library (Windows), the
+/// resolved paths are compared.
+fn same_folder(one: &Path, other: &Path) -> bool {
+    #[cfg(unix)]
+    let id = |path: &Path| {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(path).map(|found| (found.dev(), found.ino()))
+    };
+    #[cfg(not(unix))]
+    let id = |path: &Path| fs::canonicalize(path);
+    matches!((id(one), id(other)), (Ok(one), Ok(other)) if one == other)
+}
+
 /// Create the session `name` beside `parent`, starting from power-on with the
 /// parent's newest save. The parent is only read.
 pub fn branch_revision(parent: &Session, name: &str) -> Result<PathBuf> {
@@ -237,11 +260,12 @@ pub fn branch_revision(parent: &Session, name: &str) -> Result<PathBuf> {
         .directory
         .parent()
         .ok_or("The session has no containing directory")?;
-    if !name.starts_with(prefix(parent.game)) || Path::new(name).file_name() != Some(name.as_ref())
-    {
+    if !is_branch_name(parent.game, name) {
         return Err("Invalid branch name".into());
     }
-    let directory = root.join(name);
+    // Until its manifest is there it has the name of a folder that is being
+    // removed, so that what a kill leaves of it is known to be nothing.
+    let directory = root.join(format!("{REMOVING}{name}"));
     durable::create_dir(&directory)?;
     write_new(&directory.join("game.gb"), &parent.rom)?;
     write_new(&directory.join("working.sav"), parent.newest_save())?;
@@ -258,7 +282,12 @@ pub fn branch_revision(parent: &Session, name: &str) -> Result<PathBuf> {
         }),
     };
     publish_manifest(&directory, &manifest)?;
-    Ok(fs::canonicalize(directory)?)
+    let finished = root.join(name);
+    if fs::symlink_metadata(&finished).is_ok() {
+        return Err("There is a folder with the branch's name already".into());
+    }
+    durable::rename(&directory, &finished)?;
+    Ok(fs::canonicalize(finished)?)
 }
 
 /// A session's manifest, read without its lock.
@@ -384,6 +413,9 @@ impl Claimed {
 pub fn remove_branch(directory: &Path) -> Result<()> {
     if !directory.is_dir() {
         return Ok(());
+    }
+    if fs::symlink_metadata(directory)?.is_symlink() {
+        return Err("Refusing to remove what a link leads to".into());
     }
     let manifest_path = directory.join("session.json");
     if !manifest_path.is_file() {
