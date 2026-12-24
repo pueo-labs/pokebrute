@@ -534,7 +534,8 @@ What is tested where:
 
 - On the real ROM (`tests/native_finds.rs`, Linux): two finds at once, the choice of either and the exports of both; a hunt after a catch whose save holds both; a hunt killed at 24 points and a catch killed at 22; a killed worker; SIGTERM; a catch without balls; a full disk, on a small file system in memory. The full disk needs user namespaces.
 - On scripts and models: the two repeat rules with their known-bad inputs, a shiny against better DVs, a find whose copy fails, a find whose worker died, and every state a power cut can leave.
-- Not tested: fishing and headbutt hunts with several workers on the real ROM, and any of it on Windows or macOS.
+- By hand on the real ROM, four workers each: fishing on Route 32 (31 distinct trials, then four finds at once, one of them caught and saved) and headbutt in Ilex Forest (25 distinct trials, then one find caught and saved). No permanent test covers these two.
+- Not tested: any of it on Windows or macOS, where it only passes the lints.
 
 Not built: hunts with several workers in the desktop window, and going back to a find that has to be played in the window (a shiny in a kind of battle the hunt does not play) after a newer save.
 
