@@ -10,9 +10,10 @@ use pokebrute::{
     search::Admission,
     session::{
         Session,
-        finds::{self, Asked, Engine, Entry, Find, Kind, Plan, Recovered, State},
+        finds::{self, Entry, Find, Kind, State},
+        hunts::{self, Asked, Engine, Left, Plan, Recovered},
     },
-    wild::{self, Hunt, Progress, Workers},
+    wild::{self, Hunt, Lost, Progress, Workers},
 };
 use serde_json::{Value, json};
 use std::{
@@ -41,15 +42,24 @@ pub struct Standing {
 pub fn look(directory: &Path, once: bool) -> Result<Standing> {
     // The lock keeps a running hunt's branches out of this.
     let open = Session::open(directory)?;
-    let mut recovered = finds::recover(&open.directory)?;
+    let mut recovered = hunts::recover(&open)?;
     for _ in 0..10 {
-        if recovered.branches.is_empty() {
+        if !recovered.branches.iter().any(|left| left.busy) {
             break;
         }
         std::thread::sleep(LEAVING);
-        let again = finds::recover(&open.directory)?;
-        recovered.finds.extend(again.finds);
-        recovered.branches = again.branches;
+        let mut again = hunts::recover(&open)?;
+        // What the first look brought home is not found a second time.
+        for plan in std::mem::take(&mut recovered.hunts) {
+            if !again.hunts.iter().any(|known| known.id == plan.id) {
+                again.hunts.push(plan);
+            }
+        }
+        for (hunt, lost) in std::mem::take(&mut recovered.lost) {
+            again.lost.entry(hunt).or_insert(lost);
+        }
+        again.finds.append(&mut recovered.finds);
+        recovered = again;
     }
     let entries = finds::reconcile(&open.directory)?;
     let mut past = BTreeSet::new();
@@ -100,16 +110,37 @@ impl Standing {
     pub fn decided(&self) -> Vec<Find> {
         self.entries
             .iter()
-            .filter(|entry| entry.state != State::Undecided)
+            .filter(|entry| entry.may_pass())
             .map(|entry| entry.find.clone())
             .collect()
+    }
+
+    /// The command that hunts in this session.
+    fn hunt(&self) -> String {
+        format!("pokebrute hunt --session {}", shell_word(&self.session))
+    }
+
+    /// The command that meets a find again when its checkpoint does not open.
+    fn meet_again(&self, find: &Find) -> Option<String> {
+        let base = !find.base_save_sha256.is_empty() && !find.method.is_empty();
+        (base && find.delay.is_none()).then(|| {
+            format!(
+                "{} --method {} --map {} --target {} --frames {} --wait {}",
+                self.hunt(),
+                find.method,
+                find.map,
+                find.target,
+                find.frames,
+                find.wait
+            )
+        })
     }
 
     /// The exact command that catches a find.
     fn catch_command(&self, find: &Find) -> String {
         let session = shell_word(&self.session);
         let id = &find.checkpoint;
-        if find.kind == Kind::UnplayedShiny || find.method.is_empty() {
+        if find.kind == Kind::UnplayedShiny && !find.method.is_empty() {
             return format!("pokebrute play --session {session} --checkpoint {id}");
         }
         let back = if self.past.contains(id) {
@@ -123,10 +154,15 @@ impl Standing {
                 find.target, find.frames
             );
         }
+        // Without its record the method and the map are read from the
+        // checkpoint.
+        let place = if find.method.is_empty() {
+            String::new()
+        } else {
+            format!(" --method {} --map {}", find.method, find.map)
+        };
         format!(
-            "pokebrute hunt --session {session} --method {} --map {} --target {} --frames {} --checkpoint {id} --catch{back}",
-            find.method,
-            find.map,
+            "pokebrute hunt --session {session}{place} --target {} --frames {} --checkpoint {id} --catch{back}",
             catch_target(find),
             find.frames
         )
@@ -153,7 +189,8 @@ impl Standing {
             "worker": find.worker,
             "wait": find.wait,
             "base_revision": find.base_revision,
-            "catch": self.catch_command(find),
+            // Nothing is left to open when not even its species is known.
+            "catch": (find.species_index != 0).then(|| self.catch_command(find)),
         });
         tell(&mut described, entry.state);
         if entry.state == State::Undecided {
@@ -168,6 +205,14 @@ impl Standing {
         }
         if let Some(trouble) = &entry.trouble {
             described["trouble"] = json!(trouble);
+        }
+        if !entry.openable
+            && let Some(again) = self.meet_again(find)
+        {
+            described["meet_again"] = json!({
+                "command": again,
+                "note": "The checkpoint cannot be opened, so catch does not work. From the same save this meets it again. Set this one aside first; that deletes nothing, and a hunt does not run from it.",
+            });
         }
         described
     }
@@ -212,27 +257,58 @@ impl Standing {
                 .map(|kept| json!(kept.find().checkpoint))
                 .collect();
         }
-        if !self.recovered.hunts.is_empty() {
-            report["unfinished_hunts"] = self
-                .recovered
-                .hunts
+        let recovered = &self.recovered;
+        let mut unfinished = Vec::new();
+        for plan in &recovered.hunts {
+            unfinished.push(self.unfinished(
+                plan,
+                "This hunt was cut short, or could not write down what it met. What it had kept is in finds. From the same save this plays the same encounters again:",
+            ));
+        }
+        for (plan, folder) in &recovered.missing {
+            let mut told = self.unfinished(
+                plan,
+                "This hunt was cut short, and folders of its workers are not accounted for. If they still exist, put them back in folders_were_in and run --finds: what they hold is brought here. Otherwise again plays the same encounters from the same save, and set_aside stops this notice.",
+            );
+            told["folders_were_in"] = json!(folder.display().to_string());
+            told["set_aside"] = json!(format!("{} --set-aside {}", self.hunt(), plan.id));
+            unfinished.push(told);
+        }
+        for (plan, folder) in &recovered.elsewhere {
+            unfinished.push(json!({
+                "hunt": plan.id,
+                "belongs_to": folder.display().to_string(),
+                "note": "This session is a copy. That one made this hunt, and hunt --finds there brings its finds home.",
+            }));
+        }
+        if !unfinished.is_empty() {
+            report["unfinished_hunts"] = json!(unfinished);
+        }
+        if !recovered.unreadable.is_empty() {
+            report["unreadable_hunts"] = json!(recovered.unreadable);
+        }
+        if !recovered.branches.is_empty() {
+            report["branches_left"] = self.left(&recovered.branches);
+        }
+        if !recovered.strangers.is_empty() {
+            report["other_branches"] = json!({
+                "folders": recovered
+                    .strangers
+                    .iter()
+                    .map(|folder| json!({
+                        "folder": folder.display().to_string(),
+                        "look": look_inside(folder),
+                    }))
+                    .collect::<Vec<_>>(),
+                "note": "These name this session, and no readable plan here names them. They may belong to a copy of it, so they are not touched.",
+            });
+        }
+        if !recovered.strays.is_empty() {
+            report["ignored_files"] = recovered
+                .strays
                 .iter()
-                .map(|plan| {
-                    json!({
-                        "hunt": plan.id,
-                        "base_revision": plan.base_revision,
-                        "waits": plan.seats.iter().map(|seat| seat.wait).collect::<Vec<_>>(),
-                        "note": "This hunt was cut short. What it had kept is in finds. From the same save this plays the same encounters again:",
-                        "again": hunt_command(&self.session, plan),
-                    })
-                })
+                .map(|path| json!(path.display().to_string()))
                 .collect();
-        }
-        if !self.recovered.unreadable.is_empty() {
-            report["unreadable_hunts"] = json!(self.recovered.unreadable);
-        }
-        if !self.recovered.branches.is_empty() {
-            report["branches_left"] = branches(&self.recovered.branches);
         }
         if !self.older.is_empty() {
             report["older_matches"] = json!({
@@ -240,6 +316,52 @@ impl Standing {
                 "note": "Match checkpoints from before finds had a state. They stop no hunt and stay where they are. hunt --checkpoint ID --catch opens one.",
             });
         }
+    }
+
+    fn unfinished(&self, plan: &Plan, note: &str) -> Value {
+        json!({
+            "hunt": plan.id,
+            "base_revision": plan.base_revision,
+            "waits": plan.seats.iter().map(|seat| seat.wait).collect::<Vec<_>>(),
+            "note": note,
+            "again": self.again(plan),
+        })
+    }
+
+    /// The commands that play a hunt again: each worker that lost an
+    /// encounter alone, because another one's find would stop it, or else
+    /// the whole hunt.
+    fn again(&self, plan: &Plan) -> Vec<String> {
+        let lost = self.recovered.lost.get(&plan.id);
+        let seats = plan.seats.iter().enumerate();
+        let mut again: Vec<_> = seats
+            .filter(|(_, seat)| lost.is_some_and(|lost| lost.contains(&seat.wait)))
+            .map(|(worker, _)| hunt_command(&self.session, &seat_alone(plan, worker)))
+            .collect();
+        if again.is_empty() {
+            again.push(hunt_command(&self.session, plan));
+        }
+        again
+    }
+
+    /// The folders of workers that stay, and what to do about each.
+    fn left(&self, left: &[Left]) -> Value {
+        left.iter()
+            .map(|left| {
+                json!({
+                    "folder": left.folder.display().to_string(),
+                    "why": left.why,
+                    "hunt": left.hunt,
+                    "what_to_do": if left.busy {
+                        "Wait for that worker, or end its process. Then run hunt --finds."
+                    } else {
+                        "Make room on the disk, or repair the folder, and run hunt --finds. look lists what the folder holds. set_aside leaves it where it is and lets this session hunt."
+                    },
+                    "look": look_inside(&left.folder),
+                    "set_aside": format!("{} --set-aside {}", self.hunt(), left.hunt),
+                })
+            })
+            .collect()
     }
 
     /// Whether this hunt may start. Opening a find to catch it always may;
@@ -261,7 +383,7 @@ impl Standing {
                 return Err("--instead-of goes with --catch and the --checkpoint of a find".into());
             }
             if self.undecided().next().is_none() {
-                return Ok(None);
+                return self.nothing_left().map(|()| None);
             }
             let mut refusal = json!({
                 "refused": "This session has a find that is not decided. Catch it or set it aside first. No worker was started.",
@@ -318,6 +440,63 @@ impl Standing {
     }
 }
 
+impl Standing {
+    /// No hunt starts while a worker's folder may hold a find that is not in
+    /// this session yet.
+    fn nothing_left(&self) -> Result<()> {
+        if !self.recovered.open() {
+            return Ok(());
+        }
+        let mut refusal = json!({
+            "refused": "A worker of an earlier hunt left a folder that may hold a find, and it is not brought home. No worker was started.",
+        });
+        self.note(&mut refusal);
+        let mut hunts: Vec<_> = self.recovered.unreadable.iter().collect();
+        hunts.extend(
+            self.recovered
+                .branches
+                .iter()
+                .filter(|left| !left.set_aside)
+                .map(|left| &left.hunt),
+        );
+        hunts.dedup();
+        let ways: Vec<_> = hunts
+            .iter()
+            .map(|id| format!("{} --set-aside {id}", self.hunt()))
+            .collect();
+        refusal["leave_it"] = json!({
+            "commands": ways,
+            "note": "Each deletes nothing and leaves the folder where it is.",
+        });
+        println!("{}", serde_json::to_string_pretty(&refusal)?);
+        let why: Vec<_> = self
+            .recovered
+            .branches
+            .iter()
+            .map(|left| format!("{}: {}", left.folder.display(), left.why))
+            .chain(
+                self.recovered
+                    .unreadable
+                    .iter()
+                    .map(|id| format!("the plan of {id} cannot be read")),
+            )
+            .collect();
+        Err(format!(
+            "Not hunting: a folder of an earlier hunt may hold a find. {}. Run hunt --finds once that is repaired, or a command in leave_it.",
+            why.join("; ")
+        )
+        .into())
+    }
+}
+
+/// The command that lists what a worker's folder holds. It is a session.
+fn look_inside(folder: &Path) -> String {
+    format!(
+        "pokebrute hunt --session {} --finds",
+        shell_word(&folder.to_string_lossy())
+    )
+}
+
 /// The state by its name, and the revision a caught find is in.
 fn tell(described: &mut Value, state: State) {
     described["state"] = json!(match state {
@@ -339,21 +518,20 @@ fn catch_target(find: &Find) -> &str {
     }
 }
 
-fn branches(left: &[(std::path::PathBuf, String)]) -> Value {
-    left.iter()
-        .map(|(folder, why)| json!({ "folder": folder.display().to_string(), "why": why }))
-        .collect()
-}
-
-fn hunt_command(session: &str, plan: &Plan) -> String {
+/// The command that plays a plan again.
+pub fn hunt_command(session: &str, plan: &Plan) -> String {
     format!(
-        "pokebrute hunt --session {} --method {} --map {} --target {} --frames {} --workers {} --admission fixed{}",
+        "pokebrute hunt --session {} --method {} --map {} --target {} --frames {} --wait {}{}{}",
         shell_word(session),
         plan.method,
         plan.map,
         plan.target,
         plan.frames,
-        plan.seats.len(),
+        plan.first_wait(),
+        match plan.seats.len() {
+            1 => String::new(),
+            workers => format!(" --workers {workers} --admission fixed"),
+        },
         if plan.pass_shinies {
             " --pass-shinies"
         } else {
@@ -375,9 +553,21 @@ pub fn list(directory: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `hunt --set-aside ID`.
+/// `hunt --set-aside ID`: of a find, or of what is missing of a hunt.
 pub fn set_aside(directory: &Path, id: &str) -> Result<()> {
     look(directory, true)?;
+    if id.starts_with("hunt-") {
+        let open = Session::open(directory)?;
+        hunts::set_aside(&open.directory, id)?;
+        drop(open);
+        let mut report = json!({
+            "set_aside": { "hunt": id },
+            "note": "Nothing was deleted. This session does not wait for the folders of that hunt any more. hunt --finds still brings home what it can read there.",
+        });
+        look(directory, true)?.note(&mut report);
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
     {
         let open = Session::open(directory)?;
         finds::set_aside(&open.directory, id)?;
@@ -469,6 +659,8 @@ pub struct Many<'a> {
     pub asked: &'a Asked<'a>,
     pub workers: usize,
     pub admission: Admission,
+    /// The first worker's wait, when the player names it.
+    pub wait: Option<u32>,
     pub catch: bool,
     /// With several finds, leave the choice to the player.
     pub ask_if_several: bool,
@@ -489,14 +681,13 @@ pub fn many(
         sha256: &many.bridge.sha256,
     };
     // Set before anything is played, and never changed by what is.
-    let waits: Vec<u32> = (0..u32::try_from(many.workers)?).collect();
+    let first = first_wait(&session, many.bridge, method_label, many.wait)?;
+    let waits: Vec<u32> = (first..).take(many.workers).collect();
     let plan = Plan::new(&session, &engine, many.asked, &waits)?.publish(&session)?;
+    hunts::started(&session.directory, &plan)?;
     let start = plan.base_save_sha256.clone();
     let ledger = |wait: u32| {
-        let method = match wait {
-            0 => method_label.to_owned(),
-            _ => format!("{method_label}/wait-{wait}"),
-        };
+        let method = wait_label(method_label, wait);
         let key = many.bridge.key(game, start.clone(), None, method);
         Ledger::open(&session.directory, &key)
             .inspect_err(|error| eprintln!("The trials of wait {wait} are not logged: {error}"))
@@ -524,7 +715,8 @@ pub fn many(
                 decided: &decided,
                 ledger: &ledger,
                 interrupted: &interrupt::requested,
-                patience: Duration::from_secs(1),
+                patience: PATIENCE,
+                trouble: &|lost| announce(&standing.session, &plan, lost),
             },
             &progress,
         );
@@ -541,6 +733,11 @@ pub fn many(
         .seats
         .iter()
         .filter_map(|seat| Some(seat.ledger.as_ref()?.conflicts))
+        .sum();
+    let known: u32 = hunted
+        .seats
+        .iter()
+        .filter_map(|seat| Some(seat.ledger.as_ref()?.repeated))
         .sum();
     let mut seats = serde_json::to_value(&hunted.seats)?;
     for seat in seats.as_array_mut().into_iter().flatten() {
@@ -572,13 +769,17 @@ pub fn many(
             "repeated": hunted.repeated,
             "per_second": f64::from(hunted.distinct) / hunted.elapsed.as_secs_f64(),
             "elapsed_ms": u64::try_from(hunted.elapsed.as_millis())?,
-            "note": "A trial counts once whichever worker played it. Repeats are recognized by the memory a trial starts from and by three equal encounters in a row. The console's divider register also feeds the game's random numbers and cannot be read here, so the first of these alone does not show that two trials differ.",
+            "note": "A trial counts once whichever worker played it, and not again when an earlier hunt did. Repeats are recognized by the memory a trial starts from and by three equal encounters in a row. The console's divider register also feeds the game's random numbers and cannot be read here, so the first of these alone does not show that two trials differ.",
         },
         "workers": seats,
         "admission": hunted.admission,
         "finds": after.describe_all(after.entries.iter().filter(ours)),
     });
     standing.note(&mut report);
+    if known > 0 {
+        report["replayed"] = json!(replayed(known));
+        eprintln!("{}", replayed(known));
+    }
     if conflicts > 0 {
         report["warning"] = json!(
             "A repeated trial came out differently, so this engine did not replay exactly here. The ledgers' counts cannot be trusted."
@@ -592,18 +793,36 @@ pub fn many(
         !kept.any(|entry| entry.find.worker as usize == lost.worker)
     });
     if !lost.is_empty() {
-        report["not_kept"] = serde_json::to_value(&lost)?;
-        report["play_again"] = json!(hunt_command(&standing.session, &plan));
+        // The look above removed the folders, so there may be room now. The
+        // hunt is named as unfinished until another one is planned.
+        let waits: Vec<u32> = lost.iter().map(|lost| lost.wait).collect();
+        let _ = Session::open(many.directory)
+            .and_then(|open| hunts::finished(&open.directory, &plan, &waits));
+        report["not_kept"] = lost.iter().map(not_kept).collect();
+        report["play_again"] = lost
+            .iter()
+            .map(|lost| {
+                json!(hunt_command(
+                    &standing.session,
+                    &seat_alone(&plan, lost.worker)
+                ))
+            })
+            .collect();
         failures.push(format!(
-            "{} encounter(s) could not be written to disk. The command in play_again meets them again, as long as the save stays the same: make room, set the finds that were kept aside if there are any (that deletes nothing), and run it before anything is caught",
+            "{} encounter(s) could not be written to disk. Each command in play_again meets one of them again, as long as the save stays the same: make room, set the finds that were kept aside if there are any (that deletes nothing), and run them all before anything is caught",
             lost.len()
         ));
     }
     // One that held nothing was removed when the hunt was settled.
-    let mut left = hunted.branches;
-    left.retain(|(folder, _)| folder.exists());
+    let left: Vec<Left> = after
+        .recovered
+        .branches
+        .iter()
+        .filter(|left| left.hunt == plan.id)
+        .cloned()
+        .collect();
     if !left.is_empty() {
-        report["branches_left"] = branches(&left);
+        report["branches_left"] = after.left(&left);
         failures.push("a worker's folder stays, see branches_left".into());
     }
     if hunted.seats.iter().all(|seat| seat.failure.is_some()) {
@@ -668,6 +887,86 @@ pub fn many(
     }
     let failure = (!failures.is_empty()).then(|| failures.join("; "));
     Ok((report, failure))
+}
+
+/// How long to wait before a failed write is tried again.
+pub const PATIENCE: Duration = Duration::from_secs(1);
+
+/// The wait of a new hunt's first worker: the one the player names, or the
+/// first that no hunt from this save has planned, and that has no trials
+/// from before hunts were planned.
+pub fn first_wait(
+    session: &Session,
+    bridge: &Bridge,
+    method_label: &str,
+    named: Option<u32>,
+) -> Result<u32> {
+    if let Some(wait) = named {
+        return Ok(wait);
+    }
+    let base = game::sha256(session.newest_save());
+    let next = hunts::next_wait(&session.directory, &base)?;
+    if next > 0 {
+        return Ok(next);
+    }
+    let key = bridge.key(session.game, base, None, method_label.into());
+    let played = Ledger::<game::Dvs>::open(&session.directory, &key)?;
+    Ok(u32::from(!played.trials().is_empty()))
+}
+
+/// The ledger's name for the trials after one wait.
+pub fn wait_label(method_label: &str, wait: u32) -> String {
+    match wait {
+        0 => method_label.to_owned(),
+        _ => format!("{method_label}/wait-{wait}"),
+    }
+}
+
+pub fn replayed(known: u32) -> String {
+    format!(
+        "{known} of these trials were played by an earlier hunt from this save, and do not count again. The same save and the same wait play the same trials. Leave --wait out to play new ones."
+    )
+}
+
+/// The plan of one worker of a hunt, for the command that plays it alone.
+fn seat_alone(plan: &Plan, worker: usize) -> Plan {
+    let mut alone = plan.clone();
+    alone.seats = plan.seats.get(worker).cloned().into_iter().collect();
+    alone
+}
+
+fn lost_name(lost: &Lost) -> String {
+    let species = lost.species_index.map_or("an unread Pokemon", species_name);
+    let shiny = lost.dvs.as_ref().is_some_and(game::gen2_shiny);
+    lost.dvs.map_or(species.into(), |dvs| {
+        format!(
+            "{}{species} {}/{}/{}/{}",
+            if shiny { "shiny " } else { "" },
+            dvs.attack,
+            dvs.defense,
+            dvs.speed,
+            dvs.special
+        )
+    })
+}
+
+/// Say at once, while it is still tried, that a find could not be written.
+pub fn announce(session: &str, plan: &Plan, lost: &Lost) {
+    eprintln!(
+        "FOUND AND NOT WRITTEN YET: {}, after a wait of {} frames, {} frames from power-on. The error: {}. It is tried again. If it is never written, this meets it again from the same save: {}",
+        lost_name(lost),
+        lost.wait,
+        lost.frame,
+        lost.error,
+        hunt_command(session, &seat_alone(plan, lost.worker)),
+    );
+}
+
+/// An encounter that was never written, for the report.
+pub fn not_kept(lost: &Lost) -> Value {
+    let mut told = serde_json::to_value(lost).unwrap_or_default();
+    told["found"] = json!(lost_name(lost));
+    told
 }
 
 /// The options that catch one find, as the player would type them.

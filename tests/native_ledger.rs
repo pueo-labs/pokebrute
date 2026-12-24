@@ -223,11 +223,12 @@ fn a_repeated_wild_hunt_is_reported_as_repeated() {
     let directory = session::prepare(&rom, None, &scratch.0).unwrap();
     let reached = run("reach", &directory, &[]);
     assert_eq!(reached["saved"], true);
+    // The same wait on purpose: without it a second hunt plays new trials.
     let hunt = |frames| {
         run(
             "hunt",
             &directory,
-            &["--map", "ROUTE_29", "--frames", frames],
+            &["--map", "ROUTE_29", "--frames", frames, "--wait", "0"],
         )
     };
     let first = hunt("6000");

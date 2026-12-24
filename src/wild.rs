@@ -25,7 +25,8 @@ use crate::{
     session::{
         self, Session,
         evidence::Way,
-        finds::{self, Find, Kept, Kind, Plan, Planned},
+        finds::{self, Find, Kept, Kind},
+        hunts::{self, Branch, Plan, Planned},
     },
 };
 use serde::Serialize;
@@ -46,7 +47,7 @@ const LOAD_FRAMES: u64 = 6000;
 const RUN: usize = 3;
 /// How often a find that could not be written is tried again when no other
 /// worker plays any more.
-const LAST_TRIES: u32 = 5;
+pub const LAST_TRIES: u32 = 5;
 
 /// Work RAM and high RAM that count time and nothing else in English Crystal
 /// 1.1: the game clock, the hardware clock, and the frame counters. The
@@ -81,8 +82,9 @@ type Met = (u8, Dvs);
 pub struct Trials {
     starts: BTreeMap<String, usize>,
     runs: BTreeMap<[Met; RUN], usize>,
-    /// The latest encounters of each worker, unbroken by an unread one.
-    latest: BTreeMap<usize, Vec<Met>>,
+    /// The latest encounters of each worker, unbroken by an unread one, and
+    /// whether each was counted as distinct.
+    latest: BTreeMap<usize, Vec<(Met, bool)>>,
     distinct: u32,
     repeated: u32,
 }
@@ -101,26 +103,42 @@ impl Trials {
         before
     }
 
-    /// A worker finished a trial. The worker whose stream it repeats, once
-    /// three encounters in a row are the same.
-    pub fn met(&mut self, worker: usize, species: Option<u8>, dvs: Option<Dvs>) -> Option<usize> {
-        self.distinct += 1;
+    /// A worker finished a trial, `known` when an earlier hunt played it
+    /// already. The worker whose stream it repeats, once three encounters in
+    /// a row are the same.
+    pub fn met(
+        &mut self,
+        worker: usize,
+        species: Option<u8>,
+        dvs: Option<Dvs>,
+        known: bool,
+    ) -> Option<usize> {
+        if known {
+            self.repeated += 1;
+        } else {
+            self.distinct += 1;
+        }
         let latest = self.latest.entry(worker).or_default();
         let (Some(species), Some(dvs)) = (species, dvs) else {
             latest.clear();
             return None;
         };
-        latest.push((species, dvs));
+        latest.push(((species, dvs), !known));
         if latest.len() > RUN {
             latest.remove(0);
         }
-        let run: [Met; RUN] = latest.as_slice().try_into().ok()?;
+        let met: Vec<Met> = latest.iter().map(|&(met, _)| met).collect();
+        let run: [Met; RUN] = met.try_into().ok()?;
         let before = self.runs.get(&run).copied();
         self.runs.entry(run).or_insert(worker);
         if before.is_some() {
             // The first two were counted before they could be recognized.
-            self.distinct -= RUN as u32;
-            self.repeated += RUN as u32;
+            for (_, counted) in latest {
+                if std::mem::take(counted) {
+                    self.distinct -= 1;
+                    self.repeated += 1;
+                }
+            }
         }
         before
     }
@@ -169,11 +187,11 @@ impl<'a> Follow<'a> {
 impl Watch for Follow<'_> {
     fn logged(&mut self, at: u64, trial: &Trial) {
         let read = crate::ledger::Trial::from(trial);
-        if let Some(ledger) = &mut self.ledger {
-            ledger.trial(at, read);
-        }
+        let ledger = self.ledger.as_mut();
+        let known = ledger.is_some_and(|ledger| !ledger.trial(at, read));
         if let Some(walk) = &mut self.walk {
-            let before = lock(&walk.shared.trials).met(walk.worker, read.species_index, read.dvs);
+            let (species, dvs) = (read.species_index, read.dvs);
+            let before = lock(&walk.shared.trials).met(walk.worker, species, dvs, known);
             walk.repeats = walk.repeats.or(before);
             walk.slot.finished.fetch_add(1, Ordering::Relaxed);
             walk.shared
@@ -357,6 +375,9 @@ pub struct Hunt<'a> {
     pub interrupted: &'a (dyn Fn() -> bool + Sync),
     /// How long to wait before a failed write is tried again.
     pub patience: Duration,
+    /// Told of an encounter the first time that writing it down fails, while
+    /// it is still tried. The run may not live to report it.
+    pub trouble: &'a (dyn Fn(&Lost) + Sync),
 }
 
 struct Shared<'a> {
@@ -414,6 +435,20 @@ pub struct Lost {
     /// Frames from power-on.
     pub frame: u64,
     pub error: String,
+}
+
+impl Lost {
+    pub fn new(plan: &Plan, worker: usize, played: &Played, follow: &Follow, error: &str) -> Self {
+        let reading = played.reading.unwrap_or_default();
+        Self {
+            worker,
+            wait: plan.seats.get(worker).map_or(0, |seat| seat.wait),
+            species_index: reading.species_index,
+            dvs: reading.dvs,
+            frame: follow.met.0,
+            error: error.into(),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -605,11 +640,22 @@ pub fn run<S: Stage>(stage: &S, hunt: &Hunt, progress: &Progress) -> Result<Repo
             report.branches.push((branch, lost.error.clone()));
             continue;
         }
-        match finds::settle(&hunt.session.directory, &branch, Some((plan, worker))) {
+        let settled = hunts::settle(
+            &hunt.session.directory,
+            &Branch {
+                folder: &branch,
+                plan,
+                worker,
+            },
+        );
+        match settled {
             Ok(found) => kept.extend(found),
             Err(error) => report.branches.push((branch, error.to_string())),
         }
     }
+    // Without this the next look names the hunt as one that was cut short.
+    let lost: Vec<u32> = report.lost.iter().map(|lost| lost.wait).collect();
+    let _ = hunts::finished(&hunt.session.directory, plan, &lost);
     for kept in kept {
         if !report.finds.contains(kept.find()) {
             report.finds.push(kept.find().clone());
@@ -665,9 +711,9 @@ fn play_seat<S: Stage>(
             repeats: None,
         }),
     };
-    let mut held = None;
+    let mut held: Option<Held> = None;
     let mut kept = None;
-    let mut trouble: Option<String> = None;
+    let mut trouble: Option<Lost> = None;
     let mut tries = 0;
     let branch = session::branch_revision(hunt.session, &plan.seats[worker].branch);
     let result = branch.and_then(|branch| {
@@ -690,7 +736,7 @@ fn play_seat<S: Stage>(
                     match keep(&mut driver, hunt, shared, worker, &follow, held, &branch) {
                         Ok(done) => kept = Some(done),
                         Err(error) => {
-                            trouble = Some(error.to_string());
+                            fails(hunt, &mut trouble, worker, held, &follow, &*error);
                             tries += 1;
                             if gives_up(hunt, shared, tries) {
                                 break;
@@ -714,7 +760,7 @@ fn play_seat<S: Stage>(
             });
             match again.and_then(|again| again) {
                 Ok(done) => kept = Some(done),
-                Err(error) => trouble = Some(error.to_string()),
+                Err(error) => fails(hunt, &mut trouble, worker, held, &follow, &*error),
             }
         }
         Ok(played)
@@ -728,17 +774,9 @@ fn play_seat<S: Stage>(
             shared.found(kept);
             None
         }
-        (Some(held), None) => {
-            let reading = held.played.reading.unwrap_or_default();
-            Some(Lost {
-                worker,
-                wait,
-                species_index: reading.species_index,
-                dvs: reading.dvs,
-                frame: follow.met.0,
-                error: trouble.unwrap_or_else(|| "it was not written".into()),
-            })
-        }
+        (Some(held), None) => Some(trouble.unwrap_or_else(|| {
+            Lost::new(plan, worker, &held.played, &follow, "it was not written")
+        })),
         (None, _) => None,
     };
     let odds = result.as_ref().ok().map(|played| played.odds);
@@ -769,6 +807,26 @@ fn play_seat<S: Stage>(
     Outcome { odds, seat, lost }
 }
 
+/// Writing a find down failed. The first time, somebody is told at once.
+fn fails(
+    hunt: &Hunt,
+    trouble: &mut Option<Lost>,
+    worker: usize,
+    held: &Held,
+    follow: &Follow,
+    error: &dyn std::error::Error,
+) {
+    let error = error.to_string();
+    match trouble {
+        Some(lost) => lost.error = error,
+        None => {
+            let lost = Lost::new(hunt.plan, worker, &held.played, follow, &error);
+            (hunt.trouble)(&lost);
+            *trouble = Some(lost);
+        }
+    }
+}
+
 /// Wait before the next try, or say that there is none: the player asked to
 /// stop, or no other worker plays any more, and it failed often enough.
 fn gives_up(hunt: &Hunt, shared: &Shared, tries: u32) -> bool {
@@ -783,13 +841,8 @@ fn gives_up(hunt: &Hunt, shared: &Shared, tries: u32) -> bool {
     false
 }
 
-/// From power-on: load the save, wait, and hunt.
-fn walk(
-    driver: &mut impl SearchDriver,
-    hunt: &Hunt,
-    wait: u32,
-    follow: &mut Follow,
-) -> Result<Played> {
+/// From power-on: load the save and stand still for `wait` frames.
+pub fn load(driver: &mut impl routine::Driver, wait: u32) -> Result<()> {
     routine::continue_saved_game(driver, LOAD_FRAMES)?;
     let mut left = wait;
     while left > 0 {
@@ -800,6 +853,17 @@ fn walk(
         }])?;
         left -= step;
     }
+    Ok(())
+}
+
+/// From power-on: load the save, wait, and hunt.
+fn walk(
+    driver: &mut impl SearchDriver,
+    hunt: &Hunt,
+    wait: u32,
+    follow: &mut Follow,
+) -> Result<Played> {
+    load(driver, wait)?;
     hunt::play_logged(
         driver,
         hunt.method,
@@ -869,7 +933,12 @@ fn keep(
         });
     let _turn = lock(&shared.writing);
     finds::record(branch, &find, way.as_ref())?;
-    finds::import(&hunt.session.directory, branch, &id, Some((plan, worker)))
+    let branch = Branch {
+        folder: branch,
+        plan,
+        worker,
+    };
+    hunts::import(&hunt.session.directory, &branch, &id)
 }
 
 #[cfg(test)]
@@ -880,7 +949,8 @@ mod tests {
         observation::Observation,
         routine::Driver,
         session::{
-            finds::{Asked, Engine, State},
+            finds::State,
+            hunts::{Asked, Engine},
             tests::crystal_save,
         },
         testkit::Scratch,
@@ -940,6 +1010,8 @@ mod tests {
         checkpoint: Option<Hook>,
         /// Workers whose process dies at the first checkpoint.
         dies: Vec<AtomicBool>,
+        /// A new process does not end up in the memory the first one had.
+        differs: bool,
     }
 
     impl Fake<'_> {
@@ -969,6 +1041,10 @@ mod tests {
             let rest = self.stage.streams[self.worker].get(self.trial..);
             let mark = self.stage.marked.then_some(self.worker);
             self.memory = format!("{mark:?} {:?} {rest:?}", self.place).into_bytes();
+            let died = self.stage.dies.get(self.worker);
+            if self.stage.differs && died.is_some_and(|dies| !dies.load(Ordering::SeqCst)) {
+                self.memory.push(b'!');
+            }
         }
 
         fn observe(&self) -> Observation {
@@ -1060,7 +1136,7 @@ mod tests {
         ) -> Result<T> {
             let plan = self.plan.as_ref().unwrap();
             // Rule 1: the plan is on disk before a worker exists.
-            assert_eq!(&finds::load_plan(&self.parent, &plan.id).unwrap(), plan);
+            assert_eq!(&hunts::load_plan(&self.parent, &plan.id).unwrap(), plan);
             let name = branch.file_name().unwrap().to_str().unwrap();
             let worker = plan.seats.iter().position(|seat| seat.branch == name);
             let mut fake = Fake {
@@ -1084,6 +1160,8 @@ mod tests {
         progress: Progress,
         interrupt: AtomicBool,
         decided: Vec<Find>,
+        /// What was told of while it was still tried.
+        troubles: Mutex<Vec<Lost>>,
     }
 
     impl Bench {
@@ -1100,6 +1178,7 @@ mod tests {
                 progress: Progress::default(),
                 interrupt: AtomicBool::new(false),
                 decided: Vec::new(),
+                troubles: Mutex::default(),
             }
         }
 
@@ -1144,6 +1223,7 @@ mod tests {
                 ledger: &|_| None,
                 interrupted: &|| self.interrupt.load(Ordering::SeqCst),
                 patience: Duration::from_millis(1),
+                trouble: &|lost| lock(&self.troubles).push(lost.clone()),
             };
             let report = run(&script, &hunt, &self.progress).unwrap();
             (report, (*plan).clone())
@@ -1183,11 +1263,11 @@ mod tests {
         let first = ordinary(1, 20);
         let mut trials = Trials::default();
         for &met in &first {
-            assert_eq!(trials.met(0, Some(16), Some(dvs(met))), None);
+            assert_eq!(trials.met(0, Some(16), Some(dvs(met)), false), None);
         }
         let copied: Vec<_> = first[5..]
             .iter()
-            .map(|&met| trials.met(1, Some(16), Some(dvs(met))))
+            .map(|&met| trials.met(1, Some(16), Some(dvs(met)), false))
             .take_while(Option::is_none)
             .collect();
         assert_eq!(copied.len(), 2);
@@ -1198,7 +1278,12 @@ mod tests {
     fn two_equal_encounters_or_an_unread_one_between_are_not_a_repeat() {
         let mut trials = Trials::default();
         let mut meet = |worker, met: Option<u8>| {
-            trials.met(worker, met.map(|_| 16), met.map(|met| dvs([met, met])))
+            trials.met(
+                worker,
+                met.map(|_| 16),
+                met.map(|met| dvs([met, met])),
+                false,
+            )
         };
         for met in [1, 2, 3, 4] {
             assert_eq!(meet(0, Some(met)), None);
@@ -1341,18 +1426,20 @@ mod tests {
         // Nobody else removes it either.
         assert!(session::remove_branch(&report.branches[0].0).is_err());
 
-        let recovered = finds::recover(bench.parent()).unwrap();
+        let recovered = hunts::recover(bench.session.as_ref().unwrap()).unwrap();
         assert_eq!(recovered.branches.len(), 1);
         fs::remove_file(blocked).unwrap();
-        let recovered = finds::recover(bench.parent()).unwrap();
+        let recovered = hunts::recover(bench.session.as_ref().unwrap()).unwrap();
         assert!(recovered.branches.is_empty());
-        assert_eq!(recovered.hunts, [plan]);
+        assert_eq!(recovered.hunts, std::slice::from_ref(&plan));
         assert_eq!(recovered.finds[0].find().dvs, dvs(BEST));
         assert_eq!(
             (finds::list(bench.parent()).unwrap().len(), bench.folders()),
             (1, 1)
         );
-        assert!(finds::recover(bench.parent()).unwrap().hunts.is_empty());
+        hunts::finished(bench.parent(), &plan, &[]).unwrap();
+        let recovered = hunts::recover(bench.session.as_ref().unwrap()).unwrap();
+        assert!(recovered.hunts.is_empty());
     }
 
     /// A worker that dies after its find was read: a new one plays the same
@@ -1366,6 +1453,69 @@ mod tests {
         assert!(report.lost.is_empty() && report.branches.is_empty());
         assert_eq!(report.finds.len(), 1);
         assert_eq!((report.finds[0].dvs, report.finds[0].wait), (dvs(BEST), 7));
+    }
+
+    /// The new worker must stand where the first one stood. When it does not,
+    /// what it stands at is not kept as the find.
+    #[test]
+    fn a_replay_that_ends_somewhere_else_is_not_kept() {
+        let bench = Bench::new("wild-differs");
+        let mut script = streams([vec![[1, 1], BEST]]);
+        script.dies = vec![AtomicBool::new(true)];
+        script.differs = true;
+        let (report, plan) = bench.run(script, &[7]);
+        assert!(report.finds.is_empty());
+        assert_eq!(report.lost.len(), 1);
+        assert!(report.lost[0].error.contains("did not lead to the find"));
+        assert!(finds::list(bench.parent()).unwrap().is_empty());
+        // Named until something else is played, with the way to meet it again.
+        for _ in 0..2 {
+            let recovered = hunts::recover(bench.session.as_ref().unwrap()).unwrap();
+            assert_eq!(recovered.hunts.len(), 1);
+            assert!(!recovered.open());
+        }
+        hunts::finished(bench.parent(), &plan, &[7]).unwrap();
+        let recovered = hunts::recover(bench.session.as_ref().unwrap()).unwrap();
+        assert_eq!(recovered.hunts, [plan]);
+    }
+
+    /// Somebody hears of a find at the first write that fails, not at the end.
+    #[test]
+    fn a_find_that_cannot_be_written_is_told_at_once() {
+        let bench = Bench::new("wild-told");
+        let blocked = bench.parent().join("finds");
+        fs::write(&blocked, b"in the way").unwrap();
+        let mut script = streams([vec![[1, 1], BEST], ordinary(1, 100)]);
+        script.marked = true;
+        let (report, _) = bench.run(script, &[3, 4]);
+        let troubles = lock(&bench.troubles);
+        assert_eq!(troubles.len(), 1, "told once");
+        assert_eq!((troubles[0].worker, troubles[0].wait), (0, 3));
+        assert_eq!(troubles[0].dvs, Some(dvs(BEST)));
+        assert_eq!(report.lost.len(), 1);
+        fs::remove_file(blocked).unwrap();
+        // One that is written at the first try is no trouble.
+        drop(troubles);
+        let bench = Bench::new("wild-untold");
+        bench.run(streams([vec![BEST]]), &[0]);
+        assert!(lock(&bench.troubles).is_empty());
+    }
+
+    /// Trials an earlier hunt played are repeats, and a run that turns out to
+    /// be another worker's takes back only what was counted.
+    #[test]
+    fn trials_of_an_earlier_hunt_are_not_distinct() {
+        let mut trials = Trials::default();
+        let mut meet = |worker, met: u8, known| {
+            trials.met(worker, Some(16), Some(dvs([met, met])), known);
+            (trials.distinct(), trials.repeated())
+        };
+        assert_eq!(meet(0, 1, true), (0, 1));
+        assert_eq!(meet(0, 2, false), (1, 1));
+        assert_eq!(meet(0, 3, false), (2, 1));
+        assert_eq!(meet(1, 1, true), (2, 2));
+        assert_eq!(meet(1, 2, false), (3, 2));
+        assert_eq!(meet(1, 3, false), (2, 4));
     }
 
     /// Ctrl-C stops every worker, and not one that has just met something.

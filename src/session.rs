@@ -14,6 +14,7 @@ mod crash_tests;
 pub mod durable;
 pub mod evidence;
 pub mod finds;
+pub mod hunts;
 pub mod keep;
 pub mod library;
 pub mod starter_result;
@@ -273,23 +274,114 @@ fn read_manifest(directory: &Path) -> Result<Manifest> {
     Ok(manifest)
 }
 
-/// Remove a branch session directory safely. Refuses to remove anything that is
-/// not a valid branch session manifest (with a parent lineage) to protect primary
-/// sessions and unrelated directories.
-pub fn remove_branch(directory: &Path) -> Result<()> {
-    if finds::held_by(directory)? {
-        return Err(format!(
-            "Refusing to remove branch {}: it holds a find",
-            directory.display()
-        )
-        .into());
+/// Starts the name of a branch folder while it is removed.
+const REMOVING: &str = "removing-";
+
+/// A worker still has the session open.
+#[derive(Debug)]
+pub struct InUse;
+
+impl std::fmt::Display for InUse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a worker still has it open")
     }
-    remove_settled_branch(directory)
 }
 
-/// `remove_branch` for a branch whose finds were read back from the player's
-/// session. Only `finds` decides that.
-fn remove_settled_branch(directory: &Path) -> Result<()> {
+impl std::error::Error for InUse {}
+
+/// A branch no worker can open: its writer lock is held here.
+struct Claimed {
+    folder: PathBuf,
+    lock: File,
+}
+
+/// Take a branch's writer lock before anything in it is looked at. A worker
+/// that is still there has it.
+fn claim(folder: &Path) -> Result<Claimed> {
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(folder.join("writer.lock"))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(Claimed {
+            folder: folder.into(),
+            lock,
+        }),
+        Err(TryLockError::WouldBlock) => Err(InUse.into()),
+        Err(TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
+impl Claimed {
+    /// An export, a keep, or a proof may be the only copy of a result. A
+    /// branch with one stays until someone removes it.
+    fn nothing_kept(&self) -> Result<()> {
+        for (folder, what) in [
+            ("exports", "an export"),
+            ("keeps", "a keep"),
+            ("proofs", "a proof"),
+        ] {
+            self.nothing_in(folder, what)?;
+        }
+        Ok(())
+    }
+
+    fn nothing_in(&self, folder: &str, what: &str) -> Result<()> {
+        let held = match fs::read_dir(self.folder.join(folder)) {
+            Ok(mut entries) => entries.next().is_some(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
+        if held {
+            return Err(format!(
+                "Refusing to remove branch {}: it holds {what}",
+                self.folder.display()
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Give the folder the name of one that is being removed, so that nobody
+    /// opens it by its own.
+    fn set_aside(self) -> Result<Self> {
+        let name = self.folder.file_name().and_then(|name| name.to_str());
+        let name = name.ok_or("Invalid branch folder")?;
+        if name.starts_with(REMOVING) {
+            return Ok(self);
+        }
+        let aside = self.folder.with_file_name(format!("{REMOVING}{name}"));
+        // Windows does not move a folder with an open file in it. A worker
+        // that opens it in between makes the move fail there.
+        #[cfg(windows)]
+        drop(self.lock);
+        durable::rename(&self.folder, &aside)?;
+        #[cfg(windows)]
+        return claim(&aside);
+        #[cfg(not(windows))]
+        Ok(Self {
+            folder: aside,
+            lock: self.lock,
+        })
+    }
+
+    fn remove(self) -> Result<()> {
+        #[cfg(windows)]
+        drop(self.lock);
+        durable::remove_session(&self.folder)?;
+        #[cfg(not(windows))]
+        drop(self.lock);
+        Ok(())
+    }
+}
+
+/// Remove a branch session directory safely. Refuses to remove anything that is
+/// not a valid branch session manifest (with a parent lineage) to protect primary
+/// sessions and unrelated directories. The branch's writer lock is held from
+/// before the first look until it is gone.
+pub fn remove_branch(directory: &Path) -> Result<()> {
     if !directory.is_dir() {
         return Ok(());
     }
@@ -304,53 +396,18 @@ fn remove_settled_branch(directory: &Path) -> Result<()> {
     if manifest.parent.is_none() {
         return Err("Refusing to remove a session that is not a branch".into());
     }
-    // A branch a worker still has open may publish while it is removed.
-    // Its writer lock is held for the checks and, where the platform allows
-    // removing an open file, for the removal too.
-    let lock_path = directory.join("writer.lock");
-    let lock = if lock_path.is_file() {
-        let lock = OpenOptions::new().read(true).write(true).open(&lock_path)?;
-        match lock.try_lock() {
-            Ok(()) => Some(lock),
-            Err(TryLockError::WouldBlock) => {
-                return Err(format!(
-                    "Refusing to remove branch {}: a worker still has it open",
-                    directory.display()
-                )
-                .into());
-            }
-            Err(TryLockError::Error(error)) => return Err(error.into()),
-        }
-    } else {
-        None
-    };
-    // A branch whose game was saved, or that holds an export or a keep, may
-    // hold the only copy of a result. It stays until someone removes it.
-    for (folder, what) in [
-        ("revisions", "saved progress"),
-        ("exports", "an export"),
-        ("keeps", "a keep"),
-        ("proofs", "a proof"),
-    ] {
-        let held = match fs::read_dir(directory.join(folder)) {
-            Ok(mut entries) => entries.next().is_some(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-            Err(error) => return Err(error.into()),
-        };
-        if held {
-            return Err(format!(
-                "Refusing to remove branch {}: it holds {what}",
-                directory.display()
-            )
-            .into());
-        }
+    let refused = |why: String| format!("Refusing to remove branch {}: {why}", directory.display());
+    let claimed = claim(directory).map_err(|error| refused(error.to_string()))?;
+    if !finds::held_by(&claimed.folder)?.is_empty() {
+        return Err(refused("it holds a find".into()).into());
     }
-    #[cfg(windows)]
-    drop(lock);
-    durable::remove_session(directory)?;
-    #[cfg(not(windows))]
-    drop(lock);
-    Ok(())
+    claimed.nothing_in("revisions", "saved progress")?;
+    claimed.nothing_kept()?;
+    let claimed = claimed.set_aside()?;
+    if !finds::held_by(&claimed.folder)?.is_empty() {
+        return Err(refused("it holds a find".into()).into());
+    }
+    claimed.remove()
 }
 
 /// List active branch session directories that belong to `parent`.

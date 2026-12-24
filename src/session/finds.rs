@@ -1,30 +1,35 @@
-//! What a hunt met and must not lose: the plan it plays, each find, and what
-//! the player decided about it.
+//! What a hunt met and must not lose: each find, and what the player decided
+//! about it. `hunts` has the plans and brings the finds of workers home.
 //!
 //! Everything here is a folder in the player's session, published like a
 //! revision: staged, flushed, renamed, and read back.
 //!
 //! ```text
-//! hunts/hunt-ID/plan.json        what each worker of a hunt will play
 //! finds/checkpoint-ID/find.json  what was met; never rewritten
 //! finds/checkpoint-ID/state.json undecided, caught, or set aside
+//! catching.json                  the find a ball is about to be thrown at
 //! ```
 //!
 //! A find is named by its engine checkpoint, and the way there from power-on
 //! is that checkpoint's route. The checkpoint comes first and its label names
 //! the Pokemon, so a find whose record was never written is still a find. A
-//! state that is missing or cannot be read is undecided.
+//! state that is missing or cannot be read is undecided, and so is a find
+//! whose revision no longer reads back with it.
+//!
+//! One revision settles at most one find. Two finds can be equal in species
+//! and DVs, so which one a save holds is known only from the catch that made
+//! it: `intend` writes that down before the first ball.
 //!
 //! The functions take a session's folder. The caller owns the session, by its
 //! lock or through its worker.
 
 use super::{
-    Manifest, Session, branches_for,
+    Manifest,
     checkpoint::{self, Origin, Receipt},
     durable,
     evidence::{self, Way},
-    read_manifest, remove_settled_branch,
-    store::{self, publish, unique_name},
+    hunts, read_manifest,
+    store::{self, publish},
 };
 use crate::{
     Result,
@@ -33,20 +38,22 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    cell::OnceCell,
     cmp::Reverse,
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
 };
 
 pub const SCHEMA: u32 = 1;
-const MAX_RECORD: usize = 65536;
+pub(super) const MAX_RECORD: usize = 65536;
 /// Starts the label of every checkpoint a wild hunt keeps. Before finds had
 /// a state this was the whole label.
 pub const LABEL: &str = "hunt-match";
-const HUNTS: &str = "hunts";
 const FINDS: &str = "finds";
 const FIND: &str = "find.json";
 const STATE: &str = "state.json";
+const CATCHING: &str = "catching.json";
 /// Which older match checkpoints the player has been told about.
 const OLDER: &str = "older-matches.json";
 
@@ -181,8 +188,30 @@ impl Find {
         }
     }
 
+    /// Fill in what the plan of its hunt knows.
+    pub(super) fn planned(&mut self, plan: &hunts::Plan, worker: usize) {
+        self.hunt.clone_from(&plan.id);
+        self.worker = worker.try_into().unwrap_or(u32::MAX);
+        self.wait = plan.seats.get(worker).map_or(0, |seat| seat.wait);
+        self.base_revision = plan.base_revision;
+        self.base_save_sha256.clone_from(&plan.base_save_sha256);
+        self.method.clone_from(&plan.method);
+        self.map.clone_from(&plan.map);
+        self.frames = plan.frames;
+        if self.kind == Kind::Match || plan.target == self.target {
+            self.kind = Kind::Match;
+            self.target.clone_from(&plan.target);
+        }
+    }
+
+    /// Whether nothing but how they were met tells the two apart.
+    fn twin(&self, other: &Self) -> bool {
+        self.checkpoint != other.checkpoint
+            && (self.species_index, self.dvs) == (other.species_index, other.dvs)
+    }
+
     /// What its checkpoint alone says. None when it is not a find's.
-    fn from_receipt(receipt: &Receipt, game_id: &str) -> Option<Self> {
+    pub(super) fn from_receipt(receipt: &Receipt, game_id: &str) -> Option<Self> {
         let (species_index, dvs) = from_label(&receipt.label)?;
         let shiny = gen2_shiny(&dvs);
         Some(Self {
@@ -253,10 +282,32 @@ fn state_bytes(checkpoint: &str, state: State) -> Result<Vec<u8>> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Kept(Find);
 
+impl Entry {
+    /// Whether a hunt may run from it when it is met again. Not when it is
+    /// neither saved nor can be opened: then meeting it is the way to it.
+    pub fn may_pass(&self) -> bool {
+        match self.state {
+            State::Undecided => false,
+            State::Caught { .. } => true,
+            State::SetAside => self.openable,
+        }
+    }
+}
+
 impl Kept {
     pub fn find(&self) -> &Find {
         &self.0
     }
+}
+
+/// The find a checkpoint of `session` is by its label alone. The plan of its
+/// hunt fills in what the label does not say.
+fn from_checkpoint(session: &Path, receipt: &Receipt, game_id: &str) -> Option<Find> {
+    let mut find = Find::from_receipt(receipt, game_id)?;
+    if let Some((plan, worker)) = hunts::plan_of(session, receipt) {
+        find.planned(&plan, worker);
+    }
+    Some(find)
 }
 
 /// A find as a listing shows it.
@@ -264,6 +315,8 @@ impl Kept {
 pub struct Entry {
     pub find: Find,
     pub state: State,
+    /// Whether its checkpoint reads back, so that it can be opened.
+    pub openable: bool,
     /// What of it cannot be read. It is listed all the same.
     pub trouble: Option<String>,
 }
@@ -274,7 +327,7 @@ fn folder(session: &Path, checkpoint: &str) -> Result<PathBuf> {
         .join(evidence::checkpoint_name(checkpoint)?))
 }
 
-fn load(session: &Path, checkpoint: &str) -> Result<Find> {
+pub(super) fn load(session: &Path, checkpoint: &str) -> Result<Find> {
     let find: Find = serde_json::from_slice(&game::read_bounded(
         &folder(session, checkpoint)?.join(FIND),
         MAX_RECORD,
@@ -315,7 +368,7 @@ pub fn record(session: &Path, find: &Find, way: Option<&Way>) -> Result<Kept> {
     read_back(session, find, way)
 }
 
-fn read_back(session: &Path, find: &Find, way: Option<&Way>) -> Result<Kept> {
+pub(super) fn read_back(session: &Path, find: &Find, way: Option<&Way>) -> Result<Kept> {
     checkpoint::load_verified(
         &session.join("checkpoints"),
         &find.checkpoint,
@@ -333,11 +386,19 @@ fn read_back(session: &Path, find: &Find, way: Option<&Way>) -> Result<Kept> {
     Ok(Kept(find.clone()))
 }
 
-fn names(directory: &Path) -> Result<Vec<String>> {
+/// Every name in a folder of the session, except unfinished publications.
+pub(super) fn names(directory: &Path) -> Result<Vec<String>> {
     let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error.into()),
+        Err(error) => {
+            return Err(format!(
+                "Cannot read {}: {}",
+                directory.display(),
+                game::io_text(&error)
+            )
+            .into());
+        }
     };
     let mut names = Vec::new();
     for entry in entries {
@@ -350,7 +411,7 @@ fn names(directory: &Path) -> Result<Vec<String>> {
     Ok(names)
 }
 
-fn receipt(session: &Path, id: &str) -> Result<Receipt> {
+pub(super) fn receipt(session: &Path, id: &str) -> Result<Receipt> {
     let receipt: Receipt = serde_json::from_slice(&game::read_bounded(
         &session.join("checkpoints").join(id).join("receipt.json"),
         MAX_RECORD,
@@ -362,11 +423,30 @@ fn receipt(session: &Path, id: &str) -> Result<Receipt> {
     Ok(receipt)
 }
 
+/// The names in a folder that can be a checkpoint's. Whatever else is there,
+/// such as a file manager's notes, is not a find. A damaged find keeps its
+/// name, and so does its checkpoint.
+pub(super) fn ids(directory: &Path) -> Result<Vec<String>> {
+    let mut ids = names(directory)?;
+    ids.retain(|name| evidence::checkpoint_name(name).is_ok());
+    Ok(ids)
+}
+
+/// What is in `finds/` that cannot be a find.
+pub(super) fn strays(session: &Path) -> Result<Vec<PathBuf>> {
+    let folder = session.join(FINDS);
+    Ok(names(&folder)?
+        .iter()
+        .filter(|name| evidence::checkpoint_name(name).is_err())
+        .map(|name| folder.join(name))
+        .collect())
+}
+
 /// The checkpoints of `session` that are finds, whether or not their record
 /// was written. One that cannot be read counts when it has a record.
 fn marked(session: &Path) -> Result<Vec<String>> {
-    let mut found = names(&session.join(FINDS))?;
-    for id in names(&session.join("checkpoints"))? {
+    let mut found = ids(&session.join(FINDS))?;
+    for id in ids(&session.join("checkpoints"))? {
         if !found.contains(&id)
             && receipt(session, &id).is_ok_and(|receipt| from_label(&receipt.label).is_some())
         {
@@ -376,43 +456,63 @@ fn marked(session: &Path) -> Result<Vec<String>> {
     Ok(found)
 }
 
-/// Whether a session holds a find or an older match checkpoint. A checkpoint
-/// that cannot be read may be one.
-pub(super) fn held_by(session: &Path) -> Result<bool> {
-    if !names(&session.join(FINDS))?.is_empty() {
-        return Ok(true);
+/// The finds and the older match checkpoints of a branch. A checkpoint that
+/// cannot be read may be one.
+pub(super) fn held_by(session: &Path) -> Result<Vec<String>> {
+    let mut held = ids(&session.join(FINDS))?;
+    for id in ids(&session.join("checkpoints"))? {
+        if !held.contains(&id)
+            && receipt(session, &id).map_or(true, |receipt| receipt.label.starts_with(LABEL))
+        {
+            held.push(id);
+        }
     }
-    Ok(names(&session.join("checkpoints"))?
-        .iter()
-        .any(|id| receipt(session, id).map_or(true, |receipt| receipt.label.starts_with(LABEL))))
+    Ok(held)
 }
 
 /// Every find in the session, best first. One whose record or checkpoint
-/// cannot be read is listed with what is wrong with it.
+/// cannot be read is listed with what is wrong with it. A caught find counts
+/// as caught only while its revision reads back and holds it.
 pub fn list(session: &Path) -> Result<Vec<Entry>> {
     let manifest = read_manifest(session)?;
+    let saves = Saves::new(session, &manifest)?;
     let mut entries = Vec::new();
     for id in marked(session)? {
-        let checked = checkpoint::load_verified(
+        let mut trouble = Vec::new();
+        if let Err(error) = checkpoint::load_verified(
             &session.join("checkpoints"),
             &id,
             &manifest.session_id,
             &manifest.rom_sha256,
-        );
+        ) {
+            trouble.push(format!("Its checkpoint cannot be read: {error}"));
+        }
+        let openable = trouble.is_empty();
         let find = load(session, &id).or_else(|error| {
-            receipt(session, &id)
+            // Without a folder the run ended before the record was written.
+            let damaged = folder(session, &id)?.exists();
+            let known = receipt(session, &id)
                 .ok()
-                .and_then(|receipt| Find::from_receipt(&receipt, &manifest.game_id))
-                .ok_or(error)
+                .and_then(|receipt| from_checkpoint(session, &receipt, &manifest.game_id));
+            if damaged {
+                trouble.push(format!("Its record cannot be read: {error}"));
+            }
+            known.ok_or(error)
         });
-        let mut trouble = checked.err().map(|error| error.to_string());
-        let find = find.unwrap_or_else(|error| {
-            trouble = Some(format!("Its record cannot be read: {error}"));
-            Find::unread(&id, &manifest)
-        });
+        let find = find.unwrap_or_else(|_| Find::unread(&id, &manifest));
+        let mut state = load_state(session, &id);
+        if let State::Caught { revision } = state
+            && !saves.holds(&find, revision)
+        {
+            state = State::Undecided;
+            trouble.push(format!(
+                "It was caught in revision {revision}, which no longer reads back with it"
+            ));
+        }
         entries.push(Entry {
-            state: load_state(session, &id),
-            trouble,
+            state,
+            openable,
+            trouble: (!trouble.is_empty()).then(|| trouble.join(". ")),
             find,
         });
     }
@@ -431,10 +531,10 @@ fn decide(session: &Path, find: &Find, state: State) -> Result<()> {
             record(session, find, None)?;
         }
     }
-    durable::replace(
-        &folder(session, &find.checkpoint)?.join(STATE),
-        &state_bytes(&find.checkpoint, state)?,
-    )?;
+    let path = folder(session, &find.checkpoint)?.join(STATE);
+    durable::replace(&path, &state_bytes(&find.checkpoint, state)?)?;
+    #[cfg(test)]
+    tests::written(&path);
     if load_state(session, &find.checkpoint) != state {
         return Err("The find's state reads back differently".into());
     }
@@ -458,44 +558,112 @@ pub fn set_aside(session: &Path, checkpoint: &str) -> Result<Find> {
     Ok(entry.find)
 }
 
-/// How many Pokemon with this species and these DVs a save's party holds.
-fn count(game: Game, find: &Find, save: &[u8]) -> Result<usize> {
-    let summary = game.inspect_save(save)?;
-    Ok(summary
-        .party
-        .iter()
-        .filter(|member| member.species_index == find.species_index && member.dvs == find.dvs)
-        .count())
+/// A revision that reads back: the one it continued, and its save.
+type Read = Option<(u64, Vec<u8>)>;
+
+/// The session's published saves, each read when it is first asked for.
+struct Saves {
+    game: Game,
+    session_id: String,
+    start: PathBuf,
+    revisions: BTreeMap<u64, (PathBuf, OnceCell<Read>)>,
 }
 
-/// The published revisions after the find's own start that hold it: their
-/// party has one more such Pokemon than the save the hunt played from.
-pub fn held_in(session: &Path, find: &Find) -> Result<Vec<u64>> {
-    let manifest = read_manifest(session)?;
-    let game = Game::from_id(&manifest.game_id).ok_or("Unsupported session game")?;
-    let root = session.join("revisions");
-    let read = |sequence: u64, path: &Path| {
-        store::read_revision(path, &manifest.session_id, game, sequence).map(|(_, save)| save)
-    };
-    let (revisions, _) = store::published(&root)?;
-    let before = if find.base_revision == 0 {
-        game::read_bounded(&session.join("working.sav"), game.save_bytes(), "save")?
-    } else {
-        let sequence = find.base_revision;
-        read(sequence, &root.join(format!("revision-{sequence:020}")))?
-    };
-    let before = count(game, find, &before)?;
-    // A damaged revision holds nothing that can be shown.
-    Ok(revisions
-        .into_iter()
-        .filter(|&(sequence, ref path)| {
-            sequence > find.base_revision
-                && read(sequence, path)
-                    .and_then(|save| count(game, find, &save))
-                    .is_ok_and(|after| after > before)
+impl Saves {
+    fn new(session: &Path, manifest: &Manifest) -> Result<Self> {
+        let (revisions, _) = store::published(&session.join("revisions"))?;
+        Ok(Self {
+            game: Game::from_id(&manifest.game_id).ok_or("Unsupported session game")?,
+            session_id: manifest.session_id.clone(),
+            start: session.join("working.sav"),
+            revisions: revisions
+                .into_iter()
+                .map(|(sequence, path)| (sequence, (path, OnceCell::new())))
+                .collect(),
         })
-        .map(|(sequence, _)| sequence)
-        .collect())
+    }
+
+    /// A revision that reads back, with the one it continued.
+    fn read(&self, sequence: u64) -> Option<&(u64, Vec<u8>)> {
+        let (path, read) = self.revisions.get(&sequence)?;
+        read.get_or_init(|| {
+            store::read_revision(path, &self.session_id, self.game, sequence)
+                .ok()
+                .map(|(revision, save)| (revision.parent.unwrap_or(0), save))
+        })
+        .as_ref()
+    }
+
+    /// How many Pokemon like `find` the party of a revision holds. None when
+    /// it does not read back.
+    fn count(&self, find: &Find, sequence: u64) -> Option<usize> {
+        let count = |save: &[u8]| {
+            let summary = self.game.inspect_save(save).ok()?;
+            let like = |member: &&game::PartyMember| {
+                (member.species_index, member.dvs) == (find.species_index, find.dvs)
+            };
+            Some(summary.party.iter().filter(like).count())
+        };
+        if sequence == 0 {
+            return count(&game::read_bounded(&self.start, self.game.save_bytes(), "save").ok()?);
+        }
+        count(&self.read(sequence)?.1)
+    }
+
+    /// Whether `revision` has one more of it than the save it was met on.
+    fn holds(&self, find: &Find, revision: u64) -> bool {
+        self.count(find, revision)
+            .is_some_and(|held| held > self.count(find, find.base_revision).unwrap_or(0))
+    }
+
+    /// Whether `revision` is the save that first holds it: one more than the
+    /// save before has. A later save that still holds it is not its catch.
+    fn made_by(&self, find: &Find, revision: u64) -> bool {
+        revision > find.base_revision
+            && self.holds(find, revision)
+            && self
+                .read(revision)
+                .and_then(|(parent, _)| self.count(find, *parent))
+                .is_some_and(|before| Some(before) < self.count(find, revision))
+    }
+}
+
+/// The catch that is under way.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Catching {
+    schema_version: u32,
+    checkpoint: String,
+    /// The newest revision before it. The next one is what it saved.
+    after_revision: u64,
+}
+
+/// Write down, before the first ball, which find is about to be caught, so
+/// that the save it leads to counts for this one also when the run ends
+/// before it can say so.
+pub fn intend(session: &Path, checkpoint: &str, after_revision: u64) -> Result<()> {
+    durable::replace(
+        &session.join(CATCHING),
+        &serde_json::to_vec_pretty(&Catching {
+            schema_version: SCHEMA,
+            checkpoint: evidence::checkpoint_name(checkpoint)?.into(),
+            after_revision,
+        })?,
+    )?;
+    let read = catching(session);
+    if read.is_none_or(|read| {
+        (read.checkpoint.as_str(), read.after_revision) != (checkpoint, after_revision)
+    }) {
+        return Err("The note of what is caught reads back differently".into());
+    }
+    Ok(())
+}
+
+fn catching(session: &Path) -> Option<Catching> {
+    game::read_bounded(&session.join(CATCHING), MAX_RECORD, "catch note")
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Catching>(&bytes).ok())
+        .filter(|catching| catching.schema_version == SCHEMA)
 }
 
 /// Note a catch that is saved, published, and read back here from `revision`.
@@ -507,11 +675,22 @@ pub fn caught(session: &Path, checkpoint: &str, revision: u64) -> Result<Vec<Fin
         .iter()
         .find(|entry| entry.find.checkpoint == checkpoint)
         .ok_or_else(|| format!("{checkpoint} is not a find of this session"))?;
-    if !held_in(session, &entry.find)?.contains(&revision) {
+    let state = State::Caught { revision };
+    if let Some(other) = entries
+        .iter()
+        .find(|other| other.state == state && other.find.checkpoint != checkpoint)
+    {
+        return Err(format!(
+            "Revision {revision} is where {} was caught",
+            other.find.checkpoint
+        )
+        .into());
+    }
+    if !Saves::new(session, &read_manifest(session)?)?.made_by(&entry.find, revision) {
         return Err(format!("Revision {revision} does not hold {checkpoint}").into());
     }
-    if entry.state != (State::Caught { revision }) {
-        decide(session, &entry.find, State::Caught { revision })?;
+    if entry.state != state {
+        decide(session, &entry.find, state)?;
     }
     let mut others = Vec::new();
     for other in &entries {
@@ -523,24 +702,52 @@ pub fn caught(session: &Path, checkpoint: &str, revision: u64) -> Result<Vec<Fin
             others.push(other.find.clone());
         }
     }
+    durable::remove_file(&session.join(CATCHING))?;
     Ok(others)
 }
 
-/// Mark undecided finds that a published revision already holds: they were
-/// caught in the window, or by a run that ended before it could say so. The
-/// others of the same hunt stay undecided, because nobody was told of them.
+/// Mark finds that a published revision already holds: they were caught in
+/// the window, or by a run that ended before it could say so. The others of
+/// the same hunt stay undecided, because nobody was told of them.
+///
+/// The catch that was under way says which find its save is for. Any other
+/// save counts for a find only when no equal one was met, and never twice:
+/// where that leaves a doubt the find stays as it is.
 pub fn reconcile(session: &Path) -> Result<Vec<Entry>> {
     let mut entries = list(session)?;
-    for entry in &mut entries {
-        // A find that was set aside can be caught later too, and that run may
-        // have ended between the save and this record. Without the save it
-        // started from nothing shows that it was caught.
-        if !matches!(entry.state, State::Caught { .. })
-            && let Ok(held) = held_in(session, &entry.find)
-            && let Some(&revision) = held.first()
+    let saves = Saves::new(session, &read_manifest(session)?)?;
+    let claimed = |entries: &[Entry], revision: u64| {
+        let state = State::Caught { revision };
+        entries.iter().any(|entry| entry.state == state)
+    };
+    let open = |entry: &Entry| !matches!(entry.state, State::Caught { .. });
+    if let Some(catching) = catching(session) {
+        let next = saves.revisions.keys().copied();
+        let next = { next }.find(|&revision| revision > catching.after_revision);
+        let at = entries
+            .iter()
+            .position(|entry| entry.find.checkpoint == catching.checkpoint && open(entry));
+        if let (Some(revision), Some(at)) = (next, at)
+            && saves.made_by(&entries[at].find, revision)
+            && !claimed(&entries, revision)
         {
-            entry.state = State::Caught { revision };
-            decide(session, &entry.find, entry.state)?;
+            entries[at].state = State::Caught { revision };
+            decide(session, &entries[at].find, entries[at].state)?;
+        }
+        // Nobody has the session open, so that catch is over.
+        durable::remove_file(&session.join(CATCHING))?;
+    }
+    for at in 0..entries.len() {
+        let find = &entries[at].find;
+        if !open(&entries[at]) || entries.iter().any(|other| find.twin(&other.find)) {
+            continue;
+        }
+        let made = saves.revisions.keys().copied();
+        let made = { made }
+            .find(|&revision| saves.made_by(find, revision) && !claimed(&entries, revision));
+        if let Some(revision) = made {
+            entries[at].state = State::Caught { revision };
+            decide(session, &entries[at].find, entries[at].state)?;
         }
     }
     Ok(entries)
@@ -561,7 +768,7 @@ pub fn older_matches(session: &Path, once: bool) -> Result<Vec<String>> {
         .and_then(|bytes| serde_json::from_slice::<Older>(&bytes).ok())
         .map_or_else(Vec::new, |older| older.checkpoints);
     let mut found = Vec::new();
-    for id in names(&session.join("checkpoints"))? {
+    for id in ids(&session.join("checkpoints"))? {
         if receipt(session, &id).is_ok_and(|receipt| receipt.label == LABEL) {
             found.push(id);
         }
@@ -584,333 +791,19 @@ pub fn older_matches(session: &Path, once: bool) -> Result<Vec<String>> {
     Ok(new)
 }
 
-/// One worker of a hunt.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Seat {
-    /// Frames it waits before its first step.
-    pub wait: u32,
-    /// The folder of its branch, beside the player's session.
-    pub branch: String,
-}
-
-/// Everything that decides what a hunt meets, on disk before any of it is
-/// played. The same plan played again meets the same encounters.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Plan {
-    pub schema_version: u32,
-    pub id: String,
-    pub session_id: String,
-    pub game_id: String,
-    pub rom_sha256: String,
-    pub engine: String,
-    pub bridge_abi: u32,
-    pub bridge_sha256: String,
-    pub base_revision: u64,
-    pub base_save_sha256: String,
-    pub method: String,
-    pub map: String,
-    pub target: String,
-    pub pass_shinies: bool,
-    /// Frames each worker plays after its wait.
-    pub frames: u64,
-    pub seats: Vec<Seat>,
-}
-
-/// The engine a hunt plays on.
-pub struct Engine<'a> {
-    pub name: &'a str,
-    pub abi: u32,
-    pub sha256: &'a str,
-}
-
-/// What a hunt was asked for, as the command line takes it.
-pub struct Asked<'a> {
-    pub method: &'a str,
-    pub map: &'a str,
-    pub target: &'a str,
-    pub pass_shinies: bool,
-    pub frames: u64,
-}
-
-/// A plan that is on disk. A worker plays only from one of these.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Planned(Plan);
-
-impl std::ops::Deref for Planned {
-    type Target = Plan;
-    fn deref(&self) -> &Plan {
-        &self.0
-    }
-}
-
-impl Plan {
-    /// A hunt from the session's newest save, with one seat for each wait.
-    pub fn new(session: &Session, engine: &Engine, asked: &Asked, waits: &[u32]) -> Result<Self> {
-        let seats: Result<Vec<Seat>> = waits
-            .iter()
-            .map(|&wait| {
-                Ok(Seat {
-                    wait,
-                    branch: super::branch_name(session.game)?,
-                })
-            })
-            .collect();
-        Ok(Self {
-            schema_version: SCHEMA,
-            id: format!("hunt-{}", unique_name()?),
-            session_id: session.manifest.session_id.clone(),
-            game_id: session.manifest.game_id.clone(),
-            rom_sha256: session.manifest.rom_sha256.clone(),
-            engine: engine.name.into(),
-            bridge_abi: engine.abi,
-            bridge_sha256: engine.sha256.into(),
-            base_revision: session.revision(),
-            base_save_sha256: game::sha256(session.newest_save()),
-            method: asked.method.into(),
-            map: asked.map.into(),
-            target: asked.target.into(),
-            pass_shinies: asked.pass_shinies,
-            frames: asked.frames,
-            seats: seats?,
-        })
-    }
-
-    /// Put the plan on disk in the session it is for, and read it back.
-    pub fn publish(self, session: &Session) -> Result<Planned> {
-        publish(
-            &session.directory.join(HUNTS),
-            &self.id,
-            &[("plan.json", &serde_json::to_vec_pretty(&self)?)],
-        )?;
-        if load_plan(&session.directory, &self.id)? != self {
-            return Err("The hunt's plan reads back differently".into());
-        }
-        Ok(Planned(self))
-    }
-}
-
-pub fn load_plan(session: &Path, id: &str) -> Result<Plan> {
-    let plan: Plan = serde_json::from_slice(&game::read_bounded(
-        &session.join(HUNTS).join(id).join("plan.json"),
-        1 << 20,
-        "hunt plan",
-    )?)?;
-    if plan.schema_version != SCHEMA || plan.id != id {
-        return Err("The hunt's plan does not match its folder".into());
-    }
-    Ok(plan)
-}
-
-/// Copy the find at `id` in a worker's branch into the player's session and
-/// read it back there. Done before, or half done, it is finished.
-pub fn import(
-    parent: &Path,
-    branch: &Path,
-    id: &str,
-    seat: Option<(&Plan, usize)>,
-) -> Result<Kept> {
-    let manifest = read_manifest(parent)?;
-    let branch_id = branch
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or("Invalid branch folder")?;
-    let origin = Origin {
-        session_id: branch_id.into(),
-        checkpoint: id.into(),
-    };
-    let source = checkpoint::load_verified(
-        &branch.join("checkpoints"),
-        id,
-        branch_id,
-        &manifest.rom_sha256,
-    )?;
-    let way = match evidence::load_route(branch, id) {
-        Ok(way) => Some(way),
-        Err(_) if !branch.join("routes").join(id).exists() => None,
-        Err(error) => return Err(error),
-    };
-    let mut find = match load(branch, id) {
-        Ok(find) => find,
-        Err(_) => {
-            // The run ended between the checkpoint and its record.
-            let mut find = Find::from_receipt(&source.receipt, &manifest.game_id)
-                .ok_or("The checkpoint is not a find's")?;
-            match seat {
-                Some((plan, worker)) => {
-                    find.hunt.clone_from(&plan.id);
-                    find.worker = u32::try_from(worker)?;
-                    find.wait = plan.seats[worker].wait;
-                    find.base_revision = plan.base_revision;
-                    find.base_save_sha256.clone_from(&plan.base_save_sha256);
-                    find.method.clone_from(&plan.method);
-                    find.map.clone_from(&plan.map);
-                    find.frames = plan.frames;
-                }
-                None => find.base_revision = branched_from(branch)?,
-            }
-            find
-        }
-    };
-    // Reuse the copy an interrupted import made.
-    let mut copy = None;
-    for known in names(&parent.join("checkpoints"))? {
-        if receipt(parent, &known).is_ok_and(|receipt| receipt.origin.as_ref() == Some(&origin))
-            && checkpoint::load_verified(
-                &parent.join("checkpoints"),
-                &known,
-                &manifest.session_id,
-                &manifest.rom_sha256,
-            )
-            .is_ok_and(|known| known.state == source.state && known.save == source.save)
-        {
-            copy = Some(known);
-            break;
-        }
-    }
-    let copy = match copy {
-        Some(copy) => copy,
-        None => checkpoint::create(
-            &parent.join("checkpoints"),
-            checkpoint::Capture {
-                session_id: &manifest.session_id,
-                rom_sha256: &manifest.rom_sha256,
-                engine: &source.receipt.engine,
-                frame: source.receipt.frame,
-                label: &source.receipt.label,
-                save_revision: find.base_revision,
-                state: &source.state,
-                save: &source.save,
-                origin: Some(origin.clone()),
-            },
-        )?,
-    };
-    find.session_id.clone_from(&manifest.session_id);
-    find.checkpoint = copy;
-    find.origin = Some(origin);
-    record(parent, &find, way.as_ref())
-}
-
-/// The revision a hunt's branch started from, from its manifest.
-fn branched_from(branch: &Path) -> Result<u64> {
-    read_manifest(branch)?
-        .parent
-        .and_then(|parent| {
-            parent
-                .checkpoint
-                .strip_prefix(super::FROM_REVISION)?
-                .parse()
-                .ok()
-        })
-        .ok_or_else(|| "The branch does not name the revision it started from".into())
-}
-
-/// Copy everything a worker's branch found into the player's session, read it
-/// back there, and only then remove the branch. On any error it stays.
-pub fn settle(parent: &Path, branch: &Path, seat: Option<(&Plan, usize)>) -> Result<Vec<Kept>> {
-    let mut kept = Vec::new();
-    for id in marked(branch)? {
-        kept.push(import(parent, branch, &id, seat)?);
-    }
-    // Anything marked as a match that is not among them, or a checkpoint that
-    // cannot be read, may be a find.
-    for id in names(&branch.join("checkpoints"))? {
-        let imported = |kept: &Kept| {
-            let origin = kept.0.origin.as_ref();
-            origin.is_some_and(|origin| origin.checkpoint == id)
-        };
-        if !kept.iter().any(imported)
-            && receipt(branch, &id).map_or(true, |receipt| receipt.label.starts_with(LABEL))
-        {
-            return Err(format!("Checkpoint {id} could not be read").into());
-        }
-    }
-    if branch.join("session.json").exists() {
-        remove_settled_branch(branch)?;
-    } else {
-        // Its creation or its removal was cut short. No worker plays without
-        // a manifest, and what it held is accounted for above.
-        durable::remove_session(branch)?;
-    }
-    Ok(kept)
-}
-
-/// What an earlier hunt that never reported left behind.
-#[derive(Debug, Default)]
-pub struct Recovered {
-    /// Finds brought into the player's session.
-    pub finds: Vec<Kept>,
-    /// Plans of hunts that were cut short.
-    pub hunts: Vec<Plan>,
-    /// Branches that stay, and why.
-    pub branches: Vec<(PathBuf, String)>,
-    /// Plans that cannot be read.
-    pub unreadable: Vec<String>,
-}
-
-/// Look for branches that earlier hunts of this session left, bring their
-/// finds home, and remove what is empty.
-pub fn recover(session: &Path) -> Result<Recovered> {
-    let session = fs::canonicalize(session)?;
-    let root = session.parent().ok_or("The session has no folder")?;
-    let mut recovered = Recovered::default();
-    // A copied folder has the same id and the same plans. The branches belong
-    // to the session that still goes by its name.
-    let id = read_manifest(&session)?.session_id;
-    let owner = root.join(&id);
-    if owner != session && read_manifest(&owner).is_ok_and(|other| other.session_id == id) {
-        return Ok(recovered);
-    }
-    let mut left: Vec<(PathBuf, Option<(usize, usize)>)> = Vec::new();
-    let mut plans = Vec::new();
-    for id in names(&session.join(HUNTS))? {
-        match load_plan(&session, &id) {
-            Ok(plan) => {
-                for (worker, seat) in plan.seats.iter().enumerate() {
-                    let branch = root.join(&seat.branch);
-                    if Path::new(&seat.branch).file_name() == Some(seat.branch.as_ref())
-                        && branch.is_dir()
-                    {
-                        left.push((branch, Some((plans.len(), worker))));
-                    }
-                }
-                plans.push(plan);
-            }
-            Err(_) => recovered.unreadable.push(id),
-        }
-    }
-    // A branch whose plan is damaged still names this session itself.
-    for branch in branches_for(&session)? {
-        if branched_from(&branch).is_ok() && !left.iter().any(|(known, _)| *known == branch) {
-            left.push((branch, None));
-        }
-    }
-    for (branch, seat) in left {
-        let seat = seat.map(|(plan, worker)| (&plans[plan], worker));
-        if let Some((plan, _)) = seat
-            && !recovered.hunts.iter().any(|known| known.id == plan.id)
-        {
-            recovered.hunts.push(plan.clone());
-        }
-        match settle(&session, &branch, seat) {
-            Ok(kept) => recovered.finds.extend(kept),
-            Err(error) => recovered.branches.push((branch, error.to_string())),
-        }
-    }
-    Ok(recovered)
-}
-
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
-    use crate::{session::tests::crystal_save, testkit::Scratch};
+    use crate::{
+        session::{Session, tests::crystal_save},
+        testkit::Scratch,
+    };
 
-    const STARTER: (u8, [u8; 2]) = (155, [0x93, 0x4b]);
-    const A: (u8, [u8; 2]) = (16, [0xff, 0xfe]);
-    const B: (u8, [u8; 2]) = (19, [0xaa, 0xaa]);
+    pub const STARTER: (u8, [u8; 2]) = (155, [0x93, 0x4b]);
+    pub const A: (u8, [u8; 2]) = (16, [0xff, 0xfe]);
+    pub const B: (u8, [u8; 2]) = (19, [0xaa, 0xaa]);
 
-    fn session(name: &str) -> (Scratch, Session) {
+    pub fn session(name: &str) -> (Scratch, Session) {
         let scratch = Scratch::new(name);
         let (rom, save) = (scratch.0.join("rom.gb"), scratch.0.join("import.sav"));
         fs::write(&rom, game::tests::SYNTHETIC_CRYSTAL).unwrap();
@@ -921,7 +814,7 @@ mod tests {
         (scratch, session)
     }
 
-    fn state() -> Vec<u8> {
+    pub fn state() -> Vec<u8> {
         let platform = game::Platform::GameBoy;
         let mut state = vec![7; platform.state_bytes()];
         state[..4].copy_from_slice(&platform.state_magic().to_le_bytes());
@@ -929,7 +822,7 @@ mod tests {
     }
 
     /// A find of the hunt `hunt` at the session's newest save.
-    fn found(session: &Session, hunt: &str, met: (u8, [u8; 2]), worker: u32) -> Find {
+    pub fn found(session: &Session, hunt: &str, met: (u8, [u8; 2]), worker: u32) -> Find {
         let dvs = Dvs::from_packed(met.1);
         let id = session
             .checkpoint("engine", 50, &label(met.0, &dvs), &state(), &session.save)
@@ -1053,6 +946,7 @@ mod tests {
         let entries = list(&session.directory).unwrap();
         assert_eq!(entries[0].find.dvs, find.dvs);
         assert_eq!(entries[0].state, State::Undecided);
+        assert_eq!(entries[0].trouble, None);
         set_aside(&session.directory, &find.checkpoint).unwrap();
         assert_eq!(states(&session)[&find.checkpoint], State::SetAside);
     }
@@ -1122,27 +1016,222 @@ mod tests {
         assert!(session.export_revision(0).is_err());
     }
 
-    /// A copy of a session's folder does not take the finds of the original.
+    /// Item 14 of the second review: what is shown for it is its checkpoint's.
     #[test]
-    fn only_the_session_that_was_hunted_in_settles_its_branches() {
-        let (scratch, session) = session("finds-copy");
-        let branch = super::super::branch_revision(&session, "crystal-branch-left").unwrap();
-        let dvs = Dvs::from_packed(A.1);
-        Session::open(&branch)
-            .unwrap()
-            .checkpoint("engine", 9, &label(A.0, &dvs), &state(), &session.save)
-            .unwrap();
-        let copy = scratch.0.join("sessions/copy");
-        fs::create_dir(&copy).unwrap();
-        for file in ["session.json", "game.gb", "working.sav"] {
-            fs::copy(session.directory.join(file), copy.join(file)).unwrap();
+    fn a_damaged_record_is_listed_with_what_is_wrong() {
+        let (_scratch, session) = session("finds-record");
+        let find = found(&session, "one", A, 0);
+        let path = session.directory.join("finds").join(&find.checkpoint);
+        fs::write(path.join("find.json"), b"{").unwrap();
+        let entries = list(&session.directory).unwrap();
+        assert_eq!(entries[0].find.dvs, find.dvs);
+        assert!(entries[0].openable);
+        let trouble = entries[0].trouble.as_ref().unwrap();
+        assert!(trouble.contains("record cannot be read"), "{trouble}");
+    }
+
+    /// What a file manager leaves in the folder is no find. A folder with a
+    /// checkpoint's name is one, whatever is left in it.
+    #[test]
+    fn a_stray_file_is_named_and_a_damaged_find_is_not_ignored() {
+        let (_scratch, session) = session("finds-stray");
+        let folder = session.directory.join("finds");
+        fs::create_dir(&folder).unwrap();
+        for stray in [
+            ".directory",
+            ".DS_Store",
+            "Thumbs.db",
+            "checkpoint-1 (copy)",
+        ] {
+            fs::write(folder.join(stray), b"x").unwrap();
         }
-        assert!(recover(&copy).unwrap().finds.is_empty());
-        assert!(branch.exists());
-        assert_eq!(recover(&session.directory).unwrap().finds.len(), 1);
-        assert!(!branch.exists());
-        // Under another name, with the original gone, it is the session.
-        assert!(recover(&copy).unwrap().finds.is_empty());
+        assert!(list(&session.directory).unwrap().is_empty());
+        assert_eq!(strays(&session.directory).unwrap().len(), 4);
+        // A damaged find may be only a name, even of a file.
+        fs::create_dir(folder.join("checkpoint-1-2-3")).unwrap();
+        fs::write(folder.join("checkpoint-1-2-4"), b"").unwrap();
+        let entries = list(&session.directory).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().all(|entry| {
+            entry.state == State::Undecided && entry.trouble.is_some() && !entry.may_pass()
+        }));
+    }
+
+    /// Two workers can meet the same species with the same DVs.
+    const TWIN: (u8, [u8; 2]) = (16, [0xfa, 0xaa]);
+
+    #[test]
+    fn one_revision_settles_one_of_two_equal_finds() {
+        let (_scratch, mut session) = session("finds-twins");
+        let (a, b) = (
+            found(&session, "one", TWIN, 0),
+            found(&session, "two", TWIN, 1),
+        );
+        // Saved in the window, or by a run nobody noted: it is not known
+        // which of the two it was.
+        session.persist(&crystal_save(&[STARTER, TWIN])).unwrap();
+        reconcile(&session.directory).unwrap();
+        assert!(
+            states(&session)
+                .values()
+                .all(|state| *state == State::Undecided)
+        );
+        caught(&session.directory, &a.checkpoint, 1).unwrap();
+        // Neither that save nor a later one that still holds it is B's.
+        assert!(caught(&session.directory, &b.checkpoint, 1).is_err());
+        session
+            .persist(&crystal_save(&[STARTER, TWIN, (21, [1, 1])]))
+            .unwrap();
+        assert!(caught(&session.directory, &b.checkpoint, 2).is_err());
+        reconcile(&session.directory).unwrap();
+        let now = states(&session);
+        assert_eq!(now[&a.checkpoint], State::Caught { revision: 1 });
+        assert_eq!(now[&b.checkpoint], State::Undecided);
+        // The second one, caught too, is in the save twice.
+        session
+            .persist(&crystal_save(&[STARTER, TWIN, (21, [1, 1]), TWIN]))
+            .unwrap();
+        caught(&session.directory, &b.checkpoint, 3).unwrap();
+        assert_eq!(
+            states(&session)[&b.checkpoint],
+            State::Caught { revision: 3 }
+        );
+    }
+
+    /// The run ended between the save and its note. What was written before
+    /// the ball says which of the two it was.
+    #[test]
+    fn a_catch_that_was_noted_first_is_counted_for_its_own_find() {
+        let (_scratch, mut session) = session("finds-intent");
+        let twins = [
+            found(&session, "one", TWIN, 0),
+            found(&session, "one", TWIN, 1),
+        ];
+        for (at, find) in twins.iter().enumerate().rev() {
+            // A catch that saved nothing counts for nothing, also later.
+            intend(&session.directory, &find.checkpoint, session.revision()).unwrap();
+            let before = states(&session);
+            reconcile(&session.directory).unwrap();
+            assert_eq!(states(&session), before);
+            assert!(!session.directory.join(CATCHING).exists());
+
+            intend(&session.directory, &find.checkpoint, session.revision()).unwrap();
+            let mut party = vec![STARTER];
+            party.resize(3 - at, TWIN);
+            session.persist(&crystal_save(&party)).unwrap();
+            reconcile(&session.directory).unwrap();
+            let revision = session.revision();
+            assert_eq!(
+                states(&session)[&find.checkpoint],
+                State::Caught { revision }
+            );
+        }
+        let now = states(&session);
+        assert_eq!(now[&twins[1].checkpoint], State::Caught { revision: 1 });
+        assert_eq!(now[&twins[0].checkpoint], State::Caught { revision: 2 });
+        // A name that is no checkpoint's is not written down.
+        assert!(intend(&session.directory, "../x", 2).is_err());
+    }
+
+    #[test]
+    fn a_find_is_caught_only_while_its_revision_reads_back() {
+        let (_scratch, mut session) = session("finds-damaged-catch");
+        let find = found(&session, "one", A, 0);
+        session.persist(&crystal_save(&[STARTER, A])).unwrap();
+        caught(&session.directory, &find.checkpoint, 1).unwrap();
+        let save = session
+            .directory
+            .join("revisions/revision-00000000000000000001/save.sav");
+        let kept = fs::read(&save).unwrap();
+        fs::write(&save, b"").unwrap();
+        for entries in [list(&session.directory), reconcile(&session.directory)] {
+            let entries = entries.unwrap();
+            assert_eq!(entries[0].state, State::Undecided);
+            assert!(!entries[0].may_pass());
+            assert!(entries[0].trouble.as_ref().unwrap().contains("revision 1"));
+        }
+        fs::write(&save, kept).unwrap();
+        assert_eq!(
+            states(&session)[&find.checkpoint],
+            State::Caught { revision: 1 }
+        );
+    }
+
+    /// A find that is neither saved nor can be opened is not run from.
+    #[test]
+    fn a_find_that_does_not_open_is_not_passed() {
+        let (_scratch, mut session) = session("finds-pass");
+        let find = found(&session, "one", A, 0);
+        let passes = |session: &Session| list(&session.directory).unwrap()[0].may_pass();
+        assert!(!passes(&session));
+        set_aside(&session.directory, &find.checkpoint).unwrap();
+        assert!(passes(&session));
+        let state = session
+            .directory
+            .join("checkpoints")
+            .join(&find.checkpoint)
+            .join("state.bin");
+        fs::write(state, b"short").unwrap();
+        assert!(!passes(&session));
+        session.persist(&crystal_save(&[STARTER, A])).unwrap();
+        reconcile(&session.directory).unwrap();
+        assert!(passes(&session));
+    }
+
+    /// `record` answers for what is on the disk, not for what it wrote.
+    #[test]
+    fn a_find_is_kept_only_when_it_reads_back() {
+        let (_scratch, session) = session("finds-read-back");
+        let find = found(&session, "one", A, 0);
+        let way = Way {
+            start: session.save.clone(),
+            inputs: crate::proof::Inputs::decode("0:9").unwrap(),
+        };
+        assert!(record(&session.directory, &find, Some(&way)).is_ok());
+        let checkpoint = session
+            .directory
+            .join("checkpoints")
+            .join(&find.checkpoint)
+            .join("state.bin");
+        let kept = fs::read(&checkpoint).unwrap();
+        fs::write(&checkpoint, b"short").unwrap();
+        assert!(record(&session.directory, &find, None).is_err());
+        fs::write(&checkpoint, kept).unwrap();
+        assert!(record(&session.directory, &find, None).is_ok());
+        // A route that is there and says something else.
+        let route = session
+            .directory
+            .join("routes")
+            .join(&find.checkpoint)
+            .join("start.sav");
+        fs::write(route, vec![0; game::SAVE_SIZE]).unwrap();
+        assert!(record(&session.directory, &find, Some(&way)).is_err());
+    }
+
+    /// A state that does not read back was not decided.
+    #[test]
+    fn a_decision_counts_only_when_it_reads_back() {
+        let (_scratch, session) = session("finds-decide");
+        let find = found(&session, "one", A, 0);
+        // The file is replaced and still says something else: the disk lies.
+        BEFORE_READ.set(Some(Box::new(|path| fs::write(path, b"{").unwrap())));
+        assert!(set_aside(&session.directory, &find.checkpoint).is_err());
+        assert_eq!(states(&session)[&find.checkpoint], State::Undecided);
+        set_aside(&session.directory, &find.checkpoint).unwrap();
+        assert_eq!(states(&session)[&find.checkpoint], State::SetAside);
+    }
+
+    type Damage = Box<dyn FnOnce(&Path)>;
+
+    thread_local! {
+        static BEFORE_READ: std::cell::RefCell<Option<Damage>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// Lets a test damage a state between its write and its reading.
+    pub fn written(path: &Path) {
+        if let Some(damage) = BEFORE_READ.take() {
+            damage(path);
+        }
     }
 
     #[test]

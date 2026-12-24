@@ -431,6 +431,201 @@ fn a_killed_hunt_loses_no_find_that_reached_the_disk() {
     assert!(cut_short > 12 && surfaced > 8);
 }
 
+/// A worker can outlive its hunt and finish a checkpoint while the next
+/// command looks for what was left. Nothing it has open is touched, no hunt
+/// starts, and once it is gone its find is listed.
+#[test]
+#[ignore = "Requires the private Crystal ROM and built native bridge; see docs/development.md"]
+fn a_worker_that_outlives_its_hunt_loses_nothing() {
+    let scratch = Scratch::new();
+    let session = on_route_29(&scratch);
+    let sessions = session.parent().unwrap().to_owned();
+    let hunt = ["--map", "ROUTE_29", "--target", "species:16"];
+    let two = ["--workers", "2", "--admission", "fixed", "--wait", "0"];
+    let hunt = [&hunt[..], &two, &["--frames", "60000"]].concat();
+    let writing = || {
+        others(&session).iter().any(|branch| {
+            let entries = fs::read_dir(branch.join("checkpoints"));
+            entries.into_iter().flatten().flatten().any(|entry| {
+                let name = entry.file_name();
+                name.to_str().unwrap().starts_with(".pending-")
+            })
+        })
+    };
+    let mut caught_writing = 0;
+    for _ in 0..12 {
+        let mut child = start(&session, &hunt);
+        let mut workers = Vec::new();
+        while child.try_wait().unwrap().is_none() && !writing() {
+            if workers.len() < 2 {
+                workers = workers_of(child.id());
+            }
+        }
+        for worker in &workers {
+            // One may be gone already.
+            let _ = Command::new("kill")
+                .args(["-STOP", &worker.to_string()])
+                .stderr(Stdio::null())
+                .status();
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let stopped = writing() && on_disk(&sessions).is_empty();
+        let list = well("hunt", &session, &["--finds"]);
+        if stopped {
+            caught_writing += 1;
+            let left = list["branches_left"].as_array().unwrap();
+            assert_eq!(left.len(), 2, "{list}");
+            assert!(left[0]["why"].as_str().unwrap().contains("still has it"));
+            let (_, ended_well, said) = run("hunt", &session, &hunt);
+            assert!(!ended_well && said.contains("Not hunting"), "{said}");
+        }
+        for worker in &workers {
+            let _ = Command::new("kill")
+                .args(["-CONT", &worker.to_string()])
+                .stderr(Stdio::null())
+                .status();
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let list = loop {
+            let list = well("hunt", &session, &["--finds"]);
+            if list.get("branches_left").is_none() {
+                break list;
+            }
+            assert!(Instant::now() < deadline, "{list}");
+        };
+        assert!(others(&session).is_empty());
+        if stopped {
+            assert!(!list["finds"].as_array().unwrap().is_empty(), "{list}");
+        }
+        for folder in ["finds", "checkpoints", "routes", "hunts"] {
+            let _ = fs::remove_dir_all(session.join(folder));
+        }
+    }
+    println!("{caught_writing} of 12 kills came while a checkpoint was written");
+    assert!(caught_writing > 2);
+}
+
+/// What a hunt met, by worker or by its one worker, as the ledger has it.
+fn ledgers(report: &Value) -> Vec<(u64, u64)> {
+    let count = |ledger: &Value| {
+        (
+            ledger["new"].as_u64().unwrap(),
+            ledger["repeated"].as_u64().unwrap(),
+        )
+    };
+    match report["workers"].as_array() {
+        Some(workers) => workers.iter().map(|seat| count(&seat["ledger"])).collect(),
+        None => vec![count(&report["ledger"])],
+    }
+}
+
+/// The same command plays on, and a find that no longer opens is met again
+/// from the wait it was found after.
+#[test]
+#[ignore = "Requires the private Crystal ROM and built native bridge; see docs/development.md"]
+fn the_same_command_plays_new_trials_and_a_wait_plays_old_ones() {
+    let scratch = Scratch::new();
+    let session = on_route_29(&scratch);
+    let plain = ["--map", "ROUTE_29", "--target", "perfect"];
+    let plain = [&plain[..], &["--pass-shinies", "--frames", "9000"]].concat();
+    let several = [&plain[..], &["--workers", "2", "--admission", "fixed"]].concat();
+    let mut waits = Vec::new();
+    for hunt in [&plain, &several, &several, &plain] {
+        let report = well("hunt", &session, hunt);
+        for (new, repeated) in ledgers(&report) {
+            assert!(new > 0 && repeated == 0, "{report}");
+        }
+        assert!(report.get("replayed").is_none());
+        match report["workers"].as_array() {
+            Some(seats) => waits.extend(seats.iter().map(|seat| seat["wait"].as_u64().unwrap())),
+            None => waits.push(report["wait"].as_u64().unwrap()),
+        }
+    }
+    assert_eq!(waits, [0, 1, 2, 3, 4, 5]);
+    // The first two, played again on purpose, count for nothing.
+    let again = [&several[..], &["--wait", "0"]].concat();
+    let (report, ended_well, said) = run("hunt", &session, &again);
+    assert!(ended_well, "{said}");
+    assert!(ledgers(&report).iter().all(|&(new, _)| new == 0));
+    assert_eq!(report["trials"]["distinct"], 0);
+    assert!(report["trials"]["repeated"].as_u64().unwrap() > 0);
+    assert!(said.contains("Leave --wait out"), "{said}");
+    assert!(report["replayed"].is_string());
+
+    // A find after a wait of its own. Its checkpoint is damaged later.
+    let hunt = ["--map", "ROUTE_29", "--target", "species:16"];
+    let hunt = [&hunt[..], &["--frames", "60000"]].concat();
+    let report = well("hunt", &session, &hunt);
+    assert_eq!(
+        (&report["stop"], &report["wait"]),
+        (&"match".into(), &6.into())
+    );
+    let id = report["match_checkpoint"].as_str().unwrap();
+    let first = listed(&session).remove(0).find;
+    well("hunt", &session, &["--set-aside", id]);
+    fs::write(session.join("checkpoints").join(id).join("state.bin"), b"").unwrap();
+    let list = well("hunt", &session, &["--finds"]);
+    let find = &list["finds"][0];
+    assert!(find["trouble"].is_string(), "{list}");
+    let (report, ended_well, said) = played(&session, &find["meet_again"]["command"]);
+    assert!(ended_well, "{said}");
+    assert_eq!(report["stop"], "match");
+    let entries = listed(&session);
+    assert_eq!(entries.len(), 2);
+    let met = entries.iter().find(|entry| entry.find.checkpoint != id);
+    let met = &met.unwrap().find;
+    assert_eq!(
+        (met.dvs, met.frame, met.wait),
+        (first.dvs, first.frame, first.wait)
+    );
+}
+
+/// One worker, and a session folder that takes no checkpoint. The find is
+/// told of at once, tried again, and met again by the command in the report.
+#[test]
+#[ignore = "Requires the private Crystal ROM and built native bridge; see docs/development.md"]
+fn one_worker_that_cannot_write_its_find_says_how_to_meet_it_again() {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = Scratch::new();
+    let session = on_route_29(&scratch);
+    let checkpoints = session.join("checkpoints");
+    fs::create_dir_all(&checkpoints).unwrap();
+    let open = |mode| fs::set_permissions(&checkpoints, fs::Permissions::from_mode(mode)).unwrap();
+    let hunt = ["--map", "ROUTE_29", "--target", "species:16"];
+    let hunt = [&hunt[..], &["--frames", "60000", "--catch"]].concat();
+    open(0o555);
+    let (report, ended_well, said) = run("hunt", &session, &hunt);
+    open(0o755);
+    assert!(!ended_well);
+    assert!(said.contains("FOUND AND NOT WRITTEN YET: Pidgey"), "{said}");
+    assert!(report["checkpoint_error"].is_string() && report.get("catch").is_none());
+    let list = well("hunt", &session, &["--finds"]);
+    assert!(list["finds"].as_array().unwrap().is_empty());
+    assert_eq!(list["unfinished_hunts"][0]["again"], report["play_again"]);
+    let (again, ended_well, said) = played(&session, &report["play_again"][0]);
+    assert!(ended_well, "{said}");
+    assert_eq!(again["reading"]["dvs"], report["reading"]["dvs"]);
+    assert_eq!(listed(&session).len(), 1);
+
+    // One that works at the second try is no loss.
+    let id = again["match_checkpoint"].as_str().unwrap();
+    well("hunt", &session, &["--set-aside", id]);
+    open(0o555);
+    let mut child = command("hunt", &session, &hunt[..6])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut said = std::io::BufReader::new(child.stderr.take().unwrap());
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut said, &mut line).unwrap();
+    assert!(line.contains("FOUND AND NOT WRITTEN YET"), "{line}");
+    open(0o755);
+    assert!(child.wait_with_output().unwrap().status.success());
+    assert_eq!(listed(&session).len(), 2);
+}
+
 /// A catch that fails, here for want of a ball, decides nothing.
 #[test]
 #[ignore = "Requires the private Crystal ROM and built native bridge; see docs/development.md"]
@@ -606,12 +801,15 @@ free=$(df -k --output=avail "$2/disk" | tail -1)
 head -c "$((free - $4))K" /dev/zero > "$2/disk/ballast"
 hunt() {
     "$3" hunt --session "$2/disk/session" --map ROUTE_29 --target species:16 \
-        --workers 4 --admission fixed --frames 60000 --catch > "$2/$5" || true
+        --workers 4 --admission fixed --frames 60000 --catch > "$2/$5" 2> "$2/$5.said" || true
 }
 hunt "$1" "$2" "$3" "$4" full.json
 ls "$2/disk/session/revisions" > "$2/revisions"
 rm "$2/disk/ballast"
-hunt "$1" "$2" "$3" "$4" again.json
+# The first of the encounters that were not written, as the report says.
+wait=$(grep -A1 '"play_again"' "$2/full.json" | sed -n 's/.*\(--wait [0-9]*\).*/\1/p')
+"$3" hunt --session "$2/disk/session" --map ROUTE_29 --target species:16 \
+    --frames 60000 $wait > "$2/again.json" || true
 "$3" hunt --session "$2/disk/session" --finds > "$2/finds.json"
 "#;
     let scratch = Scratch::new();
@@ -652,6 +850,10 @@ hunt "$1" "$2" "$3" "$4" again.json
             continue;
         }
         unwritten += 1;
+        let play_again = full["play_again"].as_array().unwrap();
+        assert_eq!(play_again.len(), lost.len());
+        let said = fs::read_to_string(folder.join("full.json.said")).unwrap();
+        assert!(said.contains("FOUND AND NOT WRITTEN YET"), "{said}");
         assert!(kept.iter().all(|find| !lost.contains(find)), "{full}");
         // Catching one would save, and lose the way back to the others.
         assert!(full.get("catch").is_none(), "{full}");
@@ -659,7 +861,7 @@ hunt "$1" "$2" "$3" "$4" again.json
         assert_eq!(revisions.lines().count(), 1, "{revisions}");
         if kept.is_empty() {
             let again = dvs(&read("finds.json"), "finds");
-            assert!(again.iter().any(|find| lost.contains(find)), "{again:?}");
+            assert_eq!(again, lost[..1]);
         } else {
             some_of_each += 1;
         }

@@ -16,7 +16,8 @@ use super::{
     Session, branch, branch_revision,
     durable::record::{self, Op},
     evidence::Way,
-    finds::{self, Asked, Engine, Find, Kind, Plan, State},
+    finds::{self, Find, Kind, State},
+    hunts::{self, Asked, Branch, Engine, Plan},
     keep, prepare,
     starter_result::{self, StarterCandidateParams, StarterResultReceipt},
     store,
@@ -269,11 +270,21 @@ fn a_hunt(scratch: &Scratch) -> Run {
                 inputs: crate::proof::Inputs::decode("0:90 1:9").unwrap(),
             };
             finds::record(&branch, &find, Some(&way)).unwrap();
-            let home_copy = finds::import(&parent, &branch, &id, Some((&plan, 0))).unwrap();
+            let worker = Branch {
+                folder: &branch,
+                plan: &plan,
+                worker,
+            };
+            let home_copy = hunts::import(&parent, &worker, &id).unwrap();
             run.ack(Ack::Found(home.clone(), Box::new(home_copy.find().clone())));
         }
         drop(worker_session);
-        let settled = finds::settle(&parent, &branch, Some((&plan, worker))).unwrap();
+        let worker = Branch {
+            folder: &branch,
+            plan: &plan,
+            worker,
+        };
+        let settled = hunts::settle(&parent, &worker).unwrap();
         assert!(!branch.exists() && settled.len() == 1);
         run.ack(Ack::Found(
             home.clone(),
@@ -288,6 +299,7 @@ fn a_hunt(scratch: &Scratch) -> Run {
     let base = session.newest_save().to_vec();
     let caught = |session: &mut Session, run: &mut Recorder, which: usize, met| {
         let save = crystal_save(&[STARTER, (19, [0x11, 0x22]), met]);
+        finds::intend(&parent, &kept[which], session.revision()).unwrap();
         run.persist(session, &save);
         let revision = session.revision();
         finds::caught(&parent, &kept[which], revision).unwrap();
@@ -539,7 +551,7 @@ fn judge(root: &Path, acks: &[(usize, Ack)], all: &[(usize, Ack)]) -> Result<(),
     for home in homes {
         let home = root.join(home);
         let open = Session::open(&home).map_err(|error| error.to_string())?;
-        let recovered = finds::recover(&home).map_err(|error| format!("recovery: {error}"))?;
+        let recovered = hunts::recover(&open).map_err(|error| format!("recovery: {error}"))?;
         if !recovered.branches.is_empty() || !recovered.unreadable.is_empty() {
             return Err("a worker's branch is not settled".into());
         }
@@ -592,7 +604,7 @@ fn judge(root: &Path, acks: &[(usize, Ack)], all: &[(usize, Ack)]) -> Result<(),
                     .map_err(|error| format!("an acknowledged checkpoint: {error}"))?;
             }
             Ack::Plan(path, plan) => {
-                let kept = finds::load_plan(&root.join(path), &plan.id);
+                let kept = hunts::load_plan(&root.join(path), &plan.id);
                 if kept.ok().as_ref() != Some(plan) {
                     return Err("a hunt's plan is lost".into());
                 }
@@ -709,6 +721,16 @@ fn replay(scratch: &Scratch, run: &Run) -> Verdict {
 /// Judge the power cuts after operation `from` and later. With `any`, one
 /// loss is enough and the search stops there.
 fn search(scratch: &Scratch, run: &Run, from: usize, any: bool) -> Verdict {
+    // Each state stands in for what the run wrote. With that still there, a
+    // session would be a copy of the one its hunts' plans name.
+    let away = scratch.0.join("written");
+    fs::rename(&run.base, &away).unwrap();
+    let verdict = judge_all(scratch, run, from, any);
+    fs::rename(&away, &run.base).unwrap();
+    verdict
+}
+
+fn judge_all(scratch: &Scratch, run: &Run, from: usize, any: bool) -> Verdict {
     let mut verdict = Verdict::default();
     let mut disk = Disk::new(&run.base);
     let mut judged = BTreeSet::new();
@@ -869,27 +891,44 @@ fn leaving_out_a_flush_of_a_hunt_loses_something() {
         }
     }
     // The branch goes first and the copy after it.
-    let removal = run
+    let aside = |path: &Path| {
+        let name = path.file_name().and_then(|name| name.to_str());
+        name.is_some_and(|name| name.starts_with("removing-"))
+    };
+    let first = run
         .ops
         .iter()
-        .position(|op| matches!(op, Op::Remove(path) if path.ends_with("session.json")))
+        .position(|op| matches!(op, Op::Rename(_, to) if aside(to)))
         .unwrap();
-    let mut early = Run {
-        base: run.base.clone(),
-        ops: run.ops.clone(),
-        acks: run.acks.clone(),
-        opens: Vec::new(),
-    };
+    let last = run
+        .ops
+        .iter()
+        .position(|op| matches!(op, Op::Remove(path) if aside(path)))
+        .unwrap();
     let met = run
         .acks
         .iter()
         .find(|(_, ack)| matches!(ack, Ack::Met(..)))
         .unwrap()
         .0;
-    let removed: Vec<Op> = early.ops.drain(removal..removal + 3).collect();
-    early.ops.splice(met..met, removed);
+    let removed: Vec<Op> = run.ops[first..=last + 1]
+        .iter()
+        .filter(|op| match op {
+            Op::Rename(_, to) => aside(to),
+            Op::Remove(path) => aside(path) || path.parent().is_some_and(aside),
+            Op::SyncDir(path) => aside(path) || path.ends_with("sessions"),
+            _ => false,
+        })
+        .cloned()
+        .collect();
+    let mut early = Run {
+        base: run.base.clone(),
+        ops: run.ops[..met].to_vec(),
+        acks: run.acks.clone(),
+        opens: Vec::new(),
+    };
     // Nothing writes to the branch after this.
-    early.ops.truncate(met + 3);
+    early.ops.extend(removed);
     early.acks.retain(|(after, _)| *after <= met);
     assert!(!search(&scratch, &early, met, true).lost.is_empty());
 }

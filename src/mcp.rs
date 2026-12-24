@@ -416,15 +416,15 @@ pub fn tools() -> Vec<Value> {
         tool(
             "hunt",
             "Hunt wild Pokemon on one Crystal map",
-            "Crystal 1.1 only. On the named map, which the save must already be on, walk visible grass, or with method fish cast the rod registered on SELECT at the water the player faces, or with method headbutt use Headbutt on the tree the player faces, and return the trial log with that method's own odds. fish and headbutt do not walk: each stops before any button unless the tile in front of the player is water, or a headbutt tree. reach with until old-rod ends where a fish hunt starts, and with until headbutt where a headbutt hunt starts. A headbutt trial names tree_score (bad, good, or rare), battles_in_ten, and the table that tree uses, worked out from its tile and the trainer ID. A match stops before any further button, keeps the encounter as match_checkpoint, and hands the battle back. A shiny that is not the target stops the hunt the same way with stop other shiny, unless pass_shinies is set. Both are finds: a find is undecided until it is caught and saved, or set aside with the finds tool, and until then hunt refuses to start another hunt in that session and returns the finds best first. Ask the user which it is to be. To catch one, call hunt with the method, map, target, and frames in its catch line, its checkpoint, and catch. Catching one sets aside the others of the same hunt. With workers above 1, that many copies of the save are hunted at once, each after a wait of its own; every find is kept in this session, and catch then catches the best one. Without catch nothing is saved and nothing is sealed. With catch, a match is followed by balls from the bag, an in-game save, and a keep record over the two revisions; it never chooses FIGHT or RUN. Those three play the encounter and are not a savestate frame search. Method odd-egg is the starter search's shape instead: map is DAY_CARE, the save must face the Day-Care Man with one to five in the party and the Odd Egg not yet taken, and each attempt restores a checkpoint at that spot, waits its own number of frames, talks to him, and reads the egg, until one matches or frames run out. The report lists every egg in eggs. An egg that does not match is never in the saved game. With catch, a match is followed by the rest of his talk, an in-game save, and a keep record. The Odd Egg is 14 in 100 shiny, never one in 8192.",
+            "Crystal 1.1 only. On the named map, which the save must already be on, walk visible grass, or with method fish cast the rod registered on SELECT at the water the player faces, or with method headbutt use Headbutt on the tree the player faces, and return the trial log with that method's own odds. fish and headbutt do not walk: each stops before any button unless the tile in front of the player is water, or a headbutt tree. reach with until old-rod ends where a fish hunt starts, and with until headbutt where a headbutt hunt starts. A headbutt trial names tree_score (bad, good, or rare), battles_in_ten, and the table that tree uses, worked out from its tile and the trainer ID. A match stops before any further button, keeps the encounter as match_checkpoint, and hands the battle back. A shiny that is not the target stops the hunt the same way with stop other shiny, unless pass_shinies is set. Both are finds: a find is undecided until it is caught and saved, or set aside with the finds tool, and until then hunt refuses to start another hunt in that session and returns the finds best first. Ask the user which it is to be. To catch one, call hunt with the method, map, target, and frames in its catch line, its checkpoint, and catch; a catch line without a map means the checkpoint says it. hunt also refuses while a folder in branches_left may hold a find that is not in the session yet: do what its what_to_do says. A repeated hunt plays new encounters; wait plays those of an earlier one again. If the report has play_again, tell the user before anything else: a find was met and could not be written. Catching one sets aside the others of the same hunt. With workers above 1, that many copies of the save are hunted at once, each after a wait of its own; every find is kept in this session, and catch then catches the best one. Without catch nothing is saved and nothing is sealed. With catch, a match is followed by balls from the bag, an in-game save, and a keep record over the two revisions; it never chooses FIGHT or RUN. Those three play the encounter and are not a savestate frame search. Method odd-egg is the starter search's shape instead: map is DAY_CARE, the save must face the Day-Care Man with one to five in the party and the Odd Egg not yet taken, and each attempt restores a checkpoint at that spot, waits its own number of frames, talks to him, and reads the egg, until one matches or frames run out. The report lists every egg in eggs. An egg that does not match is never in the saved game. With catch, a match is followed by the rest of his talk, an in-game save, and a keep record. The Odd Egg is 14 in 100 shiny, never one in 8192.",
             false,
-            &["session", "map", "frames"],
+            &["session", "frames"],
             |p| {
                 string(p, "session", SESSION);
                 string(
                     p,
                     "map",
-                    "Map name as the observation prints it, such as ROUTE_29.",
+                    "Map name as the observation prints it, such as ROUTE_29. Required, except with a checkpoint whose catch line has none.",
                 );
                 choices(
                     p,
@@ -461,6 +461,13 @@ pub fn tools() -> Vec<Value> {
                     1,
                     64,
                 );
+                integer(
+                    p,
+                    "wait",
+                    "Frames the first worker waits before its first step, only to play an earlier hunt's encounters again, as a play_again or again line says. Default: the first number no hunt from this save has planned, which plays new ones.",
+                    0,
+                    1 << 20,
+                );
                 boolean(
                     p,
                     "ask_if_several",
@@ -484,12 +491,16 @@ pub fn tools() -> Vec<Value> {
         tool(
             "finds",
             "List a Crystal session's finds, or set one aside",
-            "Every find of the session's hunts, best first, with its state (undecided, caught, or set_aside), species, level, shininess, DVs, held item, and the command that catches it. Also brings home what a hunt that was cut short had found. With set_aside, the user has decided not to catch that find now: nothing is deleted, and it can still be caught later. Never set one aside without asking.",
+            "Every find of the session's hunts, best first, with its state (undecided, caught, or set_aside), species, level, shininess, DVs, held item, and the command that catches it. Also brings home what a hunt that was cut short had found. With set_aside, the user has decided not to catch that find now: nothing is deleted, and it can still be caught later. unfinished_hunts names hunts that were cut short, with the command that plays them again, and branches_left the folders of workers that could not be brought home and what to do. Never set anything aside without asking.",
             false,
             &["session"],
             |p| {
                 string(p, "session", SESSION);
-                string(p, "set_aside", "The checkpoint of the find to set aside.");
+                string(
+                    p,
+                    "set_aside",
+                    "The checkpoint of the find to set aside, or the ID of a hunt whose missing folders the user gives up on.",
+                );
             },
         ),
         tool(
@@ -786,12 +797,18 @@ fn plan(name: &str, given: &Map<String, Value>) -> std::result::Result<Plan, Str
                 "checkpoint",
                 "pass_shinies",
                 "workers",
+                "wait",
                 "ask_if_several",
                 "instead_of",
                 "max_seconds",
             ])?;
             push(&["hunt", "--session", arguments.required("session")?]);
-            push(&["--map", arguments.required("map")?]);
+            match arguments.text("map")? {
+                Some(map) => push(&["--map", map]),
+                // Without a map the checkpoint says where it was made.
+                None if arguments.text("checkpoint")?.is_some() => {}
+                None => return Err("map is required".into()),
+            }
             if let Some(method) = arguments.choice("method", &HUNT_METHODS)? {
                 push(&["--method", method]);
             }
@@ -812,6 +829,9 @@ fn plan(name: &str, given: &Map<String, Value>) -> std::result::Result<Plan, Str
             if let Some(workers) = arguments.number("workers", 1, 64)? {
                 push(&["--workers", &workers.to_string()]);
             }
+            if let Some(wait) = arguments.number("wait", 0, 1 << 20)? {
+                push(&["--wait", &wait.to_string()]);
+            }
             if arguments.flag("ask_if_several")? {
                 push(&["--ask-if-several"]);
             }
@@ -827,8 +847,12 @@ fn plan(name: &str, given: &Map<String, Value>) -> std::result::Result<Plan, Str
             arguments.only(&["session", "set_aside"])?;
             push(&["hunt", "--session", arguments.required("session")?]);
             match arguments.text("set_aside")? {
-                Some(id) if id.starts_with("checkpoint-") => push(&["--set-aside", id]),
-                Some(_) => return Err("set_aside takes the checkpoint of a find".into()),
+                Some(id) if id.starts_with("checkpoint-") || id.starts_with("hunt-") => {
+                    push(&["--set-aside", id]);
+                }
+                Some(_) => {
+                    return Err("set_aside takes the checkpoint of a find, or a hunt".into());
+                }
                 None => push(&["--finds"]),
             }
             (120, None)
@@ -1961,6 +1985,17 @@ mod tests {
             ["--set-aside", "checkpoint-1-2-0"]
         );
         assert!(planned("finds", json!({ "session": "s", "set_aside": "all" })).is_err());
+        let hunt = json!({ "session": "s", "set_aside": "hunt-1-2-0" });
+        assert_eq!(
+            planned("finds", hunt).unwrap()[3..],
+            ["--set-aside", "hunt-1-2-0"]
+        );
+        assert!(planned("hunt", json!({ "session": "s", "frames": 5 })).is_err());
+        let bare =
+            json!({ "session": "s", "frames": 5, "checkpoint": "checkpoint-1-2-0", "catch": true });
+        assert!(!planned("hunt", bare).unwrap().contains(&"--map".into()));
+        let again = json!({ "session": "s", "map": "M", "frames": 5, "wait": 7 });
+        assert_eq!(planned("hunt", again).unwrap()[7..], ["--wait", "7"]);
         let many = json!({ "session": "s", "map": "M", "frames": 5, "catch": true, "workers": 8, "ask_if_several": true });
         assert_eq!(
             planned("hunt", many).unwrap()[7..],

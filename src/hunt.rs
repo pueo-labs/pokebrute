@@ -3694,7 +3694,9 @@ pub(crate) mod tests {
             .map(|(frames, target)| {
                 let mut ledger = crate::ledger::Ledger::open(&scratch.0, &key).unwrap();
                 let mut script = script_of(frames);
-                let mut note = |at, trial: &Trial| ledger.trial(at, trial.into());
+                let mut note = |at, trial: &Trial| {
+                    ledger.trial(at, trial.into());
+                };
                 let played =
                     play_logged(&mut script, grass, target, 10_000, false, &mut note).unwrap();
                 (played.stop, ledger.finish(played.stop, None))
