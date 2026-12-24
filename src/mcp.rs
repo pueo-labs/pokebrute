@@ -1424,9 +1424,16 @@ mod tests {
         (server, sink)
     }
 
+    /// Every complete reply line so far. A background call writes its line
+    /// in several pieces, so the last line can still be partway written; it
+    /// is read once its newline arrives, as a client on a pipe reads it.
     fn replies(sink: &Sink) -> Vec<Value> {
         let bytes = sink.0.lock().unwrap().clone();
-        String::from_utf8(bytes)
+        let complete = bytes
+            .iter()
+            .rposition(|&byte| byte == b'\n')
+            .map_or(0, |end| end + 1);
+        String::from_utf8(bytes[..complete].to_vec())
             .unwrap()
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
