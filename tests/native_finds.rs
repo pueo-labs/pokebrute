@@ -11,7 +11,8 @@ use std::{
     collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Command, Output, Stdio},
+    sync::{Mutex, PoisonError},
     thread,
     time::{Duration, Instant},
 };
@@ -50,6 +51,35 @@ fn native_backend() -> PathBuf {
         })
 }
 
+/// The tests here share one process. A child that any of them starts holds a
+/// copy of every open file until it runs its own program, so a session's lock
+/// that was let go can still be held for a moment. No process is started while
+/// a test has a session open.
+static STARTING: Mutex<()> = Mutex::new(());
+
+fn spawn(command: &mut Command) -> Child {
+    let _alone = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
+    command.spawn().unwrap()
+}
+
+fn ended_well(command: &mut Command) -> bool {
+    spawn(command).wait().unwrap().success()
+}
+
+fn output(command: &mut Command) -> Output {
+    let command = command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    spawn(command).wait_with_output().unwrap()
+}
+
+fn opened<T>(session: &Path, look: impl FnOnce(&Session) -> T) -> T {
+    let _alone = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
+    look(&Session::open(session).unwrap())
+}
+
+fn newest(session: &Path) -> u64 {
+    opened(session, Session::revision)
+}
+
 fn command(name: &str, session: &Path, arguments: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_pokebrute"));
     command.args([name, "--session"]).arg(session);
@@ -62,7 +92,7 @@ fn command(name: &str, session: &Path, arguments: &[&str]) -> Command {
 
 /// The printed report, whether it ended well, and what it said on the way.
 fn run(name: &str, session: &Path, arguments: &[&str]) -> (Value, bool, String) {
-    let output = command(name, session, arguments).output().unwrap();
+    let output = output(&mut command(name, session, arguments));
     let said = String::from_utf8_lossy(&output.stderr).into_owned();
     let report = serde_json::from_slice(&output.stdout).unwrap_or_default();
     (report, output.status.success(), said)
@@ -97,10 +127,7 @@ fn others(session: &Path) -> Vec<PathBuf> {
 }
 
 fn party(session: &Path, revision: u64) -> Vec<(u8, Dvs)> {
-    let save = Session::open(session)
-        .unwrap()
-        .revision_save(revision)
-        .unwrap();
+    let save = opened(session, |open| open.revision_save(revision).unwrap());
     party_of(&save)
 }
 
@@ -188,7 +215,7 @@ fn one_of_two_finds_is_chosen_and_the_choice_can_be_changed() {
         assert_eq!(refused["finds"].as_array().unwrap(), &found);
     }
     assert_eq!(fs::read_dir(session.join("hunts")).unwrap().count(), hunts);
-    assert_eq!(Session::open(&session).unwrap().revision(), 1);
+    assert_eq!(newest(&session), 1);
 
     // Catching the best one sets the others aside and names them.
     let (caught, ended_well, said) = played(&session, &found[0]["catch"]);
@@ -252,7 +279,7 @@ fn one_of_two_finds_is_chosen_and_the_choice_can_be_changed() {
     );
     let stale = [&plain[..], &["--instead-of", "2"]].concat();
     assert!(!run("hunt", &session, &stale).1);
-    assert_eq!(Session::open(&session).unwrap().revision(), 3);
+    assert_eq!(newest(&session), 3);
 
     let (chosen, ended_well, said) = played(&session, &other["catch"]);
     assert!(ended_well, "{said}");
@@ -260,12 +287,8 @@ fn one_of_two_finds_is_chosen_and_the_choice_can_be_changed() {
     assert_eq!(chosen["sealed"], true);
     assert_eq!(chosen["current_save"]["revision"], 4);
     assert_eq!(chosen["current_save"]["instead_of"], 3);
-    let open = Session::open(&session).unwrap();
-    assert_eq!(
-        (open.revision(), open.revision_parent(4).unwrap()),
-        (4, Some(1))
-    );
-    drop(open);
+    let parent = opened(&session, |open| open.revision_parent(4).unwrap());
+    assert_eq!((newest(&session), parent), (4, Some(1)));
 
     // B and not A, and both older saves as they were, each in an export.
     for (revision, holds, lacks) in [
@@ -295,21 +318,16 @@ fn a_hunt_with_workers_catches_the_best_of_several() {
     let session = on_route_29(&scratch);
     let copy = scratch.0.join("asked/session");
     fs::create_dir_all(copy.parent().unwrap()).unwrap();
-    assert!(
-        Command::new("cp")
-            .arg("-r")
-            .args([&session, &copy])
-            .status()
-            .unwrap()
-            .success()
-    );
+    assert!(ended_well(
+        Command::new("cp").arg("-r").args([&session, &copy])
+    ));
 
     let report = two_at_once(&session, &["--catch"]);
     assert_eq!(report["catch"]["sealed"], true, "{report}");
     let found = report["finds"].as_array().unwrap();
     assert_eq!(found[0]["state"], "caught");
     assert!(found[1..].iter().all(|find| find["state"] == "set_aside"));
-    let head = Session::open(&session).unwrap().revision();
+    let head = newest(&session);
     let held = party(&session, head);
     for entry in listed(&session) {
         let find = (entry.find.species_index, entry.find.dvs);
@@ -352,23 +370,19 @@ fn on_disk(sessions: &Path) -> BTreeSet<String> {
 }
 
 fn start(session: &Path, arguments: &[&str]) -> Child {
-    command("hunt", session, arguments)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap()
+    let mut command = command("hunt", session, arguments);
+    spawn(command.stdout(Stdio::piped()).stderr(Stdio::null()))
 }
 
 fn signal(pid: u32, name: &str) {
-    let sent = Command::new("kill").args([name, &pid.to_string()]).status();
-    assert!(sent.unwrap().success());
+    assert!(ended_well(
+        Command::new("kill").args([name, &pid.to_string()])
+    ));
 }
 
 fn workers_of(pid: u32) -> Vec<u32> {
-    let children = Command::new("pgrep")
-        .args(["-P", &pid.to_string()])
-        .output();
-    let children = String::from_utf8(children.unwrap().stdout).unwrap();
+    let children = output(Command::new("pgrep").args(["-P", &pid.to_string()]));
+    let children = String::from_utf8(children.stdout).unwrap();
     children.lines().map(|pid| pid.parse().unwrap()).collect()
 }
 
@@ -463,10 +477,7 @@ fn a_worker_that_outlives_its_hunt_loses_nothing() {
         }
         for worker in &workers {
             // One may be gone already.
-            let _ = Command::new("kill")
-                .args(["-STOP", &worker.to_string()])
-                .stderr(Stdio::null())
-                .status();
+            output(Command::new("kill").args(["-STOP", &worker.to_string()]));
         }
         child.kill().unwrap();
         child.wait().unwrap();
@@ -481,10 +492,7 @@ fn a_worker_that_outlives_its_hunt_loses_nothing() {
             assert!(!ended_well && said.contains("Not hunting"), "{said}");
         }
         for worker in &workers {
-            let _ = Command::new("kill")
-                .args(["-CONT", &worker.to_string()])
-                .stderr(Stdio::null())
-                .status();
+            output(Command::new("kill").args(["-CONT", &worker.to_string()]));
         }
         let deadline = Instant::now() + Duration::from_secs(20);
         let list = loop {
@@ -612,11 +620,8 @@ fn one_worker_that_cannot_write_its_find_says_how_to_meet_it_again() {
     let id = again["match_checkpoint"].as_str().unwrap();
     well("hunt", &session, &["--set-aside", id]);
     open(0o555);
-    let mut child = command("hunt", &session, &hunt[..6])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = command("hunt", &session, &hunt[..6]);
+    let mut child = spawn(child.stdout(Stdio::piped()).stderr(Stdio::piped()));
     let mut said = std::io::BufReader::new(child.stderr.take().unwrap());
     let mut line = String::new();
     std::io::BufRead::read_line(&mut said, &mut line).unwrap();
@@ -659,7 +664,7 @@ fn a_failed_catch_leaves_every_find_undecided() {
                 .iter()
                 .all(|entry| entry.state == finds::State::Undecided)
         );
-        assert_eq!(Session::open(&session).unwrap().revision(), 1);
+        assert_eq!(newest(&session), 1);
     }
 }
 
@@ -681,8 +686,7 @@ fn a_killed_catch_leaves_a_whole_save_and_an_honest_list() {
     let copy = |from: &Path, to: &Path| {
         let _ = fs::remove_dir_all(to);
         fs::create_dir_all(to.parent().unwrap()).unwrap();
-        let copied = Command::new("cp").arg("-r").args([from, to]).status();
-        assert!(copied.unwrap().success());
+        assert!(ended_well(Command::new("cp").arg("-r").args([from, to])));
     };
     copy(&session, &after);
     let first: Vec<_> = commands[0].iter().map(String::as_str).collect();
@@ -729,7 +733,7 @@ fn a_killed_catch_leaves_a_whole_save_and_an_honest_list() {
                 .iter()
                 .find(|entry| &entry.find.checkpoint == wanted);
             let find = &find.unwrap().find;
-            let now = Session::open(&tried).unwrap().revision();
+            let now = newest(&tried);
             let holds = party(&tried, now).contains(&(find.species_index, find.dvs));
             assert_eq!(now, if holds { head + 1 } else { head });
             assert_eq!(state(wanted) == "caught", holds, "{list}");
@@ -821,16 +825,16 @@ wait=$(grep -A1 '"play_again"' "$2/full.json" | sed -n 's/.*\(--wait [0-9]*\).*/
     for free in [8350, 8420, 8480, 8540, 8600, 8700, 8800] {
         let folder = scratch.0.join(free.to_string());
         fs::create_dir_all(&folder).unwrap();
-        let status = Command::new("unshare")
+        let mut command = Command::new("unshare");
+        command
             .args(["-Urm", "sh", "-c", SCRIPT, "sh"])
             .args([
                 session.as_path(),
                 &folder,
                 Path::new(env!("CARGO_BIN_EXE_pokebrute")),
             ])
-            .arg(free.to_string())
-            .status();
-        assert!(status.unwrap().success());
+            .arg(free.to_string());
+        assert!(ended_well(&mut command));
         let read = |name: &str| -> Value {
             serde_json::from_slice(&fs::read(folder.join(name)).unwrap()).unwrap()
         };
