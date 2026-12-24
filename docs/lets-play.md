@@ -16,6 +16,7 @@ The first target is Episode 1: Crystal from the starter to the second badge. The
 - Saves never merge. The winner is one whole run, not the best parts of several.
 - Nothing is paid for and nothing leaves the machine. A model is optional and runs on the player's own hardware.
 - No find and no run worth keeping is ever lost.
+- We build it ourselves where we can. The skills, run engine, battle plans, world map, replay, grid, and show are our own code on what the app already uses. A new dependency needs a reason written down and the owner's yes.
 - The screen says what is true: replay or live, how many tries, and who chose.
 
 ## How it works
@@ -145,6 +146,18 @@ Episode 1 needs no model. The recorded runs already reach the second badge, and 
 Published speeds on the laptop's graphics suggest 70 to 85 seconds for a plan from a 26B model, which is fine between batches and too slow for live choices. Nobody has published how a model runs beside twelve emulators, so nothing is promised until it is measured.
 
 These three permissions differ from the rule in the [roadmap](../ROADMAP.md), which keeps every model in shadow until it beats the script. The owner decides whether to change it.
+
+## What stays outside
+
+The app must work fully without any of these. None is bundled, downloaded for the player, or linked in.
+
+| Program | For | Without it |
+| --- | --- | --- |
+| A model server the player runs, such as llama.cpp or Ollama | The optional model | The script plays |
+| ffmpeg, if the player has it | Turning a recording into a video file | The recording still plays in the app |
+| OBS, if the player uses it | Capturing the window | Nothing changes |
+
+Battle plans use the JSON the app already reads and writes. The world map is read by our own code from the player's ROM.
 
 ## Words we use
 
