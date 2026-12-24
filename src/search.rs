@@ -11,6 +11,7 @@ use crate::{
     game::Dvs,
     ledger::{self, Batch, Journal, Played},
     observation::{Observation, Scene},
+    proof::{Recorder, Taken},
     protocol::Segment,
     routine::{self, A, B, DOWN, Driver, START, UP, WorkerDriver},
     session,
@@ -159,6 +160,9 @@ pub struct Candidate {
     pub checkpoint: String,
     /// Branch session holding the checkpoint; None for the searched session.
     pub session: Option<String>,
+    /// The inputs that led here, for a proof. Not part of the report.
+    #[serde(skip)]
+    pub replay: Option<Taken>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1299,6 +1303,17 @@ pub trait SearchDriver: Driver {
     fn alive(&mut self) -> bool {
         true
     }
+    /// Memory at the last frame played, or empty when it was not read there.
+    fn memory(&self) -> &[u8] {
+        &[]
+    }
+    /// How this moment was reached, from a driver that records its inputs.
+    fn recorded(&self) -> Option<Taken> {
+        None
+    }
+    /// The Pokemon that is hunted was read just now. A recorder keeps this
+    /// moment for a proof.
+    fn note_match(&mut self) {}
 }
 
 impl SearchDriver for WorkerDriver<'_> {
@@ -1329,6 +1344,10 @@ impl SearchDriver for WorkerDriver<'_> {
     fn alive(&mut self) -> bool {
         self.client.alive()
     }
+
+    fn memory(&self) -> &[u8] {
+        WorkerDriver::memory(self)
+    }
 }
 
 impl<D: SearchDriver> SearchDriver for crate::routine::Traced<'_, D> {
@@ -1358,6 +1377,18 @@ impl<D: SearchDriver> SearchDriver for crate::routine::Traced<'_, D> {
 
     fn alive(&mut self) -> bool {
         self.inner.alive()
+    }
+
+    fn memory(&self) -> &[u8] {
+        self.inner.memory()
+    }
+
+    fn recorded(&self) -> Option<Taken> {
+        self.inner.recorded()
+    }
+
+    fn note_match(&mut self) {
+        self.inner.note_match();
     }
 }
 
@@ -1481,6 +1512,7 @@ fn run_attempts(
                                 dvs,
                                 checkpoint,
                                 session: session.map(str::to_owned),
+                                replay: driver.recorded(),
                             });
                         }
                         // A candidate that cannot be preserved ends this
@@ -1937,7 +1969,7 @@ pub fn search_parallel(options: &Parallel, progress: &Progress) -> Result<Report
                 let session = directory.to_string_lossy().into_owned();
                 progress.workers.fetch_add(1, Ordering::Relaxed);
                 let mut tally = run_attempts(
-                    &mut driver,
+                    &mut Recorder::new(&mut driver),
                     &checkpoint,
                     delays,
                     target,

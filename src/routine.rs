@@ -35,6 +35,9 @@ pub struct WorkerDriver<'a> {
     pub game: crate::game::Game,
     /// The session's verified ROM, read once for decoders that need it.
     rom: Option<Vec<u8>>,
+    /// The two memory samples of the last observed run, or empty once the
+    /// worker has moved on without one.
+    samples: Vec<u8>,
 }
 
 impl<'a> WorkerDriver<'a> {
@@ -61,7 +64,13 @@ impl<'a> WorkerDriver<'a> {
             frames: 0,
             game,
             rom,
+            samples: Vec::new(),
         })
+    }
+
+    /// Memory at the last frame played, or empty when it was not read there.
+    pub fn memory(&self) -> &[u8] {
+        self.samples.get(SNAPSHOT_BYTES..).unwrap_or_default()
     }
 
     pub fn checkpoint(&mut self, label: &str) -> Result<String> {
@@ -85,6 +94,7 @@ impl<'a> WorkerDriver<'a> {
 
     /// Restore a checkpoint and adopt the epoch the worker advanced to.
     pub fn restore(&mut self, checkpoint: &str) -> Result<()> {
+        self.samples.clear();
         let reply = self.client.request(Command::Restore {
             checkpoint: checkpoint.into(),
             epoch: self.epoch,
@@ -111,6 +121,7 @@ impl<'a> WorkerDriver<'a> {
 
     /// Return to the mark and adopt the epoch the worker advanced to.
     pub fn rewind(&mut self) -> Result<()> {
+        self.samples.clear();
         let reply = self.client.request(Command::Rewind {
             epoch: self.epoch,
             owner: Owner::Agent,
@@ -125,6 +136,7 @@ impl<'a> WorkerDriver<'a> {
     /// Run `frames` frames without input or observation.
     pub fn idle(&mut self, mut frames: u64) -> Result<()> {
         while frames > 0 {
+            self.samples.clear();
             let step = frames.min(u64::from(MAX_RUN_FRAMES));
             let reply = self.client.request(Command::Run {
                 segments: vec![Segment {
@@ -209,6 +221,7 @@ impl<'a> WorkerDriver<'a> {
 
 impl Driver for WorkerDriver<'_> {
     fn run(&mut self, segments: &[Segment]) -> Result<Observation> {
+        self.samples.clear();
         let reply = self.client.request(Command::Run {
             segments: segments.to_vec(),
             epoch: self.epoch,
@@ -226,7 +239,9 @@ impl Driver for WorkerDriver<'_> {
             return Err(error.into());
         }
         self.frames += segments.iter().map(|s| u64::from(s.frames)).sum::<u64>();
-        Self::decode(&reply, self.rom.as_deref())
+        let observation = Self::decode(&reply, self.rom.as_deref())?;
+        self.samples = reply.memory;
+        Ok(observation)
     }
 
     fn frames(&self) -> u64 {

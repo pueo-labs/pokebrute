@@ -56,6 +56,7 @@ pokebrute reach --session DIRECTORY [--backend LIBRARY] [--starter cyndaquil|tot
 pokebrute play --session DIRECTORY [--backend LIBRARY]
 pokebrute export --session DIRECTORY
 pokebrute recover --session DIRECTORY [--acknowledge]
+pokebrute verify PROOF_DIR --rom FILE [--backend LIBRARY]
 pokebrute hunt-stats --report FILE
 pokebrute hunt-charts --reports LIST --out DIRECTORY
 pokebrute cart-info [--port DEVICE]
@@ -229,6 +230,20 @@ The engine is deterministic, so a second run from the same save used to replay t
 The ledger holds outcomes that were played. Nothing predicts one from it. The desktop window's search does not read or write it yet.
 
 Evidence on 2026-12-23 (Linux, release build, English Crystal 1.1, `tests/native_ledger.rs`): a three-worker search was stopped by Ctrl-C to its process group, started again and killed with SIGKILL, then resumed; every delay it shares with one uninterrupted run had the same DVs, with no conflict. A 6,000-frame Route 29 hunt met 5 Pokemon, a second one reported the same 5 as repeated and 0 new, and a 12,000-frame one repeated those 5 and went on. A ledger of 4,900,000 synthetic delays was 21 MB and added 0.3 s to a run.
+
+### Proofs of a find
+
+`src/proof.rs` records every button from power-on until a hunted Pokemon was read, so that anyone with the same ROM and engine can play it again. `starter-search --save best` writes a proof when it saves its best, and `hunt` writes one when it matches or stops at another shiny; with `--catch` it runs on through the in-game save. The report names it in `proof`, or says why there is none in `proof_error`, which never fails the hunt.
+
+- **Files.** `proofs/proof-ID/` in the searched session holds `proof.json` and `start.sav`, the save the console was switched on with. `proof.json` holds the hashes of the ROM and that save, the engine string, bridge ABI and bridge file hash, the console model, the clock epoch, every input as `KEYS:FRAMES` pairs, the frame the Pokemon was read at with its species, DVs, and a hash of memory there, and, when it was saved, the hashes of memory and SRAM at the last frame. A proof starts at power-on because an engine checkpoint could be edited to hold anything.
+- **Recording.** `Recorder` wraps a worker's driver. Going back to a checkpoint or a mark goes back in the inputs too, so discarded attempts are not in the proof. After a failed run it records nothing until a known point is restored. `routes/CHECKPOINT/` keeps the way from power-on to a search's base and to a hunt's match, so `--checkpoint` runs can be proven later. Checkpoints made before this exist without a route, and finds from them have no proof.
+- **`pokebrute verify PROOF_DIR --rom FILE`** plays it in its own process, with no session, and compares everything above. It also decodes the final save's party, and fails when the starting save's party already held the Pokemon. It exits 0 when all of it matches, 1 when anything differs, and 3 when the engine string, bridge ABI, or clock differs: that proof cannot be checked here, which is not a failure. Another build of the same engine is played, and the result says so. The hunt itself does not verify its proof.
+
+What a verified proof shows: these inputs, on this ROM and engine, from this starting save, give this Pokemon. What it does not show: where the starting save came from, that a person or a real console played it, how many attempts were made, or that the Pokemon is legitimate or allowed anywhere. `method` is a label and is not checked. A changed proof can still verify when the change does not matter, such as a text box dismissed a frame earlier: its statement is then also true.
+
+`start.sav` is a whole save and can hold the player's name and everything else in it, so look before sharing a proof. Proofs stay in the session; nothing sends them anywhere.
+
+Evidence on 2026-12-23 (Linux, release build, `tests/native_proof.rs` and `tests/native_hunt.rs`): starters found and saved in Crystal (by three workers), Yellow, Red, and Blue verified from power-on, 9,195 to 14,589 frames and 6 to 8 KB each. So did a Route 29 Pidgey at the match alone, the same one caught by a later command from its checkpoint, one caught and saved in one run, and a kept Odd Egg. Pressing the button that rolls the Crystal starter one frame earlier failed both memory checks, and changed DVs, another starting save, and another ROM failed too. The Windows and macOS builds have not been tried, nor has a proof made on one machine and checked on another.
 
 ### Worker admission
 
@@ -669,6 +684,7 @@ Reproduce counts with `cargo tree --target x86_64-pc-windows-msvc --features des
 - `src/routine.rs`: budgeted routines for new-game setup, map-view navigation (`navigate_to`: breadth-first planning over walkable steps, re-planned after every step because sprites move, pressing toward doors, warps, and off-view targets when nothing visible is closer), battles (FIGHT with the move under the cursor, with the outcome judged from the last in-battle observation because some scripted battles restore the party afterward), dialogue, settling after warps, tile walking with sidesteps, and continuing a saved game, driven through the worker protocol as the agent owner.
 - `src/search.rs`: the starter routes for all four builds, serial and parallel search, delay limits and `--from-delay`, candidate preservation, and in-game save.
 - `src/ledger.rs`: the append-only record of what each hunt played, its key, and its counts; `src/interrupt.rs`: the first and second Ctrl-C of a search.
+- `src/proof.rs`, `src/session/evidence.rs`, and `src/find.rs`: the input recorder, proof schema 1 with its replay and checks, the published proof and route folders, and the `verify` command.
 - `src/stats.rs` and `src/charts.rs`: hunt speed, luck, and DV fairness from a report, and the SVG charts and table in the [hunt analysis](hunt-analysis.md).
 - `src/grind.rs` and `src/journey.rs`: the Gen 1 Route 1 grind and the walks between Route 1, Viridian City, and its Pokemon Center.
 - `src/catch.rs`: throwing balls from the bag at a matched wild Pokemon.

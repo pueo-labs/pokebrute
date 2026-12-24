@@ -14,7 +14,7 @@ PokeBrute does the same, played by the real game in an emulator:
 4. When an attempt meets the target, that attempt is replayed and saved through the in-game Start menu, the save is exported, and the export is checked after a fresh boot.
 5. `pokebrute cart-write` puts the save back on the cartridge, after a backup, and reads it back to confirm.
 
-No value is edited into the save. The Pokemon in the exported save is the one the game itself gave at that moment of play. The same delay always gives the same DVs, so any result can be replayed and checked.
+No value is edited into the save. The Pokemon in the exported save is the one the game itself gave at that moment of play. The same delay always gives the same DVs, so any result can be replayed and checked. A saved starter comes with a proof, the starting save and every button from power-on, and `pokebrute verify` plays it again and compares the result. [Proofs of a find](development.md#proofs-of-a-find) says what that shows and what it does not: not where the starting save came from, not how many attempts were made, and not that a person played it.
 
 ## The odds
 

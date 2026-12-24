@@ -31,7 +31,7 @@ fn main() {
     }
     match command.as_str() {
         "inspect" | "prepare" | "worker" | "smoke" | "starter-search" | "grind" | "hunt"
-        | "reach" | "travel" | "doctor" | "library" | "export" | "recover" | "mcp"
+        | "reach" | "travel" | "doctor" | "library" | "export" | "recover" | "verify" | "mcp"
         | "hunt-stats" | "hunt-charts" | "cart-info" | "cart-dump" | "cart-verify"
         | "cart-write" => {}
         #[cfg(feature = "desktop")]
@@ -55,6 +55,10 @@ fn main() {
 }
 
 fn run(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
+    let mut args = args.peekable();
+    // The proof may be named without its option.
+    let named = command == "verify" && args.peek().is_some_and(|first| !first.starts_with('-'));
+    let args = named.then(|| "--proof".to_owned()).into_iter().chain(args);
     let options = parse_options(command, args)?;
     if options.contains_key("--help") || options.contains_key("-h") {
         println!("{}", command_help(command));
@@ -113,6 +117,16 @@ fn run(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
         "starter-search" => starter_search(&options)?,
         "hunt-stats" => hunt_stats(Path::new(option("--report")?))?,
         "hunt-charts" => hunt_charts(option("--reports")?, Path::new(option("--out")?))?,
+        "verify" => {
+            let code = find::verify(
+                Path::new(option("--proof")?),
+                Path::new(option("--rom")?),
+                &backend(&options)?,
+            )?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
         "grind" => grind(&options)?,
         "hunt" => hunt(&options)?,
         "reach" => reach(&options)?,
@@ -229,6 +243,7 @@ Search:
   hunt-charts     Charts and a table comparing starter-search reports
   hunt            Walk Crystal grass on one map and print the trial log
   reach           Walk Crystal to Route 29 grass and save there
+  verify          Play a find's proof again from power-on and check it
 
 Co-play:
   grind           Local scripted co-player raising the party lead on Route 1
@@ -284,6 +299,29 @@ const fn value(name: &'static str) -> OptionSpec {
 /// Accepted options for each command. `--help` reads `usage`; the parser
 /// rejects any key that is not in `options`.
 const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        name: "verify",
+        usage: "Usage: pokebrute verify PROOF_DIR --rom FILE [--backend LIBRARY]
+Play a proof again from power-on and compare it with what it says: the ROM and
+starting save, memory where the Pokemon was read, its species and DVs, and the
+final save when there is one. PROOF_DIR holds proof.json and start.sav; a hunt
+prints its path. --proof PROOF_DIR is accepted too. Nothing is written.
+
+A verified proof shows that these inputs, on this ROM and engine and from this
+save, give this Pokemon. It does not show where the save came from, that a
+person or a real console played it, how many attempts were made, or that the
+Pokemon is legitimate.
+
+Exit codes: 0 verified, 1 failed or could not be read, 3 cannot be checked with
+this engine, which says nothing about the proof.",
+        options: &[
+            value("--proof"),
+            value("--rom"),
+            value("--backend"),
+            flag("--help"),
+            flag("-h"),
+        ],
+    },
     CommandSpec {
         name: "doctor",
         usage: "Usage: pokebrute doctor [--json] [--verbose] [--backend LIBRARY]\nCheck native bridge, worker, and session environment.",
@@ -1332,8 +1370,10 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
     use pokebrute::{
         client::Client,
         ledger::{Journal, Ledger},
+        proof::{Log, Place, Recorder, Taken},
         routine::WorkerDriver,
-        search,
+        search::{self, SearchDriver},
+        session::evidence::{self, Way},
     };
     let game = session_game(Path::new(
         options.get("--session").ok_or("Missing --session")?,
@@ -1408,8 +1448,17 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
         Some(_) => return Err("--save accepts only: best".into()),
     };
     let executable = std::env::current_exe()?;
+    let bridge = find::Bridge::read(backend)?;
+    // What the console is switched on with, read before the worker locks it.
+    let power_on = session::Session::open(directory)?.save.clone();
     let mut client = Client::spawn_headless(&executable, directory, backend)?;
-    let mut driver = WorkerDriver::start(&mut client)?;
+    let mut worker = WorkerDriver::start(&mut client)?;
+    let mut driver = Recorder::new(&mut worker);
+    // How a base from an earlier run was reached, if that run kept it.
+    let earlier = get("--checkpoint").map(|id| evidence::load_route(directory, id));
+    if let (Some(id), Some(Ok(way))) = (get("--checkpoint"), &earlier) {
+        driver.know(id, way.inputs.clone());
+    }
     let base = match get("--checkpoint") {
         Some(id) => {
             // The worker checks it here, before the ledger is named for it.
@@ -1428,11 +1477,32 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
             driver.checkpoint(search::BASE_LABEL)?
         }
     };
+    let mut unproven = None;
+    let way = match earlier {
+        Some(Ok(way)) => Some(way),
+        Some(Err(error)) => {
+            unproven = Some(format!(
+                "how the checkpoint was reached is not known: {error}"
+            ));
+            None
+        }
+        None => driver.log().whole(None).map(|inputs| Way {
+            start: power_on,
+            inputs,
+        }),
+    };
+    if let (None, Some(way)) = (get("--checkpoint"), &way) {
+        // Lets a later run that starts at this checkpoint prove its find.
+        unproven = evidence::save_route(directory, &base, way)
+            .err()
+            .map(|error| format!("the way to the checkpoint was not kept: {error}"));
+    }
     // Delays count from the base, so its exact state names the ledger.
     let start = find::receipt(directory, &base)?;
+    let model = start.model;
     let ledger = Ledger::open(
         directory,
-        &find::Bridge::read(backend)?.key(
+        &bridge.key(
             game,
             start.save_sha256,
             Some(start.state_sha256),
@@ -1540,7 +1610,17 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
     });
     // A failed save or export must not lose the report of what was found.
     let mut export_error = None;
-    let export = match (&report.best, save_best, missed) {
+    if let Some(best) = &mut report.best {
+        // From power-on instead of from the branch's checkpoint.
+        best.replay = best.replay.take().and_then(|taken| {
+            let inputs = taken.log.whole(way.as_ref().map(|way| &way.inputs))?;
+            Some(Taken {
+                log: Log::since_power_on(inputs),
+                ..taken
+            })
+        });
+    }
+    let finished = match (&report.best, save_best, missed) {
         (Some(best), true, None) => finish_best(
             &executable,
             backend,
@@ -1552,9 +1632,29 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
         .ok(),
         _ => None,
     };
+    let export = finished.as_ref().map(|finished| &finished.export);
     let mut output = serde_json::json!({ "report": report, "export": export });
     if let Some(error) = &stop_error {
         output["stop_error"] = serde_json::json!(error);
+    }
+    if let (Some(finished), Some(best)) = (&finished, &report.best) {
+        let proven = find::Evidence {
+            session: directory,
+            bridge: &bridge,
+            game,
+            model,
+            method: "starter".into(),
+            start: way.as_ref().map(|way| way.start.as_slice()),
+            place: Place::Party,
+            species_index: finished.species_index,
+            dvs: best.dvs,
+        }
+        .publish(
+            best.replay.as_ref(),
+            Some((finished.end.as_ref(), finished.sram_sha256.clone())),
+        )
+        .map_err(|error| unproven.map_or(error.to_string(), |why| format!("{error}; {why}")));
+        find::describe(&mut output, proven);
     }
     let total = report.ledger.as_ref().map(|ledger| &ledger.cumulative);
     if report.ledger.as_ref().is_some_and(|l| l.conflicts > 0) {
@@ -1679,26 +1779,34 @@ fn finish_best(
     session: &Path,
     best: &pokebrute::search::Candidate,
     target: Option<pokebrute::search::Target>,
-) -> Result<String> {
+) -> Result<Finished> {
     if let Some(target) = target
         && !target.met(&best.dvs)
     {
         return Err("Selected starter does not meet the requested target".into());
     }
-    use pokebrute::{client::Client, routine::WorkerDriver, search};
+    use pokebrute::{
+        client::Client,
+        proof::Recorder,
+        routine::WorkerDriver,
+        search::{self, SearchDriver},
+    };
     let mut client = Client::spawn_headless(executable, session, backend)?;
-    let mut driver = WorkerDriver::start(&mut client)?;
+    let mut worker = WorkerDriver::start(&mut client)?;
+    let mut driver = Recorder::new(&mut worker);
+    if let Some(inputs) = best.replay.as_ref().and_then(|taken| taken.log.whole(None)) {
+        driver.know(&best.checkpoint, inputs);
+    }
     driver.restore(&best.checkpoint)?;
     search::save_in_game(&mut driver)?;
-    let path = driver.export()?;
-    let saved = session_game(session)?.inspect_save(&game::read_bounded(
-        Path::new(&path),
-        game::SAVE_SIZE,
-        "export",
-    )?)?;
-    if saved.party.first().map(|member| member.dvs) != Some(best.dvs) {
-        return Err("Exported save does not contain the selected starter".into());
-    }
+    let end = driver.recorded();
+    let path = worker.export()?;
+    let sram = game::read_bounded(Path::new(&path), game::SAVE_SIZE, "export")?;
+    let saved = session_game(session)?.inspect_save(&sram)?;
+    let species_index = match saved.party.first() {
+        Some(member) if member.dvs == best.dvs => member.species_index,
+        _ => return Err("Exported save does not contain the selected starter".into()),
+    };
     client.stop()?;
     if let Some(session_path) = best.session.as_deref() {
         let p = Path::new(session_path);
@@ -1706,7 +1814,22 @@ fn finish_best(
             let _ = session::remove_branch(p);
         }
     }
-    Ok(path)
+    Ok(Finished {
+        export: path,
+        species_index,
+        end,
+        sram_sha256: game::sha256(&sram),
+    })
+}
+
+/// A starter that was saved in the game and exported.
+#[derive(Debug)]
+struct Finished {
+    export: String,
+    species_index: u8,
+    /// The last frame, after the save.
+    end: Option<pokebrute::proof::Taken>,
+    sram_sha256: String,
 }
 
 /// The native bridge from --backend, or else next to the executable, or else
@@ -2218,6 +2341,9 @@ fn hunt_once(
         }
     };
     let played = hunt::play_logged(driver, method, target, frames, pass_shinies, &mut keep)?;
+    if played.stop == "match" || played.stop == hunt::OTHER_SHINY {
+        driver.note_match();
+    }
     let mut hunted = Hunted {
         played,
         catch: None,
@@ -2281,7 +2407,7 @@ fn hunt_egg_once(
     keep: bool,
     fresh: bool,
     ledger: &mut pokebrute::ledger::Ledger,
-) -> Result<(Hunted, Vec<pokebrute::egg::Seen>)> {
+) -> Result<(Hunted, pokebrute::egg::EggHunt)> {
     use pokebrute::{egg, hunt, ledger::Trial};
     // An egg an earlier run read and passed over is played again first when
     // it is what this run wants. Then come the delays no run has played.
@@ -2312,8 +2438,11 @@ fn hunt_egg_once(
         ledger.trial(delay.into(), trial);
     };
     let hunt = egg::hunt_odd_egg_over(driver, target, frames, delays.into_iter(), &mut tried)?;
+    if hunt.played.stop == "match" {
+        driver.note_match();
+    }
     let mut hunted = Hunted {
-        played: hunt.played,
+        played: hunt.played.clone(),
         catch: None,
         saved: false,
         save_error: None,
@@ -2332,7 +2461,7 @@ fn hunt_egg_once(
     } else if hunted.played.stop == "match" {
         driver.restore(&hunt.base)?;
     }
-    Ok((hunted, hunt.seen))
+    Ok((hunted, hunt))
 }
 
 /// Boot the session's newest save in a new worker and say whether the party
@@ -2380,8 +2509,13 @@ fn hunt(options: &BTreeMap<String, String>) -> Result<()> {
     use pokebrute::{
         client::Client,
         hunt::{self, Method, Verdict},
+        proof::{Place, Recorder},
         routine::{Traced, WorkerDriver},
-        session::keep::Claim,
+        search::SearchDriver,
+        session::{
+            evidence::{self, Way},
+            keep::Claim,
+        },
     };
     let directory = Path::new(options.get("--session").ok_or("Missing --session")?);
     require_crystal(directory)?;
@@ -2438,24 +2572,47 @@ fn hunt(options: &BTreeMap<String, String>) -> Result<()> {
     };
     let backend = backend(options)?;
     let mut client = Client::spawn_headless(&std::env::current_exe()?, directory, &backend)?;
-    let mut driver = WorkerDriver::start(&mut client)?;
-    if driver.game != game::Game::Crystal {
+    let mut worker = WorkerDriver::start(&mut client)?;
+    let bridge = find::Bridge::read(&backend)?;
+    // Records what a proof needs. An encounter opened at its checkpoint is
+    // provable when the run that made it kept the way there.
+    let mut driver = Recorder::new(&mut worker);
+    let mut unproven = None;
+    let mut power_on = start.clone();
+    if let Some(id) = from {
+        match evidence::load_route(directory, id) {
+            Ok(way) => {
+                driver.know(id, way.inputs);
+                power_on = way.start;
+            }
+            Err(error) => {
+                unproven = Some(format!(
+                    "how the checkpoint was reached is not known: {error}"
+                ));
+            }
+        }
+    }
+    if driver.game() != game::Game::Crystal {
         return Err(format!(
             "Worker reported {}; a hunt needs English Crystal 1.1",
-            driver.game.id()
+            driver.game().id()
         )
         .into());
     }
+    let method_label = method.map().map_or(method.name().to_owned(), |map| {
+        format!("{}/{map}", method.name())
+    });
     // Every hunt plays from power-on on this save. One opened at a kept
     // encounter does not, and that encounter is in the ledger already.
     let mut ledger = from
         .is_none()
         .then(|| {
-            let method = method.map().map_or(method.name().to_owned(), |map| {
-                format!("{}/{map}", method.name())
-            });
-            let bridge = find::Bridge::read(&backend)?;
-            let key = bridge.key(game::Game::Crystal, game::sha256(&start), None, method);
+            let key = bridge.key(
+                game::Game::Crystal,
+                game::sha256(&start),
+                None,
+                method_label.clone(),
+            );
             pokebrute::ledger::Ledger::open(directory, &key)
         })
         .transpose()?;
@@ -2475,8 +2632,8 @@ fn hunt(options: &BTreeMap<String, String>) -> Result<()> {
         } else {
             hunt_egg_once(&mut driver, target, frames, catch, fresh, ledger)
         };
-        hunted.map(|(hunted, seen)| {
-            eggs = Some(seen);
+        hunted.map(|(hunted, hunt)| {
+            eggs = Some(hunt);
             hunted
         })
     } else if options.contains_key("--trace") {
@@ -2484,6 +2641,8 @@ fn hunt(options: &BTreeMap<String, String>) -> Result<()> {
     } else {
         hunt_once(&mut driver, &asked, ledger.as_mut())
     };
+    let matched = driver.matched().cloned();
+    let end = driver.recorded();
     // Stop the worker first: that is when the in-game save is published.
     // A failed stop is reported with the match, not raised in its place.
     let stopped = client.stop();
@@ -2557,7 +2716,60 @@ fn hunt(options: &BTreeMap<String, String>) -> Result<()> {
     if let Some(error) = &hunted.catch_error {
         report["catch_error"] = serde_json::json!(error);
     }
-    if let Some(seen) = &eggs {
+    if let Some(hunt::Reading {
+        species_index: Some(species_index),
+        dvs: Some(dvs),
+        ..
+    }) = hunted.played.reading
+    {
+        let proven = || -> Result<PathBuf> {
+            let kept_at = eggs
+                .as_ref()
+                .map(|hunt| &hunt.base)
+                .or(hunted.match_checkpoint.as_ref())
+                .ok_or("the match has no checkpoint")?;
+            let saved = if hunted.saved {
+                let open = session::Session::open(directory)?;
+                if open.revision() <= save_revision {
+                    return Err("the save was not published".into());
+                }
+                Some((end.as_ref(), game::sha256(&open.save)))
+            } else {
+                None
+            };
+            let found = matched.as_ref();
+            if let (None, None, Some(id), Some(inputs)) = (
+                from,
+                &eggs,
+                &hunted.match_checkpoint,
+                found.and_then(|taken| taken.log.whole(None)),
+            ) {
+                let start = power_on.clone();
+                evidence::save_route(directory, id, &Way { start, inputs })?;
+            }
+            find::Evidence {
+                session: directory,
+                bridge: &bridge,
+                game: game::Game::Crystal,
+                model: find::receipt(directory, kept_at)?.model,
+                method: method_label.clone(),
+                start: Some(&power_on),
+                place: if odd_egg {
+                    Place::Party
+                } else {
+                    Place::Opponent
+                },
+                species_index,
+                dvs,
+            }
+            .publish(found, saved)
+        }();
+        let proven = proven
+            .map_err(|error| unproven.map_or(error.to_string(), |why| format!("{error}; {why}")));
+        find::describe(&mut report, proven);
+    }
+    if let Some(hunt) = &eggs {
+        let seen = &hunt.seen;
         // An egg is read from the party, so every attempt names what it
         // was. `tries` is the attempts made.
         report["eggs"] = seen
@@ -2719,6 +2931,7 @@ mod tests {
             },
             checkpoint: "cp".into(),
             session: None,
+            replay: None,
         };
         let target = pokebrute::search::Target::parse("15,10,10,10").unwrap();
         let result = finish_best(

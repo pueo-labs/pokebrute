@@ -12,6 +12,7 @@ pub mod checkpoint;
 #[cfg(all(test, unix))]
 mod crash_tests;
 pub mod durable;
+pub mod evidence;
 pub mod keep;
 pub mod library;
 pub mod starter_result;
@@ -246,6 +247,7 @@ pub fn remove_branch(directory: &Path) -> Result<()> {
         ("revisions", "saved progress"),
         ("exports", "an export"),
         ("keeps", "a keep"),
+        ("proofs", "a proof"),
     ] {
         let held = match fs::read_dir(directory.join(folder)) {
             Ok(mut entries) => entries.next().is_some(),

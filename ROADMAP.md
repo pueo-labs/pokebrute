@@ -14,6 +14,7 @@ Implemented so far (Windows gameplay evidence from 2026, and Linux headless game
 - A Crystal wild grass hunt plays from a blank cartridge to a caught, saved, and sealed keep over two save revisions. It was a species match, not a shiny.
 - English Red and Blue are admitted through the Yellow reader, with starter searches for all three Kanto starters and the Route 1 co-player.
 - Starter searches default to the game's best result (Crystal 15/10/10/10 shiny; Red, Blue, and Yellow 15/15/15/15), search up to 5,000,000 delays, and resume where the last run from the same start stopped, after Ctrl-C or a crash too. Each session keeps a ledger of what was played, so a replay is counted as a replay. Nine real hunts are analysed by `hunt-stats` and `hunt-charts` in the [hunt analysis](docs/hunt-analysis.md).
+- A saved starter and a matched wild encounter or Odd Egg get a proof that `pokebrute verify` replays from power-on. Tested on the commercial ROMs on Linux only. The desktop window's search writes none yet.
 - The GB Operator commands `cart-info`, `cart-dump`, `cart-verify`, and `cart-write` read cartridges and write a Game Boy save back after a backup, with read-back, on Linux.
 - `pokebrute mcp` serves the bounded commands to a local agent, confined to the sessions directory.
 - Measured worker admission is shared by the command line and the desktop search. It keeps one CPU for the foreground and, when the host reports memory, one worker-sized reserve measured from the newest worker.

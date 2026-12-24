@@ -109,6 +109,22 @@ fn run(arguments: &[&str]) -> serde_json::Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
+/// Play the proof a hunt printed, and return what `verify` said.
+fn verify(hunted: &serde_json::Value, rom: &Path, backend: &str) -> serde_json::Value {
+    assert_eq!(hunted["proof_error"], serde_json::Value::Null);
+    let checked = run(&[
+        "verify",
+        hunted["proof"]["directory"].as_str().unwrap(),
+        "--rom",
+        rom.to_str().unwrap(),
+        "--backend",
+        backend,
+    ]);
+    println!("proof: {} frames, {}", checked["frames"], checked["method"]);
+    assert_eq!(checked["result"], "verified");
+    checked
+}
+
 /// pret `PIDGEY`, the most common Route 29 grass species.
 const PIDGEY: u64 = 16;
 
@@ -171,11 +187,15 @@ fn a_wild_crystal_keep_is_caught_saved_and_sealed_from_a_blank_cartridge() {
     assert_eq!(met["sealed"], false);
     let id = met["match_checkpoint"].as_str().unwrap();
     assert!(met["next"].as_str().unwrap().contains(id));
+    // The match alone is proven at the encounter, and its catch, played by
+    // a later command from the checkpoint, is proven from power-on too.
+    assert_eq!(verify(&met, &rom, backend)["saved"], false);
     let kept = hunt_later(&["--checkpoint", id, "--catch"]);
     assert_eq!(kept["reading"], met["reading"]);
     assert_eq!(kept["trials"].as_array().unwrap().len(), 1);
     assert_eq!(kept["sealed"], true);
     assert_eq!(kept["fresh_boot_holds_it"], true);
+    assert_eq!(verify(&kept, &rom, backend)["saved"], true);
     let hunted = run(&[
         "hunt",
         "--session",
@@ -199,6 +219,7 @@ fn a_wild_crystal_keep_is_caught_saved_and_sealed_from_a_blank_cartridge() {
     );
     assert_eq!(hunted["sealed"], true);
     assert_eq!(hunted["fresh_boot_holds_it"], true);
+    assert_eq!(verify(&hunted, &rom, backend)["saved"], true);
     // Every trial names the table it came from and how it ended. Route 29
     // on foot, with no swarm and the route music, is the plain grass table.
     let trials = hunted["trials"].as_array().unwrap();
@@ -641,6 +662,7 @@ fn a_blank_cartridge_is_played_to_the_day_care_and_an_odd_egg_is_kept() {
     assert_eq!(hunted["saved_in_game"], true);
     assert_eq!(hunted["sealed"], true);
     assert_eq!(hunted["fresh_boot_holds_it"], true);
+    assert_eq!(verify(&hunted, &rom, backend)["saved"], true);
     let keep = &hunted["keep"];
     assert_eq!(keep["method"], "odd_egg");
     assert_eq!(keep["map"], "DAY_CARE");
