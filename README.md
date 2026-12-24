@@ -2,7 +2,9 @@
 
 **Find the perfect starter or a shiny, in your own game, through play alone.** Pull the save off your cartridge, let PokéBrute play thousands of attempts for you in an emulator, and put the result back on your cartridge to keep playing.
 
-![The PokéBrute desktop window playing Pokémon Crystal, with a shiny Cyndaquil in the team panel](docs/images/desktop-crystal.png)
+![The desktop window's hunt panel: a starter search in progress with the best stats so far, and the shiny Cyndaquil it found, ready to keep or discard](docs/images/hunt-panels.png)
+
+*The desktop window's side panel during a starter search, and the result it offers. The game view is left out of these images. They are drawn by the app's own rendering test from sample data.*
 
 > **Status: version 0.4.0 is a source-only development preview.** <!-- current:version --> There are no binary packages yet; build it from the [development guide](docs/development.md). Windows and Linux have gameplay evidence; macOS is built and tested in CI only. See [what works today](#what-works-today) and the [roadmap](ROADMAP.md).
 
@@ -22,6 +24,8 @@ Your saves get the same care. Every write is backed up first, checked before and
 | **Cartridge reader** | Dumps a cartridge's game, save, and clock through an Epilogue GB Operator. It writes a hunted save back only after a backup, and confirms it byte for byte. | Game Boy and Color (read and write), Game Boy Advance (read) |
 | **Desktop window** | Shows the live game with sound, keyboard and gamepad controls, 1x to 4x speed, and a team panel. It can run a starter search in the background while you keep playing. | Yellow and Crystal (Red and Blue not yet inspected) |
 | **Agent tools** | `pokebrute mcp` gives a local AI agent the same bounded commands. None of them edits a save. | All of the above |
+
+![The Library screen: what each saved game holds, read only, and the steps for taking a save to a cartridge](docs/images/library.png)
 
 Supported builds are English Red, Blue, and Yellow, and Crystal 1.1, identified by exact ROM hash. Other builds are refused. Details and evidence for each feature are in the [development guide](docs/development.md#what-works-now).
 
