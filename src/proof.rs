@@ -1026,4 +1026,65 @@ mod tests {
         };
         assert!(Recorder::new(&mut late).log().whole(None).is_none());
     }
+
+    #[test]
+    fn a_gen_3_proof_compares_the_whole_starter_from_a_blank_flash() {
+        use crate::game::{
+            gen3::tests::{record, write_slot},
+            leafgreen::tests::Memory,
+        };
+        let game = Game::LeafGreen;
+        let team = [record(4, 0x1234_5678, 0x0007_0009, 0x2bad_cafe)];
+        let mut memory = Memory::blank();
+        memory.give(&team[0]);
+        let mut sram = game.blank_save();
+        write_slot(game, &mut sram, 1, &team);
+        let played = Replayed {
+            before: memory.0.clone(),
+            model: 0,
+            found: memory.0.clone(),
+            end: memory.0,
+            sram,
+        };
+        let (mut proof, _) = proven();
+        let starter = Starter::read(&team[0]).unwrap().0;
+        proof.schema_version = GEN3_SCHEMA_VERSION;
+        proof.game_id = game.id().into();
+        proof.model = 0;
+        proof.found.species_index = 4;
+        proof.found.dvs = None;
+        proof.found.starter = Some(starter);
+        proof.found.memory_sha256 = game::sha256(&played.found);
+        proof.saved = Some(Saved {
+            memory_sha256: game::sha256(&played.end),
+            sram_sha256: game::sha256(&played.sram),
+        });
+        let failed = |proof: &Proof, start: &[u8]| -> Vec<&'static str> {
+            compare(proof, game, ROM, start, &played)
+                .unwrap()
+                .into_iter()
+                .filter(|check| !check.ok)
+                .map(|check| check.name)
+                .collect()
+        };
+        let read = Proof::read(&serde_json::to_vec(&proof).unwrap()).unwrap();
+        assert_eq!(read, proof);
+        assert_eq!(failed(&read, &game.blank_save()), [""; 0]);
+        // A flash of zeros is neither new nor a save, and the finished save
+        // already carries the starter.
+        assert_eq!(
+            failed(&proof, &vec![0; game.save_bytes()]),
+            ["starting save is blank or reads"]
+        );
+        assert_eq!(failed(&proof, &played.sram), ["not in the starting party"]);
+        // The same roll for another trainer is another starter.
+        proof.found.starter.as_mut().unwrap().secret_id += 1;
+        assert_eq!(
+            failed(&proof, &game.blank_save()),
+            [
+                "species, personality, IVs, and trainer",
+                "party in the final save"
+            ]
+        );
+    }
 }
