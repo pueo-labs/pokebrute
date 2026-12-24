@@ -110,6 +110,10 @@ impl Store {
         !self.game.same_save_block(save, &self.save)
     }
 
+    pub(super) fn would_publish(&self, save: &[u8]) -> bool {
+        self.recovery.is_some() || !self.game.same_progress(save, &self.save)
+    }
+
     pub(super) fn sequence(&self) -> u64 {
         self.head.as_ref().map_or(0, |revision| revision.sequence)
     }
@@ -261,6 +265,14 @@ pub(super) fn publish(root: &Path, name: &str, files: &[(&str, &[u8])]) -> Resul
     match fs::symlink_metadata(&target) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
+        // An earlier call can rename and then fail to sync the directory. The
+        // same files under the same name are that publication: finish it.
+        // Anything else there is evidence and is never replaced.
+        Ok(_) if holds(&target, files) => {
+            sync_directory(&target)?;
+            sync_directory(root)?;
+            return Ok(target);
+        }
         Ok(_) => return Err("Save publication target already exists".into()),
     }
     let pending = root.join(format!(".pending-{}", unique_name()?));
@@ -279,6 +291,19 @@ pub(super) fn publish(root: &Path, name: &str, files: &[(&str, &[u8])]) -> Resul
     fs::rename(&pending, &target)?;
     sync_directory(root)?;
     Ok(target)
+}
+
+/// Whether `directory` holds exactly these files with exactly these bytes.
+fn holds(directory: &Path, files: &[(&str, &[u8])]) -> bool {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries.count(),
+        Err(_) => return false,
+    };
+    entries == files.len()
+        && files.iter().all(|(file, bytes)| {
+            game::read_bounded(&directory.join(file), bytes.len(), "published file")
+                .is_ok_and(|found| found == *bytes)
+        })
 }
 
 pub(super) fn sync_directory(path: &Path) -> Result<()> {
@@ -330,6 +355,36 @@ mod tests {
             .iter()
             .fold(0u8, |sum, value| sum.wrapping_add(*value));
         bytes
+    }
+
+    /// A rename followed by a failed directory sync leaves the revision on
+    /// disk and the store behind it. The next save must finish it.
+    #[test]
+    fn a_publication_that_stopped_after_its_rename_is_finished() {
+        let scratch = Scratch::new();
+        let original = baseline();
+        let open = || Store::open(scratch.0.clone(), "test", Game::Yellow, original.clone());
+        let mut changed = original.clone();
+        changed[PROGRESS] = 7;
+        // Another store at the same head stands in for the call that failed.
+        let mut behind = open().unwrap();
+        assert_eq!(open().unwrap().persist(&changed).unwrap(), 1);
+        assert!(behind.would_publish(&changed));
+        assert_eq!(behind.persist(&changed).unwrap(), 1);
+        assert!(!behind.would_publish(&changed));
+        changed[PROGRESS] = 8;
+        assert_eq!(behind.persist(&changed).unwrap(), 2);
+
+        // Different bytes under the same name are never adopted or replaced.
+        let mut other = original.clone();
+        other[PROGRESS] = 9;
+        let kept = fs::read(scratch.0.join("revision-00000000000000000001/save.sav")).unwrap();
+        let files: [(&str, &[u8]); 1] = [("save.sav", &other)];
+        assert!(publish(&scratch.0, "revision-00000000000000000001", &files).is_err());
+        assert_eq!(
+            fs::read(scratch.0.join("revision-00000000000000000001/save.sav")).unwrap(),
+            kept
+        );
     }
 
     #[test]

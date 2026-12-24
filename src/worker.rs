@@ -4,7 +4,9 @@ use pokebrute::{
     control::{Control, Owner},
     game::{self, observe::SNAPSHOT_BYTES},
     probe,
-    protocol::{Command, Header, MAX_AUDIO_FRAMES, Reply, Segment, VERSION, write_reply},
+    protocol::{
+        Command, Header, MAX_AUDIO_FRAMES, Reply, Segment, VERSION, write_publishing, write_reply,
+    },
     session::{
         Session,
         checkpoint::{self, Capture},
@@ -85,6 +87,8 @@ pub(crate) struct Outcome {
     pub(crate) error: Option<String>,
     pub(crate) save_error: Option<String>,
     pub(crate) stopping: bool,
+    /// A new in-game save seen unchanged, for `publish_due` to publish.
+    pub(crate) due: Option<Vec<u8>>,
 }
 
 impl<R: CoreRuntime> Worker<R> {
@@ -208,15 +212,23 @@ impl<R: CoreRuntime> Worker<R> {
             }
         };
         if self.session.game.inspect_save(&bytes).is_ok() {
-            if self.observed_save.as_ref() == Some(&bytes)
-                && let Err(reason) = self.session.persist(&bytes)
-            {
-                out.save_error = Some(reason.to_string());
-                self.control.transition(Owner::Paused);
+            if self.observed_save.as_ref() == Some(&bytes) && self.session.would_publish(&bytes) {
+                out.due = Some(bytes.clone());
             }
             self.observed_save = Some(bytes);
         } else {
             self.observed_save = None;
+        }
+    }
+
+    /// Publish the save `autosave` found. It is separate so that the client
+    /// can be told first.
+    pub(crate) fn publish_due(&mut self, out: &mut Outcome) {
+        if let Some(bytes) = out.due.take()
+            && let Err(reason) = self.session.persist(&bytes)
+        {
+            out.save_error = Some(reason.to_string());
+            self.control.transition(Owner::Paused);
         }
     }
 
@@ -445,6 +457,10 @@ fn serve_lines<R: CoreRuntime, I: Read, O: Write>(
         let command: Command = serde_json::from_str(&line)?;
         let mut out = Outcome::default();
         worker.handle(command, &mut out)?;
+        if out.due.is_some() {
+            write_publishing(output)?;
+            worker.publish_due(&mut out);
+        }
         let audio = if worker.audio {
             worker.runtime.read_audio(MAX_AUDIO_FRAMES)
         } else {
@@ -1095,6 +1111,8 @@ mod tests {
         // Frame 180: stable across 60 frames! Now it persists.
         worker.frame = 180;
         worker.autosave(&mut out);
+        assert_eq!(worker.session.revision(), 0);
+        worker.publish_due(&mut out);
         assert_eq!(worker.session.revision(), 1);
         assert!(out.save_error.is_none());
 

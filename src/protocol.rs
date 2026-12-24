@@ -2,7 +2,7 @@ use crate::{Result, control::Owner, game::observe::SNAPSHOT_BYTES};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 pub const FRAME_BYTES: usize = 160 * 144 * 4;
 /// Two snapshots from consecutive frames, so readers can reject torn state.
 pub const MEMORY_BYTES: usize = 2 * SNAPSHOT_BYTES;
@@ -155,9 +155,28 @@ pub fn write_reply(writer: &mut impl Write, reply: &Reply) -> Result<()> {
     Ok(())
 }
 
+/// Tell the client that files are being published before the reply, so its
+/// watchdog allows the disk the time a publish may take. It is a zero length
+/// where a reply's metadata length would be.
+pub fn write_publishing(writer: &mut impl Write) -> Result<()> {
+    writer.write_all(&0u32.to_le_bytes())?;
+    writer.flush()?;
+    Ok(())
+}
+
 pub fn read_reply(reader: &mut impl Read) -> Result<Reply> {
+    read_reply_with(reader, || {})
+}
+
+/// Read one reply, calling `publishing` if the worker first says it is
+/// publishing files. A second notice for the same reply is refused.
+pub fn read_reply_with(reader: &mut impl Read, publishing: impl FnOnce()) -> Result<Reply> {
     let mut length = [0; 4];
     reader.read_exact(&mut length)?;
+    if length == [0; 4] {
+        publishing();
+        reader.read_exact(&mut length)?;
+    }
     let length = u32::from_le_bytes(length) as usize;
     if length == 0 || length > MAX_METADATA {
         return Err("Invalid worker metadata length".into());
@@ -265,5 +284,31 @@ mod tests {
         assert!(Command::schedule_frames(&[segment(0)]).is_err());
         assert!(Command::schedule_frames(&[segment(7000), segment(201)]).is_err());
         assert!(Command::schedule_frames(&vec![segment(1); MAX_SEGMENTS + 1]).is_err());
+    }
+
+    #[test]
+    fn one_publishing_notice_may_come_before_a_reply() {
+        let reply = Reply {
+            header: Header {
+                memory_bytes: 0,
+                audio_frames: 0,
+                ..header()
+            },
+            pixels: Vec::new(),
+            memory: Vec::new(),
+            audio: Vec::new(),
+        };
+        let mut wire = Vec::new();
+        write_publishing(&mut wire).unwrap();
+        write_reply(&mut wire, &reply).unwrap();
+        let mut told = false;
+        let read = read_reply_with(&mut wire.as_slice(), || told = true).unwrap();
+        assert!(told);
+        assert_eq!(read.header.frame, 7);
+        // A worker that only repeats the notice cannot hold the client.
+        let mut twice = Vec::new();
+        write_publishing(&mut twice).unwrap();
+        twice.extend_from_slice(&wire);
+        assert!(read_reply(&mut twice.as_slice()).is_err());
     }
 }

@@ -1,6 +1,6 @@
 use crate::{
     Result,
-    protocol::{Command, Reply, read_reply},
+    protocol::{Command, Reply, read_reply_with},
 };
 use std::{
     io::{BufReader, Write},
@@ -154,10 +154,23 @@ impl Client {
             serde_json::to_writer(&mut *input, &command)?;
             input.write_all(b"\n")?;
             input.flush()?;
-            read_reply(self.output.as_mut().ok_or("Worker output is closed")?)
+            let pending = &self.pending;
+            read_reply_with(
+                self.output.as_mut().ok_or("Worker output is closed")?,
+                || {
+                    // The emulated frames are done and the game's save is being
+                    // published. A slow disk must not end the worker partway.
+                    *pending.lock().unwrap() = Some((Instant::now(), limit.max(PUBLISH_LIMIT)));
+                },
+            )
         })();
         *self.pending.lock().unwrap() = None;
         result
+    }
+
+    /// Whether the worker process is still running.
+    pub fn alive(&mut self) -> bool {
+        matches!(self.child.lock().unwrap().try_wait(), Ok(None))
     }
 
     pub fn stop(&mut self) -> Result<()> {

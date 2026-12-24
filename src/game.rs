@@ -405,7 +405,8 @@ pub fn inspect_yellow_save(save: &[u8]) -> Result<SaveSummary> {
         return Err("The Gen 1 main save checksum does not match".into());
     }
     let count = save[0x2f2c] as usize;
-    if !(1..=6).contains(&count) || save[0x2f2d + count] != 0xff {
+    // Zero is a save made before the first Pokemon, which the game allows.
+    if count > 6 || save[0x2f2d + count] != 0xff {
         return Err("Invalid Gen 1 party count or terminator".into());
     }
     let mut party = Vec::with_capacity(count);
@@ -788,6 +789,23 @@ mod tests {
             assert_eq!(dvs.hp, mask);
         }
     }
+    /// The game can save before Oak or the rival scene gives a Pokemon.
+    #[test]
+    fn a_gen1_save_from_before_the_first_pokemon_is_valid() {
+        let mut save = synthetic_save();
+        save[0x2f2c] = 0;
+        save[0x2f2d] = 0xff;
+        checksum(&mut save);
+        assert!(inspect_yellow_save(&save).unwrap().party.is_empty());
+        // The empty list still needs its terminator, and blank memory of
+        // either kind is not a save.
+        save[0x2f2d] = 0;
+        checksum(&mut save);
+        assert!(inspect_yellow_save(&save).is_err());
+        assert!(inspect_yellow_save(&vec![0; SAVE_SIZE]).is_err());
+        assert!(inspect_yellow_save(&vec![0xff; SAVE_SIZE]).is_err());
+    }
+
     #[test]
     fn rejects_corruption_and_structurally_invalid_checksummed_saves() {
         let mut save = synthetic_save();

@@ -97,7 +97,11 @@ the user what happened.
   not read` hand the game back: the user decides, in the window.
 - `travel`: `arrived` true is success. Otherwise `handback` names the
   reason, with the same words.
-- `hunt` trial outcomes: `matched`, `fled_by_us`, `fled_by_pokemon`,
+- A `hunt` match, and a shiny that is not the target (`stop` is `other
+  shiny`), is kept as `match_checkpoint`. Tell the user, and pass it as
+  `checkpoint` with `catch` when they want it caught. Never set
+  `pass_shinies` unless the user asked for that.
+- `hunt` trial outcomes: `matched`, `other_shiny`, `fled_by_us`, `fled_by_pokemon`,
   `fainted`, `unreadable`. With `catch`, the catch ends as `caught`, `no
   balls`, `party full`, `gone`, `fainted`, `unreadable`, or `frame budget`.
   `sealed` true is the only sign that a keep record was written.

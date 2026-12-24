@@ -130,6 +130,9 @@ pub struct Trial {
     pub flee_risk: Option<FleeRisk>,
     pub verdict: Verdict,
     pub outcome: Outcome,
+    /// What was met, filled in as the trial is logged. Absence is unread.
+    pub species_index: Option<u8>,
+    pub dvs: Option<Dvs>,
 }
 
 /// How a judged wild battle ended for the hunt. A match is handed back with
@@ -138,6 +141,9 @@ pub struct Trial {
 pub enum Outcome {
     /// The target matched and the controller went back with the battle open.
     Matched,
+    /// It is shiny but not the target. The controller went back with the
+    /// battle open; a shiny is never fled from unless asked.
+    OtherShiny,
     /// RUN was confirmed and the battle ended.
     FledByUs,
     /// The game's text said the wild Pokemon fled, or that Teleport, Roar,
@@ -156,6 +162,7 @@ impl Outcome {
     pub fn label(self) -> &'static str {
         match self {
             Outcome::Matched => "matched",
+            Outcome::OtherShiny => "other_shiny",
             Outcome::FledByUs => "fled_by_us",
             Outcome::FledByPokemon => "fled_by_pokemon",
             Outcome::Fainted => "fainted",
@@ -347,8 +354,9 @@ impl WorkerLog {
     }
 
     /// Record one judged wild battle, including an unreadable one.
-    pub fn note(&mut self, trial: Trial, dvs: Option<Dvs>) {
+    pub fn note(&mut self, mut trial: Trial, dvs: Option<Dvs>) {
         let verdict = trial.verdict;
+        trial.dvs = dvs;
         self.trials.push(trial);
         self.record(verdict, dvs);
     }
@@ -531,6 +539,10 @@ fn trial_value(trial: &Trial, method: Method) -> serde_json::Value {
         "grass_swarm": trial.grass_swarm,
         "rate_music": trial.rate_music,
         "outcome": trial.outcome.label(),
+        "species": trial.species_index.map(methods::species_name),
+        "species_index": trial.species_index,
+        "dvs": trial.dvs,
+        "shiny": trial.dvs.as_ref().map(gen2_shiny),
         "flee_risk": trial.flee_risk.map(|risk| match risk {
             FleeRisk::Sometimes => "sometimes",
             FleeRisk::Often => "often",
@@ -649,6 +661,21 @@ pub fn play(
     target: Target,
     budget: u64,
 ) -> crate::Result<Played> {
+    play_passing(driver, method, target, budget, false)
+}
+
+/// The stop word for a shiny that is not the target.
+pub const OTHER_SHINY: &str = "other shiny";
+
+/// `play`, and with `pass_shinies` the hunt also runs from a shiny that is
+/// not the target. Without it that shiny stops the hunt.
+pub fn play_passing(
+    driver: &mut impl Driver,
+    method: Method,
+    target: Target,
+    budget: u64,
+    pass_shinies: bool,
+) -> crate::Result<Played> {
     admit(Game::Crystal, method)?;
     let Some(map) = method.map() else {
         return Err(
@@ -760,6 +787,16 @@ pub fn play(
                     Verdict::Unreadable => {
                         log.note(seen.unreadable(reading.species_index), None);
                         break "unreadable";
+                    }
+                    Verdict::Flee
+                        if !pass_shinies && reading.dvs.as_ref().is_some_and(gen2_shiny) =>
+                    {
+                        log.note(
+                            seen.fled(Outcome::OtherShiny, reading.species_index),
+                            reading.dvs,
+                        );
+                        matched = Some(reading);
+                        break OTHER_SHINY;
                     }
                     Verdict::Flee => pending = Some((reading, seen)),
                 }
@@ -1531,6 +1568,8 @@ impl Seen {
             flee_risk: species_index.and_then(flee_risk),
             verdict,
             outcome,
+            species_index,
+            dvs: None,
         }
     }
 }
@@ -2021,6 +2060,38 @@ mod tests {
         assert_eq!(trapped.log.readable(), 0);
         assert_eq!(trapped.log.failures(), 0);
         assert!(trapped.reading.is_none());
+    }
+
+    #[test]
+    fn a_shiny_that_is_not_the_target_stops_the_hunt_unless_passed() {
+        let shiny = dvs(10, 10, 10, 10);
+        let grass = Method::WildGrass { map: "ROUTE_29" };
+        let met = || {
+            script_of([
+                overworld(),
+                battle(shiny, "▶FIGHT  PKMN"),
+                battle(shiny, "▶PACK   RUN"),
+                battle(shiny, " PACK  ▶RUN"),
+                got_away(),
+                other_map(),
+            ])
+        };
+        for target in [Target::PerfectShiny, Target::PerfectDvs, Target::Species(1)] {
+            let mut driver = met();
+            let played = play(&mut driver, grass, target, 10_000).unwrap();
+            assert_eq!(played.stop, OTHER_SHINY, "{target:?}");
+            assert_eq!(played.reading.unwrap().dvs, Some(shiny));
+            // It walked into the battle and pressed nothing after that.
+            assert_eq!(driver.presses, vec![crate::routine::RIGHT]);
+            let trial = &played.log.trials()[0];
+            assert_eq!(trial.verdict, Verdict::Flee);
+            assert_eq!(trial.outcome, Outcome::OtherShiny);
+            assert_eq!(trial.dvs, Some(shiny));
+            assert_eq!(report(&played, None)["trials"][0]["shiny"], true);
+        }
+        let passed = play_passing(&mut met(), grass, Target::PerfectShiny, 10_000, true).unwrap();
+        assert_eq!(passed.stop, "wrong map");
+        assert_eq!(passed.log.trials()[0].outcome, Outcome::FledByUs);
     }
 
     #[test]

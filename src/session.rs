@@ -469,6 +469,12 @@ impl Session {
         self.store.acknowledge_recovery();
     }
 
+    /// Whether `persist` would write files for `save` or refuse it. This is
+    /// wider than `unpublished`, which compares only the main save block.
+    pub fn would_publish(&self, save: &[u8]) -> bool {
+        self.store.would_publish(save)
+    }
+
     pub fn persist(&mut self, save: &[u8]) -> Result<u64> {
         self.store.persist(save)
     }
