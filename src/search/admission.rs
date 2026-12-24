@@ -16,6 +16,8 @@ pub(super) trait Crew {
     fn start(&mut self, workers: usize);
     /// Ask workers to rest after their current attempts, or to go on.
     fn rest(&mut self, workers: Range<usize>, rest: bool);
+    /// A worker that wakes waits through the delays the others took meanwhile.
+    fn catches_up(&self) -> bool;
     /// Ask workers to end after their current attempts.
     fn retire(&mut self, workers: Range<usize>);
     fn resting(&self, worker: usize) -> bool;
@@ -71,9 +73,9 @@ const MAX_WINDOW: Duration = Duration::from_secs(30);
 /// How long workers rest after a comparison they lost: twice as long each
 /// time, and at first this long. When the workers that ran all along were no
 /// faster or slower than before, the machine is steady and the comparison is
-/// likely to come out the same.
+/// likely to come out the same. They wake sooner when the rate of the others
+/// changes, but never before the first of these, doubled each time, is over.
 const MIN_REST: Duration = Duration::from_secs(2);
-const MIN_STEADY_REST: Duration = Duration::from_secs(10);
 const MAX_REST: Duration = Duration::from_secs(120);
 
 /// How often memory is read while workers rest.
@@ -114,7 +116,11 @@ pub(super) fn admit(crew: &mut impl Crew, requested: usize, cpu_limit: usize) ->
         if let Some(before) = &before
             && short(before, &now).is_some()
         {
-            match compare(crew, &newest, before.attempts_per_second, &mut done) {
+            // Waking workers that catch up costs the others little while most
+            // of the CPUs are free. Beyond that it costs more the longer they
+            // rested, so only a change on the machine is worth it.
+            let costly = crew.catches_up() && newest.end * 2 > cpu_limit;
+            match compare(crew, &newest, before.attempts_per_second, costly, &mut done) {
                 Ok(with) => now = with,
                 Err(reason) => break reason,
             }
@@ -140,15 +146,17 @@ pub(super) fn admit(crew: &mut impl Crew, requested: usize, cpu_limit: usize) ->
 }
 
 /// Measure without and with the newest workers until they add enough, and
-/// return the rate with them. `known` is the last rate without them. Err says
-/// why admission ends instead.
+/// return the rate with them. `known` is the last rate without them. When
+/// waking them is `costly`, they rest on a steady machine until the rate of
+/// the others changes. Err says why admission ends instead.
 fn compare(
     crew: &mut impl Crew,
     newest: &Range<usize>,
     mut known: f64,
+    costly: bool,
     done: &mut Admitted,
 ) -> std::result::Result<AdmissionStep, String> {
-    let mut rest = Duration::ZERO;
+    let (mut floor, mut rest) = (Duration::ZERO, Some(Duration::ZERO));
     let mut verdict = None;
     loop {
         let ended = verdict.clone().unwrap_or_else(|| SEARCH_ENDED.to_owned());
@@ -163,6 +171,7 @@ fn compare(
         }
         let from = crew.now();
         let mut looked = None;
+        let mut watch = Watch::new(crew, newest.start, known);
         loop {
             let now = crew.now();
             // A resting worker still takes memory. When the host runs short
@@ -175,7 +184,8 @@ fn compare(
                     return Err(reason);
                 }
             }
-            if now - from >= rest {
+            let changed = watch.changed(crew);
+            if rest.is_some_and(|rest| now - from >= rest) || (changed && now - from >= floor) {
                 break;
             }
             if crew.over() {
@@ -204,7 +214,7 @@ fn compare(
             return Err(ended);
         };
         let short = short(&without, &with);
-        let steady = (without.attempts_per_second - known).abs() <= known / 4.0;
+        let steady = !differs(without.attempts_per_second, known);
         known = without.attempts_per_second;
         done.steps.extend([without, with.clone()]);
         if short.is_none() {
@@ -213,8 +223,54 @@ fn compare(
         }
         done.admitted = newest.start;
         verdict = short;
-        let least = if steady { MIN_STEADY_REST } else { MIN_REST };
-        rest = (rest * 2).clamp(least, MAX_REST);
+        floor = (floor * 2).clamp(MIN_REST, MAX_REST);
+        rest = match (steady, costly) {
+            (false, _) => Some(floor),
+            (true, false) => Some((floor * 5).min(MAX_REST)),
+            (true, true) => None,
+        };
+    }
+}
+
+/// More than a quarter faster or slower.
+fn differs(rate: f64, known: f64) -> bool {
+    (rate - known).abs() > known / 4.0
+}
+
+/// Watches the rate of the workers that run while others rest.
+struct Watch {
+    workers: usize,
+    known: f64,
+    from: Duration,
+    count: u32,
+    /// Windows in a row that differed. One can be noise.
+    different: u32,
+}
+
+impl Watch {
+    fn new(crew: &impl Crew, workers: usize, known: f64) -> Self {
+        Self {
+            workers,
+            known,
+            from: crew.now(),
+            count: crew.finished(),
+            different: 0,
+        }
+    }
+
+    /// The rate has changed from the known one, for two windows by now.
+    fn changed(&mut self, crew: &impl Crew) -> bool {
+        let (elapsed, done) = (crew.now() - self.from, crew.finished() - self.count);
+        if elapsed >= MAX_WINDOW || (elapsed >= PAIR_WINDOW && done as usize >= 20 * self.workers) {
+            let rate = f64::from(done) / elapsed.as_secs_f64();
+            self.different = if differs(rate, self.known) {
+                self.different + 1
+            } else {
+                0
+            };
+            (self.from, self.count) = (crew.now(), crew.finished());
+        }
+        self.different >= 2
     }
 }
 
@@ -325,6 +381,7 @@ mod tests {
         first_ends: f64,
         /// The worker that does not start.
         broken: Option<usize>,
+        catches_up: bool,
         /// Seconds that workers were resting, one worker at a time.
         rested: f64,
     }
@@ -348,6 +405,7 @@ mod tests {
                 end,
                 first_ends: f64::INFINITY,
                 broken: None,
+                catches_up: false,
                 rested: 0.0,
             }
         }
@@ -375,6 +433,9 @@ mod tests {
                 worker.rest = rest;
                 worker.plays_at = self.clock.as_secs_f64() + 0.1;
             }
+        }
+        fn catches_up(&self) -> bool {
+            self.catches_up
         }
         fn retire(&mut self, workers: Range<usize>) {
             for worker in &mut self.workers[workers] {
@@ -447,12 +508,15 @@ mod tests {
                 let busy = (from..from + length).contains(&at);
                 if busy { 140.0 } else { 270.0 * workers as f64 }
             };
-            let mut machine = Machine::new(speed, 1e9);
-            let done = admit(&mut machine, 8, 15);
-            assert_eq!(done.admitted, 8, "{length} s from {from}: {}", done.reason);
-            let late = machine.clock.as_secs_f64() - from - length;
-            assert!(late < length.max(4.0) + 16.0, "{length} s: {late} s later");
-            assert_eq!(machine.running(), 8);
+            for catches_up in [false, true] {
+                let mut machine = Machine::new(speed, 1e9);
+                machine.catches_up = catches_up;
+                let done = admit(&mut machine, 8, 15);
+                assert_eq!(done.admitted, 8, "{length} s from {from}: {}", done.reason);
+                let late = machine.clock.as_secs_f64() - from - length;
+                assert!(late < length.max(4.0) + 16.0, "{length} s: {late} s later");
+                assert_eq!(machine.running(), 8);
+            }
         }
     }
 
@@ -468,6 +532,26 @@ mod tests {
         assert!(machine.rested > 0.94 * 4.0 * 1800.0, "{}", machine.rested);
         // They look for the end of the search themselves then.
         assert_eq!(machine.running(), 8);
+    }
+
+    #[test]
+    fn workers_that_catch_up_wake_on_a_full_machine_only_when_it_changes() {
+        let mut machine = Machine::new(|_, workers| 260.0 * workers.min(4) as f64, 1800.0);
+        machine.catches_up = true;
+        let done = admit(&mut machine, 8, 15);
+        assert_eq!((done.admitted, counts(&done)), (4, vec![1, 2, 4, 8, 4, 8]));
+
+        // Other work leaves room for four, until it ends.
+        let speed = |at: f64, workers: usize| {
+            let (each, most) = if at < 100.0 { (150.0, 4) } else { (260.0, 16) };
+            each * workers.min(most) as f64
+        };
+        let mut machine = Machine::new(speed, 1800.0);
+        machine.catches_up = true;
+        let done = admit(&mut machine, 8, 15);
+        assert_eq!(done.admitted, 8);
+        let clock = machine.clock.as_secs_f64();
+        assert!((100.0..115.0).contains(&clock), "{clock}");
     }
 
     #[test]

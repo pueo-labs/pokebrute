@@ -2218,6 +2218,10 @@ impl<V: Roll> admission::Crew for Team<'_, '_, V> {
         }
     }
 
+    fn catches_up(&self) -> bool {
+        !Share::<V>::WHOLE_GAMES
+    }
+
     fn retire(&mut self, workers: std::ops::Range<usize>) {
         for slot in &self.slots[workers] {
             slot.retire.store(true, Ordering::Release);
