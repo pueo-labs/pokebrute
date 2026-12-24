@@ -21,7 +21,7 @@ pub const DOWN: u8 = 128;
 
 /// Frames of one waiting request. A worker that does not answer in time is
 /// ended, and a wait must not get there on a machine that is full of other work.
-const IDLE_FRAMES: u64 = 600;
+const IDLE_FRAMES: u64 = 120;
 
 /// Executes schedules and returns the observation after them.
 pub trait Driver {
