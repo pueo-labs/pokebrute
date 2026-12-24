@@ -1757,12 +1757,15 @@ mod tests {
             ["hunt", "--session", "s", "--map", "ROUTE_29", "--target", "species:161", "--frames", "9000", "--catch"]
         );
         assert_eq!(
-            arguments_of(
+            planned(
                 "hunt",
                 json!({ "session": "s", "map": "ROUTE_29", "frames": 9000, "checkpoint": "checkpoint-1-2-0", "pass_shinies": true })
-            )[7..],
+            )
+            .unwrap()[7..],
             ["--checkpoint", "checkpoint-1-2-0", "--pass-shinies"]
         );
+        let not_one = json!({ "session": "s", "map": "M", "frames": 1, "checkpoint": "--catch" });
+        assert!(planned("hunt", not_one).is_err());
         // The catch is its own explicit argument and is off without it.
         assert!(
             !planned("hunt", json!({ "session": "s", "map": "M", "frames": 1 }))
