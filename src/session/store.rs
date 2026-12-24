@@ -281,6 +281,9 @@ impl Store {
         // untouched SRAM and changes only in the game's scratch memory, which
         // Gen 1 rewrites whenever a battle decompresses Pokemon pictures.
         if self.game.same_progress(bytes, &self.save) {
+            // After going back the game saved what the head holds, so play
+            // goes on from the head.
+            self.gone_back = None;
             return Ok(self.sequence());
         }
         // Half a save holds nothing new. The finished one is published.

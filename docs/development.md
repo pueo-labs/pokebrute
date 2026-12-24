@@ -526,9 +526,15 @@ Measured on 2026-12-24 (Linux, 16-thread development laptop held at 1.4 GHz and 
 
 The load of other programs was not controlled, so these are not the limits of an idle machine.
 
-SHINYHUNT
+One hunt with `--target shiny --workers 12 --catch` ran the same day on the same laptop with less other work (load average 7.5 at the start, 22.6 at the end). Admission measured 4.1, 7.1, 10.9, 13.2, and 15.5 trials per second at 1, 2, 4, 8, and 12 workers. It met a shiny Sentret (Attack 6, Defense, Speed, and Special 10) on trial 10,347 after 12 min 56 s, 13.3 trials per second, with no repeat found. Its worker had waited 7 frames. It was kept, then caught with one ball and saved as revision 2; the fresh boot held it, `pokebrute verify` replayed its 945,232 frames from power-on with every check passing, and revision 1 was unchanged. One hunt says nothing about the odds.
 
-TESTS
+With the starter search's window of 20 attempts, the first try at that hunt stopped at one worker: 3.8 trials per second with one, 4.9 with two. Encounters come at random intervals, so a hunt now measures 80 trials per worker or 30 seconds. Admission therefore takes a few minutes, and a short hunt is better run with `--admission fixed`.
+
+What is tested where:
+
+- On the real ROM (`tests/native_finds.rs`, Linux): two finds at once, the choice of either and the exports of both; a hunt after a catch whose save holds both; a hunt killed at 24 points and a catch killed at 22; a killed worker; SIGTERM; a catch without balls; a full disk, on a small file system in memory. The full disk needs user namespaces.
+- On scripts and models: the two repeat rules with their known-bad inputs, a shiny against better DVs, a find whose copy fails, a find whose worker died, and every state a power cut can leave.
+- Not tested: fishing and headbutt hunts with several workers on the real ROM, and any of it on Windows or macOS.
 
 Not built: hunts with several workers in the desktop window, and going back to a find that has to be played in the window (a shiny in a kind of battle the hunt does not play) after a newer save.
 

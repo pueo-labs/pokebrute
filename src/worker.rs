@@ -1301,13 +1301,14 @@ mod tests {
         assert!(out.export.is_none() && out.save_error.is_some());
         assert_eq!(worker.session.revision(), 1);
         assert_eq!(worker.session.revision_save(1).unwrap(), progress);
-        // The next in-game save is.
+        // Once the game saves what the newest revision holds, play is there
+        // again, and it can be exported.
         worker.runtime.save_bytes = progress;
-        worker
-            .handle(Command::Flush, &mut Outcome::default())
-            .unwrap();
-        assert_eq!(worker.session.revision(), 2);
-        assert_eq!(worker.session.revision_parent(2).unwrap(), None);
+        let mut out = Outcome::default();
+        worker.handle(Command::Export, &mut out).unwrap();
+        assert!(out.export.is_some(), "{:?}", out.save_error);
+        assert!(!worker.session.gone_back());
+        assert_eq!(worker.session.revision(), 1);
 
         let _ = fs::remove_dir_all(dir);
     }
