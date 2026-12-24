@@ -117,6 +117,12 @@ fn reached(scratch: &Scratch, until: &str) -> PathBuf {
     directory
 }
 
+fn copy_session(from: &Path, to: &Path) {
+    let _ = fs::remove_dir_all(to);
+    fs::create_dir_all(to.parent().unwrap()).unwrap();
+    assert!(ended_well(Command::new("cp").arg("-r").args([from, to])));
+}
+
 /// Every folder beside the session: a hunt that ended leaves none.
 fn others(session: &Path) -> Vec<PathBuf> {
     fs::read_dir(session.parent().unwrap())
@@ -144,10 +150,17 @@ fn listed(session: &Path) -> Vec<finds::Entry> {
 }
 
 /// Hunt a common Pokemon with several workers until two finds come at once.
-/// The hunt that did not find two is settled first.
+/// Every try starts from the same save, with all its balls, and waits longer
+/// than the one before.
 fn two_at_once(session: &Path, more: &[&str]) -> Value {
-    for frames in 0..6u32 {
-        let frames = (60_000 + frames).to_string();
+    let folder = session.parent().unwrap();
+    let before = folder.with_file_name("before-the-hunt");
+    copy_session(session, &before);
+    for attempt in 0..6u32 {
+        if attempt > 0 {
+            copy_session(&before, session);
+        }
+        let wait = (attempt * 8).to_string();
         let mut arguments = vec!["--map", "ROUTE_29", "--target", "species:16"];
         arguments.extend([
             "--workers",
@@ -155,19 +168,18 @@ fn two_at_once(session: &Path, more: &[&str]) -> Value {
             "--admission",
             "fixed",
             "--frames",
-            &frames,
+            "60000",
+            "--wait",
+            &wait,
         ]);
         arguments.extend(more);
-        let report = well("hunt", session, &arguments);
+        let (report, ended_well, said) = run("hunt", session, &arguments);
+        // Every ball may miss. Nothing else may go wrong.
+        let missed = report["catch"]["catch"]["end"] == "no balls";
+        assert!(ended_well || missed, "{said}");
         assert!(others(session).is_empty());
-        if report["finds"].as_array().unwrap().len() > 1 {
+        if ended_well && report["finds"].as_array().unwrap().len() > 1 {
             return report;
-        }
-        for find in report["finds"].as_array().unwrap() {
-            if find["state"] == "undecided" {
-                let id = find["checkpoint"].as_str().unwrap();
-                well("hunt", session, &["--set-aside", id]);
-            }
         }
     }
     panic!("no two finds at once in six hunts");
@@ -683,12 +695,7 @@ fn a_killed_catch_leaves_a_whole_save_and_an_honest_list() {
     });
     let commands = [0, 1].map(|index| arguments(&report["finds"][index]["catch"]));
     let after = scratch.0.join("after/session");
-    let copy = |from: &Path, to: &Path| {
-        let _ = fs::remove_dir_all(to);
-        fs::create_dir_all(to.parent().unwrap()).unwrap();
-        assert!(ended_well(Command::new("cp").arg("-r").args([from, to])));
-    };
-    copy(&session, &after);
+    copy_session(&session, &after);
     let first: Vec<_> = commands[0].iter().map(String::as_str).collect();
     well("hunt", &after, &first);
     let mut back: Vec<_> = commands[1].iter().map(String::as_str).collect();
@@ -699,12 +706,12 @@ fn a_killed_catch_leaves_a_whole_save_and_an_honest_list() {
     let mut seen = BTreeSet::new();
     for (from, head, command, wanted) in [(&session, 1, &second, 1), (&after, 2, &back, 1)] {
         // How long it takes here, so that the kills fall all along it.
-        copy(from, &tried);
+        copy_session(from, &tried);
         let started = Instant::now();
         well("hunt", &tried, command);
         let whole = started.elapsed();
         for part in 1..12u32 {
-            copy(from, &tried);
+            copy_session(from, &tried);
             let mut child = start(&tried, command);
             thread::sleep(whole * part / 11);
             let _ = child.kill();
