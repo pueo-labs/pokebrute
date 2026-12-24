@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::mpsc::{Receiver, channel},
     thread,
@@ -140,6 +140,16 @@ fn scratch(name: &str) -> PathBuf {
     path
 }
 
+/// The names in a folder, for a failure message.
+fn files(folder: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
 fn text(result: &Value) -> &str {
     result["content"][0]["text"].as_str().unwrap()
 }
@@ -239,12 +249,16 @@ fn an_agent_discovers_lists_reads_and_is_refused_over_pipes() {
     // A command tool runs the command of the same name in a child process
     // and returns what it printed. Export refuses a session whose ROM is
     // not the identified build, and exports nothing.
+    // The folder's contents before and after are for the message: the file
+    // went missing here once, on a Windows runner, for an unknown reason.
+    let before = files(&session);
     let export = agent.call(8, "export", json!({ "session": session.to_str().unwrap() }));
     assert_eq!(export["isError"], true);
     assert!(
         text(&export).contains("Unsupported ROM"),
-        "{}",
-        text(&export)
+        "{}\nbefore {before:?}\nafter {:?}",
+        text(&export),
+        files(&session)
     );
     assert!(!session.join("exports").exists());
 
