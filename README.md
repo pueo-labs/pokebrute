@@ -25,6 +25,8 @@ Your saves get the same care. Every write is backed up first, checked before and
 | **Desktop window** | Shows the live game with sound, keyboard and gamepad controls, 1x to 4x speed, and a team panel. It can run a starter search in background copies and tells you when it finds one. | Yellow and Crystal (Red and Blue not yet inspected) |
 | **Agent tools** | `pokebrute mcp` gives a local AI agent the same bounded commands. None of them edits a save. | All of the above |
 
+![The start screen: your games with their teams, one with an interrupted save to review, and a new game being added](docs/images/start.png)
+
 ![The Library screen: what each saved game holds, read only, and the steps for taking a save to a cartridge](docs/images/library.png)
 
 Supported builds are English Red, Blue, and Yellow, and Crystal 1.1, identified by exact ROM hash. English LeafGreen 1.0 and Emerald open for manual play, without the L and R buttons, with checked saves and export but no hunts or co-player. Other builds are refused. Details and evidence for each feature are in the [development guide](docs/development.md#what-works-now).
@@ -56,13 +58,19 @@ cargo build --locked --release --features desktop
 target/release/pokebrute doctor
 ```
 
-`doctor` checks the build with a generated test ROM, so it needs no game files. Then bring your own game:
+`doctor` checks the build with a generated test ROM, so it needs no game files. Then open the window and add your own game there, from a file or from a cartridge in a GB Operator:
+
+```sh
+target/release/pokebrute play
+```
+
+The same from the command line:
 
 ```sh
 # Copy your game and save into a new session. The originals are never changed.
 pokebrute prepare --rom crystal.gbc --save crystal.sav --sessions sessions
 
-# Play it in the desktop window.
+# Play it in the desktop window. Without --session, choose from your games.
 pokebrute play --session sessions/<session>
 
 # Or hunt a perfect shiny starter with 12 workers, and save it in the game.

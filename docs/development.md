@@ -18,7 +18,7 @@ Starter search works headlessly for Red, Blue, Yellow, and Crystal, in parallel 
 
 Use Rust/Cargo and CMake for shared implementation, builds, and tests. PowerShell helpers are optional Windows conveniences. Install a C/C++ toolchain, Git, CMake, Rust, and the [Slint desktop prerequisites](https://docs.slint.dev/latest/docs/slint/guide/backends-and-renderers/backend_winit/) for the host. Debian and Ubuntu desktop builds need ALSA and udev development headers (`libasound2-dev` and `libudev-dev`) for audio and gamepads. On Arch Linux, `pacman -S cmake` is the package this tree needed; ALSA and udev headers are already present through `alsa-lib` and `systemd-libs`. Rust is pinned to 1.100.1 with rustfmt and Clippy. <!-- current:rust_toolchain --> The locally verified Windows native toolchain is Visual Studio 2022 Build Tools with Windows SDK and CMake 4.3.2.
 
-On 2026-10-12 an Omarchy 4.0.4 laptop (Ryzen 7 7840U, Radeon 780M) configured the native bridge in 45 s, built it in 9 s, and finished `cargo build --locked --release --features desktop` in 9 min 31 s. `cargo fmt --all -- --check` was clean. Desktop tests passed with the private-fixture tests ignored, and the headless suite did the same. `pokebrute doctor` is the install check that does not need a commercial ROM. Headless gameplay on Linux was verified on 2026-12-23: the private native fixture suite (23 tests across Crystal, Yellow, Blue, and Red) passed on Omarchy (Ryzen 7 7840U) with cartridge dumps read by `cart-dump`. The same day a release desktop build ran in a headless sway compositor (`WLR_BACKENDS=headless`), so the owner's screen was not used: it rendered Crystal's intro and title screen and, with keyboard input from `wtype` loaded a save and showed the shiny Cyndaquil in the team panel. The README's images leave the game out: they come from the ignored `render_panels_offscreen` test, which draws the window's screens from sample data with a plain game view into `.local/renders`. Audio was not checked. Pointer clicks sent through sway's seat commands did not reach the window's buttons, so Hand over and More were not exercised there. See [GB Operator cartridge reader](#gb-operator-cartridge-reader) for the dump and the shiny round trip.
+On 2026-10-12 an Omarchy 4.0.4 laptop (Ryzen 7 7840U, Radeon 780M) configured the native bridge in 45 s, built it in 9 s, and finished `cargo build --locked --release --features desktop` in 9 min 31 s. `cargo fmt --all -- --check` was clean. Desktop tests passed with the private-fixture tests ignored, and the headless suite did the same. `pokebrute doctor` is the install check that does not need a commercial ROM. Headless gameplay on Linux was verified on 2026-12-23: the private native fixture suite (23 tests across Crystal, Yellow, Blue, and Red) passed on Omarchy (Ryzen 7 7840U) with cartridge dumps read by `cart-dump`. The same day a release desktop build ran in a headless sway compositor (`WLR_BACKENDS=headless`), so the owner's screen was not used: it rendered Crystal's intro and title screen and, with keyboard input from `wtype` loaded a save and showed the shiny Cyndaquil in the team panel. The README's images leave the game out: they come from the ignored `render_panels_offscreen` test, which draws the window's screens from sample data with a plain game view into `.local/renders`. Audio was not checked. Pointer clicks sent through sway's seat commands did not reach the window's buttons, so Hand over and More were not exercised there. Pointer input through the virtual pointer protocol does work, and was used for the [start screen](#start-screen). See [GB Operator cartridge reader](#gb-operator-cartridge-reader) for the dump and the shiny round trip.
 
 From the project root, on all three platforms:
 
@@ -53,7 +53,7 @@ pokebrute grind --session DIRECTORY [--backend LIBRARY] --target-level N [--heal
 pokebrute travel --session DIRECTORY [--backend LIBRARY] --to viridian-city|center|route-1 [--wild fight|flee|catch] [--save] [--trace]
 pokebrute hunt --session DIRECTORY [--map NAME] [--backend LIBRARY] [--method grass|fish|headbutt|odd-egg] [--target perfect|shiny|perfect-dvs|species:N|item:N] [--frames N] [--catch] [--checkpoint ID] [--pass-shinies] [--fresh] [--trace]
 pokebrute reach --session DIRECTORY [--backend LIBRARY] [--starter cyndaquil|totodile|chikorita] [--until grass|poke-balls|old-rod|headbutt|day-care] [--trace]
-pokebrute play --session DIRECTORY [--backend LIBRARY]
+pokebrute play [--session DIRECTORY | --sessions DIRECTORY] [--backend LIBRARY]
 pokebrute export --session DIRECTORY
 pokebrute recover --session DIRECTORY [--acknowledge]
 pokebrute verify PROOF_DIR --rom FILE [--backend LIBRARY]
@@ -501,7 +501,25 @@ Evidence on 2026-12-18 (Windows, release build):
 - The offscreen render test drew the Library screen in Night, Light, and Green Screen, and the images were looked at. The same test clicks More, then Library and saves, and then Close, and checks that the screen opens, asks for one reading, and closes. This is the software renderer without a display, not a session on a real window.
 - That render showed the Light theme's buttons as white text on a light fill: the widget colour scheme was set once at start and did not follow a theme change. It now follows the theme, and the render waits for the widgets' fade before it captures.
 
-Not built: a start screen with session cards and Add a game, a per-session list of every revision on screen (the command prints all of them), and cartridge writes from the window.
+Not built: a per-session list of every revision on screen (the command prints all of them), and cartridge writes from the window.
+
+### Start screen
+
+`pokebrute play` without `--session` opens on the player's games (`src/desktop/start.rs`). They come from `POKEBRUTE_SESSIONS` or the application's data folder, or from `--sessions DIRECTORY`, which must exist. Cards are ordered by the last save, or by when the game was added if it has none here, and games that cannot be opened go last with the reason. Sessions that a search branched off are behind a button.
+
+Add a game takes typed or pasted paths: quoted, starting with `~`, or a `file://` address from a file manager. Check the files identifies the ROM and checks the save, and creates nothing. Add then runs the same `prepare` as the command line. Read the cartridge runs the same code as `cart-dump` and puts the dump in `cartridges/` inside the sessions folder, then shows it in the same form. No file dialog is offered: it would add a dependency.
+
+The window's thread owns the screen's state. File, hash, and reader work runs on other threads that each send one result back, so there is no lock to hold during it. One job runs at a time.
+
+Checked on 2026-12-23 on Linux in a headless sway compositor (`WLR_BACKENDS=headless`), with keyboard input from `wtype` and pointer input from a small client of the compositor's virtual pointer protocol, and by looking at each screenshot:
+
+- Sizes 760x480, 1120x700, and 1920x1200, and 1600x1000 at a 1.75 scale. Nothing is clipped; what does not fit scrolls, and Tab scrolls to the button it reaches. Night and Light were looked at.
+- A real Yellow ROM was added with the keyboard alone, and Add and play opened the running game in the session window. A real Crystal ROM and save were identified, and nothing was created by the check.
+- A session with an unfinished save and an unreadable revision was reviewed, set aside with the keyboard, and accepted with the pointer. The two entries were still there afterward and the card then offered Play.
+- A session whose lock another process held was refused with the reason.
+- With the owner's LeafGreen cartridge in the GB Operator, Read the cartridge took 34.4 s for two ROM reads that agreed and a save equal to the earlier dump. The form named the game and the party's six levels, and Add and play opened it running in the session window.
+
+Not checked: a full read of a Game Boy cartridge from this screen (the command line's read has been, see below), a screen reader, a gamepad (this screen has no gamepad control), and a real desktop session on Linux, Windows, or macOS.
 
 ### Hunt charts
 

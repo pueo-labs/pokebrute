@@ -41,7 +41,7 @@ pub(super) fn create_dir(path: &Path) -> std::io::Result<()> {
 
 /// Create a directory and any missing parents, each one durable on return.
 /// A directory that is already there costs no flush.
-pub(super) fn create_dir_all(path: &Path) -> Result<()> {
+pub fn create_dir_all(path: &Path) -> Result<()> {
     if path.is_dir() {
         return Ok(());
     }

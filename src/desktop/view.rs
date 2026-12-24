@@ -4,7 +4,7 @@
 
 slint::slint! {
     #[edition = "1.19"]
-    import { Button, ComboBox, Palette, SpinBox } from "std-widgets.slint";
+    import { Button, ComboBox, LineEdit, Palette, SpinBox } from "std-widgets.slint";
 
     export global Theme {
         in-out property <color> background: #0e1416;
@@ -34,6 +34,9 @@ slint::slint! {
     export struct StatBar { label: string, value: int, maximum: int }
     export struct TaskOption { title: string, detail: string, available: bool }
     export struct SaveRow { title: string, detail: string }
+    // kind: 0 opens, 1 cannot be opened, 2 waits for a recovery to be accepted
+    export struct GameCard { title: string, player: string, team: string, when: string, note: string, kind: int, primary: bool, reviewing: bool }
+    export struct Ability { name: string, note: string, available: bool }
 
     component Caption inherits Text {
         color: Theme.text-dim; font-size: 11px; letter-spacing: 1px;
@@ -118,6 +121,8 @@ slint::slint! {
         in property <bool> theme-dark: true;
 
         in property <bool> shiny-supported: false;
+        // False for a game with no task to hand over yet.
+        in property <bool> tasks-supported: true;
         in property <bool> choose-starter: false;
         in property <bool> kanto-starters: false;
         in-out property <int> hunt-target: 0;
@@ -406,7 +411,7 @@ slint::slint! {
 
                             if root.panel == "play" && root.recovering: Button { text: "Resume recovered save"; height: 38px; primary: true; clicked => { root.toggle-pause(); root.focus-game(); } }
                             if root.panel == "play" && root.close-failed: Button { text: "Close using last saved revision"; height: 38px; primary: true; clicked => { root.force-close(); } }
-                            if root.panel == "play": Button {
+                            if root.panel == "play" && root.tasks-supported: Button {
                                 text: "Hand over";
                                 primary: true;
                                 accessible-label: "Hand over: choose a task for the co-player";
@@ -445,6 +450,242 @@ slint::slint! {
                             padding: 12px; spacing: 4px;
                             Caption { text: "DETAILS"; }
                             Text { text: root.details-text; color: Theme.text-dim; font-size: 12px; wrap: word-wrap; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // The Library start screen: the player's games on the left, adding one
+    // on the right. The same two columns as the session window.
+    export component StartWindow inherits Window {
+        title: "PokéBrute";
+        preferred-width: 1120px; preferred-height: 700px;
+        min-width: 760px; min-height: 480px;
+        background: Theme.background;
+        default-font-size: 14px;
+
+        in property <string> theme-name: "Night";
+        in property <bool> theme-dark: true;
+        in property <string> folder-line;
+        // A result or a problem that belongs to no single card.
+        in property <string> notice;
+        in property <bool> notice-warning: false;
+        // What is running now. Nothing else starts until it ends.
+        in property <string> busy;
+        in property <bool> loading: true;
+        in property <[GameCard]> games;
+        in property <int> copies: 0;
+        in property <bool> copies-shown: false;
+
+        in-out property <string> rom-path;
+        in-out property <string> save-path;
+        in property <string> add-problem;
+        in property <string> found-title;
+        in property <string> found-save;
+        in property <[Ability]> found-abilities;
+        in property <bool> reader-found: false;
+        in property <string> reader-line;
+
+        callback cycle-theme();
+        callback refresh();
+        callback open-game(int);
+        callback review-game(int);
+        callback accept-game(int);
+        callback leave-review();
+        callback toggle-copies();
+        callback paths-edited();
+        callback check-files();
+        callback add-game(bool);
+        callback read-cartridge();
+
+        init => { Palette.color-scheme = root.theme-dark ? ColorScheme.dark : ColorScheme.light; }
+        changed theme-dark => { Palette.color-scheme = root.theme-dark ? ColorScheme.dark : ColorScheme.light; }
+
+        property <bool> idle: root.busy == "";
+
+        VerticalLayout {
+            padding: 16px; spacing: 14px;
+
+            HorizontalLayout {
+                height: 44px; spacing: 12px;
+                Rectangle { width: 4px; background: Theme.accent; border-radius: 2px; }
+                VerticalLayout {
+                    alignment: center; horizontal-stretch: 1;
+                    Text { text: "Your games"; color: Theme.text; font-size: 16px; font-weight: 600; overflow: elide; }
+                    Text { text: root.folder-line; color: Theme.text-dim; font-size: 12px; overflow: elide; }
+                }
+                Button { text: "Look again"; width: 104px; enabled: root.idle; accessible-label: "Look again for games and for a cartridge reader"; clicked => { root.refresh(); } }
+                Button { text: "Theme: " + root.theme-name; width: 168px; clicked => { root.cycle-theme(); } }
+            }
+
+            if root.busy != "" || root.notice != "": Rectangle {
+                background: Theme.surface; border-radius: 8px; border-width: 1px;
+                border-color: root.busy == "" && root.notice-warning ? Theme.warning : Theme.line-dim;
+                accessible-role: text;
+                accessible-label: root.busy != "" ? root.busy : root.notice;
+                VerticalLayout {
+                    padding: 10px; padding-left: 14px; padding-right: 14px;
+                    Body { text: root.busy != "" ? root.busy : root.notice; color: root.busy == "" && root.notice-warning ? Theme.warning : Theme.text; }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 16px; vertical-stretch: 1;
+
+                games-view := Flickable {
+                    horizontal-stretch: 1; min-width: 320px;
+                    content-width: self.width;
+                    content-height: max(self.height, games-column.preferred-height);
+                    // Tab can reach a button that is scrolled out of view.
+                    function reveal(top: length, bottom: length) {
+                        if top + self.content-y < 0px { self.content-y = min(0px, 8px - top); }
+                        else if bottom + self.content-y > self.height { self.content-y = self.height - bottom; }
+                    }
+                    games-column := VerticalLayout {
+                        width: games-view.width; spacing: 10px; alignment: start;
+
+                        if root.games.length == 0 && root.loading: Body { text: "Reading your games."; color: Theme.text-dim; }
+                        if root.games.length == 0 && !root.loading: Card {
+                            VerticalLayout {
+                                padding: 24px; spacing: 10px;
+                                Text { text: "No games yet"; color: Theme.text; font-size: 22px; font-weight: 600; }
+                                Body { text: "Add a game file you have, with its save if you want to carry on from it. With a GB Operator plugged in, a cartridge can be read here too."; }
+                                Body { text: "Your files are copied. The originals, and the cartridge, are never changed."; }
+                                Body { text: "Works with the English versions of Red, Blue, Yellow, and Crystal. LeafGreen 1.0 and Emerald open for playing only."; color: Theme.text-dim; }
+                            }
+                        }
+
+                        for game[index] in root.games: card := Card {
+                            border-color: game.kind == 2 ? Theme.warning : Theme.line;
+                            accessible-role: groupbox;
+                            accessible-label: game.title + ". " + game.player + ". " + game.team + " " + game.when + " " + game.note;
+                            VerticalLayout {
+                                padding: 14px; spacing: 8px;
+                                HorizontalLayout {
+                                    spacing: 14px;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1; spacing: 4px; alignment: center;
+                                        HorizontalLayout {
+                                            spacing: 10px;
+                                            Text { text: game.title; color: Theme.text; font-size: 17px; font-weight: 600; vertical-alignment: center; }
+                                            Text { text: game.player; color: Theme.text-body; font-size: 13px; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
+                                        }
+                                        if game.team != "": Body { text: game.team; }
+                                        if game.when != "": Body { text: game.when; color: Theme.text-dim; font-size: 12px; }
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        if game.kind == 0: Button {
+                                            text: "Play"; width: 92px; height: 36px; primary: game.primary; enabled: root.idle;
+                                            accessible-label: "Play " + game.title + " " + game.player;
+                                            clicked => { root.open-game(index); }
+                                            changed has-focus => { if self.has-focus { games-view.reveal(card.y, card.y + card.height); } }
+                                        }
+                                        if game.kind == 2 && !game.reviewing: Button {
+                                            text: "Review"; width: 92px; height: 36px; enabled: root.idle;
+                                            accessible-label: "Review the interrupted save of " + game.title + " " + game.player;
+                                            clicked => { root.review-game(index); }
+                                            changed has-focus => { if self.has-focus { games-view.reveal(card.y, card.y + card.height); } }
+                                        }
+                                    }
+                                }
+                                if game.note != "": Body { text: game.note; font-size: 12px; color: game.kind == 0 ? Theme.text-dim : Theme.warning; }
+                                if game.reviewing: HorizontalLayout {
+                                    spacing: 8px; alignment: start;
+                                    Button {
+                                        text: "Accept this save"; height: 36px; primary: true; enabled: root.idle;
+                                        accessible-label: "Accept this save and stop asking about the entries listed";
+                                        clicked => { root.accept-game(index); }
+                                        changed has-focus => { if self.has-focus { games-view.reveal(card.y, card.y + card.height); } }
+                                    }
+                                    Button {
+                                        text: "Not now"; height: 36px; enabled: root.idle;
+                                        accessible-label: "Not now: change nothing";
+                                        clicked => { root.leave-review(); }
+                                        // Where Review was pressed. The safe answer, so that
+                                        // pressing Enter twice accepts nothing.
+                                        init => { self.focus(); }
+                                    }
+                                }
+                            }
+                        }
+
+                        if root.copies > 0: HorizontalLayout {
+                            alignment: start;
+                            Button {
+                                text: root.copies-shown ? "Hide search copies" : root.copies == 1 ? "Show 1 search copy" : "Show " + root.copies + " search copies";
+                                accessible-label: self.text + ": copies of your games that a starter search left with a find";
+                                clicked => { root.toggle-copies(); }
+                            }
+                        }
+                    }
+                }
+
+                side-view := Flickable {
+                    width: 340px;
+                    content-width: self.width;
+                    content-height: max(self.height, side.preferred-height);
+                    // The cartridge card can be below a small window.
+                    function to-end() { self.content-y = min(0px, self.height - self.content-height); }
+                    side := VerticalLayout {
+                        width: side-view.width; spacing: 12px; alignment: start;
+                        Card {
+                            VerticalLayout {
+                                padding: 14px; spacing: 8px;
+                                Caption { text: "ADD A GAME"; }
+                                Text { text: "Game file"; color: Theme.text-body; font-size: 13px; }
+                                LineEdit {
+                                    text <=> root.rom-path; placeholder-text: "Path to a .gb, .gbc or .gba file"; enabled: root.idle;
+                                    accessible-label: "Game file: path to a .gb, .gbc or .gba file";
+                                    edited => { root.paths-edited(); }
+                                    accepted => { root.check-files(); }
+                                    changed has-focus => { if self.has-focus { side-view.content-y = 0px; } }
+                                }
+                                Text { text: "Save file, if you have one"; color: Theme.text-body; font-size: 13px; }
+                                LineEdit {
+                                    text <=> root.save-path; placeholder-text: "Empty starts a new game"; enabled: root.idle;
+                                    accessible-label: "Save file, optional. Empty starts a new game.";
+                                    edited => { root.paths-edited(); }
+                                    accepted => { root.check-files(); }
+                                }
+                                if root.add-problem != "": Body { text: root.add-problem; color: Theme.warning; }
+                                if root.found-title == "": Button {
+                                    text: "Check the files"; height: 36px; enabled: root.idle && root.rom-path != "";
+                                    accessible-label: "Check the files: identify the game before anything is added";
+                                    clicked => { root.check-files(); }
+                                }
+                                if root.found-title != "": VerticalLayout {
+                                    spacing: 8px;
+                                    Rectangle { height: 1px; background: Theme.line; }
+                                    Text { text: root.found-title; color: Theme.text; font-size: 20px; font-weight: 600; wrap: word-wrap; }
+                                    Body { text: root.found-save; }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Button { text: "Add and play"; height: 38px; primary: true; horizontal-stretch: 1; enabled: root.idle; clicked => { root.add-game(true); } }
+                                        Button { text: "Just add"; height: 38px; enabled: root.idle; accessible-label: "Just add: keep it in the library and stay here"; clicked => { root.add-game(false); } }
+                                    }
+                                    for ability in root.found-abilities: VerticalLayout {
+                                        spacing: 1px;
+                                        Text { text: ability.name + (ability.available ? "" : ": not here"); color: ability.available ? Theme.text : Theme.text-dim; font-size: 12px; font-weight: 600; }
+                                        Body { text: ability.note; color: Theme.text-dim; font-size: 12px; }
+                                    }
+                                }
+                            }
+                        }
+                        Card {
+                            VerticalLayout {
+                                padding: 14px; spacing: 8px;
+                                Caption { text: "FROM A CARTRIDGE"; }
+                                Body { text: root.reader-line; font-size: 12px; color: Theme.text-dim; }
+                                if root.reader-found: Button {
+                                    text: "Read the cartridge"; height: 36px; enabled: root.idle;
+                                    accessible-label: "Read the cartridge: copy its game and save. Nothing is written to it.";
+                                    clicked => { root.read-cartridge(); }
+                                    changed has-focus => { if self.has-focus { side-view.to-end(); } }
+                                }
+                            }
                         }
                     }
                 }

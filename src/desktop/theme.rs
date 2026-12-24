@@ -1,6 +1,6 @@
 //! Desktop color roles and theme definitions for retro but modern presentation.
 
-use super::view::{App, Theme};
+use super::view::{App, StartWindow, Theme};
 use serde::Deserialize;
 use slint::{Color, ComponentHandle, RgbaColor};
 use std::{fs, path::Path};
@@ -297,7 +297,16 @@ pub fn apply(app: &App, kind: ThemeKind) {
 }
 
 pub fn apply_colors(app: &App, colors: &PaletteColors) {
-    let theme = app.global::<Theme>();
+    set_colors(&app.global::<Theme>(), colors);
+}
+
+pub fn apply_start(app: &StartWindow, kind: ThemeKind) {
+    set_colors(&app.global::<Theme>(), &kind.palette());
+    app.set_theme_name(kind.name().into());
+    app.set_theme_dark(kind.is_dark());
+}
+
+fn set_colors(theme: &Theme<'_>, colors: &PaletteColors) {
     theme.set_background(colors.background);
     theme.set_surface(colors.surface);
     theme.set_surface_header(colors.surface_header);

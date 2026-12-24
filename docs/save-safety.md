@@ -75,7 +75,9 @@ numbers skip them. The window's acknowledgment lasts for that opening, so the sa
 evidence asks again next time. Without the window, `pokebrute recover --session DIR`
 prints the recovered revision and the entries behind the notice, and changes
 nothing. With `--acknowledge` it records those entries as accepted, and they raise
-no further notice; a new one still does. Never delete evidence merely to dismiss
+no further notice; a new one still does. The start screen of `pokebrute play` shows
+the same notice on the game's card and records the same acceptance, only for the
+entries it showed. Never delete evidence merely to dismiss
 the warning. Copy the complete session before attempting manual repair, and keep
 independent backups outside this store.
 

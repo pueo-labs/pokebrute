@@ -2,6 +2,7 @@ mod audio;
 mod gamepad;
 mod library;
 mod notify;
+mod start;
 mod tasks;
 mod theme;
 mod view;
@@ -429,17 +430,39 @@ pub fn gamepad_names() -> Result<Vec<String>> {
     gamepad::list_names()
 }
 
+/// Open one session's window, paused at `checkpoint` if one is named.
 pub fn run(session: &Path, backend: &Path, checkpoint: Option<&str>) -> Result<()> {
-    // The worker and the supervisor keep the path as it was given. Only the
-    // library compares it with the folders it lists, so only that gets the
-    // canonical form.
-    let listed_as = &pokebrute::session::require_session(session)?;
+    pokebrute::session::require_session(session)?;
+    select_renderer()?;
+    play(session, backend, ThemeKind::Night, checkpoint)
+}
+
+/// Open the Library start screen on the sessions in `root`, then the window
+/// of the session the player opens there.
+pub fn start(root: &Path, backend: &Path) -> Result<()> {
+    select_renderer()?;
+    match start::choose(root)? {
+        Some((session, theme)) => play(&session, backend, theme, None),
+        None => Ok(()),
+    }
+}
+
+fn select_renderer() -> Result<()> {
     // Select the only renderer in this experimental build explicitly.
     slint::BackendSelector::new()
         .backend_name("winit".into())
         .renderer_name("software".into())
         .select()?;
+    Ok(())
+}
+
+fn play(session: &Path, backend: &Path, theme: ThemeKind, checkpoint: Option<&str>) -> Result<()> {
+    // The worker and the supervisor keep the path as it was given. Only the
+    // library compares it with the folders it lists, so only that gets the
+    // canonical form.
+    let listed_as = &pokebrute::session::require_session(session)?;
     let app = App::new()?;
+    theme::apply(&app, theme);
     // The game comes from the session manifest; the worker validates it again.
     let manifest: pokebrute::session::Manifest = serde_json::from_slice(
         &pokebrute::game::read_bounded(&session.join("session.json"), 16384, "session manifest")?,
@@ -447,6 +470,7 @@ pub fn run(session: &Path, backend: &Path, checkpoint: Option<&str>) -> Result<(
     let game = Game::from_id(&manifest.game_id).ok_or("Unsupported session game")?;
     // Only Crystal shows shiny Pokémon; Crystal and Blue offer three starters.
     app.set_shiny_supported(game == Game::Crystal);
+    app.set_tasks_supported(!game.gen3());
     app.set_choose_starter(matches!(game, Game::Crystal | Game::Blue | Game::Red));
     app.set_kanto_starters(game.red_or_blue());
     let state = Arc::new(Mutex::new(State::new()));
@@ -454,6 +478,7 @@ pub fn run(session: &Path, backend: &Path, checkpoint: Option<&str>) -> Result<(
         let mut state = state.lock().unwrap();
         state.game = Some(game);
         state.activity = playing(state.game);
+        state.theme = theme;
     }
     // The stream stays on this thread; the supervisor only feeds its queue.
     let (_output, sink) = match audio::Output::start() {

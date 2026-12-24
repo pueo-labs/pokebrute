@@ -132,11 +132,32 @@ fn run(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
         "reach" => reach(&options)?,
         "travel" => travel(&options)?,
         #[cfg(feature = "desktop")]
-        "play" => desktop::run(
-            Path::new(option("--session")?),
-            &backend(&options)?,
-            options.get("--checkpoint").map(String::as_str),
-        )?,
+        "play" => match (options.get("--session"), options.get("--sessions")) {
+            (Some(_), Some(_)) => {
+                return Err(
+                    "Use --session for one game or --sessions for a folder, not both".into(),
+                );
+            }
+            (Some(session), None) => desktop::run(
+                Path::new(session),
+                &backend(&options)?,
+                options.get("--checkpoint").map(String::as_str),
+            )?,
+            (None, _) if options.contains_key("--checkpoint") => {
+                return Err("--checkpoint needs the --session it belongs to".into());
+            }
+            (None, folder) => {
+                // A mistyped folder is not an empty library. The default one
+                // need not exist before the first game is added.
+                if let Some(folder) = folder
+                    && !Path::new(folder).is_dir()
+                {
+                    return Err(format!("No sessions folder at {folder}").into());
+                }
+                let root = folder.map_or_else(doctor::session_root, PathBuf::from);
+                desktop::start(&root, &backend(&options)?)?;
+            }
+        },
         "library" => {
             let root = options
                 .get("--sessions")
@@ -371,9 +392,10 @@ this engine, which says nothing about the proof.",
     },
     CommandSpec {
         name: "play",
-        usage: "Usage: pokebrute play --session DIRECTORY [options]\nRun the desktop window with live game view and controller handoff.\n  --session DIRECTORY  Session to open. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --checkpoint ID  Start paused at this checkpoint, such as a hunt's match.",
+        usage: "Usage: pokebrute play [--session DIRECTORY | --sessions DIRECTORY]\n       [--checkpoint ID] [--backend LIBRARY]\n  --session DIRECTORY  Open this game. Default: choose one in the window.\n  --checkpoint ID  With --session, start paused at this\n                   checkpoint, such as a hunt's match.\n  --sessions DIRECTORY  Folder of games to choose from. Default: the app's\n                        sessions.\nRun the desktop window with live game view and controller handoff. Without\n--session it opens on your games, where you can add one from files or read\none from a cartridge in a GB Operator. The cartridge is only read.",
         options: &[
             value("--session"),
+            value("--sessions"),
             value("--backend"),
             value("--checkpoint"),
             flag("--help"),
@@ -533,6 +555,15 @@ this engine, which says nothing about the proof.",
         ],
     },
 ];
+
+/// Whether a GB Operator is plugged in where this program can find it.
+#[cfg(feature = "desktop")]
+fn cart_reader_attached() -> Result<()> {
+    #[cfg(unix)]
+    return serial::find().map(|_| ());
+    #[cfg(not(unix))]
+    Err("The cartridge reader works on Linux and macOS for now.".into())
+}
 
 #[cfg(unix)]
 fn cart_reader(
@@ -910,6 +941,17 @@ fn cart_verify(file: &Path, options: &BTreeMap<String, String>) -> Result<()> {
 /// and the two reads must match byte for byte; a clock cartridge also gets
 /// the 48-byte footer emulators expect. Only read commands exist.
 fn cart_dump(out: &Path, options: &BTreeMap<String, String>) -> Result<()> {
+    println!("{}", dump_cartridge(out, options, |_| Ok(()))?);
+    Ok(())
+}
+
+/// `cart-dump` without the printing: returns the receipt. `accept` sees what
+/// the reader says about the cartridge and can refuse it before the long read.
+fn dump_cartridge(
+    out: &Path,
+    options: &BTreeMap<String, String>,
+    accept: impl FnOnce(&pokebrute::cart::Cartridge) -> Result<()>,
+) -> Result<String> {
     use pokebrute::cart::Header;
     let started = std::time::Instant::now();
     if out.exists() {
@@ -923,6 +965,7 @@ fn cart_dump(out: &Path, options: &BTreeMap<String, String>) -> Result<()> {
         return Err(format!("{} is not a directory", parent.display()).into());
     }
     let (mut reader, signature, cartridge) = any_cartridge(options)?;
+    accept(&cartridge)?;
     let (rom, rom_read) = reader.read_game_agreed(&cartridge, 4)?;
     if cartridge.platform == "gba" {
         return gba_dump(out, reader, signature, cartridge, (rom, rom_read), started);
@@ -1016,8 +1059,7 @@ fn cart_dump(out: &Path, options: &BTreeMap<String, String>) -> Result<()> {
             ("receipt.json", text.as_bytes()),
         ],
     )?;
-    println!("{text}");
-    Ok(())
+    Ok(text)
 }
 
 /// Write a dump's files into a hidden staging directory beside `out`, then
@@ -1062,7 +1104,7 @@ fn gba_dump(
     mut cartridge: pokebrute::cart::Cartridge,
     (rom, rom_read): (Vec<u8>, pokebrute::cart::RomRead),
     started: std::time::Instant,
-) -> Result<()> {
+) -> Result<String> {
     let header = pokebrute::cart::GbaHeader::parse(&rom)?;
     if !header.header_checksum_ok {
         return Err(
@@ -1116,8 +1158,7 @@ fn gba_dump(
             ("receipt.json", text.as_bytes()),
         ],
     )?;
-    println!("{text}");
-    Ok(())
+    Ok(text)
 }
 
 fn command_spec(command: &str) -> Option<&'static CommandSpec> {

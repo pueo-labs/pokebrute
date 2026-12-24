@@ -256,6 +256,19 @@ fn play_matches_the_desktop_feature() {
         let usage = bin().args(["play", "--help"]).output().unwrap();
         assert!(usage.status.success(), "{}", text(&usage.stderr));
         assert!(text(&usage.stdout).contains("Usage: pokebrute play"));
+        // Both are refused before a window opens.
+        let missing = bin()
+            .args(["play", "--sessions", "missing-folder"])
+            .output()
+            .unwrap();
+        assert_eq!(missing.status.code(), Some(1));
+        assert!(text(&missing.stderr).contains("No sessions folder at missing-folder"));
+        let both = bin()
+            .args(["play", "--session", "a", "--sessions", "b"])
+            .output()
+            .unwrap();
+        assert_eq!(both.status.code(), Some(1));
+        assert!(text(&both.stderr).contains("not both"));
     }
     #[cfg(not(feature = "desktop"))]
     {

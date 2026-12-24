@@ -184,26 +184,12 @@ fn row(
                     )
                 })
                 .collect();
-            // Species names are not listed for these games yet.
             if let Some(party) = revision
                 .gen3_party
                 .as_ref()
                 .filter(|party| !party.is_empty())
             {
-                let levels: Vec<String> = party
-                    .iter()
-                    .map(|member| member.level.to_string())
-                    .collect();
-                let shiny = party.iter().filter(|member| member.shiny).count();
-                team.push(format!(
-                    "{} Pok\u{e9}mon, Lv {}{}",
-                    party.len(),
-                    levels.join("/"),
-                    match shiny {
-                        0 => String::new(),
-                        shiny => format!(", {shiny} shiny"),
-                    }
-                ));
+                team.push(gen3_line(party));
             }
             let unread = |newer: bool| {
                 session
@@ -234,6 +220,23 @@ fn row(
         }
     };
     (title, detail)
+}
+
+/// A Gen 3 party in a few words. Species names are not listed yet.
+pub fn gen3_line(party: &[pokebrute::game::gen3::Gen3Member]) -> String {
+    let levels: Vec<String> = party
+        .iter()
+        .map(|member| member.level.to_string())
+        .collect();
+    let shiny = match party.iter().filter(|member| member.shiny).count() {
+        0 => String::new(),
+        shiny => format!(", {shiny} shiny"),
+    };
+    format!(
+        "{} Pok\u{e9}mon, Lv {}{shiny}",
+        party.len(),
+        levels.join("/")
+    )
 }
 
 /// The screen's text for `library`, with `current` the directory of the
@@ -327,6 +330,9 @@ mod tests {
             parent_session_id: None,
             problem: None,
             unfinished: 0,
+            created_unix: None,
+            imported: None,
+            recovery: Vec::new(),
             revisions: Vec::new(),
             dex: None,
         }
