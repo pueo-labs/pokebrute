@@ -9,7 +9,10 @@ use std::{
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
-    sync::mpsc::{Receiver, channel},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc::{Receiver, channel},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -128,15 +131,19 @@ impl Agent {
 }
 
 fn scratch(name: &str) -> PathBuf {
+    // Tests in this file start together, and two of them can read the same
+    // clock value. They then shared a folder that the first to finish removed.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let serial = NEXT.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!(
-        "pokebrute-mcp-{name}-{}-{}",
+        "pokebrute-mcp-{name}-{}-{}-{serial}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos()
     ));
-    fs::create_dir_all(&path).unwrap();
+    fs::create_dir(&path).unwrap();
     path
 }
 
@@ -249,8 +256,7 @@ fn an_agent_discovers_lists_reads_and_is_refused_over_pipes() {
     // A command tool runs the command of the same name in a child process
     // and returns what it printed. Export refuses a session whose ROM is
     // not the identified build, and exports nothing.
-    // The folder's contents before and after are for the message: the file
-    // went missing here once, on a Windows runner, for an unknown reason.
+    // The folder's contents before and after are for the message.
     let before = files(&session);
     let export = agent.call(8, "export", json!({ "session": session.to_str().unwrap() }));
     assert_eq!(export["isError"], true);
