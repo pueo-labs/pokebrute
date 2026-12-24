@@ -23,14 +23,26 @@ The first target is Episode 1: Crystal from the starter to the second badge. The
 
 1. **Code plays, a chooser chooses.** Walking, menus, and battles are code. At perhaps 10 to 20 moments in Episode 1 (estimate), code offers two to eight options that are possible now, and a script, a player, or later a model picks one.
 2. **Every ability is a skill.** It has typed inputs, a check that runs first, a success check on a fresh reading, and a cost. "Perfect", "shiny", and "no faints" are targets on ordinary skills.
-3. **Fan out before the risk.** Copies start at the gym door, healed, not at the last badge. By estimate that makes a try at Falkner about seven times cheaper. Each copy has its own wait and settings, written down before it plays.
+3. **Fan out before the risk.** Copies start at the gym door, healed, not at the last badge. They start where runs are lost, not at every gym: 96 of 96 copies beat Falkner at level 14, so the first real fan-out is Bugsy. Each copy has its own wait and settings, written down before it plays.
 4. **Compare at a safe point.** After a heal, standing still, at a fact the game records and does not take back: a badge, an event flag, a key item.
 5. **Rank finished runs by** no losses, then rare finds, then strong stats, then time.
 6. **Keep a mix, not only the top.** The proposal is eight places: three by rank, two best prepared for the next gym, the fastest without a loss, the best from another starting run, and one drawn by a number fixed in advance. Runs with a rare find are held outside the eight. Dropped means no more copies, not deleted.
 7. **One recording.** Each piece stores its parent and its inputs. The winner's pieces join from power-on, and `verify` replays them with a check at every milestone.
-8. **Work runs ahead, the screen replays.** An average perfect Crystal hunt takes about 43 seconds, and a run past badge 2 took about two and a half minutes for more than two hours of play. The screen plays labelled recordings at a speed people can follow.
+8. **Work runs ahead, the screen replays.** An average perfect Crystal hunt takes about 43 seconds, and a run past badge 2 took about two and a half minutes for more than two hours of play. The screen plays labelled recordings, at normal speed unless the viewer picks another.
 
 By estimate Episode 1 takes 20 to 30 minutes of work on the development laptop and gives a recording of about 90 minutes at normal speed.
+
+## What the show is like
+
+Decided by the owner on 2026-12-24 after trying the mockup. None of it is in the app yet.
+
+- **The hunt has two views,** a map of dots and a wall of games, with a switch. The map comes first. The hunt itself runs as fast as the machine allows.
+- **A perfect or shiny find is a celebration,** with effects and sound.
+- **The name is asked before the hunt starts.** Left empty, the game's own name is used. It can be changed when the starter is found. After that only the Name Rater in Goldenrod can change it, as in the game.
+- **The replay plays at 1x by default.** Other speeds are a choice. At any speed but 1x, and across any cut, the screen says so and shows the real game time.
+- **The run looks after itself on screen:** it levels up, heals, and buys supplies, and the viewer sees why.
+- **It should be fun to watch,** like a good stream: effects on hits, knockouts, levels, and badges, commentary, and a pick-your-winner moment when runs fan out. Effects and sound can be turned down.
+- **Only T takes over the controller.**
 
 ## What could prove the plan wrong
 
@@ -45,6 +57,14 @@ These come first because each can change what is built.
 | Does a better battle script help? | [#149](https://github.com/pueo-labs/pokebrute/issues/149) 25 points more wins against Bugsy | Fix the move choice directly and train more |
 | Does a model add anything? | [#168](https://github.com/pueo-labs/pokebrute/issues/168), [#170](https://github.com/pueo-labs/pokebrute/issues/170) It beats random plans by 10 points | No model in play. Commentary may stay |
 
+### Measured so far
+
+On 2026-12-24, with the real Crystal ROM on one laptop. The tests are not in the repository yet, so all three issues stay open.
+
+- **Joined runs (#142): 20 of 20 match.** Each was played in three pieces by three processes, joined, and replayed from power-on. The engine state and save were equal byte for byte at all 60 joints. The runs were 24 to 33 minutes long. A run's session taking over a checkpoint from a branch is still to build.
+- **Copies (#143): no two of 96 were the same, but the bar as written was missed.** 92 had a different order of hits, and the bar was 95. The four pairs that matched differed in length. The bar should compare both, and be tried again at Bugsy. All 96 won, with 9 to 38 HP left.
+- **Short waits (#144): passes when the wait is early.** Waits of up to about one second in the bedroom and up to one more before the roll gave 3,969 different starters out of 4,096. Fair dice give about 3,971. Waits near the roll alone gave 1,829 or fewer, because equal totals meet the same dice. A perfect starter takes about 65,000 tries, so its waits would be longer than two seconds. Up to 256 frames at each place would be 8.5 seconds in all (estimate), and the search does not do this yet.
+
 ## The work
 
 S is one focused change, M a few, and L many with new tests. No dates are given.
@@ -55,7 +75,7 @@ Prove the parts, then one episode.
 
 | Issue | Work | Size | Needs |
 | --- | --- | --- | --- |
-| [#138](https://github.com/pueo-labs/pokebrute/issues/138) | Say that Crystal co-play exists | S | nothing |
+| [#138](https://github.com/pueo-labs/pokebrute/issues/138) | Say that Crystal co-play exists (done) | S | nothing |
 | [#139](https://github.com/pueo-labs/pokebrute/issues/139) | Let Crystal's roads stop at each step, count every loss, and record from power-on | M | nothing |
 | [#140](https://github.com/pueo-labs/pokebrute/issues/140) | Give each ability a typed skill: what it needs, what it did, and what it cost | M | #139 |
 | [#141](https://github.com/pueo-labs/pokebrute/issues/141) | Offer only what is possible now, and let a script choose | M | #140 |
@@ -181,7 +201,6 @@ The plan assumes the answer given here until the owner says otherwise.
 | Does losing the first rival battle count, though the game goes on? | Yes |
 | May a run finish with a loss? | Yes, and the screen says so |
 | May the chooser know hidden values, such as a wild Pokemon's DVs? | No, only what a player could know. Hunts still read them |
-| In the show, does any key take over? | Only T |
 | May the show go on by itself after a find? | Yes, after 15 seconds. The find is already safe |
 | Is streaming in public a goal? | Not assumed. Nintendo's guidelines object to content that features software it has not licensed |
 | May a model propose plans before it has beaten the script? | Not until the owner agrees |
