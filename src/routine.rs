@@ -7,7 +7,7 @@ use crate::{
     control::Owner,
     game::observe::{SNAPSHOT_BYTES, Snapshot},
     observation::{Observation, Scene},
-    protocol::{Command, MAX_RUN_FRAMES, Reply, Segment},
+    protocol::{Command, Reply, Segment},
 };
 
 pub const A: u8 = 1;
@@ -18,6 +18,10 @@ pub const RIGHT: u8 = 16;
 pub const LEFT: u8 = 32;
 pub const UP: u8 = 64;
 pub const DOWN: u8 = 128;
+
+/// Frames of one waiting request. A worker that does not answer in time is
+/// ended, and a wait must not get there on a machine that is full of other work.
+const IDLE_FRAMES: u64 = 600;
 
 /// Executes schedules and returns the observation after them.
 pub trait Driver {
@@ -166,7 +170,7 @@ impl<'a> WorkerDriver<'a> {
     pub fn idle(&mut self, mut frames: u64) -> Result<()> {
         while frames > 0 {
             self.samples.clear();
-            let step = frames.min(u64::from(MAX_RUN_FRAMES));
+            let step = frames.min(IDLE_FRAMES);
             let reply = self.client.request(Command::Run {
                 segments: vec![Segment {
                     keys: 0,
