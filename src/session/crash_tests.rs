@@ -216,7 +216,7 @@ fn a_hunt(scratch: &Scratch) -> Run {
         pass_shinies: false,
         frames: 1000,
     };
-    let plan = Plan::new(&session, &engine, &asked, &[0, 1]).unwrap();
+    let plan = Plan::new(&session, &engine, &asked, &[0, 1], session.revision()).unwrap();
     let plan = plan.publish(&session).unwrap();
     run.ack(Ack::Plan(home.clone(), Box::new((*plan).clone())));
 
@@ -224,7 +224,8 @@ fn a_hunt(scratch: &Scratch) -> Run {
     state[..4].copy_from_slice(&Platform::GameBoy.state_magic().to_le_bytes());
     let mut kept = Vec::new();
     for (worker, met) in [(0, WILD), (1, (19, [0xaa, 0xaa]))] {
-        let branch = branch_revision(&session, &plan.seats[worker].branch).unwrap();
+        let branch =
+            branch_revision(&session, &plan.seats[worker].branch, plan.base_revision).unwrap();
         let worker_session = run.open(&branch);
         let dvs = Dvs::from_packed(met.1);
         let id = worker_session

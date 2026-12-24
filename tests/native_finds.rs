@@ -386,6 +386,18 @@ fn start(session: &Path, arguments: &[&str]) -> Child {
     spawn(command.stdout(Stdio::piped()).stderr(Stdio::null()))
 }
 
+/// Whether a hunt of the session has its plan on disk.
+fn planned(session: &Path) -> bool {
+    let hunts = fs::read_dir(session.join("hunts"));
+    let mut hunts = hunts.into_iter().flatten().flatten();
+    hunts.any(|hunt| hunt.file_name().to_str().unwrap().starts_with("hunt-"))
+}
+
+fn start_saying(session: &Path, arguments: &[&str]) -> Child {
+    let mut command = command("hunt", session, arguments);
+    spawn(command.stdout(Stdio::null()).stderr(Stdio::piped()))
+}
+
 fn signal(pid: u32, name: &str) {
     assert!(ended_well(
         Command::new("kill").args([name, &pid.to_string()])
@@ -641,6 +653,209 @@ fn one_worker_that_cannot_write_its_find_says_how_to_meet_it_again() {
     open(0o755);
     assert!(child.wait_with_output().unwrap().status.success());
     assert_eq!(listed(&session).len(), 2);
+}
+
+/// Standard error is on a full disk, and so is the find. Saying so fails too,
+/// and the find is reported as lost all the same.
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "Requires the private Crystal ROM and built native bridge; see docs/development.md"]
+fn a_find_is_reported_as_lost_when_nothing_can_be_said() {
+    use std::os::unix::fs::PermissionsExt;
+    let full = || {
+        fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap()
+    };
+    let scratch = Scratch::new();
+    let session = on_route_29(&scratch);
+    let checkpoints = session.join("checkpoints");
+    fs::create_dir_all(&checkpoints).unwrap();
+    let open = |mode| fs::set_permissions(&checkpoints, fs::Permissions::from_mode(mode)).unwrap();
+    let hunt = ["--map", "ROUTE_29", "--target", "species:16"];
+    let hunt = [&hunt[..], &["--frames", "60000", "--catch"]].concat();
+    for workers in ["1", "2"] {
+        open(0o555);
+        let more = ["--workers", workers, "--admission", "fixed"];
+        let mut hunt = command("hunt", &session, &[&hunt[..], &more].concat());
+        let hunt = spawn(hunt.stdout(Stdio::piped()).stderr(full()));
+        let hunt = hunt.wait_with_output().unwrap();
+        open(0o755);
+        assert_eq!(hunt.status.code(), Some(1), "{workers}");
+        let report: Value = serde_json::from_slice(&hunt.stdout).unwrap();
+        assert!(!report["play_again"].as_array().unwrap().is_empty());
+        assert!(report.get("catch").is_none());
+        let list = well("hunt", &session, &["--finds"]);
+        if workers == "1" {
+            let open = &list["unfinished_hunts"][0];
+            assert_eq!(open["hunt"], report["hunt"], "{list}");
+            assert_eq!(open["lost_after_waits"], serde_json::json!([0]));
+            let id = open["hunt"].as_str().unwrap();
+            well("hunt", &session, &["--set-aside", id]);
+        } else {
+            // The branches had room for them, and now the session has.
+            let finds = list["finds"].as_array().unwrap();
+            assert_eq!(finds.len(), report["not_kept"].as_array().unwrap().len());
+        }
+        let list = well("hunt", &session, &["--finds"]);
+        assert!(list.get("unfinished_hunts").is_none(), "{list}");
+    }
+}
+
+/// The catch is saved and its report is not written. That the other find was
+/// set aside is said by the next command, and once it was, not again.
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "Requires the private Crystal ROM and built native bridge; see docs/development.md"]
+fn a_report_that_was_not_written_counts_as_not_told() {
+    let scratch = Scratch::new();
+    let session = on_route_29(&scratch);
+    let report = two_at_once(&session, &[]);
+    let catch = arguments(&report["finds"][0]["catch"]);
+    let catch: Vec<_> = catch.iter().map(String::as_str).collect();
+    let full = fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let mut caught = command("hunt", &session, &catch);
+    let caught = spawn(caught.stdout(full).stderr(Stdio::piped()));
+    let caught = caught.wait_with_output().unwrap();
+    let said = String::from_utf8(caught.stderr).unwrap();
+    assert_eq!(caught.status.code(), Some(1), "{said}");
+    assert!(said.contains("could not be written"), "{said}");
+    assert_eq!(newest(&session), 2);
+    let other = &report["finds"][1]["checkpoint"];
+    // A hunt says it before it plays, and that does not count yet.
+    let short = ["--map", "ROUTE_29", "--frames", "100"];
+    let mut hunt = command("hunt", &session, &short);
+    let hunt = spawn(hunt.stdout(Stdio::null()).stderr(Stdio::piped()));
+    let hunt = hunt.wait_with_output().unwrap();
+    let said = String::from_utf8(hunt.stderr).unwrap();
+    assert!(said.contains(other.as_str().unwrap()), "{said}");
+    let list = well("hunt", &session, &["--finds"]);
+    assert!(list.get("set_aside_by_a_catch").is_none(), "{list}");
+    let finds = list["finds"].as_array().unwrap();
+    let find = finds.iter().find(|find| &find["checkpoint"] == other);
+    let because = &find.unwrap()["set_aside_by_catching"]["checkpoint"];
+    assert_eq!(because, &report["finds"][0]["checkpoint"]);
+}
+
+/// A hunt is killed. The next one names it before it plays, and nothing is
+/// caught from that save before it was played again or let go.
+#[test]
+#[ignore = "Requires the private Crystal ROM and built native bridge; see docs/development.md"]
+fn a_hunt_that_was_cut_short_is_not_forgotten() {
+    let scratch = Scratch::new();
+    let session = on_route_29(&scratch);
+    let map = ["--map", "ROUTE_29", "--target", "perfect"];
+    let hunt = [&map[..], &["--frames", "20000"]].concat();
+    let mut child = start(&session, &hunt);
+    while !planned(&session) {
+        thread::sleep(Duration::from_millis(1));
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    // Its worker may still be ending.
+    let limit = Instant::now() + Duration::from_secs(20);
+    let list = loop {
+        let (list, ended_well, said) = run("hunt", &session, &["--finds"]);
+        if ended_well {
+            break list;
+        }
+        assert!(Instant::now() < limit, "{said}");
+        thread::sleep(Duration::from_millis(20));
+    };
+    let first = list["unfinished_hunts"][0].clone();
+    let id = first["hunt"].as_str().unwrap();
+    let short = [&map[..], &["--frames", "100"]].concat();
+    let mut next = start_saying(&session, &short);
+    let mut said = String::new();
+    std::io::Read::read_to_string(&mut next.stderr.take().unwrap(), &mut said).unwrap();
+    assert!(next.wait().unwrap().success());
+    assert!(said.contains(id), "{said}");
+    let catch = [&short[..], &["--catch"]].concat();
+    let (refused, ended_well, said) = run("hunt", &session, &catch);
+    assert!(!ended_well && said.contains("Not catching"), "{said}");
+    assert_eq!(refused["unfinished_hunts"][0]["hunt"], id);
+    // Played again to its end, it is made up for.
+    assert!(played(&session, &first["again"][0]).1);
+    let list = well("hunt", &session, &["--finds"]);
+    assert!(list.get("unfinished_hunts").is_none(), "{list}");
+    assert!(run("hunt", &session, &catch).1);
+
+    // Ctrl-C ends one worker's hunt with a report, and it is not cut short.
+    let hunt = [&map[..], &["--frames", "2000000"]].concat();
+    let child = start(&session, &hunt);
+    thread::sleep(Duration::from_secs(2));
+    signal(child.id(), "-INT");
+    let ended = child.wait_with_output().unwrap();
+    assert!(ended.status.success());
+    let report: Value = serde_json::from_slice(&ended.stdout).unwrap();
+    assert_eq!(report["stop"], "interrupted");
+    let list = well("hunt", &session, &["--finds"]);
+    assert!(list.get("unfinished_hunts").is_none(), "{list}");
+}
+
+/// No other hunt can find something between the look at what is undecided and
+/// the plan of this one: the session is not let go before the plan is there.
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "Requires the private Crystal ROM and built native bridge; see docs/development.md"]
+fn a_hunt_holds_the_session_from_its_look_to_its_plan() {
+    let scratch = Scratch::new();
+    let session = on_route_29(&scratch);
+    let lock = session.join("writer.lock");
+    for workers in ["1", "2"] {
+        let _ = fs::remove_dir_all(session.join("hunts"));
+        let hunt = ["--map", "ROUTE_29", "--frames", "100", "--workers", workers];
+        let mut child = start(&session, &hunt);
+        let files = PathBuf::from(format!("/proc/{}/fd", child.id()));
+        let holds = || {
+            let files = fs::read_dir(&files).into_iter().flatten().flatten();
+            files
+                .filter_map(|file| fs::read_link(file.path()).ok())
+                .any(|file| file == lock)
+        };
+        while !holds() {
+            assert!(child.try_wait().unwrap().is_none(), "it never held it");
+        }
+        while holds() {}
+        assert!(planned(&session), "{workers}");
+        assert!(child.wait().unwrap().success());
+    }
+}
+
+/// The save has moved on and an older find does not open. The command that
+/// meets it again plays from the older save, on a copy.
+#[test]
+#[ignore = "Requires the private Crystal ROM and built native bridge; see docs/development.md"]
+fn an_encounter_of_an_older_save_is_met_again_on_a_copy() {
+    let scratch = Scratch::new();
+    let session = on_route_29(&scratch);
+    let report = two_at_once(&session, &[]);
+    assert!(played(&session, &report["finds"][0]["catch"]).1);
+    let id = report["finds"][1]["checkpoint"].as_str().unwrap();
+    fs::write(session.join("checkpoints").join(id).join("state.bin"), b"").unwrap();
+    let again = |list: &Value| {
+        let finds = list["finds"].as_array().unwrap();
+        let find = finds.iter().find(|find| find["checkpoint"] == id);
+        find.unwrap()["meet_again"]["command"].clone()
+    };
+    let command = again(&well("hunt", &session, &["--finds"]));
+    let words = arguments(&command);
+    assert_eq!(&words[words.len() - 2..], ["--from-revision", "1"]);
+    let mut catching: Vec<_> = words.iter().map(String::as_str).collect();
+    catching.push("--catch");
+    assert!(!run("hunt", &session, &catching).1);
+    let (met, ended_well, said) = played(&session, &command);
+    assert!(ended_well, "{said}");
+    assert_eq!(met["finds"][0]["found"], report["finds"][1]["found"]);
+    assert!(others(&session).is_empty());
+    assert_eq!(newest(&session), 2);
+    // Catching it goes back, and is asked for as that.
+    let catch = arguments(&met["finds"][0]["catch"]);
+    assert_eq!(&catch[catch.len() - 2..], ["--instead-of", "2"]);
 }
 
 /// A catch that fails, here for want of a ball, decides nothing.

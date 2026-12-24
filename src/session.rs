@@ -254,8 +254,9 @@ fn same_folder(one: &Path, other: &Path) -> bool {
 }
 
 /// Create the session `name` beside `parent`, starting from power-on with the
-/// parent's newest save. The parent is only read.
-pub fn branch_revision(parent: &Session, name: &str) -> Result<PathBuf> {
+/// save of its revision `from`. The parent is only read.
+pub fn branch_revision(parent: &Session, name: &str, from: u64) -> Result<PathBuf> {
+    let save = parent.revision_save(from)?;
     let root = parent
         .directory
         .parent()
@@ -268,7 +269,7 @@ pub fn branch_revision(parent: &Session, name: &str) -> Result<PathBuf> {
     let directory = root.join(format!("{REMOVING}{name}"));
     durable::create_dir(&directory)?;
     write_new(&directory.join("game.gb"), &parent.rom)?;
-    write_new(&directory.join("working.sav"), parent.newest_save())?;
+    write_new(&directory.join("working.sav"), &save)?;
     let manifest = Manifest {
         schema_version: SCHEMA_VERSION,
         session_id: name.into(),
@@ -277,8 +278,8 @@ pub fn branch_revision(parent: &Session, name: &str) -> Result<PathBuf> {
         source_save: None,
         parent: Some(Parent {
             session_id: parent.manifest.session_id.clone(),
-            checkpoint: format!("{FROM_REVISION}{:020}", parent.revision()),
-            save_sha256: game::sha256(parent.newest_save()),
+            checkpoint: format!("{FROM_REVISION}{from:020}"),
+            save_sha256: game::sha256(&save),
         }),
     };
     publish_manifest(&directory, &manifest)?;
@@ -288,6 +289,12 @@ pub fn branch_revision(parent: &Session, name: &str) -> Result<PathBuf> {
     }
     durable::rename(&directory, &finished)?;
     Ok(fs::canonicalize(finished)?)
+}
+
+/// The number of a session's newest revision, read without its lock.
+pub fn newest_revision(directory: &Path) -> Result<u64> {
+    let (revisions, _) = store::published(&directory.join("revisions"))?;
+    Ok(revisions.last().map_or(0, |(sequence, _)| *sequence))
 }
 
 /// A session's manifest, read without its lock.

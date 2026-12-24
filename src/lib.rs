@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[macro_use]
+mod say;
+
 pub mod cart;
 pub mod catch;
 pub mod charts;

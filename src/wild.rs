@@ -160,8 +160,12 @@ pub struct Follow<'a> {
     pub decided: &'a [Find],
     /// Hash of the save this hunt plays from.
     pub base: &'a str,
+    /// Whether a hunt with one worker is asked to stop.
+    pub interrupted: Option<&'a dyn Fn() -> bool>,
     /// The frame and the level of the latest encounter.
     met: (u64, u8),
+    /// The latest encounter, unless it is one to run from.
+    read: Option<(u64, Reading)>,
     walk: Option<Walk<'a>>,
 }
 
@@ -178,9 +182,18 @@ impl<'a> Follow<'a> {
             ledger,
             decided,
             base,
+            interrupted: None,
             met: (0, 0),
+            read: None,
             walk: None,
         }
+    }
+
+    /// What a hunt that failed had read and would have stopped for.
+    pub fn unkept(&self, plan: &Plan, target: Target, error: &str) -> Option<Lost> {
+        self.read
+            .filter(|&(_, read)| stops_for(target, plan.pass_shinies, read))
+            .map(|read| Lost::read(plan, 0, read, error))
     }
 }
 
@@ -202,6 +215,9 @@ impl Watch for Follow<'_> {
     }
 
     fn standing(&mut self, fresh: bool, memory: &[u8]) -> Option<&'static str> {
+        if self.interrupted.is_some_and(|interrupted| interrupted()) {
+            return Some(INTERRUPTED);
+        }
         let walk = self.walk.as_mut()?;
         if fresh && walk.repeats.is_none() {
             walk.repeats = lock(&walk.shared.trials).start(walk.worker, memory);
@@ -233,12 +249,20 @@ impl Watch for Follow<'_> {
 
     fn met(&mut self, at: u64, reading: Reading, level: u8) -> bool {
         self.met = (at, level);
-        self.decided
+        let decided = self
+            .decided
             .iter()
-            .any(|find| find.is_at(self.base, at, reading.species_index, reading.dvs))
+            .any(|find| find.is_at(self.base, at, reading.species_index, reading.dvs));
+        self.read = (!decided).then_some((at, reading));
+        if let Some(walk) = &self.walk {
+            *lock(&walk.shared.read[walk.worker]) = self.read;
+        }
+        decided
     }
 }
 
+/// The hunt played all its frames.
+pub const PLAYED: &str = "frame budget";
 pub const REPEAT: &str = "repeats another worker";
 pub const INTERRUPTED: &str = "interrupted";
 pub const FOUND_ELSEWHERE: &str = "another worker's find was kept";
@@ -383,6 +407,11 @@ pub struct Hunt<'a> {
 struct Shared<'a> {
     trials: Mutex<Trials>,
     stop: AtomicBool,
+    /// What each worker read last, with its frame. It is out of the worker's
+    /// hands, so that it is known also when its thread ends in the middle.
+    read: Vec<Mutex<Option<(u64, Reading)>>>,
+    /// More workers may still be started.
+    staffing: AtomicBool,
     /// Workers that still look for encounters.
     playing: AtomicU32,
     finds: Mutex<Vec<Kept>>,
@@ -399,6 +428,25 @@ impl Shared<'_> {
         lock(&self.finds).push(kept);
         self.progress.kept.fetch_add(1, Ordering::Relaxed);
         self.stop.store(true, Ordering::Release);
+    }
+}
+
+/// Counts a worker as looking for encounters until this is dropped, however
+/// its thread ends.
+struct Looking<'a>(&'a Shared<'a>);
+
+impl<'a> Looking<'a> {
+    fn new(shared: &'a Shared<'a>) -> Self {
+        shared.playing.fetch_add(1, Ordering::AcqRel);
+        shared.progress.workers.fetch_add(1, Ordering::Relaxed);
+        Self(shared)
+    }
+}
+
+impl Drop for Looking<'_> {
+    fn drop(&mut self) {
+        self.0.playing.fetch_sub(1, Ordering::AcqRel);
+        self.0.progress.workers.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -440,14 +488,36 @@ pub struct Lost {
 impl Lost {
     pub fn new(plan: &Plan, worker: usize, played: &Played, follow: &Follow, error: &str) -> Self {
         let reading = played.reading.unwrap_or_default();
+        Self::read(plan, worker, (follow.met.0, reading), error)
+    }
+
+    fn read(plan: &Plan, worker: usize, (frame, reading): (u64, Reading), error: &str) -> Self {
         Self {
             worker,
             wait: plan.seats.get(worker).map_or(0, |seat| seat.wait),
             species_index: reading.species_index,
             dvs: reading.dvs,
-            frame: follow.met.0,
+            frame,
             error: error.into(),
         }
+    }
+}
+
+/// Whether a hunt stops for this, once it has read it.
+fn stops_for(target: Target, pass_shinies: bool, reading: Reading) -> bool {
+    hunt::judge(target, reading) == hunt::Verdict::Keep
+        || (!pass_shinies && reading.dvs.as_ref().is_some_and(game::gen2_shiny))
+}
+
+impl Report {
+    /// The waits that were played to the end, or to a find that is kept.
+    pub fn through(&self) -> Vec<u32> {
+        let whole = self.seats.iter().filter(|seat| {
+            let found = kind(&seat.stop).is_some();
+            let lost = self.lost.iter().any(|lost| lost.worker == seat.worker);
+            seat.failure.is_none() && !lost && (found || seat.stop == PLAYED)
+        });
+        whole.map(|seat| seat.wait).collect()
     }
 }
 
@@ -581,6 +651,8 @@ fn run_with<S: Stage>(
     let shared = Shared {
         trials: Mutex::default(),
         stop: AtomicBool::new(false),
+        read: (0..workers).map(|_| Mutex::default()).collect(),
+        staffing: AtomicBool::new(true),
         playing: AtomicU32::new(0),
         finds: Mutex::default(),
         writing: Mutex::default(),
@@ -591,9 +663,8 @@ fn run_with<S: Stage>(
     let (outcomes, admission) = thread::scope(|scope| {
         let spawn = |worker: usize| {
             let (shared, slot) = (&shared, &slots[worker]);
-            shared.playing.fetch_add(1, Ordering::AcqRel);
-            shared.progress.workers.fetch_add(1, Ordering::Relaxed);
-            scope.spawn(move || Ok(play_seat(stage, hunt, shared, worker, slot)))
+            let looking = Looking::new(shared);
+            scope.spawn(move || Ok(play_seat(stage, hunt, shared, worker, slot, looking)))
         };
         let mut team = Team {
             spawn: &spawn,
@@ -604,7 +675,11 @@ fn run_with<S: Stage>(
             memory: hunt.memory,
             clock: Box::new(move || started.elapsed()),
         };
-        let admission = steward(&mut team);
+        let admission = {
+            // Also when the steward panics: nobody may wait for more then.
+            let _staffed = Staffed(&shared.staffing);
+            steward(&mut team)
+        };
         let handles = team.handles;
         let outcomes: Vec<Result<Outcome>> = handles
             .into_iter()
@@ -636,9 +711,16 @@ fn run_with<S: Stage>(
                 report.seats.push(outcome.seat);
                 report.lost.extend(outcome.lost);
             }
-            Err(error) => report
-                .seats
-                .push(empty_seat(plan, worker, error.to_string())),
+            Err(error) => {
+                // It says nothing any more. What it had read says enough.
+                let error = error.to_string();
+                let read = lock(&shared.read[worker]).take();
+                let read = read
+                    .filter(|&(_, read)| stops_for(hunt.target, plan.pass_shinies, read))
+                    .map(|read| Lost::read(plan, worker, read, &error));
+                report.lost.extend(read);
+                report.seats.push(empty_seat(plan, worker, error));
+            }
         }
         // Everything the branch holds, also what its worker did not live to
         // say, comes home before the branch goes.
@@ -671,7 +753,7 @@ fn run_with<S: Stage>(
     }
     // Without this the next look names the hunt as one that was cut short.
     let lost: Vec<u32> = report.lost.iter().map(|lost| lost.wait).collect();
-    let _ = hunts::finished(&hunt.session.directory, plan, &lost);
+    let _ = hunts::finished(&hunt.session.directory, plan, &lost, &report.through());
     for kept in kept {
         if !report.finds.contains(kept.find()) {
             report.finds.push(kept.find().clone());
@@ -682,6 +764,14 @@ fn run_with<S: Stage>(
     (report.distinct, report.repeated) = (trials.distinct(), trials.repeated());
     drop(trials);
     Ok(report)
+}
+
+struct Staffed<'a>(&'a AtomicBool);
+
+impl Drop for Staffed<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 fn empty_seat(plan: &Plan, worker: usize, failure: String) -> Seat {
@@ -712,14 +802,18 @@ fn play_seat<S: Stage>(
     shared: &Shared,
     worker: usize,
     slot: &Slot,
+    looking: Looking,
 ) -> Outcome {
+    let mut looking = Some(looking);
     let plan: &Plan = hunt.plan;
     let wait = plan.seats[worker].wait;
     let mut follow = Follow {
         ledger: (hunt.ledger)(wait),
         decided: hunt.decided,
         base: &plan.base_save_sha256,
+        interrupted: None,
         met: (0, 0),
+        read: None,
         walk: Some(Walk {
             worker,
             slot,
@@ -731,7 +825,8 @@ fn play_seat<S: Stage>(
     let mut kept = None;
     let mut trouble: Option<Lost> = None;
     let mut tries = 0;
-    let branch = session::branch_revision(hunt.session, &plan.seats[worker].branch);
+    let branch =
+        session::branch_revision(hunt.session, &plan.seats[worker].branch, plan.base_revision);
     let result = branch.and_then(|branch| {
         let played = stage.with(&branch, &slot.pid, |driver| -> Result<Played> {
             let mut driver = Recorder::new(driver);
@@ -744,8 +839,7 @@ fn play_seat<S: Stage>(
                     checkpoint: None,
                 });
                 // This worker looks no further, whatever comes of the write.
-                shared.playing.fetch_sub(1, Ordering::AcqRel);
-                shared.progress.workers.fetch_sub(1, Ordering::Relaxed);
+                looking = None;
                 slot.unneeded.store(true, Ordering::Release);
                 // Nothing is pressed here until it is kept.
                 while kept.is_none() && driver.alive() {
@@ -781,10 +875,7 @@ fn play_seat<S: Stage>(
         }
         Ok(played)
     });
-    if held.is_none() {
-        shared.playing.fetch_sub(1, Ordering::AcqRel);
-        shared.progress.workers.fetch_sub(1, Ordering::Relaxed);
-    }
+    drop(looking);
     let lost = match (&held, kept) {
         (Some(_), Some(kept)) => {
             shared.found(kept);
@@ -837,8 +928,8 @@ fn fails(
         Some(lost) => lost.error = error,
         None => {
             let lost = Lost::new(hunt.plan, worker, &held.played, follow, &error);
-            (hunt.trouble)(&lost);
-            *trouble = Some(lost);
+            // On record first: whatever comes of telling it, it is lost.
+            (hunt.trouble)(trouble.insert(lost));
         }
     }
 }
@@ -849,7 +940,10 @@ fn gives_up(hunt: &Hunt, shared: &Shared, tries: u32) -> bool {
     if tries == 0 {
         return false;
     }
-    let ending = (hunt.interrupted)() || shared.playing.load(Ordering::Acquire) == 0;
+    // The first find can come while the others are not started yet.
+    let nobody =
+        shared.playing.load(Ordering::Acquire) == 0 && !shared.staffing.load(Ordering::Acquire);
+    let ending = (hunt.interrupted)() || nobody;
     if ending && tries >= LAST_TRIES {
         return true;
     }
@@ -857,11 +951,12 @@ fn gives_up(hunt: &Hunt, shared: &Shared, tries: u32) -> bool {
     false
 }
 
-/// From power-on: load the save and stand still for `wait` frames.
-pub fn load(driver: &mut impl routine::Driver, wait: u32) -> Result<()> {
+/// From power-on: load the save and stand still for `wait` frames, or until
+/// the hunt is to stop. That is asked again before the first step.
+pub fn load(driver: &mut impl routine::Driver, wait: u32, stop: impl Fn() -> bool) -> Result<()> {
     routine::continue_saved_game(driver, LOAD_FRAMES)?;
     let mut left = u64::from(wait);
-    while left > 0 {
+    while left > 0 && !stop() {
         let step = left.min(routine::IDLE_FRAMES);
         driver.run(&[Segment {
             keys: 0,
@@ -879,7 +974,13 @@ fn walk(
     wait: u32,
     follow: &mut Follow,
 ) -> Result<Played> {
-    load(driver, wait)?;
+    if let Some(Walk { slot, shared, .. }) = follow.walk {
+        load(driver, wait, || {
+            (shared.interrupted)()
+                || shared.stop.load(Ordering::Acquire)
+                || slot.retire.load(Ordering::Acquire)
+        })?;
+    }
     hunt::play_logged(
         driver,
         hunt.method,
@@ -950,14 +1051,12 @@ fn keep(
         follow,
         held.taken.as_ref(),
     )?;
+    let start = hunt.session.revision_save(plan.base_revision)?;
     let way = held
         .taken
         .as_ref()
         .and_then(|taken| taken.log.whole(None))
-        .map(|inputs| Way {
-            start: hunt.session.newest_save().to_vec(),
-            inputs,
-        });
+        .map(|inputs| Way { start, inputs });
     let _turn = lock(&shared.writing);
     finds::record(branch, &find, way.as_ref())?;
     hunts::import(&hunt.session.directory, &place, &id)
@@ -1033,6 +1132,8 @@ mod tests {
         met: Option<Hook>,
         /// Called with the worker before a checkpoint is written.
         checkpoint: Option<Hook>,
+        /// No checkpoint can be written.
+        refuses: bool,
         /// Workers whose process dies at the first checkpoint.
         dies: Vec<AtomicBool>,
         /// They die right after it is written, and nobody hears of it.
@@ -1135,6 +1236,9 @@ mod tests {
             if let Some(checkpoint) = &self.stage.checkpoint {
                 checkpoint(self.worker, self.trial);
             }
+            if self.stage.refuses {
+                return Err("no room".into());
+            }
             let dies = self.stage.dies.get(self.worker);
             self.dead |= dies.is_some_and(|dies| dies.swap(false, Ordering::SeqCst));
             if self.dead && !self.stage.written {
@@ -1201,6 +1305,10 @@ mod tests {
         decided: Vec<Find>,
         /// What was told of while it was still tried.
         troubles: Mutex<Vec<Lost>>,
+        /// Telling it panics.
+        speechless: AtomicBool,
+        /// The ledger of its first worker, which has wait 0.
+        ledger: Option<crate::ledger::Key>,
     }
 
     impl Bench {
@@ -1219,6 +1327,8 @@ mod tests {
                 hung: AtomicBool::new(false),
                 decided: Vec::new(),
                 troubles: Mutex::default(),
+                speechless: AtomicBool::new(false),
+                ledger: None,
             }
         }
 
@@ -1257,7 +1367,7 @@ mod tests {
                 pass_shinies: false,
                 frames: script.budget.unwrap_or(40_000),
             };
-            let plan = Plan::new(session, &engine, &asked, waits)
+            let plan = Plan::new(session, &engine, &asked, waits, session.revision())
                 .unwrap()
                 .publish(session)
                 .unwrap();
@@ -1271,10 +1381,16 @@ mod tests {
                 admission: Admission::Fixed,
                 memory: None,
                 decided: &self.decided,
-                ledger: &|_| None,
+                ledger: &|wait| {
+                    let key = self.ledger.as_ref().filter(|_| wait == 0)?;
+                    Some(Ledger::open(&session.directory, key).unwrap())
+                },
                 interrupted: &|| self.interrupt.load(Ordering::SeqCst),
                 patience: Duration::from_millis(1),
-                trouble: &|lost| lock(&self.troubles).push(lost.clone()),
+                trouble: &|lost| {
+                    assert!(!self.speechless.load(Ordering::SeqCst), "nobody listens");
+                    lock(&self.troubles).push(lost.clone());
+                },
             };
             let report = thread::scope(|scope| {
                 let (over, watched) = mpsc::channel::<()>();
@@ -1661,15 +1777,13 @@ mod tests {
         fs::remove_file(blocked).unwrap();
         let recovered = hunts::recover(bench.session.as_ref().unwrap()).unwrap();
         assert!(recovered.branches.is_empty());
-        assert_eq!(recovered.hunts, std::slice::from_ref(&plan));
+        // It was lost, and is not any more.
+        assert!(recovered.hunts.is_empty());
         assert_eq!(recovered.finds[0].find().dvs, dvs(BEST));
         assert_eq!(
             (finds::list(bench.parent()).unwrap().len(), bench.folders()),
             (1, 1)
         );
-        hunts::finished(bench.parent(), &plan, &[]).unwrap();
-        let recovered = hunts::recover(bench.session.as_ref().unwrap()).unwrap();
-        assert!(recovered.hunts.is_empty());
     }
 
     /// A worker that dies between its checkpoint and the word of it. Played
@@ -1719,7 +1833,7 @@ mod tests {
             assert_eq!(recovered.hunts.len(), 1);
             assert!(!recovered.open());
         }
-        hunts::finished(bench.parent(), &plan, &[7]).unwrap();
+        hunts::finished(bench.parent(), &plan, &[7], &[]).unwrap();
         let recovered = hunts::recover(bench.session.as_ref().unwrap()).unwrap();
         assert_eq!(recovered.hunts, [plan]);
     }
@@ -1744,6 +1858,180 @@ mod tests {
         let bench = Bench::new("wild-untold");
         bench.run(streams([vec![BEST]]), &[0]);
         assert!(lock(&bench.troubles).is_empty());
+    }
+
+    /// The thread that holds a find panics: while it writes it, or while it
+    /// says that it could not. The find is lost and is reported as that, and
+    /// the other worker plays on to the end.
+    #[test]
+    fn a_seat_that_panics_with_a_find_is_a_find_that_is_lost() {
+        for telling in [false, true] {
+            let bench = Bench::new("wild-panic");
+            let mut script = streams([vec![[1, 1], BEST], ordinary(1, 100)]);
+            script.marked = true;
+            let blocked = bench.parent().join("finds");
+            if telling {
+                fs::write(&blocked, b"in the way").unwrap();
+                bench.speechless.store(true, Ordering::SeqCst);
+            } else {
+                script.checkpoint = Some(Box::new(|worker, _| {
+                    assert!(worker != 0, "a panic of the test's own");
+                }));
+            }
+            let (report, plan) = bench.run(script, &[3, 4]);
+            assert_eq!(report.lost.len(), 1, "{telling}");
+            let lost = &report.lost[0];
+            assert_eq!((lost.worker, lost.wait), (0, 3));
+            assert_eq!(lost.dvs, Some(dvs(BEST)));
+            assert!(report.seats[0].failure.is_some());
+            assert_eq!(report.seats[1].trials, 100);
+            let recovered = hunts::recover(bench.session.as_ref().unwrap()).unwrap();
+            assert_eq!(recovered.hunts, std::slice::from_ref(&plan), "{telling}");
+            if !telling {
+                assert_eq!(recovered.lost[&plan.id], [3].into());
+            }
+        }
+        // One that had read nothing to stop for lost nothing.
+        let bench = Bench::new("wild-panic-ordinary");
+        let mut script = streams([ordinary(1, 5)]);
+        script.met = Some(Box::new(|_, trial| {
+            assert!(trial != 3, "a panic of the test's own");
+        }));
+        let (report, _) = bench.run(script, &[0]);
+        assert!(report.lost.is_empty() && report.seats[0].failure.is_some());
+    }
+
+    /// The first worker's find cannot be written while the others are not
+    /// started yet. They are waited for.
+    #[test]
+    fn a_blocked_find_does_not_end_a_hunt_that_is_still_staffed() {
+        let bench = Bench::new("wild-staffing");
+        let tries = Arc::new(AtomicU32::new(0));
+        let tried = tries.clone();
+        let mut script = streams([vec![BEST], ordinary(1, 50), ordinary(2, 50)]);
+        script.marked = true;
+        script.refuses = true;
+        script.checkpoint = Some(Box::new(move |_, _| {
+            tried.fetch_add(1, Ordering::SeqCst);
+        }));
+        let (report, _) = bench.run_with(script, &[0, 1, 2], |team| {
+            team.start(1);
+            // Long after the find has failed as often as it may at the end.
+            bench.until(team, "the find was tried", |_| {
+                tries.load(Ordering::SeqCst) > LAST_TRIES
+            });
+            assert!(!team.handles[0].is_finished());
+            team.start(2);
+            admission::staff(team, Admission::Fixed, 0)
+        });
+        assert_eq!(report.seats.len(), 3);
+        assert_eq!((report.seats[1].trials, report.seats[2].trials), (50, 50));
+        assert_eq!(report.lost.len(), 1);
+    }
+
+    /// Admission must not take a worker for one that did not start because it
+    /// was done before its first trial was over.
+    #[test]
+    fn a_worker_that_is_done_at_once_did_not_fail_to_start() {
+        let failed = |script: Script| {
+            let bench = Bench::new("wild-at-once");
+            let mut failed = None;
+            bench.run_with(script, &[0], |team| {
+                team.start(1);
+                bench.until(team, "the only worker ended", |team| {
+                    team.handles[0].is_finished()
+                });
+                assert_eq!(team.slots[0].finished.load(Ordering::Relaxed), 0);
+                failed = Some(team.failed_to_start(0));
+                admission::staff(team, Admission::Fixed, 0)
+            });
+            failed.unwrap()
+        };
+        let mut short = streams([ordinary(1, 5)]);
+        short.budget = Some(1);
+        assert!(!failed(short));
+        let mut broken = streams([ordinary(1, 5)]);
+        broken.met = Some(Box::new(|_, _| panic!("a panic of the test's own")));
+        assert!(failed(broken));
+    }
+
+    /// A rest can be long, and the hunt can be killed in it.
+    #[test]
+    fn a_worker_writes_its_ledger_before_it_rests() {
+        let mut bench = Bench::new("wild-rest-ledger");
+        let word = |text: &str| text.to_owned();
+        let key = crate::ledger::Key {
+            schema_version: crate::ledger::SCHEMA_VERSION,
+            schedule_version: crate::ledger::SCHEDULE_VERSION,
+            rom_sha256: word("rom"),
+            engine: word("engine"),
+            bridge_abi: 1,
+            bridge_sha256: word("bridge"),
+            start_sha256: word("start"),
+            state_sha256: None,
+            method: word("grass/ROUTE_29"),
+        };
+        bench.ledger = Some(key.clone());
+        let (report, _) = bench.run_with(streams([many(0, 300)]), &[0], |team| {
+            team.start(1);
+            bench.until(team, "a few trials", |team| team.finished() > 3);
+            team.rest(0..1, true);
+            bench.until(team, "the rest", |team| team.resting(0));
+            let written = Ledger::<Dvs>::open(bench.parent(), &key).unwrap();
+            assert_eq!(written.trials().len(), team.finished() as usize);
+            assert!(team.finished() < 300);
+            team.rest(0..1, false);
+            admission::staff(team, Admission::Fixed, 0)
+        });
+        assert_eq!(report.seats[0].trials, 300);
+    }
+
+    /// One worker too many is told to go. It does, and the other plays on.
+    #[test]
+    fn a_retired_worker_plays_no_more() {
+        let bench = Bench::new("wild-retired");
+        let mut script = streams([many(0, 400), many(1, 4000)]);
+        script.marked = true;
+        script.met = Some(Box::new(|_, _| thread::sleep(Duration::from_micros(200))));
+        let (report, _) = bench.run_with(script, &[0, 1], |team| {
+            team.start(2);
+            bench.until(team, "both played", |team| team.played(0) && team.played(1));
+            team.retire(1..2);
+            admission::staff(team, Admission::Fixed, 0)
+        });
+        assert_eq!(report.seats[1].stop, RETIRED);
+        assert!(report.seats[1].trials < 4000);
+        assert_eq!(
+            (report.seats[0].trials, &*report.seats[0].stop),
+            (400, PLAYED)
+        );
+        assert_eq!(report.through(), [0]);
+    }
+
+    /// The wait before the first step can be hours. A hunt that is stopped
+    /// does not sit it out.
+    #[test]
+    fn a_long_wait_ends_when_the_hunt_does() {
+        let frames = Arc::new(AtomicU64::new(0));
+        struct Still(Arc<AtomicU64>);
+        impl Driver for Still {
+            fn run(&mut self, segments: &[Segment]) -> Result<Observation> {
+                let played = segments.iter().map(|segment| u64::from(segment.frames));
+                self.0.fetch_add(played.sum(), Ordering::Relaxed);
+                Ok(overworld())
+            }
+            fn frames(&self) -> u64 {
+                self.0.load(Ordering::Relaxed)
+            }
+        }
+        load(&mut Still(frames.clone()), 0, || false).unwrap();
+        let loaded = frames.swap(0, Ordering::Relaxed);
+        let stopped = || frames.load(Ordering::Relaxed) >= loaded + 1000;
+        load(&mut Still(frames.clone()), hunts::MAX_WAIT, stopped).unwrap();
+        let played = frames.swap(0, Ordering::Relaxed);
+        assert!(played <= loaded + 1000 + routine::IDLE_FRAMES, "{played}");
+        load(&mut Still(frames.clone()), 5000, || false).unwrap();
+        assert_eq!(frames.load(Ordering::Relaxed), loaded + 5000);
     }
 
     /// Trials an earlier hunt played are repeats, and a run that turns out to

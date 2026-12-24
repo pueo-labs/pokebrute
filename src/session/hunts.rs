@@ -45,6 +45,10 @@ const HUNTS: &str = "hunts";
 const PLAN: &str = "plan.json";
 const SETTLED: &str = "settled.json";
 
+/// The longest wait a hunt can be told to start with, almost five hours of
+/// play.
+pub const MAX_WAIT: u32 = 1 << 20;
+
 /// One worker of a hunt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -111,8 +115,15 @@ impl std::ops::Deref for Planned {
 }
 
 impl Plan {
-    /// A hunt from the session's newest save, with one branch for each wait.
-    pub fn new(session: &Session, engine: &Engine, asked: &Asked, waits: &[u32]) -> Result<Self> {
+    /// A hunt from the save of revision `from`, with one branch for each
+    /// wait.
+    pub fn new(
+        session: &Session,
+        engine: &Engine,
+        asked: &Asked,
+        waits: &[u32],
+        from: u64,
+    ) -> Result<Self> {
         let seats: Result<Vec<Seat>> = waits
             .iter()
             .map(|&wait| {
@@ -132,8 +143,8 @@ impl Plan {
             engine: engine.name.into(),
             bridge_abi: engine.abi,
             bridge_sha256: engine.sha256.into(),
-            base_revision: session.revision(),
-            base_save_sha256: game::sha256(session.newest_save()),
+            base_revision: from,
+            base_save_sha256: game::sha256(&session.revision_save(from)?),
             method: asked.method.into(),
             map: asked.map.into(),
             target: asked.target.into(),
@@ -145,7 +156,7 @@ impl Plan {
 
     /// A hunt with one worker, which plays in the session itself.
     pub fn alone(session: &Session, engine: &Engine, asked: &Asked, wait: u32) -> Result<Self> {
-        let mut plan = Self::new(session, engine, asked, &[])?;
+        let mut plan = Self::new(session, engine, asked, &[], session.revision())?;
         plan.seats.push(Seat {
             wait,
             branch: String::new(),
@@ -167,8 +178,9 @@ impl Plan {
         Ok(Planned(self))
     }
 
-    /// Whether its branches have names this program gives. One worker alone
-    /// has none.
+    /// Whether it says only what this program writes. Its branches have names
+    /// this program gives, and one worker alone has none. The rest goes into
+    /// commands that are printed for the player to run.
     fn sound(&self) -> Result<()> {
         let game = Game::from_id(&self.game_id).ok_or("Unsupported session game")?;
         let names: BTreeSet<_> = self.seats.iter().map(|seat| &*seat.branch).collect();
@@ -179,12 +191,45 @@ impl Plan {
         {
             return Err("The hunt's plan names folders no hunt makes".into());
         }
-        Ok(())
+        plain(&self.method, &self.map, &self.target)
+    }
+
+    /// Whether each of its waits meets all that the same wait of `earlier` did,
+    /// and stops for it.
+    fn plays_again(&self, earlier: &Self) -> bool {
+        let how = |plan: &Self| {
+            (
+                plan.base_save_sha256.clone(),
+                (plan.engine.clone(), plan.bridge_sha256.clone()),
+                (plan.method.clone(), plan.map.clone(), plan.target.clone()),
+            )
+        };
+        how(self) == how(earlier)
+            && self.frames >= earlier.frames
+            && (!self.pass_shinies || earlier.pass_shinies)
+    }
+
+    fn branches(&self) -> BTreeSet<String> {
+        self.seats.iter().map(|seat| seat.branch.clone()).collect()
     }
 
     /// The wait of its first worker. Each further one waits a frame more.
     pub fn first_wait(&self) -> u32 {
         self.seats.first().map_or(0, |seat| seat.wait)
+    }
+}
+
+/// Whether these are a method, a map, and a target as the command line has
+/// them. An empty one is a find's of which only the checkpoint is left.
+pub(super) fn plain(method: &str, map: &str, target: &str) -> Result<()> {
+    let word = |text: &str, more: &str| {
+        text.chars()
+            .all(|c| c.is_ascii_alphanumeric() || more.contains(c))
+    };
+    if word(method, "-") && word(map, "_") && word(target, "-:") {
+        Ok(())
+    } else {
+        Err("A map, a method, or a target is not one this program knows".into())
     }
 }
 
@@ -213,23 +258,41 @@ fn is_hunt(name: &str) -> bool {
         .is_some_and(|rest| rest.bytes().all(|b| b.is_ascii_digit() || b == b'-'))
 }
 
-/// The first wait no earlier hunt from this save has planned, so that a hunt
-/// that is started again plays new trials. It depends on what was planned
-/// and never on what was met.
-pub fn next_wait(session: &Path, base_save_sha256: &str) -> Result<u32> {
-    let mut next = 0;
+/// The lowest wait from which `workers` waits in a row were in no earlier
+/// hunt's plan from this save, so that a hunt that is started again plays new
+/// trials. It depends on what was planned and never on what was met. `played`
+/// says that wait 0 has trials from before hunts had plans.
+pub fn free_waits(
+    session: &Path,
+    base_save_sha256: &str,
+    workers: usize,
+    played: bool,
+) -> Result<u32> {
+    let mut used: BTreeSet<u32> = played.then_some(0).into_iter().collect();
     for id in hunt_ids(session)?.0 {
         // The waits of a plan that cannot be read are not known. Trials that
         // are played twice for that are counted as repeats.
         if let Ok(plan) = load_plan(session, &id)
             && plan.base_save_sha256 == base_save_sha256
         {
-            for seat in &plan.seats {
-                next = next.max(seat.wait.saturating_add(1));
-            }
+            used.extend(plan.seats.iter().map(|seat| seat.wait));
         }
     }
-    Ok(next)
+    let workers = u32::try_from(workers)?;
+    let mut first = 0u32;
+    for wait in used {
+        if wait >= first.saturating_add(workers) {
+            break;
+        }
+        first = first.max(wait.saturating_add(1));
+    }
+    if first.saturating_add(workers) > MAX_WAIT.saturating_add(1) {
+        return Err(format!(
+            "Hunts from this save have used too many of the waits up to {MAX_WAIT} to leave {workers} in a row. Save in the game somewhere else, or name a --wait to play one again"
+        )
+        .into());
+    }
+    Ok(first)
 }
 
 /// The plan and the worker a checkpoint was made by, for a find whose own
@@ -248,7 +311,9 @@ pub(super) fn plan_of(session: &Path, receipt: &Receipt) -> Option<(Plan, usize)
                 return Some((plan, worker));
             }
         } else if plan.seats.iter().all(|seat| seat.branch.is_empty())
-            && plan.base_save_sha256 == receipt.save_sha256
+            // Not the hash of the save: the game keeps scratch values in save
+            // RAM, so what a checkpoint holds differs from the revision.
+            && plan.base_revision == receipt.save_revision
             && made(&plan.id) < made(&receipt.id)
             && latest
                 .as_ref()
@@ -269,11 +334,16 @@ struct Settled {
     /// Workers' branches whose finds are home, or that were never made. The
     /// empty name is one worker alone, which has reported.
     branches: BTreeSet<String>,
-    /// It never reported. This stays until another hunt is planned, because
-    /// the command that says so can be cut short as well.
+    /// It never reported. This stays until it is played again or the player
+    /// sets it aside: having been told of it is not enough, because whoever
+    /// says so cannot know that it was read.
     cut_short: bool,
     /// The waits after which an encounter was read and never written down.
     lost: BTreeSet<u32>,
+    /// The waits that a later hunt played again, up to a find that it kept or
+    /// to the end.
+    #[serde(default)]
+    replayed: BTreeSet<u32>,
     /// The player does not wait for what is still missing.
     set_aside: bool,
 }
@@ -312,8 +382,10 @@ fn change(session: &Path, hunt: &str, change: impl FnOnce(&mut Settled)) -> Resu
 
 /// A hunt ended, and after the waits in `lost` an encounter was read and
 /// never written down. All its workers whose branch is gone, or was never
-/// made, are accounted for.
-pub fn finished(session: &Path, plan: &Plan, lost: &[u32]) -> Result<()> {
+/// made, are accounted for. The waits in `through` were played to the end, or
+/// to a find that is kept, which also makes up for them in an earlier hunt
+/// that met the same.
+pub fn finished(session: &Path, plan: &Plan, lost: &[u32], through: &[u32]) -> Result<()> {
     let root = session.parent().ok_or("The session has no folder")?;
     let gone = plan
         .seats
@@ -324,22 +396,23 @@ pub fn finished(session: &Path, plan: &Plan, lost: &[u32]) -> Result<()> {
         settled.branches.extend(gone);
         settled.cut_short = false;
         settled.lost = lost.iter().copied().collect();
-    })
-}
-
-/// Another hunt is planned. What only the report of an earlier one could say
-/// was said: that it was cut short, or lost an encounter. A branch that is
-/// missing stays on the list.
-pub fn started(session: &Path, plan: &Plan) -> Result<()> {
+    })?;
+    if through.is_empty() {
+        return Ok(());
+    }
     for id in hunt_ids(session)?.0 {
         if id != plan.id
             && let Ok(earlier) = load_plan(session, &id)
+            && plan.plays_again(&earlier)
         {
+            let again = earlier.seats.iter().map(|seat| seat.wait);
+            let again: Vec<u32> = again.filter(|wait| through.contains(wait)).collect();
             change(session, &id, |settled| {
-                settled.lost.clear();
-                settled.cut_short = false;
-                if earlier.seats.iter().any(|seat| seat.branch.is_empty()) {
-                    settled.branches.insert(String::new());
+                if settled.cut_short
+                    || !settled.lost.is_empty()
+                    || !settled.branches.is_superset(&earlier.branches())
+                {
+                    settled.replayed.extend(again);
                 }
             })?;
         }
@@ -759,7 +832,7 @@ pub fn recover(session: &Session) -> Result<Recovered> {
             }
             continue;
         };
-        named.extend(plan.seats.iter().map(|seat| seat.branch.clone()));
+        named.extend(plan.branches());
         let unsettled = |seat: &&Seat| !settled.branches.contains(&seat.branch);
         let was = plan.folder.as_ref().map(PathBuf::from);
         if let Some(was) = &was
@@ -842,12 +915,39 @@ pub fn recover(session: &Session) -> Result<Recovered> {
         if missing {
             recovered.missing.push((plan, was.to_owned()));
         } else if cut_short {
-            // Settling may have brought one of them home.
-            let lost = self::settled(folder, &id).lost;
-            recovered.lost.insert(id, lost);
             recovered.hunts.push(plan);
         }
     }
+    // A worker stops at its first find, so one with a find at home lost
+    // nothing, and neither did one that was played again.
+    // A folder that cannot be read says so when the finds are listed.
+    let home = finds::met_by(folder).unwrap_or_default();
+    let made_up = |settled: &Settled, wait: u32| {
+        settled.replayed.contains(&wait) || home.contains(&(settled.hunt.clone(), wait))
+    };
+    let Recovered {
+        hunts,
+        lost,
+        missing,
+        ..
+    } = &mut recovered;
+    missing.retain(|(plan, _)| {
+        let settled = settled(folder, &plan.id);
+        let open =
+            |seat: &Seat| !settled.branches.contains(&seat.branch) && !made_up(&settled, seat.wait);
+        plan.seats.iter().any(open)
+    });
+    hunts.retain(|plan| {
+        let settled = settled(folder, &plan.id);
+        let unmet = |wait: &u32| !made_up(&settled, *wait);
+        let gone: BTreeSet<u32> = settled.lost.iter().copied().filter(unmet).collect();
+        let open = !gone.is_empty()
+            || (settled.lost.is_empty() && plan.seats.iter().any(|seat| unmet(&seat.wait)));
+        if open {
+            lost.insert(plan.id.clone(), gone);
+        }
+        open
+    });
     for branch in branches_for(folder)? {
         let name = branch.file_name().and_then(|name| name.to_str());
         let name = name.map(|name| name.strip_prefix(REMOVING).unwrap_or(name));
@@ -938,12 +1038,12 @@ mod tests {
             pass_shinies: false,
             frames: 1000,
         };
-        let plan = Plan::new(session, &engine, &asked, waits).unwrap();
+        let plan = Plan::new(session, &engine, &asked, waits, session.revision()).unwrap();
         (*plan.publish(session).unwrap()).clone()
     }
 
     fn started(session: &Session, plan: &Plan, worker: usize) -> PathBuf {
-        branch_revision(session, &plan.seats[worker].branch).unwrap()
+        branch_revision(session, &plan.seats[worker].branch, plan.base_revision).unwrap()
     }
 
     /// Only the checkpoint, as a worker that was killed leaves it.
@@ -1046,13 +1146,8 @@ mod tests {
         let recovered = recover(&session).unwrap();
         assert_eq!(recovered.finds.len(), 1);
         assert!(!recovered.open() && !branch.exists());
-        // It is named until another hunt is planned.
-        assert_eq!(
-            recover(&session).unwrap().hunts,
-            std::slice::from_ref(&plan)
-        );
-        super::started(&session.directory, &planned(&session, &[1])).unwrap();
-        assert_eq!(recover(&session).unwrap().hunts, []);
+        // Its one worker's find is here, so nothing of it is lost.
+        assert_eq!(recovered.hunts, []);
     }
 
     /// A branch is removed only when nothing in it may still be a find.
@@ -1215,7 +1310,14 @@ mod tests {
         let victim = scratch.0.join("victim");
         fs::create_dir(&victim).unwrap();
         fs::write(victim.join("session.json"), b"precious").unwrap();
-        let plan = planned(&session, &[0, 1, 2]);
+        let plan = planned(&session, &[0, 1, 2, 3]);
+        // A whole branch that somebody keeps elsewhere, and a link to it.
+        let kept = scratch.0.join("kept");
+        let branch = started(&session, &plan, 3);
+        checkpoint(&branch, A);
+        fs::rename(&branch, &kept).unwrap();
+        symlink(&kept, &branch).unwrap();
+        let whole = everything(&kept);
         let place = |worker: usize| session.directory.with_file_name(&plan.seats[worker].branch);
         symlink(&victim, place(0)).unwrap();
         symlink(&victim, aside(&place(1))).unwrap();
@@ -1223,8 +1325,9 @@ mod tests {
         symlink(&victim, aside(&place(2)).join("checkpoints")).unwrap();
         let before = everything(&victim);
         let recovered = recover(&session).unwrap();
-        assert_eq!(recovered.branches.len(), 3);
+        assert_eq!(recovered.branches.len(), 4);
         assert_eq!(everything(&victim), before);
+        assert_eq!(everything(&kept), whole);
         assert!(place(0).exists() && aside(&place(1)).exists() && aside(&place(2)).exists());
         assert!(remove_branch(&place(0)).is_err());
         assert_eq!(everything(&victim), before);
@@ -1244,8 +1347,8 @@ mod tests {
         // It never has its own name before it is whole.
         let branch = started(&session, &plan, 0);
         assert!(branch.join("session.json").is_file() && !folder.exists());
-        assert!(branch_revision(&session, &plan.seats[0].branch).is_err());
-        assert!(branch_revision(&session, "crystal-branch-x").is_err());
+        assert!(branch_revision(&session, &plan.seats[0].branch, 0).is_err());
+        assert!(branch_revision(&session, "crystal-branch-x", 0).is_err());
     }
 
     /// The plan has the path the session was opened by. Through another mount
@@ -1369,10 +1472,10 @@ mod tests {
         checkpoint(&branch, A);
         let session = moved(&scratch, session);
         let recovered = recover(&session).unwrap();
-        assert_eq!((recovered.finds.len(), recovered.hunts.len()), (1, 1));
+        // Its only worker has a find at home, and lost nothing.
+        assert_eq!((recovered.finds.len(), recovered.hunts.len()), (1, 0));
         assert_eq!(listed(&session), 1);
         // Nothing is removed there. It is named, and nothing waits for it.
-        super::started(&session.directory, &planned(&session, &[1])).unwrap();
         for _ in 0..2 {
             let recovered = recover(&session).unwrap();
             assert_eq!(recovered.branches[0].folder, branch);
@@ -1403,10 +1506,10 @@ mod tests {
             assert_eq!(recovered.missing, [(plan.clone(), root.clone())]);
             assert!(!recovered.open() && recovered.finds.is_empty());
             // Another hunt does not hide it.
-            super::started(&session.directory, &planned(&session, &[5])).unwrap();
+            planned(&session, &[5]);
             let newer = recover(&session).unwrap().missing;
             for (newer, _) in newer.iter().filter(|(newer, _)| newer.id != plan.id) {
-                finished(&session.directory, newer, &[]).unwrap();
+                finished(&session.directory, newer, &[], &[]).unwrap();
             }
         }
         // Put back beside the session where it is now.
@@ -1418,51 +1521,210 @@ mod tests {
         assert!(recover(&session).unwrap().missing.is_empty());
     }
 
-    /// One worker alone has no branch. Its hunt is named until it reports or
-    /// the next one is planned.
+    /// The plan of one worker alone, which has no branch.
+    fn alone(session: &Session, wait: u32) -> Plan {
+        let mut plan = planned(session, &[wait]);
+        let file = session.directory.join(HUNTS).join(&plan.id).join(PLAN);
+        plan.seats[0].branch.clear();
+        fs::write(file, serde_json::to_vec(&plan).unwrap()).unwrap();
+        plan
+    }
+
+    /// The hunts that are named, with what they lost, and that they still are
+    /// after more looks and another hunt.
+    fn open(session: &Session) -> Vec<(String, Vec<u32>)> {
+        let recovered = recover(session).unwrap();
+        recovered
+            .hunts
+            .iter()
+            .map(|plan| {
+                let lost = recovered.lost[&plan.id].iter().copied();
+                (plan.id.clone(), lost.collect())
+            })
+            .collect()
+    }
+
+    /// A hunt that never reported, or that lost an encounter, stays named
+    /// whatever is looked at or planned, until it is played again or let go.
     #[test]
-    fn a_hunt_of_one_worker_that_never_reported_is_named() {
+    fn a_hunt_stays_named_until_it_is_played_again_or_set_aside() {
         let (_scratch, session) = session("hunts-alone");
-        let alone = || {
-            let mut plan = planned(&session, &[3]);
-            let file = session.directory.join("hunts").join(&plan.id).join(PLAN);
-            plan.seats[0].branch.clear();
-            fs::write(file, serde_json::to_vec(&plan).unwrap()).unwrap();
-            plan
+        let first = alone(&session, 3);
+        let named = |lost: &[u32]| vec![(first.id.clone(), lost.to_vec())];
+        assert_eq!(open(&session), named(&[]));
+        finished(&session.directory, &first, &[], &[]).unwrap();
+        assert_eq!(open(&session), []);
+        finished(&session.directory, &first, &[3], &[]).unwrap();
+        assert_eq!(open(&session), named(&[3]));
+
+        // None of these meets what it met.
+        let other = |change: &dyn Fn(&mut Plan), wait: u32, through: &[u32]| {
+            let mut plan = alone(&session, wait);
+            change(&mut plan);
+            finished(&session.directory, &plan, &[], through).unwrap();
         };
-        let first = alone();
-        assert_eq!(
-            recover(&session).unwrap().hunts,
-            std::slice::from_ref(&first)
-        );
-        finished(&session.directory, &first, &[]).unwrap();
-        assert!(recover(&session).unwrap().hunts.is_empty());
-        // It lost an encounter: that is said until something else is played.
-        finished(&session.directory, &first, &[3]).unwrap();
-        let recovered = recover(&session).unwrap();
-        assert_eq!(recovered.hunts.len(), 1);
-        assert_eq!(recovered.lost[&first.id], BTreeSet::from([3]));
-        let second = alone();
-        super::started(&session.directory, &second).unwrap();
-        assert_eq!(recover(&session).unwrap().hunts, [second]);
+        other(&|_| {}, 4, &[4]);
+        other(&|_| {}, 3, &[]);
+        other(&|plan| plan.frames -= 1, 3, &[3]);
+        other(&|plan| plan.target = "shiny".into(), 3, &[3]);
+        other(&|plan| plan.pass_shinies = true, 3, &[3]);
+        other(&|plan| plan.base_save_sha256.clear(), 3, &[3]);
+        other(&|plan| plan.engine.push('+'), 3, &[3]);
+        assert_eq!(open(&session), named(&[3]));
+        other(&|plan| plan.frames += 1, 3, &[3]);
+        assert_eq!(open(&session), []);
+
+        let second = alone(&session, 5);
+        assert_eq!(open(&session).len(), 1);
+        set_aside(&session.directory, &second.id).unwrap();
+        assert_eq!(open(&session), []);
+    }
+
+    /// Of several workers each has to be played again, or have its find here.
+    #[test]
+    fn every_wait_of_a_hunt_is_made_up_for_by_itself() {
+        let (_scratch, session) = session("hunts-made-up-for");
+        let plan = planned(&session, &[0, 1, 2]);
+        let branch = started(&session, &plan, 1);
+        checkpoint(&branch, A);
+        assert_eq!(recover(&session).unwrap().missing.len(), 1);
+        for (wait, left) in [(0, 1), (2, 0)] {
+            let again = alone(&session, wait);
+            finished(&session.directory, &again, &[], &[wait]).unwrap();
+            assert_eq!(recover(&session).unwrap().missing.len(), left);
+        }
+    }
+
+    /// Two encounters were lost, and one of them came home after all.
+    #[test]
+    fn a_lost_wait_is_not_waited_for_once_its_find_is_home() {
+        let (_scratch, session) = session("hunts-lost-home");
+        let plan = planned(&session, &[0, 1]);
+        let branch = started(&session, &plan, 0);
+        checkpoint(&branch, A);
+        finished(&session.directory, &plan, &[0, 1], &[]).unwrap();
+        assert_eq!(open(&session), [(plan.id.clone(), vec![1])]);
+        // On disk too, also when the find is not here any more.
+        assert_eq!(settled(&session.directory, &plan.id).lost, [1].into());
+    }
+
+    /// The game keeps scratch values in save RAM, so a checkpoint's differs
+    /// from the revision it was played from. It is the same hunt's find.
+    #[test]
+    fn a_find_belongs_to_its_plan_whatever_its_save_ram_holds() {
+        let (_scratch, session) = session("hunts-scratch");
+        let plan = alone(&session, 3);
+        let mut ram = session.save.clone();
+        ram[0x07] ^= 0xff;
+        let label = finds::label(A.0, &Dvs::from_packed(A.1));
+        session
+            .checkpoint("engine", 9, &label, &state(), &ram)
+            .unwrap();
+        let find = finds::list(&session.directory).unwrap().remove(0).find;
+        assert_eq!((&find.hunt, find.wait), (&plan.id, 3));
+        assert_eq!(find.base_save_sha256, plan.base_save_sha256);
+        assert_eq!(open(&session), []);
+        // Without its plan, the save it names still has the right hash.
+        fs::remove_dir_all(session.directory.join(HUNTS)).unwrap();
+        let find = finds::list(&session.directory).unwrap().remove(0).find;
+        assert_eq!(find.base_save_sha256, plan.base_save_sha256);
     }
 
     #[test]
-    fn a_later_hunt_from_the_same_save_waits_longer() {
-        let (_scratch, mut session) = session("hunts-waits");
-        let next = |session: &Session| {
-            let base = game::sha256(session.newest_save());
-            next_wait(&session.directory, &base).unwrap()
+    fn a_hunt_from_an_older_revision_leaves_the_session_as_it_is() {
+        let (_scratch, mut session) = session("hunts-older");
+        let old = session.save.clone();
+        session.persist(&crystal_save(&[STARTER, B])).unwrap();
+        let engine = Engine {
+            name: "engine",
+            abi: 1,
+            sha256: "bridge",
         };
-        assert_eq!(next(&session), 0);
+        let asked = Asked {
+            method: "grass",
+            map: "ROUTE_29",
+            target: "perfect",
+            pass_shinies: false,
+            frames: 1000,
+        };
+        let plan = Plan::new(&session, &engine, &asked, &[0], 0).unwrap();
+        let plan = (*plan.publish(&session).unwrap()).clone();
+        let branch = started(&session, &plan, 0);
+        assert_eq!(Session::open(&branch).unwrap().save, old);
+        checkpoint(&branch, A);
+        assert_eq!(recover(&session).unwrap().finds.len(), 1);
+        assert_eq!(session.revision(), 1);
+        let find = finds::list(&session.directory).unwrap().remove(0).find;
+        assert_eq!(find.base_revision, 0);
+        assert!(session.moved_past(&old, 0));
+        assert!(Plan::new(&session, &engine, &asked, &[0], 7).is_err());
+    }
+
+    #[test]
+    fn a_later_hunt_from_the_same_save_takes_the_lowest_free_waits() {
+        let (_scratch, mut session) = session("hunts-waits");
+        let next = |session: &Session, workers| {
+            let base = game::sha256(session.newest_save());
+            free_waits(&session.directory, &base, workers, false)
+        };
+        assert_eq!(next(&session, 1).unwrap(), 0);
+        let base = game::sha256(session.newest_save());
+        assert_eq!(free_waits(&session.directory, &base, 1, true).unwrap(), 1);
         planned(&session, &[0, 1, 2]);
-        assert_eq!(next(&session), 3);
+        assert_eq!(next(&session, 1).unwrap(), 3);
         planned(&session, &[7]);
         planned(&session, &[4]);
-        assert_eq!(next(&session), 8);
+        assert_eq!(next(&session, 1).unwrap(), 3);
+        assert_eq!(next(&session, 2).unwrap(), 5);
+        assert_eq!(next(&session, 3).unwrap(), 8);
+        // One that was named at the very end uses up nothing else.
+        planned(&session, &[MAX_WAIT]);
+        assert_eq!(next(&session, 3).unwrap(), 8);
+        let most = MAX_WAIT as usize - 8;
+        assert_eq!(next(&session, most).unwrap(), 8);
+        let error = next(&session, most + 1).unwrap_err().to_string();
+        assert!(error.contains("too many of the waits"), "{error}");
         // Another save plays other encounters after every wait.
         session.persist(&crystal_save(&[STARTER, A])).unwrap();
-        assert_eq!(next(&session), 0);
+        assert_eq!(next(&session, 3).unwrap(), 0);
+    }
+
+    /// What is in a plan is printed in commands, so nothing else than names
+    /// gets into one, also not into one that is only read.
+    #[test]
+    fn a_plan_holds_only_plain_names() {
+        let (_scratch, session) = session("hunts-plain");
+        let good = planned(&session, &[0]);
+        let changes: [fn(&mut Plan); 3] = [
+            |plan| plan.map = "ROUTE_29; touch PWNED #".into(),
+            |plan| plan.method = "grass $(id)".into(),
+            |plan| plan.target = "species:1'".into(),
+        ];
+        for change in changes {
+            let mut plan = good.clone();
+            change(&mut plan);
+            let file = session.directory.join(HUNTS).join(&plan.id).join(PLAN);
+            fs::write(file, serde_json::to_vec(&plan).unwrap()).unwrap();
+            assert!(load_plan(&session.directory, &plan.id).is_err());
+            plan.id = format!("hunt-{}", unique_name().unwrap());
+            assert!(plan.publish(&session).is_err());
+        }
+    }
+
+    /// A branch is never removed with something in it that was saved,
+    /// exported, sealed, or proven there.
+    #[test]
+    fn a_branch_with_a_result_of_its_own_stays() {
+        let (_scratch, session) = session("hunts-results");
+        for folder in ["exports", "keeps", "proofs"] {
+            let plan = planned(&session, &[0]);
+            let branch = started(&session, &plan, 0);
+            fs::create_dir_all(branch.join(folder).join("something")).unwrap();
+            let recovered = recover(&session).unwrap();
+            assert!(recovered.open(), "{folder}");
+            assert!(branch.join(folder).join("something").is_dir());
+            fs::remove_dir_all(&branch).unwrap();
+        }
     }
 
     /// The game writes its backup copy again when that is damaged, so a

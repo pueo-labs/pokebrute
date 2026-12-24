@@ -396,3 +396,26 @@ fn unknown_command_exits_2_and_points_to_help() {
     assert!(err.contains("Unknown command 'bogus'"), "{err}");
     assert!(err.contains("Run pokebrute --help"), "{err}");
 }
+
+/// A message or a report that cannot be written is an error, not a panic: on
+/// a full disk the thread that says so may hold a find.
+#[test]
+#[cfg(target_os = "linux")]
+fn output_that_cannot_be_written_is_no_panic() {
+    let full = || {
+        fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap()
+    };
+    let said = bin().arg("nonsense").stderr(full()).status().unwrap();
+    assert_eq!(said.code(), Some(2));
+    let help = bin()
+        .args(["hunt", "--help"])
+        .stdout(full())
+        .output()
+        .unwrap();
+    assert_eq!(help.status.code(), Some(1));
+    let said = text(&help.stderr);
+    assert!(said.contains("could not be written"), "{said}");
+}

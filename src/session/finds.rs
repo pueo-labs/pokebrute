@@ -40,7 +40,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     cell::OnceCell,
     cmp::Reverse,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -260,19 +260,32 @@ pub enum State {
     SetAside,
 }
 
+/// Set aside not by the player but because another find of the same hunt was
+/// caught.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Instead {
+    /// The find that was caught.
+    pub caught: String,
+    /// Whether a report that says so was written out.
+    pub told: bool,
+}
+
 #[derive(Serialize, Deserialize)]
 struct StateFile {
     schema_version: u32,
     checkpoint: String,
     #[serde(flatten)]
     state: State,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    instead: Option<Instead>,
 }
 
-fn state_bytes(checkpoint: &str, state: State) -> Result<Vec<u8>> {
+fn state_bytes(checkpoint: &str, state: State, instead: Option<Instead>) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec_pretty(&StateFile {
         schema_version: SCHEMA,
         checkpoint: checkpoint.into(),
         state,
+        instead,
     })?)
 }
 
@@ -306,6 +319,14 @@ fn from_checkpoint(session: &Path, receipt: &Receipt, game_id: &str) -> Option<F
     let mut find = Find::from_receipt(receipt, game_id)?;
     if let Some((plan, worker)) = hunts::plan_of(session, receipt) {
         find.planned(&plan, worker);
+    } else if let Some(save) = read_manifest(session)
+        .and_then(|manifest| Saves::new(session, &manifest))
+        .ok()
+        .and_then(|saves| saves.save(receipt.save_revision))
+    {
+        // The save it was met on, and not the save RAM at the encounter, in
+        // which the game keeps scratch values.
+        find.base_save_sha256 = game::sha256(&save);
     }
     Some(find)
 }
@@ -315,6 +336,10 @@ fn from_checkpoint(session: &Path, receipt: &Receipt, game_id: &str) -> Option<F
 pub struct Entry {
     pub find: Find,
     pub state: State,
+    /// Why it is set aside, when the player did not do it.
+    pub instead: Option<Instead>,
+    /// The engine its checkpoint needs, when that reads back.
+    pub engine: Option<String>,
     /// Whether its checkpoint reads back, so that it can be opened.
     pub openable: bool,
     /// What of it cannot be read. It is listed all the same.
@@ -336,16 +361,17 @@ pub(super) fn load(session: &Path, checkpoint: &str) -> Result<Find> {
     if find.schema_version != SCHEMA || find.checkpoint != checkpoint {
         return Err("The find's record does not match its folder".into());
     }
+    hunts::plain(&find.method, &find.map, &find.target)?;
     Ok(find)
 }
 
-fn load_state(session: &Path, checkpoint: &str) -> State {
+fn load_state(session: &Path, checkpoint: &str) -> (State, Option<Instead>) {
     folder(session, checkpoint)
         .and_then(|folder| game::read_bounded(&folder.join(STATE), MAX_RECORD, "find state"))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<StateFile>(&bytes).ok())
         .filter(|file| file.schema_version == SCHEMA && file.checkpoint == checkpoint)
-        .map_or(State::Undecided, |file| file.state)
+        .map_or((State::Undecided, None), |file| (file.state, file.instead))
 }
 
 /// Keep `find` in `session`, whose checkpoint is already there, with the way
@@ -361,7 +387,10 @@ pub fn record(session: &Path, find: &Find, way: Option<&Way>) -> Result<Kept> {
             evidence::checkpoint_name(&find.checkpoint)?,
             &[
                 (FIND, &serde_json::to_vec_pretty(find)?),
-                (STATE, &state_bytes(&find.checkpoint, State::Undecided)?),
+                (
+                    STATE,
+                    &state_bytes(&find.checkpoint, State::Undecided, None)?,
+                ),
             ],
         )?;
     }
@@ -479,14 +508,18 @@ pub fn list(session: &Path) -> Result<Vec<Entry>> {
     let mut entries = Vec::new();
     for id in marked(session)? {
         let mut trouble = Vec::new();
-        if let Err(error) = checkpoint::load_verified(
+        let engine = match checkpoint::load_verified(
             &session.join("checkpoints"),
             &id,
             &manifest.session_id,
             &manifest.rom_sha256,
         ) {
-            trouble.push(format!("Its checkpoint cannot be read: {error}"));
-        }
+            Ok(checkpoint) => Some(checkpoint.receipt.engine),
+            Err(error) => {
+                trouble.push(format!("Its checkpoint cannot be read: {error}"));
+                None
+            }
+        };
         let openable = trouble.is_empty();
         let find = load(session, &id).or_else(|error| {
             // Without a folder the run ended before the record was written.
@@ -500,7 +533,7 @@ pub fn list(session: &Path) -> Result<Vec<Entry>> {
             known.ok_or(error)
         });
         let find = find.unwrap_or_else(|_| Find::unread(&id, &manifest));
-        let mut state = load_state(session, &id);
+        let (mut state, instead) = load_state(session, &id);
         if let State::Caught { revision } = state
             && !saves.holds(&find, revision)
         {
@@ -511,6 +544,8 @@ pub fn list(session: &Path) -> Result<Vec<Entry>> {
         }
         entries.push(Entry {
             state,
+            instead,
+            engine,
             openable,
             trouble: (!trouble.is_empty()).then(|| trouble.join(". ")),
             find,
@@ -520,8 +555,22 @@ pub fn list(session: &Path) -> Result<Vec<Entry>> {
     Ok(entries)
 }
 
+/// The hunt and the wait of every find in the session.
+pub(super) fn met_by(session: &Path) -> Result<BTreeSet<(String, u32)>> {
+    let game_id = read_manifest(session)?.game_id;
+    let mut met = BTreeSet::new();
+    for id in marked(session)? {
+        let find = load(session, &id).ok().or_else(|| {
+            let receipt = receipt(session, &id).ok()?;
+            from_checkpoint(session, &receipt, &game_id)
+        });
+        met.extend(find.map(|find| (find.hunt, find.wait)));
+    }
+    Ok(met)
+}
+
 /// Write a find's state and read it back.
-fn decide(session: &Path, find: &Find, state: State) -> Result<()> {
+fn decide(session: &Path, find: &Find, state: State, instead: Option<Instead>) -> Result<()> {
     if load(session, &find.checkpoint).is_err() {
         let folder = folder(session, &find.checkpoint)?;
         if folder.exists() {
@@ -532,10 +581,13 @@ fn decide(session: &Path, find: &Find, state: State) -> Result<()> {
         }
     }
     let path = folder(session, &find.checkpoint)?.join(STATE);
-    durable::replace(&path, &state_bytes(&find.checkpoint, state)?)?;
+    durable::replace(
+        &path,
+        &state_bytes(&find.checkpoint, state, instead.clone())?,
+    )?;
     #[cfg(test)]
     tests::written(&path);
-    if load_state(session, &find.checkpoint) != state {
+    if load_state(session, &find.checkpoint) != (state, instead) {
         return Err("The find's state reads back differently".into());
     }
     Ok(())
@@ -553,7 +605,7 @@ pub fn set_aside(session: &Path, checkpoint: &str) -> Result<Find> {
             return Err(format!("{checkpoint} was already caught, in revision {revision}").into());
         }
         State::SetAside => {}
-        State::Undecided => decide(session, &entry.find, State::SetAside)?,
+        State::Undecided => decide(session, &entry.find, State::SetAside, None)?,
     }
     Ok(entry.find)
 }
@@ -592,6 +644,14 @@ impl Saves {
                 .map(|(revision, save)| (revision.parent.unwrap_or(0), save))
         })
         .as_ref()
+    }
+
+    /// The save of a revision that reads back; 0 is the starting one.
+    fn save(&self, sequence: u64) -> Option<Vec<u8>> {
+        if sequence == 0 {
+            return game::read_bounded(&self.start, self.game.save_bytes(), "save").ok();
+        }
+        self.read(sequence).map(|(_, save)| save.clone())
     }
 
     /// How many Pokemon like `find` the party of a revision holds. None when
@@ -690,7 +750,7 @@ pub fn caught(session: &Path, checkpoint: &str, revision: u64) -> Result<Vec<Fin
         return Err(format!("Revision {revision} does not hold {checkpoint}").into());
     }
     if entry.state != state {
-        decide(session, &entry.find, state)?;
+        decide(session, &entry.find, state, None)?;
     }
     let mut others = Vec::new();
     for other in &entries {
@@ -698,12 +758,32 @@ pub fn caught(session: &Path, checkpoint: &str, revision: u64) -> Result<Vec<Fin
             && other.find.checkpoint != checkpoint
             && other.state == State::Undecided
         {
-            decide(session, &other.find, State::SetAside)?;
+            let instead = Instead {
+                caught: checkpoint.into(),
+                told: false,
+            };
+            decide(session, &other.find, State::SetAside, Some(instead))?;
             others.push(other.find.clone());
         }
     }
     durable::remove_file(&session.join(CATCHING))?;
     Ok(others)
+}
+
+/// A report was written out that says these were set aside by a catch.
+pub fn told(session: &Path, checkpoints: &BTreeSet<String>) -> Result<()> {
+    for id in checkpoints {
+        if let (state, Some(instead)) = load_state(session, id)
+            && !instead.told
+        {
+            let instead = Instead {
+                told: true,
+                ..instead
+            };
+            decide(session, &load(session, id)?, state, Some(instead))?;
+        }
+    }
+    Ok(())
 }
 
 /// Mark finds that a published revision already holds: they were caught in
@@ -713,7 +793,12 @@ pub fn caught(session: &Path, checkpoint: &str, revision: u64) -> Result<Vec<Fin
 /// The catch that was under way says which find its save is for. Any other
 /// save counts for a find only when no equal one was met, and never twice:
 /// where that leaves a doubt the find stays as it is.
-pub fn reconcile(session: &Path) -> Result<Vec<Entry>> {
+///
+/// What this finds out holds also when it cannot be written down, as on a
+/// full disk. The error is returned with the list then, and the next call
+/// finds it out again.
+pub fn reconcile(session: &Path) -> Result<(Vec<Entry>, Option<String>)> {
+    let mut unwritten = None;
     let mut entries = list(session)?;
     let saves = Saves::new(session, &read_manifest(session)?)?;
     let claimed = |entries: &[Entry], revision: u64| {
@@ -731,11 +816,13 @@ pub fn reconcile(session: &Path) -> Result<Vec<Entry>> {
             && saves.made_by(&entries[at].find, revision)
             && !claimed(&entries, revision)
         {
-            entries[at].state = State::Caught { revision };
-            decide(session, &entries[at].find, entries[at].state)?;
+            unwritten = catch_noted(session, &mut entries[at], revision).err();
         }
-        // Nobody has the session open, so that catch is over.
-        durable::remove_file(&session.join(CATCHING))?;
+        // Nobody has the session open, so that catch is over. The note stays
+        // as long as it is all that says which find was caught.
+        if unwritten.is_none() {
+            unwritten = durable::remove_file(&session.join(CATCHING)).err();
+        }
     }
     for at in 0..entries.len() {
         let find = &entries[at].find;
@@ -746,11 +833,18 @@ pub fn reconcile(session: &Path) -> Result<Vec<Entry>> {
         let made = { made }
             .find(|&revision| saves.made_by(find, revision) && !claimed(&entries, revision));
         if let Some(revision) = made {
-            entries[at].state = State::Caught { revision };
-            decide(session, &entries[at].find, entries[at].state)?;
+            unwritten = catch_noted(session, &mut entries[at], revision)
+                .err()
+                .or(unwritten);
         }
     }
-    Ok(entries)
+    Ok((entries, unwritten.map(|error| error.to_string())))
+}
+
+fn catch_noted(session: &Path, entry: &mut Entry, revision: u64) -> Result<()> {
+    entry.state = State::Caught { revision };
+    entry.instead = None;
+    decide(session, &entry.find, entry.state, None)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -760,10 +854,9 @@ struct Older {
 }
 
 /// Match checkpoints from before finds had a state. They have none, and they
-/// stop nothing. With `once`, only those not named by an earlier call.
-pub fn older_matches(session: &Path, once: bool) -> Result<Vec<String>> {
-    let path = session.join(OLDER);
-    let told = game::read_bounded(&path, 1 << 20, "older matches")
+/// stop nothing. With `untold`, only those that no report has named.
+pub fn older_matches(session: &Path, untold: bool) -> Result<Vec<String>> {
+    let told = game::read_bounded(&session.join(OLDER), 1 << 20, "older matches")
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Older>(&bytes).ok())
         .map_or_else(Vec::new, |older| older.checkpoints);
@@ -773,22 +866,23 @@ pub fn older_matches(session: &Path, once: bool) -> Result<Vec<String>> {
             found.push(id);
         }
     }
-    if !once {
-        return Ok(found);
+    found.retain(|id| !(untold && told.contains(id)));
+    Ok(found)
+}
+
+/// A report that names these older matches was written out.
+pub fn older_told(session: &Path, named: &[String]) -> Result<()> {
+    let untold = older_matches(session, true)?;
+    if !untold.iter().any(|id| named.contains(id)) {
+        return Ok(());
     }
-    let new: Vec<_> = found
-        .iter()
-        .filter(|id| !told.contains(id))
-        .cloned()
-        .collect();
-    if !new.is_empty() {
-        let older = Older {
-            schema_version: SCHEMA,
-            checkpoints: found,
-        };
-        durable::replace(&path, &serde_json::to_vec_pretty(&older)?)?;
-    }
-    Ok(new)
+    let mut checkpoints = older_matches(session, false)?;
+    checkpoints.retain(|id| named.contains(id) || !untold.contains(id));
+    let older = Older {
+        schema_version: SCHEMA,
+        checkpoints,
+    };
+    durable::replace(&session.join(OLDER), &serde_json::to_vec_pretty(&older)?)
 }
 
 #[cfg(test)]
@@ -932,7 +1026,7 @@ pub(super) mod tests {
         let kept = fs::read(&receipt).unwrap();
         fs::write(path.join("find.json"), b"{").unwrap();
         fs::write(&receipt, b"{").unwrap();
-        let entries = reconcile(&session.directory).unwrap();
+        let entries = reconcile(&session.directory).unwrap().0;
         assert_eq!(entries[0].state, State::Undecided);
         assert!(entries[0].trouble.is_some());
         set_aside(&session.directory, &find.checkpoint).unwrap();
@@ -966,6 +1060,14 @@ pub(super) mod tests {
             older_matches(&session.directory, true).unwrap(),
             std::slice::from_ref(&first)
         );
+        // Asking is not telling: a report has to have been written.
+        assert_eq!(
+            older_matches(&session.directory, true).unwrap(),
+            std::slice::from_ref(&first)
+        );
+        older_told(&session.directory, &["checkpoint-1-2-3".into()]).unwrap();
+        assert_eq!(older_matches(&session.directory, true).unwrap().len(), 1);
+        older_told(&session.directory, &[first]).unwrap();
         assert!(older_matches(&session.directory, true).unwrap().is_empty());
         let second = old(LABEL);
         assert_eq!(older_matches(&session.directory, true).unwrap(), [second]);
@@ -1144,8 +1246,8 @@ pub(super) mod tests {
             .join("revisions/revision-00000000000000000001/save.sav");
         let kept = fs::read(&save).unwrap();
         fs::write(&save, b"").unwrap();
-        for entries in [list(&session.directory), reconcile(&session.directory)] {
-            let entries = entries.unwrap();
+        let reconciled = reconcile(&session.directory).unwrap().0;
+        for entries in [list(&session.directory).unwrap(), reconciled] {
             assert_eq!(entries[0].state, State::Undecided);
             assert!(!entries[0].may_pass());
             assert!(entries[0].trouble.as_ref().unwrap().contains("revision 1"));
@@ -1155,6 +1257,90 @@ pub(super) mod tests {
             states(&session)[&find.checkpoint],
             State::Caught { revision: 1 }
         );
+    }
+
+    /// The others of a caught find's hunt are set aside before anybody can say
+    /// so, and are marked as that until a report has said it.
+    #[test]
+    fn what_a_catch_sets_aside_is_untold_until_it_is_told() {
+        let (_scratch, mut session) = session("finds-untold");
+        let (a, b) = (found(&session, "one", A, 0), found(&session, "one", B, 1));
+        session.persist(&crystal_save(&[STARTER, A])).unwrap();
+        caught(&session.directory, &a.checkpoint, 1).unwrap();
+        let other = |session: &Session| {
+            let entries = reconcile(&session.directory).unwrap().0;
+            let mut entries = entries.into_iter();
+            entries
+                .find(|entry| entry.find.checkpoint == b.checkpoint)
+                .unwrap()
+        };
+        let instead = |told| Instead {
+            caught: a.checkpoint.clone(),
+            told,
+        };
+        for _ in 0..2 {
+            let entry = other(&session);
+            assert_eq!(entry.state, State::SetAside);
+            assert_eq!(entry.instead, Some(instead(false)));
+        }
+        let ids = [a.checkpoint.clone(), b.checkpoint.clone()].into();
+        told(&session.directory, &ids).unwrap();
+        let entry = other(&session);
+        assert_eq!(
+            (entry.state, entry.instead),
+            (State::SetAside, Some(instead(true)))
+        );
+        // What the player sets aside needs no telling.
+        let c = found(&session, "two", B, 0);
+        set_aside(&session.directory, &c.checkpoint).unwrap();
+        let entries = list(&session.directory).unwrap();
+        let entry = entries
+            .iter()
+            .find(|entry| entry.find.checkpoint == c.checkpoint);
+        assert_eq!(entry.unwrap().instead, None);
+    }
+
+    /// On a full disk the list is right all the same, and says that it is not
+    /// written. The note of the catch stays until it is.
+    #[test]
+    fn a_catch_that_cannot_be_noted_is_listed_all_the_same() {
+        let (_scratch, mut session) = session("finds-unwritten");
+        let twins = [found(&session, "one", A, 0), found(&session, "two", A, 0)];
+        intend(&session.directory, &twins[1].checkpoint, 0).unwrap();
+        session.persist(&crystal_save(&[STARTER, A])).unwrap();
+        // Nothing can be renamed over a folder.
+        let state = session.directory.join(FINDS).join(&twins[1].checkpoint);
+        let state = state.join(STATE);
+        fs::remove_file(&state).unwrap();
+        fs::create_dir(&state).unwrap();
+        for written in [false, false, true] {
+            if written {
+                fs::remove_dir(&state).unwrap();
+            }
+            let (entries, error) = reconcile(&session.directory).unwrap();
+            assert_eq!(error.is_none(), written, "{error:?}");
+            let caught = entries
+                .iter()
+                .filter(|entry| entry.state == State::Caught { revision: 1 });
+            let caught: Vec<_> = caught.map(|entry| &entry.find.checkpoint).collect();
+            assert_eq!(caught, [&twins[1].checkpoint]);
+            assert_eq!(session.directory.join(CATCHING).exists(), !written);
+        }
+    }
+
+    /// A record with something in it that no command line takes is damaged,
+    /// because it is printed in a command to run.
+    #[test]
+    fn a_record_that_would_not_quote_is_not_used() {
+        let (_scratch, session) = session("finds-quote");
+        let find = found(&session, "one", A, 0);
+        let file = session.directory.join(FINDS).join(&find.checkpoint);
+        let mut made_up = find.clone();
+        made_up.map = "ROUTE_29; touch PWNED #".into();
+        fs::write(file.join(FIND), serde_json::to_vec(&made_up).unwrap()).unwrap();
+        let entry = list(&session.directory).unwrap().remove(0);
+        assert_eq!(entry.find.map, "");
+        assert!(entry.trouble.unwrap().contains("record cannot be read"));
     }
 
     /// A find that is neither saved nor can be opened is not run from.

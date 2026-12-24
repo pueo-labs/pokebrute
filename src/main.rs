@@ -3,6 +3,16 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
 };
+/// Standard output, in place of the standard macro: a report that was not
+/// written is an error to exit with, not a panic.
+macro_rules! println {
+    () => { crate::out(format_args!("")) };
+    ($($text:tt)*) => { crate::out(format_args!($($text)*)) };
+}
+
+#[macro_use]
+mod say;
+
 #[cfg(feature = "desktop")]
 pub(crate) mod desktop;
 mod doctor;
@@ -50,6 +60,22 @@ fn main() {
         }
     }
     if let Err(error) = run(&command, args) {
+        eprintln!("PokéBrute: {error}");
+        std::process::exit(1);
+    }
+}
+
+/// Write a line to standard output, and flush it.
+fn write_out(text: std::fmt::Arguments) -> Result<()> {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "{text}")
+        .and_then(|()| out.flush())
+        .map_err(|error| format!("The output could not be written: {error}").into())
+}
+
+fn out(text: std::fmt::Arguments) {
+    if let Err(error) = write_out(text) {
         eprintln!("PokéBrute: {error}");
         std::process::exit(1);
     }
@@ -450,7 +476,7 @@ this engine, which says nothing about the proof.",
     },
     CommandSpec {
         name: "hunt",
-        usage: "Usage: pokebrute hunt --session DIRECTORY --map NAME [options]\n       pokebrute hunt --session DIRECTORY --finds\n       pokebrute hunt --session DIRECTORY --set-aside ID\n  --session DIRECTORY  English Crystal 1.1 session. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --map NAME  Observation map, such as ROUTE_29. Required, except odd-egg.\n  --method NAME  grass, fish, headbutt, or odd-egg. Default: grass.\n  --target SPEC  perfect, shiny, perfect-dvs, species:N, or item:N.\n                 perfect is the best shiny, 15/10/10/10; shiny is any;\n                 perfect-dvs is 15/15/15/15. Default: perfect (shiny\n                 for odd-egg).\n  --frames N  Frames after the continue screen. Default: 20000.\n  --catch  On a match, throw balls from the bag, save in the game, and seal.\n  --checkpoint ID  Start at a find, to catch it later.\n  --workers N  Hunt with up to N workers on copies of the save, 1 to 64.\n               Not for odd-egg. Default: 1.\n  --wait N  Frames the first worker waits before its first step. Default:\n            the first number no hunt from this save has planned. A\n            number that was used plays the same encounters again.\n  --admission MODE  measured adds workers while they help; fixed starts\n                    all of them. Default: measured.\n  --ask-if-several  With --catch: if several are found, catch none and\n                    list them.\n  --instead-of N  Go back past revision N, the newest, to catch a find\n                  from before it. The newest save then holds that find\n                  and nothing saved since.\n  --finds  List every find, best first, with its state. No hunt.\n  --set-aside ID  Decide not to catch a find now, or, with the ID of a\n                  hunt, stop waiting for its missing folders. Nothing\n                  is deleted.\n  --pass-shinies  Also run from a shiny that is not the target. Without\n                  this, any shiny stops the hunt.\n  --fresh  Odd Egg: play from delay 0 again. Default: go on after the\n           delays earlier runs from this save played.\n  --trace  Write scene, place, battle, and text changes to standard error.\nWalk visible grass on that map and print each trial. A match stops\nbefore any further button, and its state is kept as a checkpoint.\nThe report names the published save revision the hunt started from.\nWithout --catch this does not save and does not seal.\nWith --catch a match is followed by balls from the Balls pocket. It never\nchooses FIGHT or RUN. A catch is saved in the game, and the keep record\nnames the revision before the encounter, the revision after that save,\nand the four DVs. A Pokemon that breaks out of every ball is not a keep.\nThe save must already be on that map.\nfish casts the rod registered on SELECT at the water the player faces.\nheadbutt answers YES at the tree the player faces. Neither walks, and\neach stops before a button unless the tile in front is water, or a\nheadbutt tree. A headbutt trial names the tree's score and its table.\nThe reach command's old-rod and headbutt stops are where they start.\nodd-egg starts in the Day Care facing the Day-Care Man, where the reach\ncommand's day-care stop ends. Each attempt restores that point, waits its\nown number of frames, talks to him, and reads the egg. An egg that does not\nmatch is never saved. --catch keeps a match: it lets him finish, saves in\nthe game, and seals. Without it a match is reported and not kept.\nThe Odd Egg is 14 in 100 shiny, not one in 8192.\nTrials are kept in the session's ledger directory. The same save and the\nsame wait play the same trials, so ledger in the report counts new ones\nand repeats.\nA match, and a shiny that stops a hunt, is a find. It is undecided until\nit is caught and saved, or set aside, and until then no other hunt\nstarts in the session. Catching one sets aside the others of its hunt.\nEach worker waits its own number of frames before its first step. The\nfirst hunt from a save starts at 0 and each later one goes on after it,\nso the same command plays new encounters. Every find is kept in this\nsession before another worker stops. --catch then catches the best one:\nthe target before another shiny, then the DV total.",
+        usage: "Usage: pokebrute hunt --session DIRECTORY --map NAME [options]\n       pokebrute hunt --session DIRECTORY --finds\n       pokebrute hunt --session DIRECTORY --set-aside ID\n  --session DIRECTORY  English Crystal 1.1 session. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --map NAME  Observation map, such as ROUTE_29. Required, except odd-egg.\n  --method NAME  grass, fish, headbutt, or odd-egg. Default: grass.\n  --target SPEC  perfect, shiny, perfect-dvs, species:N, or item:N.\n                 perfect is the best shiny, 15/10/10/10; shiny is any;\n                 perfect-dvs is 15/15/15/15. Default: perfect (shiny\n                 for odd-egg).\n  --frames N  Frames after the continue screen. Default: 20000.\n  --catch  On a match, throw balls from the bag, save in the game, and seal.\n  --checkpoint ID  Start at a find, to catch it later.\n  --workers N  Hunt with up to N workers on copies of the save, 1 to 64.\n               Not for odd-egg. Default: 1.\n  --wait N  Frames the first worker waits before its first step. Default:\n            the lowest free number no hunt from this save has planned.\n            A number that was used plays the same encounters again.\n  --admission MODE  measured adds workers while they help; fixed starts\n                    all of them. Default: measured.\n  --ask-if-several  With --catch: if several are found, catch none and\n                    list them.\n  --instead-of N  Go back past revision N, the newest, to catch a find\n                  from before it. The newest save then holds that find\n                  and nothing saved since.\n  --from-revision N  Hunt from the save of revision N instead of the newest,\n                     to meet again what an earlier hunt could not write.\n                     On copies: nothing is saved here. Not with --catch.\n  --finds  List every find, best first, with its state. No hunt.\n  --set-aside ID  Decide not to catch a find now, or, with the ID of a\n                  hunt, stop waiting for its missing folders. Nothing\n                  is deleted.\n  --pass-shinies  Also run from a shiny that is not the target. Without\n                  this, any shiny stops the hunt.\n  --fresh  Odd Egg: play from delay 0 again. Default: go on after the\n           delays earlier runs from this save played.\n  --trace  Write scene, place, battle, and text changes to standard error.\nWalk visible grass on that map and print each trial. A match stops\nbefore any further button, and its state is kept as a checkpoint.\nThe report names the published save revision the hunt started from.\nWithout --catch this does not save and does not seal.\nWith --catch a match is followed by balls from the Balls pocket. It never\nchooses FIGHT or RUN. A catch is saved in the game, and the keep record\nnames the revision before the encounter, the revision after that save,\nand the four DVs. A Pokemon that breaks out of every ball is not a keep.\nThe save must already be on that map.\nfish casts the rod registered on SELECT at the water the player faces.\nheadbutt answers YES at the tree the player faces. Neither walks, and\neach stops before a button unless the tile in front is water, or a\nheadbutt tree. A headbutt trial names the tree's score and its table.\nThe reach command's old-rod and headbutt stops are where they start.\nodd-egg starts in the Day Care facing the Day-Care Man, where the reach\ncommand's day-care stop ends. Each attempt restores that point, waits its\nown number of frames, talks to him, and reads the egg. An egg that does not\nmatch is never saved. --catch keeps a match: it lets him finish, saves in\nthe game, and seals. Without it a match is kept as a\nfind: the point in front of him and the wait, to catch it later.\nThe Odd Egg is 14 in 100 shiny, not one in 8192.\nTrials are kept in the session's ledger directory. The same save and the\nsame wait play the same trials, so ledger in the report counts new ones\nand repeats.\nA match, and a shiny that stops a hunt, is a find. It is undecided until\nit is caught and saved, or set aside, and until then no other hunt\nstarts in the session. Catching one sets aside the others of its hunt.\nA hunt that was cut short or lost an encounter is named until it is played\nagain or set aside, and nothing is caught from that save before.\nEach worker waits its own number of frames before its first step. The\nfirst hunt from a save starts at 0 and each later one takes free numbers,\nso the same command plays new encounters. Every find is kept in this\nsession before another worker stops. --catch then catches the best one:\nthe target before another shiny, then the DV total.",
         options: &[
             value("--session"),
             value("--backend"),
@@ -465,6 +491,7 @@ this engine, which says nothing about the proof.",
             flag("--catch"),
             flag("--ask-if-several"),
             value("--instead-of"),
+            value("--from-revision"),
             flag("--finds"),
             value("--set-aside"),
             flag("--pass-shinies"),
@@ -2567,9 +2594,6 @@ struct Hunted {
     find: Option<String>,
 }
 
-/// The longest wait a hunt can be told to start with, almost five hours of play.
-const MAX_WAIT: u32 = 1 << 20;
-
 /// Frames a catch may take: five balls, the Pokedex page, and the nickname.
 const CATCH_FRAMES: u64 = 40_000;
 
@@ -2625,6 +2649,7 @@ impl Record<'_> {
                 wild_hunt::announce(
                     &self.session.to_string_lossy(),
                     self.plan,
+                    "",
                     &lost(&error.to_string()),
                 );
             }
@@ -2633,6 +2658,15 @@ impl Record<'_> {
             }
             std::thread::sleep(wild_hunt::PATIENCE.saturating_mul(tries));
         }
+    }
+}
+
+/// Settles a plan that was never played, when the command fails before.
+struct Unplayed<'a>(&'a Path, &'a session::hunts::Plan);
+
+impl Drop for Unplayed<'_> {
+    fn drop(&mut self) {
+        let _ = session::hunts::finished(self.0, self.1, &[], &[]);
     }
 }
 
@@ -2659,7 +2693,9 @@ fn hunt_once(
             driver.restore(checkpoint)?;
             driver.run(&[pokebrute::protocol::Segment { keys: 0, frames: 2 }])?;
         }
-        None => pokebrute::wild::load(driver, record.plan.first_wait())?,
+        None => pokebrute::wild::load(driver, record.plan.first_wait(), || {
+            follow.interrupted.is_some_and(|interrupted| interrupted())
+        })?,
     }
     let played = hunt::play_logged(driver, method, target, frames, pass_shinies, follow)?;
     if played.stop == "match" || played.stop == hunt::OTHER_SHINY {
@@ -3012,18 +3048,23 @@ fn hunt(options: &BTreeMap<String, String>) -> Result<()> {
             Err(format!("{wanted} starts no hunt and does not take {extra}"))
         })
     };
+    // Only to say of a checkpoint that this engine does not open it.
+    let engine = || {
+        let bridge = backend(options).and_then(|backend| find::Bridge::read(&backend));
+        bridge.ok().map(|bridge| bridge.engine)
+    };
     if options.contains_key("--finds") {
         only("--finds")?;
         require_crystal(directory)?;
-        return wild_hunt::list(directory);
+        return wild_hunt::list(directory, engine().as_deref());
     }
     if let Some(id) = options.get("--set-aside") {
         only("--set-aside")?;
         require_crystal(directory)?;
-        return wild_hunt::set_aside(directory, id);
+        return wild_hunt::set_aside(directory, id, engine().as_deref());
     }
     let (report, failure) = hunt_report(options)?;
-    println!("{}", serde_json::to_string_pretty(&report)?);
+    wild_hunt::tell_once(directory, &report)?;
     // The report is printed first so a caught Pokemon is never lost with it.
     failure.map_or(Ok(()), |error| Err(error.into()))
 }
@@ -3102,8 +3143,8 @@ fn hunt_report(options: &BTreeMap<String, String>) -> Result<(serde_json::Value,
         .get("--wait")
         .map(|wait| wait.parse::<u32>())
         .transpose()?;
-    if wait.is_some_and(|wait| wait > MAX_WAIT) {
-        return Err(format!("--wait must be from 0 to {MAX_WAIT}").into());
+    if wait.is_some_and(|wait| wait > session::hunts::MAX_WAIT) {
+        return Err(format!("--wait must be from 0 to {}", session::hunts::MAX_WAIT).into());
     }
     if wait.is_some() && (odd_egg || from.is_some()) {
         return Err("--wait is for a new grass, fish, or headbutt hunt".into());
@@ -3116,6 +3157,13 @@ fn hunt_report(options: &BTreeMap<String, String>) -> Result<(serde_json::Value,
         .get("--instead-of")
         .map(|revision| revision.parse::<u64>())
         .transpose()?;
+    let from_revision = options
+        .get("--from-revision")
+        .map(|revision| revision.parse::<u64>())
+        .transpose()?;
+    if from_revision.is_some() && (odd_egg || from.is_some()) {
+        return Err("--from-revision is for a new grass, fish, or headbutt hunt".into());
+    }
     // Method stores the map for the life of the process, and this command
     // hunts once.
     let map: &'static str = Box::leak(map_name.into_boxed_str());
@@ -3133,7 +3181,20 @@ fn hunt_report(options: &BTreeMap<String, String>) -> Result<(serde_json::Value,
     hunt::admit(game::Game::Crystal, method)?;
     hunt::admit_target(method, target)?;
     // No worker starts while a find of this session is undecided.
-    let standing = wild_hunt::look(directory, true)?;
+    let bridge = backend(options).and_then(|path| Ok((find::Bridge::read(&path)?, path)));
+    let engine = bridge.as_ref().ok().map(|(bridge, _)| &*bridge.engine);
+    // Held until the plan is on disk, so that nothing is found in between.
+    let open = session::Session::open(directory)?;
+    let standing = wild_hunt::look_in(&open, directory, true, engine)?;
+    // The newest save is played from without this option too.
+    let from_revision = from_revision.filter(|&revision| revision != open.revision());
+    if let Some(revision) = from_revision {
+        open.revision_save(revision)
+            .map_err(|error| format!("Revision {revision} cannot be played from: {error}"))?;
+        if catch {
+            return Err("--from-revision does not go with --catch, which saves. The find it keeps names the command that catches it, and what going back costs.".into());
+        }
+    }
     let known = standing.admit(from, catch, target, instead_of)?;
     if odd_egg && from.is_some() && known.as_ref().is_none_or(|find| find.delay.is_none()) {
         return Err("With odd-egg, --checkpoint takes a find of an earlier Odd Egg hunt".into());
@@ -3141,8 +3202,8 @@ fn hunt_report(options: &BTreeMap<String, String>) -> Result<(serde_json::Value,
     if !odd_egg && known.as_ref().is_some_and(|find| find.delay.is_some()) {
         return Err("That find is an Odd Egg. Catch it with --method odd-egg".into());
     }
-    let backend = backend(options)?;
-    let bridge = find::Bridge::read(&backend)?;
+    let (bridge, backend) = bridge?;
+    standing.warn();
     let method_label = method.map().map_or(method.name().to_owned(), |map| {
         format!("{}/{map}", method.name())
     });
@@ -3154,7 +3215,12 @@ fn hunt_report(options: &BTreeMap<String, String>) -> Result<(serde_json::Value,
         pass_shinies,
         frames,
     };
-    if workers > 1 {
+    // An older save is only played on a copy, so that nothing can be saved
+    // in this session from it.
+    if workers > 1 || from_revision.is_some() {
+        if options.contains_key("--trace") {
+            return Err("--trace does not go with --from-revision".into());
+        }
         let many = wild_hunt::Many {
             directory,
             backend: &backend,
@@ -3167,14 +3233,14 @@ fn hunt_report(options: &BTreeMap<String, String>) -> Result<(serde_json::Value,
             wait,
             catch,
             ask_if_several,
+            from_revision,
         };
-        return wild_hunt::many(&many, &standing, &method_label);
+        return wild_hunt::many(&many, open, &standing, &method_label);
     }
     // Read the published head before the worker takes the writer lock.
     // `before` is the save from before any encounter this command plays: the
     // head, or the older one a kept encounter continues.
     let (save_revision, start, before, plan) = {
-        let open = session::Session::open(directory)?;
         let before = match from {
             Some(id) => find::receipt(directory, id)?.save_revision,
             None => open.revision(),
@@ -3192,18 +3258,22 @@ fn hunt_report(options: &BTreeMap<String, String>) -> Result<(serde_json::Value,
             plan.base_save_sha256 = wild_hunt::base_hash(&open, before)?;
             plan
         } else {
-            let wait = wild_hunt::first_wait(&open, &bridge, &method_label, wait)?;
+            let wait =
+                wild_hunt::first_wait(&open, &bridge, &method_label, wait, 1, open.revision())?;
             // On disk before the first press, so that whatever becomes of
             // this run, what it met can be met again.
-            let plan = alone(wait)?.publish(&open)?;
-            session::hunts::started(&open.directory, &plan)?;
-            (*plan).clone()
+            (*alone(wait)?.publish(&open)?).clone()
         };
         (open.revision(), open.save.clone(), before, plan)
     };
+    drop(open);
     let planned = !odd_egg && from.is_none();
+    // A hunt that fails before it plays met nothing.
+    let mut unplayed = planned.then(|| Unplayed(directory, &plan));
     let mut client = Client::spawn_headless(&std::env::current_exe()?, directory, &backend)?;
     let mut worker = WorkerDriver::start(&mut client)?;
+    // The worker has the session now. Until it did, others could have it.
+    wild_hunt::unchanged(directory, &standing)?;
     worker.instead_of = instead_of;
     // Records what a proof needs. An encounter opened at its checkpoint is
     // provable when the run that made it kept the way there.
@@ -3261,7 +3331,13 @@ fn hunt_report(options: &BTreeMap<String, String>) -> Result<(serde_json::Value,
     // A find that is opened on purpose is not one to run from.
     let decided = from.map_or_else(|| standing.decided(), |_| Vec::new());
     let mut follow = pokebrute::wild::Follow::alone(None, &decided, &plan.base_save_sha256);
+    // The first Ctrl-C ends a walk between two encounters. A catch goes on.
+    let _watch = planned.then(interrupt::watch);
+    follow.interrupted = planned.then_some(&interrupt::requested);
     let mut eggs = None;
+    if let Some(unplayed) = unplayed.take() {
+        std::mem::forget(unplayed);
+    }
     let hunted = if let (true, Some(ledger)) = (odd_egg, ledger.as_mut()) {
         let settled = (&asked.record, decided.as_slice(), known.as_ref());
         let hunted = if options.contains_key("--trace") {
@@ -3289,20 +3365,49 @@ fn hunt_report(options: &BTreeMap<String, String>) -> Result<(serde_json::Value,
     // Stop the worker first: that is when the in-game save is published.
     // A failed stop is reported with the match, not raised in its place.
     let stopped = client.stop();
+    // One that did not stop still has the session, which is needed below.
+    drop(client);
     let reason = match &hunted {
         Ok(hunted) => hunted.played.stop.to_owned(),
         Err(error) => error.to_string(),
     };
     let summary = ledger.map(|mut ledger| ledger.finish(&reason, None));
-    // Without a report the plan stays unsettled, and the next look names it.
-    let mut hunted = hunted?;
+    let mut hunted = match hunted {
+        Ok(hunted) => hunted,
+        Err(error) => {
+            // This is its report. An encounter it had read stays named until
+            // it is met again; one that was run from needs no naming.
+            if planned {
+                let lost = follow.unkept(&plan, target, &error.to_string());
+                let waits: Vec<u32> = lost.iter().map(|lost| lost.wait).collect();
+                let _ = session::hunts::finished(directory, &plan, &waits, &[]);
+                if let Some(lost) = &lost {
+                    let session = directory.to_string_lossy();
+                    return Err(wild_hunt::unkept(&session, &plan, lost).into());
+                }
+            }
+            return Err(error);
+        }
+    };
     let mut report = hunt::report(&hunted.played, Some(before));
     standing.note(&mut report);
     if planned {
         report["hunt"] = serde_json::json!(plan.id);
         report["wait"] = serde_json::json!(plan.first_wait());
-        let lost = hunted.checkpoint_error.as_ref().map(|_| plan.first_wait());
-        let _ = session::hunts::finished(directory, &plan, lost.as_slice());
+        let wait = [plan.first_wait()];
+        let lost = hunted.checkpoint_error.is_some();
+        let through = hunted.find.is_some() || hunted.played.stop == pokebrute::wild::PLAYED;
+        let settled = session::hunts::finished(
+            directory,
+            &plan,
+            if lost { &wait } else { &[] },
+            if through { &wait } else { &[] },
+        );
+        if let Err(error) = settled {
+            report["not_written"] = serde_json::json!(format!(
+                "What came of this hunt is in this report and could not be written to disk: {error}. The next command may name the hunt as one that was cut short."
+            ));
+        }
     }
     if let Some(summary) = summary {
         if summary.conflicts > 0 {
@@ -3365,7 +3470,7 @@ fn hunt_report(options: &BTreeMap<String, String>) -> Result<(serde_json::Value,
         let session = directory.to_string_lossy();
         report["checkpoint_error"] = serde_json::json!(error);
         report["play_again"] = serde_json::json!([if planned {
-            wild_hunt::hunt_command(&session, &plan)
+            wild_hunt::hunt_command(&session, &plan, "")
         } else if let Some(id) = from {
             format!(
                 "pokebrute hunt --session {} --method {chosen} --map {map} --target {target_name} --frames {frames} --checkpoint {id} --catch",
@@ -3477,7 +3582,14 @@ fn hunt_report(options: &BTreeMap<String, String>) -> Result<(serde_json::Value,
     // Noted before the seal, which needs more than the catch does.
     if let Some(id) = &hunted.find {
         let went_back = instead_of.filter(|_| hunted.saved);
-        if let Err(error) = wild_hunt::settle(directory, id, hunted.saved, went_back, &mut report) {
+        if let Err(error) = wild_hunt::settle(
+            directory,
+            id,
+            hunted.saved,
+            went_back,
+            &bridge.engine,
+            &mut report,
+        ) {
             report["find_error"] = serde_json::json!(error.to_string());
             failure = Some(format!(
                 "The find is kept, but it could not be marked as caught: {error}"
