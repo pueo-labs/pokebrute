@@ -19,7 +19,7 @@ Your saves get the same care. Every write is backed up first, checked before and
 | | What it does | Games |
 | --- | --- | --- |
 | **Starter hunt** | Replays the moment you receive your starter until it has perfect stats or is shiny, then saves it in the game. It defaults to the best the game can give and runs as many parallel workers as your computer can handle. You can also ask for any shiny or for minimum stats. In LeafGreen it looks for a shiny, a nature, or an IV total. | Red, Blue, Yellow, Crystal, LeafGreen (command line) |
-| **Wild hunt** | Walks grass, fishes, headbutts trees, or collects the Odd Egg until it finds the target, then catches the Pokémon and saves. | Crystal |
+| **Wild hunt** | Walks grass, fishes, headbutts trees, or collects the Odd Egg until it finds the target, then catches the Pokémon and saves. It can hunt with several workers at once. Every find is kept, and it waits for your decision before it hunts on. | Crystal |
 | **Co-player** | Plays for you: levels your lead Pokémon on Route 1, walks to Viridian and heals, or plays a new Crystal game through two badges to the Day Care. It gives the controller back whenever you want it. | Red, Blue, Yellow, Crystal |
 | **Cartridge reader** | Dumps a cartridge's game, save, and clock through an Epilogue GB Operator. It writes a hunted save back only after a backup, and confirms it byte for byte. | Game Boy and Color (read and write), Game Boy Advance (read) |
 | **Desktop window** | Shows the live game with sound, keyboard and gamepad controls, 1x to 4x speed, and a team panel. It can run a starter search in background copies and tells you when it finds one. | Yellow and Crystal (Red and Blue not yet inspected) |
@@ -75,6 +75,9 @@ pokebrute play --session sessions/<session>
 
 # Or hunt a perfect shiny starter with 12 workers, and save it in the game.
 pokebrute starter-search --session sessions/<session> --starter cyndaquil --workers 12 --save best
+
+# Or hunt a shiny in the grass with 8 workers, and catch the best one found.
+pokebrute hunt --session sessions/<session> --map ROUTE_29 --target shiny --frames 2000000 --workers 8 --catch
 
 # Write the newest save to a file for an emulator or a cartridge.
 pokebrute export --session sessions/<session>

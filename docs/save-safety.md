@@ -19,6 +19,9 @@ it does not preserve the current battle or every frame of unsaved play.
 | `checkpoints/checkpoint-ID/` | Immutable runtime checkpoint: raw engine `state.bin`, the SRAM captured with it, and a receipt binding session, ROM, engine build, model, frame, and hashes (schema 2 adds the origin of a branched copy). Never exported as a cartridge save |
 | `ledger/KEY.jsonl` | What hunts from one start have played: delays or frames with the DVs met. Append-only, and not a save: losing it costs only replays (see [the hunt ledger](development.md#the-hunt-ledger)) |
 | `proofs/proof-ID/` | Immutable proof of a find: every input from power-on and the starting save, which can hold the player's name (see [proofs of a find](development.md#proofs-of-a-find)). A branch that holds one is not removed |
+| `hunts/hunt-ID/plan.json` | What a hunt with several workers plays: the save, and each worker's wait, budget, and branch folder. Written before any worker starts, so that the same hunt can be played again |
+| `finds/CHECKPOINT/` | A find of a wild or Odd Egg hunt: `find.json` says what it is and is never rewritten; `state.json` beside it says undecided, caught in revision N, or set aside, and is replaced as a whole. A missing or unreadable state is undecided |
+| `older-matches.json` | Match checkpoints from before finds had a state that were already listed once |
 | `routes/CHECKPOINT/` | How a checkpoint was reached from power-on: the starting save and the inputs, so that a find made from it later can be proven |
 
 A branch session (`GAME-branch-ID`, session schema 3) starts from another
@@ -27,6 +30,9 @@ starting SRAM hash, and it holds a verified copy of that checkpoint. The parent
 is only read. Opening a branch refuses starting SRAM that differs from the
 recorded lineage. Branches are separate collections with their own writer
 locks, revisions, and exports.
+
+A hunt worker's branch starts from a published revision instead of a
+checkpoint: its manifest names `revision-N`, and the worker plays from power-on.
 
 A search worker's mark (protocol 5) is engine state and SRAM held only in that
 worker's memory so attempts can resume from their last delay. It is never
@@ -60,6 +66,50 @@ written), close and flush publish nothing, succeed, and leave earlier revisions
 intact; export refuses it. Save inside the game first. A failed persistence operation revokes controller authority and
 pauses the worker. A failed close keeps the window open; the user can retry or
 explicitly close using the last saved revision, losing unpreserved runtime progress.
+
+## Finds of a hunt
+
+A find is a match, or a shiny that stops a hunt. It is worth more than the time
+it took, so everything about it is on disk before anything goes on:
+
+1. The hunt's plan is published and flushed before a worker exists.
+2. A worker stays at the encounter. It writes a checkpoint in its branch, whose
+   label alone says which Pokemon it is, then the way there and the record.
+   All of it is copied into the player's session and read back there. Only then
+   are other workers told to stop, and only then can a ball be thrown.
+3. A write that fails is tried again while the other workers play on. If it
+   still fails when nobody plays any more, the command exits with an error and
+   names the command that meets the same Pokemon again, and the branch folder if
+   anything is left in it. That command needs the same save, so such a hunt
+   catches nothing by itself, not even with `--catch`.
+4. If the worker's process dies, another one plays the same inputs again and
+   must arrive at the same memory.
+5. Finds of the same moment are all kept. A branch is removed only after
+   everything in it was read back from the player's session. No other code
+   removes a branch that holds a find.
+6. The next `hunt`, or `hunt --finds`, first settles what a killed hunt left.
+
+**A find waits for the player.** While one is undecided, no other hunt starts in
+the session. Catching it (`hunt --checkpoint ID --catch`) or setting it aside
+(`hunt --set-aside ID`) decides it. Setting aside deletes nothing, and the find
+can still be caught. A catch counts once a published revision that holds the
+Pokemon was read back. It also sets aside the other finds of the same hunt,
+because they continue the same save and one save cannot hold two of them. After
+a failed catch or save everything stays undecided. The next hunt starts from the
+revision with the caught Pokemon, so finds of later hunts add up in one save.
+
+**Going back.** A find from before the newest save can be caught instead of what
+was saved since, with `--instead-of N`, where N is the newest revision. The
+command says what the newest save will then lack, and without the option it does
+nothing. Nothing is published until the game itself saves, so a catch that
+fails leaves revision N the newest. After it, the new revision continues the
+find's own save (its `parent` says which), holds that find, and does not hold
+what revision N has. Revision N is untouched, and
+`pokebrute export --revision N` writes it out. Nothing is ever merged.
+
+`src/session/crash_tests.rs` cuts the power at every point of such a hunt with
+two finds, a decision, a catch, and going back. That is a model of the disk. The
+tests in `tests/native_finds.rs` kill real hunts and catches on the real ROM.
 
 ## Recovery behavior
 

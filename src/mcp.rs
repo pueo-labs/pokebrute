@@ -58,7 +58,7 @@ const OUTPUT_LIMIT: u64 = 8 * 1024 * 1024;
 const LINE_LIMIT: usize = 4 * 1024 * 1024;
 const RECORD_LIMIT: usize = 65_536;
 
-const INSTRUCTIONS: &str = "PokeBrute plays the user's own Pokemon Red, Blue, Yellow, or Crystal 1.1 ROM in a local emulator, and searches LeafGreen 1.0's starter. Start with doctor, then library to see the sessions. A played tool (reach, hunt, grind, travel, starter_search) needs an explicit budget, takes the session's writer lock, and is refused while a window or another worker owns the session. Every result is the JSON the command of the same name prints. Read its stop reason before the next call: a stop is a handback, not a failure to retry blindly. There is no tool that edits a save, a DV, an item, or memory, no savestate frame search, no button stream, and no cartridge upload. A kept Pokemon is a record of what was preserved, not a claim that it is legitimate or tournament legal. An unread value is unknown, never a negative.";
+const INSTRUCTIONS: &str = "PokeBrute plays the user's own Pokemon Red, Blue, Yellow, or Crystal 1.1 ROM in a local emulator, and searches LeafGreen 1.0's starter. Start with doctor, then library to see the sessions. A played tool (reach, hunt, grind, travel, starter_search) needs an explicit budget, takes the session's writer lock, and is refused while a window or another worker owns the session. Every result is the JSON the command of the same name prints. Read its stop reason before the next call: a stop is a handback, not a failure to retry blindly. A find of a hunt is the user's to decide: ask before catching it or setting it aside. There is no tool that edits a save, a DV, an item, or memory, no savestate frame search, no button stream, and no cartridge upload. A kept Pokemon is a record of what was preserved, not a claim that it is legitimate or tournament legal. An unread value is unknown, never a negative.";
 
 type Output = Arc<Mutex<Box<dyn Write + Send>>>;
 
@@ -416,7 +416,7 @@ pub fn tools() -> Vec<Value> {
         tool(
             "hunt",
             "Hunt wild Pokemon on one Crystal map",
-            "Crystal 1.1 only. On the named map, which the save must already be on, walk visible grass, or with method fish cast the rod registered on SELECT at the water the player faces, or with method headbutt use Headbutt on the tree the player faces, and return the trial log with that method's own odds. fish and headbutt do not walk: each stops before any button unless the tile in front of the player is water, or a headbutt tree. reach with until old-rod ends where a fish hunt starts, and with until headbutt where a headbutt hunt starts. A headbutt trial names tree_score (bad, good, or rare), battles_in_ten, and the table that tree uses, worked out from its tile and the trainer ID. A match stops before any further button, keeps the encounter as match_checkpoint, and hands the battle back. A shiny that is not the target stops the hunt the same way with stop other shiny, unless pass_shinies is set. Without catch nothing is saved and nothing is sealed. With catch, a match is followed by balls from the bag, an in-game save, and a keep record over the two revisions; it never chooses FIGHT or RUN. Those three play the encounter and are not a savestate frame search. Method odd-egg is the starter search's shape instead: map is DAY_CARE, the save must face the Day-Care Man with one to five in the party and the Odd Egg not yet taken, and each attempt restores a checkpoint at that spot, waits its own number of frames, talks to him, and reads the egg, until one matches or frames run out. The report lists every egg in eggs. An egg that does not match is never in the saved game. With catch, a match is followed by the rest of his talk, an in-game save, and a keep record. The Odd Egg is 14 in 100 shiny, never one in 8192.",
+            "Crystal 1.1 only. On the named map, which the save must already be on, walk visible grass, or with method fish cast the rod registered on SELECT at the water the player faces, or with method headbutt use Headbutt on the tree the player faces, and return the trial log with that method's own odds. fish and headbutt do not walk: each stops before any button unless the tile in front of the player is water, or a headbutt tree. reach with until old-rod ends where a fish hunt starts, and with until headbutt where a headbutt hunt starts. A headbutt trial names tree_score (bad, good, or rare), battles_in_ten, and the table that tree uses, worked out from its tile and the trainer ID. A match stops before any further button, keeps the encounter as match_checkpoint, and hands the battle back. A shiny that is not the target stops the hunt the same way with stop other shiny, unless pass_shinies is set. Both are finds: a find is undecided until it is caught and saved, or set aside with the finds tool, and until then hunt refuses to start another hunt in that session and returns the finds best first. Ask the user which it is to be. To catch one, call hunt with the method, map, target, and frames in its catch line, its checkpoint, and catch. Catching one sets aside the others of the same hunt. With workers above 1, that many copies of the save are hunted at once, each after a wait of its own; every find is kept in this session, and catch then catches the best one. Without catch nothing is saved and nothing is sealed. With catch, a match is followed by balls from the bag, an in-game save, and a keep record over the two revisions; it never chooses FIGHT or RUN. Those three play the encounter and are not a savestate frame search. Method odd-egg is the starter search's shape instead: map is DAY_CARE, the save must face the Day-Care Man with one to five in the party and the Odd Egg not yet taken, and each attempt restores a checkpoint at that spot, waits its own number of frames, talks to him, and reads the egg, until one matches or frames run out. The report lists every egg in eggs. An egg that does not match is never in the saved game. With catch, a match is followed by the rest of his talk, an in-game save, and a keep record. The Odd Egg is 14 in 100 shiny, never one in 8192.",
             false,
             &["session", "map", "frames"],
             |p| {
@@ -452,7 +452,26 @@ pub fn tools() -> Vec<Value> {
                 string(
                     p,
                     "checkpoint",
-                    "A match_checkpoint from an earlier hunt in this session, to open that encounter again. Wild methods only.",
+                    "The checkpoint of a find in this session, to open it again and catch it.",
+                );
+                integer(
+                    p,
+                    "workers",
+                    "Copies of the save to hunt at once, for a new grass, fish, or headbutt hunt. Workers are added while they help. Default: 1.",
+                    1,
+                    64,
+                );
+                boolean(
+                    p,
+                    "ask_if_several",
+                    "With catch: when several are found, catch none and return the list. Default: false, so the best is caught.",
+                );
+                integer(
+                    p,
+                    "instead_of",
+                    "Only when the user said so after reading goes_back: go back past this revision, the newest, to catch a find from before it. The newest save then holds that find and nothing saved since. The older revision stays and can be exported.",
+                    1,
+                    1_000_000_000,
                 );
                 boolean(
                     p,
@@ -460,6 +479,17 @@ pub fn tools() -> Vec<Value> {
                     "Also run from a shiny that is not the target. Default: false, so any shiny stops the hunt.",
                 );
                 integer(p, "max_seconds", SECONDS, 1, MAX_SECONDS);
+            },
+        ),
+        tool(
+            "finds",
+            "List a Crystal session's finds, or set one aside",
+            "Every find of the session's hunts, best first, with its state (undecided, caught, or set_aside), species, level, shininess, DVs, held item, and the command that catches it. Also brings home what a hunt that was cut short had found. With set_aside, the user has decided not to catch that find now: nothing is deleted, and it can still be caught later. Never set one aside without asking.",
+            false,
+            &["session"],
+            |p| {
+                string(p, "session", SESSION);
+                string(p, "set_aside", "The checkpoint of the find to set aside.");
             },
         ),
         tool(
@@ -573,10 +603,19 @@ pub fn tools() -> Vec<Value> {
         tool(
             "export",
             "Export the saved progress",
-            "Write the session's newest saved revision as a labeled cartridge save file with a receipt that names the game, its length (32,768 bytes, or 131,072 for a Game Boy Advance game), and the clock handling. Returns the path. The application does not write a cartridge: the user carries the file to their own dumper after their own backup.",
+            "Write the session's newest saved revision, or an older one named by revision, as a labeled cartridge save file with a receipt that names the game, its length (32,768 bytes, or 131,072 for a Game Boy Advance game), and the clock handling. Returns the path. The application does not write a cartridge: the user carries the file to their own dumper after their own backup.",
             false,
             &["session"],
-            |p| string(p, "session", SESSION),
+            |p| {
+                string(p, "session", SESSION);
+                integer(
+                    p,
+                    "revision",
+                    "An older saved revision. Default: the newest.",
+                    1,
+                    1_000_000_000,
+                );
+            },
         ),
     ]
 }
@@ -746,6 +785,9 @@ fn plan(name: &str, given: &Map<String, Value>) -> std::result::Result<Plan, Str
                 "catch",
                 "checkpoint",
                 "pass_shinies",
+                "workers",
+                "ask_if_several",
+                "instead_of",
                 "max_seconds",
             ])?;
             push(&["hunt", "--session", arguments.required("session")?]);
@@ -763,14 +805,33 @@ fn plan(name: &str, given: &Map<String, Value>) -> std::result::Result<Plan, Str
             }
             if let Some(id) = arguments.text("checkpoint")? {
                 if !id.starts_with("checkpoint-") {
-                    return Err("checkpoint takes a match_checkpoint from an earlier hunt".into());
+                    return Err("checkpoint takes the checkpoint of a find".into());
                 }
                 push(&["--checkpoint", id]);
+            }
+            if let Some(workers) = arguments.number("workers", 1, 64)? {
+                push(&["--workers", &workers.to_string()]);
+            }
+            if arguments.flag("ask_if_several")? {
+                push(&["--ask-if-several"]);
+            }
+            if let Some(revision) = arguments.number("instead_of", 1, 1_000_000_000)? {
+                push(&["--instead-of", &revision.to_string()]);
             }
             if arguments.flag("pass_shinies")? {
                 push(&["--pass-shinies"]);
             }
             (seconds(&arguments)?, None)
+        }
+        "finds" => {
+            arguments.only(&["session", "set_aside"])?;
+            push(&["hunt", "--session", arguments.required("session")?]);
+            match arguments.text("set_aside")? {
+                Some(id) if id.starts_with("checkpoint-") => push(&["--set-aside", id]),
+                Some(_) => return Err("set_aside takes the checkpoint of a find".into()),
+                None => push(&["--finds"]),
+            }
+            (120, None)
         }
         "grind" => {
             arguments.only(&[
@@ -860,8 +921,11 @@ fn plan(name: &str, given: &Map<String, Value>) -> std::result::Result<Plan, Str
             (seconds(&arguments)?, None)
         }
         "export" => {
-            arguments.only(&["session"])?;
+            arguments.only(&["session", "revision"])?;
             push(&["export", "--session", arguments.required("session")?]);
+            if let Some(revision) = arguments.number("revision", 1, 1_000_000_000)? {
+                push(&["--revision", &revision.to_string()]);
+            }
             (120, None)
         }
         _ => unreachable!("the caller checks the tool name"),
@@ -1664,6 +1728,7 @@ mod tests {
                 "prepare",
                 "reach",
                 "hunt",
+                "finds",
                 "grind",
                 "travel",
                 "starter_search",
@@ -1881,6 +1946,30 @@ mod tests {
         assert_eq!(
             planned("export", json!({ "session": "s" })).unwrap(),
             ["export", "--session", "s"]
+        );
+        assert_eq!(
+            planned("export", json!({ "session": "s", "revision": 2 })).unwrap()[3..],
+            ["--revision", "2"]
+        );
+        assert_eq!(
+            planned("finds", json!({ "session": "s" })).unwrap(),
+            ["hunt", "--session", "s", "--finds"]
+        );
+        let aside = json!({ "session": "s", "set_aside": "checkpoint-1-2-0" });
+        assert_eq!(
+            planned("finds", aside).unwrap()[3..],
+            ["--set-aside", "checkpoint-1-2-0"]
+        );
+        assert!(planned("finds", json!({ "session": "s", "set_aside": "all" })).is_err());
+        let many = json!({ "session": "s", "map": "M", "frames": 5, "catch": true, "workers": 8, "ask_if_several": true });
+        assert_eq!(
+            planned("hunt", many).unwrap()[7..],
+            ["--catch", "--workers", "8", "--ask-if-several"]
+        );
+        let back = json!({ "session": "s", "map": "M", "frames": 5, "catch": true, "checkpoint": "checkpoint-1-2-0", "instead_of": 3 });
+        assert_eq!(
+            planned("hunt", back).unwrap()[8..],
+            ["--checkpoint", "checkpoint-1-2-0", "--instead-of", "3"]
         );
         assert!(takes_backend("hunt") && takes_backend("doctor") && !takes_backend("export"));
     }

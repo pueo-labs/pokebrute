@@ -19,7 +19,7 @@
 //! lock or through its worker.
 
 use super::{
-    Session, branches_for,
+    Manifest, Session, branches_for,
     checkpoint::{self, Origin, Receipt},
     durable,
     evidence::{self, Way},
@@ -148,6 +148,37 @@ impl Find {
             && self.frame == frame
             && Some(self.species_index) == species
             && Some(self.dvs) == dvs
+    }
+
+    /// Stands for a find of which only the folder is left to read. The player
+    /// still has to decide about it.
+    fn unread(checkpoint: &str, manifest: &Manifest) -> Self {
+        Self {
+            schema_version: SCHEMA,
+            session_id: manifest.session_id.clone(),
+            game_id: manifest.game_id.clone(),
+            rom_sha256: manifest.rom_sha256.clone(),
+            checkpoint: checkpoint.into(),
+            delay: None,
+            hunt: checkpoint.into(),
+            worker: 0,
+            wait: 0,
+            base_revision: 0,
+            base_save_sha256: String::new(),
+            frame: 0,
+            kind: Kind::UnplayedShiny,
+            method: String::new(),
+            map: String::new(),
+            target: String::new(),
+            frames: 0,
+            species_index: 0,
+            level: None,
+            shiny: false,
+            dvs: Dvs::from_packed([0, 0]),
+            held_item: None,
+            memory_sha256: None,
+            origin: None,
+        }
     }
 
     /// What its checkpoint alone says. None when it is not a find's.
@@ -374,15 +405,14 @@ pub fn list(session: &Path) -> Result<Vec<Entry>> {
                 .and_then(|receipt| Find::from_receipt(&receipt, &manifest.game_id))
                 .ok_or(error)
         });
-        let find = find.map_err(|error| {
-            format!(
-                "The find {} cannot be read: {error}. Nothing was removed.",
-                session.join(FINDS).join(&id).display()
-            )
-        })?;
+        let mut trouble = checked.err().map(|error| error.to_string());
+        let find = find.unwrap_or_else(|error| {
+            trouble = Some(format!("Its record cannot be read: {error}"));
+            Find::unread(&id, &manifest)
+        });
         entries.push(Entry {
             state: load_state(session, &id),
-            trouble: checked.err().map(|error| error.to_string()),
+            trouble,
             find,
         });
     }
@@ -502,8 +532,10 @@ pub fn caught(session: &Path, checkpoint: &str, revision: u64) -> Result<Vec<Fin
 pub fn reconcile(session: &Path) -> Result<Vec<Entry>> {
     let mut entries = list(session)?;
     for entry in &mut entries {
+        // Without the save it started from nothing shows that it was caught.
         if entry.state == State::Undecided
-            && let Some(&revision) = held_in(session, &entry.find)?.first()
+            && let Ok(held) = held_in(session, &entry.find)
+            && let Some(&revision) = held.first()
         {
             entry.state = State::Caught { revision };
             decide(session, &entry.find, entry.state)?;
@@ -954,7 +986,7 @@ mod tests {
 
         session.persist(&crystal_save(&[STARTER, A])).unwrap();
         let others = caught(&session.directory, &a.checkpoint, 2).unwrap();
-        assert_eq!(others, [b.clone()]);
+        assert_eq!(others, std::slice::from_ref(&b));
         let states = states(&session);
         assert_eq!(states[&a.checkpoint], State::Caught { revision: 2 });
         assert_eq!(states[&b.checkpoint], State::SetAside);
@@ -988,6 +1020,23 @@ mod tests {
             }
             assert_eq!(states(&session)[&find.checkpoint], State::Undecided);
         }
+        // A record that cannot be read either leaves something to decide.
+        let record = fs::read(path.join("find.json")).unwrap();
+        let receipt = session
+            .directory
+            .join("checkpoints")
+            .join(&find.checkpoint)
+            .join("receipt.json");
+        let kept = fs::read(&receipt).unwrap();
+        fs::write(path.join("find.json"), b"{").unwrap();
+        fs::write(&receipt, b"{").unwrap();
+        let entries = reconcile(&session.directory).unwrap();
+        assert_eq!(entries[0].state, State::Undecided);
+        assert!(entries[0].trouble.is_some());
+        set_aside(&session.directory, &find.checkpoint).unwrap();
+        assert_eq!(states(&session)[&find.checkpoint], State::SetAside);
+        fs::write(path.join("find.json"), record).unwrap();
+        fs::write(&receipt, kept).unwrap();
         // Setting it aside deleted nothing.
         assert!(session.load_checkpoint(&find.checkpoint, "engine").is_ok());
         // Its record is gone and its checkpoint still says what it is.
@@ -1012,7 +1061,7 @@ mod tests {
         assert!(list(&session.directory).unwrap().is_empty());
         assert_eq!(
             older_matches(&session.directory, true).unwrap(),
-            [first.clone()]
+            std::slice::from_ref(&first)
         );
         assert!(older_matches(&session.directory, true).unwrap().is_empty());
         let second = old(LABEL);

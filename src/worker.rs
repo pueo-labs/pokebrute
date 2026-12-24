@@ -1261,7 +1261,7 @@ mod tests {
         worker
             .handle(
                 Command::Restore {
-                    checkpoint: before,
+                    checkpoint: before.clone(),
                     epoch,
                     owner: Owner::Agent,
                     instead_of: None,
@@ -1273,6 +1273,41 @@ mod tests {
         assert!(error.contains("roll that save back"), "{error}");
         assert_eq!(worker.runtime.save_bytes, progress);
         assert_eq!(worker.session.revision(), 1);
+
+        // Going back on purpose names the save that is left behind. Naming
+        // another one is a request from before that save.
+        let back = |worker: &mut Worker<MockRuntime>, revision| {
+            let mut out = Outcome::default();
+            let command = Command::Restore {
+                checkpoint: before.clone(),
+                epoch,
+                owner: Owner::Agent,
+                instead_of: Some(revision),
+            };
+            worker.handle(command, &mut out).unwrap();
+            out.error
+        };
+        assert!(back(&mut worker, 0).is_some());
+        assert!(back(&mut worker, 2).is_some());
+        assert_eq!(back(&mut worker, 1), None);
+        assert_eq!(worker.runtime.save_bytes, vec![0; game::SAVE_SIZE]);
+        // The older save alone is never published over the newer one, and it
+        // is not exported as if it were the newest.
+        worker
+            .handle(Command::Flush, &mut Outcome::default())
+            .unwrap();
+        let mut out = Outcome::default();
+        worker.handle(Command::Export, &mut out).unwrap();
+        assert!(out.export.is_none() && out.save_error.is_some());
+        assert_eq!(worker.session.revision(), 1);
+        assert_eq!(worker.session.revision_save(1).unwrap(), progress);
+        // The next in-game save is.
+        worker.runtime.save_bytes = progress;
+        worker
+            .handle(Command::Flush, &mut Outcome::default())
+            .unwrap();
+        assert_eq!(worker.session.revision(), 2);
+        assert_eq!(worker.session.revision_parent(2).unwrap(), None);
 
         let _ = fs::remove_dir_all(dir);
     }

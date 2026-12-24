@@ -54,8 +54,10 @@ pub fn look(directory: &Path, once: bool) -> Result<Standing> {
     let entries = finds::reconcile(&open.directory)?;
     let mut past = BTreeSet::new();
     for Entry { find, .. } in &entries {
-        let base = open.revision_save(find.base_revision)?;
-        if open.moved_past(&base, find.base_revision) {
+        // A save that cannot be read is refused again when a worker opens the
+        // find. Listing goes on.
+        let base = open.revision_save(find.base_revision);
+        if base.is_ok_and(|base| open.moved_past(&base, find.base_revision)) {
             past.insert(find.checkpoint.clone());
         }
     }
@@ -81,6 +83,7 @@ pub fn name(find: &Find) -> String {
     )
 }
 
+/// The names of finds, for a sentence.
 fn names<'a>(finds: impl IntoIterator<Item = &'a Find>) -> String {
     let names: Vec<_> = finds.into_iter().map(name).collect();
     names.join(", ")
@@ -555,9 +558,9 @@ pub fn many(
         "target": plan.target,
         "stop": if interrupted {
             wild::INTERRUPTED
-        } else if hunted.finds.iter().any(Find::target_met) {
+        } else if after.entries.iter().filter(ours).any(|entry| entry.find.target_met()) {
             "match"
-        } else if hunted.finds.is_empty() {
+        } else if !after.entries.iter().any(|entry| ours(&entry)) {
             "no find"
         } else {
             hunt::OTHER_SHINY
@@ -582,16 +585,25 @@ pub fn many(
         );
     }
     let mut failures = Vec::new();
-    if !hunted.lost.is_empty() {
-        report["not_kept"] = serde_json::to_value(&hunted.lost)?;
+    // Settling may have kept one after all, once other folders were gone.
+    let mut lost = hunted.lost;
+    lost.retain(|lost| {
+        let mut kept = after.entries.iter().filter(ours);
+        !kept.any(|entry| entry.find.worker as usize == lost.worker)
+    });
+    if !lost.is_empty() {
+        report["not_kept"] = serde_json::to_value(&lost)?;
         report["play_again"] = json!(hunt_command(&standing.session, &plan));
         failures.push(format!(
-            "{} encounter(s) could not be written to disk. The command in play_again meets them again, as long as the save stays the same",
-            hunted.lost.len()
+            "{} encounter(s) could not be written to disk. The command in play_again meets them again, as long as the save stays the same: make room, set the finds that were kept aside if there are any (that deletes nothing), and run it before anything is caught",
+            lost.len()
         ));
     }
-    if !hunted.branches.is_empty() {
-        report["branches_left"] = branches(&hunted.branches);
+    // One that held nothing was removed when the hunt was settled.
+    let mut left = hunted.branches;
+    left.retain(|(folder, _)| folder.exists());
+    if !left.is_empty() {
+        report["branches_left"] = branches(&left);
         failures.push("a worker's folder stays, see branches_left".into());
     }
     if hunted.seats.iter().all(|seat| seat.failure.is_some()) {
@@ -609,6 +621,11 @@ pub fn many(
             Some("Nothing was caught.")
         } else if interrupted {
             Some("The hunt was interrupted, so nothing was caught.")
+        } else if !lost.is_empty() {
+            // The catch saves, and the way back to those is this save.
+            Some(
+                "Nothing was caught, because an encounter that could not be written can only be met again while the save stays the same.",
+            )
         } else if several && many.ask_if_several {
             Some("There are several finds and --ask-if-several was given, so nothing was caught.")
         } else if !best.find.target_met() {

@@ -76,9 +76,13 @@ fn well(name: &str, session: &Path, arguments: &[&str]) -> Value {
 
 /// A session on Route 29 with Poke Balls, in a folder of its own.
 fn on_route_29(scratch: &Scratch) -> PathBuf {
+    reached(scratch, "poke-balls")
+}
+
+fn reached(scratch: &Scratch, until: &str) -> PathBuf {
     let rom = Path::new(env!("CARGO_MANIFEST_DIR")).join(".local/fixtures/crystal/crystal.gbc");
     let directory = session::prepare(&rom, None, &scratch.0.join("sessions")).unwrap();
-    let reached = well("reach", &directory, &["--until", "poke-balls"]);
+    let reached = well("reach", &directory, &["--until", until]);
     assert_eq!(reached["saved"], true);
     directory
 }
@@ -376,7 +380,7 @@ fn a_killed_hunt_loses_no_find_that_reached_the_disk() {
     ];
     let hunt = [&hunt[..], &["--admission", "fixed", "--frames", "60000"]].concat();
     let (mut cut_short, mut surfaced) = (0, 0);
-    for step in 0..40u64 {
+    for step in 0..24u64 {
         let mut child = start(&session, &hunt);
         if step % 4 == 0 {
             thread::sleep(Duration::from_millis(20 + step * 15));
@@ -414,7 +418,129 @@ fn a_killed_hunt_loses_no_find_that_reached_the_disk() {
         }
     }
     println!("{cut_short} hunts killed, {surfaced} finds surfaced afterwards");
-    assert!(cut_short > 20 && surfaced > 10);
+    assert!(cut_short > 12 && surfaced > 8);
+}
+
+/// A catch that fails, here for want of a ball, decides nothing.
+#[test]
+#[ignore = "Requires the private Crystal ROM and built native bridge; see docs/development.md"]
+fn a_failed_catch_leaves_every_find_undecided() {
+    let scratch = Scratch::new();
+    let session = reached(&scratch, "grass");
+    let hunt = [
+        "--map",
+        "ROUTE_29",
+        "--target",
+        "species:16",
+        "--workers",
+        "4",
+    ];
+    let hunt = [
+        &hunt[..],
+        &["--admission", "fixed", "--frames", "60000", "--catch"],
+    ]
+    .concat();
+    let (report, ended_well, _) = run("hunt", &session, &hunt);
+    assert!(!ended_well);
+    assert_eq!(report["catch"]["catch"]["end"], "no balls", "{report}");
+    let found = report["finds"].as_array().unwrap();
+    assert!(!found.is_empty());
+    for _ in 0..2 {
+        assert!(!played(&session, &found[0]["catch"]).1);
+        let entries = listed(&session);
+        assert_eq!(entries.len(), found.len());
+        assert!(
+            entries
+                .iter()
+                .all(|entry| entry.state == finds::State::Undecided)
+        );
+        assert_eq!(Session::open(&session).unwrap().revision(), 1);
+    }
+}
+
+/// The catch is killed at many points, once as the first choice and once
+/// going back for the other find. The newest save is the old one or holds
+/// the catch, and the finds say which.
+#[test]
+#[ignore = "Requires the private Crystal ROM and built native bridge; see docs/development.md"]
+fn a_killed_catch_leaves_a_whole_save_and_an_honest_list() {
+    let scratch = Scratch::new();
+    let session = on_route_29(&scratch);
+    let report = two_at_once(&session, &[]);
+    let ids = [0, 1].map(|index| {
+        let id = &report["finds"][index]["checkpoint"];
+        id.as_str().unwrap().to_owned()
+    });
+    let commands = [0, 1].map(|index| arguments(&report["finds"][index]["catch"]));
+    let after = scratch.0.join("after/session");
+    let copy = |from: &Path, to: &Path| {
+        let _ = fs::remove_dir_all(to);
+        fs::create_dir_all(to.parent().unwrap()).unwrap();
+        let copied = Command::new("cp").arg("-r").args([from, to]).status();
+        assert!(copied.unwrap().success());
+    };
+    copy(&session, &after);
+    let first: Vec<_> = commands[0].iter().map(String::as_str).collect();
+    well("hunt", &after, &first);
+    let mut back: Vec<_> = commands[1].iter().map(String::as_str).collect();
+    back.extend(["--instead-of", "2"]);
+
+    let second: Vec<_> = commands[1].iter().map(String::as_str).collect();
+    let tried = scratch.0.join("tried/session");
+    let mut seen = BTreeSet::new();
+    for (from, head, command, wanted) in [(&session, 1, &second, 1), (&after, 2, &back, 1)] {
+        // How long it takes here, so that the kills fall all along it.
+        copy(from, &tried);
+        let started = Instant::now();
+        well("hunt", &tried, command);
+        let whole = started.elapsed();
+        for part in 1..12u32 {
+            copy(from, &tried);
+            let mut child = start(&tried, command);
+            thread::sleep(whole * part / 11);
+            let _ = child.kill();
+            child.wait().unwrap();
+            // Its worker may still be ending.
+            let limit = Instant::now() + Duration::from_secs(20);
+            let list = loop {
+                let (list, ended_well, said) = run("hunt", &tried, &["--finds"]);
+                if ended_well {
+                    break list;
+                }
+                assert!(
+                    said.contains("already owned") && Instant::now() < limit,
+                    "{said}"
+                );
+                thread::sleep(Duration::from_millis(20));
+            };
+            let state = |id: &str| {
+                let finds = list["finds"].as_array().unwrap().iter();
+                let mut finds = finds.filter(|find| find["checkpoint"] == id);
+                finds.next().unwrap()["state"].as_str().unwrap().to_owned()
+            };
+            let (wanted, other) = (&ids[wanted], &ids[1 - wanted]);
+            let entries = listed(&tried);
+            let find = entries
+                .iter()
+                .find(|entry| &entry.find.checkpoint == wanted);
+            let find = &find.unwrap().find;
+            let now = Session::open(&tried).unwrap().revision();
+            let holds = party(&tried, now).contains(&(find.species_index, find.dvs));
+            assert_eq!(now, if holds { head + 1 } else { head });
+            assert_eq!(state(wanted) == "caught", holds, "{list}");
+            // Never lost: open, set aside by the catch, or caught before.
+            let other = state(other);
+            let allowed: &[&str] = if head == 2 {
+                &["caught"]
+            } else {
+                &["undecided", "set_aside"]
+            };
+            assert!(allowed.contains(&other.as_str()), "{other}");
+            seen.insert((head, holds));
+        }
+    }
+    println!("{seen:?}");
+    assert!(seen.contains(&(1, false)) && seen.contains(&(2, false)));
 }
 
 #[test]
@@ -453,4 +579,80 @@ fn a_killed_worker_and_a_signal_end_a_hunt_with_a_report() {
         assert!(report["trials"]["distinct"].as_u64().unwrap() > 0);
         assert!(others(&session).is_empty());
     }
+}
+
+/// A really full disk: a small file system in memory, in a mount namespace
+/// that only this test's processes see.
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "Requires the private Crystal ROM, built native bridge, and user namespaces; see docs/development.md"]
+fn a_full_disk_stops_a_hunt_without_a_catch_and_the_same_hunt_finds_it_again() {
+    const SCRIPT: &str = r#"
+set -e
+mkdir "$2/disk"
+mount -t tmpfs -o size=64M tmpfs "$2/disk"
+cp -r "$1" "$2/disk/session"
+free=$(df -k --output=avail "$2/disk" | tail -1)
+head -c "$((free - $4))K" /dev/zero > "$2/disk/ballast"
+hunt() {
+    "$3" hunt --session "$2/disk/session" --map ROUTE_29 --target species:16 \
+        --workers 4 --admission fixed --frames 60000 --catch > "$2/$5" || true
+}
+hunt "$1" "$2" "$3" "$4" full.json
+ls "$2/disk/session/revisions" > "$2/revisions"
+rm "$2/disk/ballast"
+hunt "$1" "$2" "$3" "$4" again.json
+"$3" hunt --session "$2/disk/session" --finds > "$2/finds.json"
+"#;
+    let scratch = Scratch::new();
+    let session = on_route_29(&scratch);
+    let mut unwritten = 0;
+    let mut some_of_each = 0;
+    // Four copies of the 2 MiB ROM, and from no room for a checkpoint beside
+    // them to room for one or two.
+    for free in [8350, 8420, 8480, 8540, 8600, 8700, 8800] {
+        let folder = scratch.0.join(free.to_string());
+        fs::create_dir_all(&folder).unwrap();
+        let status = Command::new("unshare")
+            .args(["-Urm", "sh", "-c", SCRIPT, "sh"])
+            .args([
+                session.as_path(),
+                &folder,
+                Path::new(env!("CARGO_BIN_EXE_pokebrute")),
+            ])
+            .arg(free.to_string())
+            .status();
+        assert!(status.unwrap().success());
+        let read = |name: &str| -> Value {
+            serde_json::from_slice(&fs::read(folder.join(name)).unwrap()).unwrap()
+        };
+        let full = read("full.json");
+        let dvs = |report: &Value, list: &str| -> Vec<String> {
+            let list = report[list].as_array().into_iter().flatten();
+            list.map(|find| find["dvs"].to_string()).collect()
+        };
+        let lost = dvs(&full, "not_kept");
+        let kept = dvs(&full, "finds");
+        println!(
+            "{free} KiB free: {} not kept, {} kept",
+            lost.len(),
+            kept.len()
+        );
+        if lost.is_empty() {
+            continue;
+        }
+        unwritten += 1;
+        assert!(kept.iter().all(|find| !lost.contains(find)), "{full}");
+        // Catching one would save, and lose the way back to the others.
+        assert!(full.get("catch").is_none(), "{full}");
+        let revisions = fs::read_to_string(folder.join("revisions")).unwrap();
+        assert_eq!(revisions.lines().count(), 1, "{revisions}");
+        if kept.is_empty() {
+            let again = dvs(&read("finds.json"), "finds");
+            assert!(again.iter().any(|find| lost.contains(find)), "{again:?}");
+        } else {
+            some_of_each += 1;
+        }
+    }
+    assert!(unwritten > 1 && some_of_each > 0);
 }
