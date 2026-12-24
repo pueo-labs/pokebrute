@@ -206,11 +206,18 @@ impl Game {
         let can = |name, note| Capability {
             name,
             available: true,
+            window: true,
             note,
+        };
+        // Works, but only as a command: the window does not offer it yet.
+        let command = |name, note| Capability {
+            window: false,
+            ..can(name, note)
         };
         let cannot = |name, note| Capability {
             name,
             available: false,
+            window: false,
             note,
         };
         match self {
@@ -248,9 +255,9 @@ impl Game {
                     "play",
                     "Keyboard or gamepad, with in-game saves kept as revisions.",
                 ),
-                cannot(
+                command(
                     "co-play",
-                    "Co-play routes are written for Red, Blue, and Yellow so far.",
+                    "On the command line: from a new game through two badges to the Day Care on Route 34.",
                 ),
                 can("starter search", "The starter's DVs in Elm's lab."),
                 can(
@@ -259,7 +266,20 @@ impl Game {
                 ),
                 can("export", "A 32,768-byte cartridge save with a receipt."),
             ],
-            Game::LeafGreen | Game::Emerald => [
+            Game::LeafGreen => [
+                can(
+                    "play",
+                    "Keyboard or gamepad without the L and R buttons, with in-game saves kept as revisions.",
+                ),
+                cannot("co-play", "The co-player cannot read this game yet."),
+                command(
+                    "starter search",
+                    "On the command line: Squirtle, Bulbasaur, or Charmander from a new game.",
+                ),
+                command("shiny hunt", "On the command line: the starter only."),
+                can("export", "A 131,072-byte cartridge save with a receipt."),
+            ],
+            Game::Emerald => [
                 can(
                     "play",
                     "Keyboard or gamepad without the L and R buttons, with in-game saves kept as revisions.",
@@ -284,11 +304,23 @@ impl Game {
     }
 }
 
+/// Where the Crystal co-player can stop, in road order, and how the place is
+/// called. `reach`, the agent tools, and the co-play label all follow this list.
+pub const CRYSTAL_STOPS: [(&str, &str); 5] = [
+    ("grass", "Route 29"),
+    ("poke-balls", "Route 29"),
+    ("old-rod", "Route 32"),
+    ("headbutt", "Ilex Forest"),
+    ("day-care", "Day Care on Route 34"),
+];
+
 /// One thing a build can or cannot do here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Capability {
     pub name: &'static str,
     pub available: bool,
+    /// Offered in the window too, not only as a command.
+    pub window: bool,
     /// What it covers, or why it is not available.
     pub note: &'static str,
 }
@@ -1135,6 +1167,32 @@ pub(crate) mod tests {
         assert!(cartridge_sram(&[0; 100]).is_err());
         assert_eq!(Game::from_id("crystal-en-1.1"), Some(Game::Crystal));
         assert!(Game::identify(&[0; 16]).is_err());
+    }
+
+    #[test]
+    fn the_crystal_label_names_where_the_road_ends() {
+        let entry = |game: Game, name: &str| {
+            let found = game.capabilities().into_iter().find(|e| e.name == name);
+            found.unwrap()
+        };
+        let road = entry(Game::Crystal, "co-play");
+        // `reach` and the agent tools take exactly these stops, so a longer
+        // road fails here until the label says so too.
+        let (_, last) = CRYSTAL_STOPS[CRYSTAL_STOPS.len() - 1];
+        assert!(road.available && !road.window);
+        assert!(road.note.contains(last), "{}", road.note);
+        for name in ["starter search", "shiny hunt"] {
+            let found = entry(Game::LeafGreen, name);
+            assert!(found.available && !found.window);
+            assert!(!entry(Game::Emerald, name).available);
+        }
+        for game in Game::ALL {
+            for entry in game.capabilities() {
+                assert!(entry.available || !entry.window);
+                let command = entry.note.starts_with("On the command line");
+                assert_eq!(command, entry.available && !entry.window, "{}", entry.note);
+            }
+        }
     }
 
     #[test]

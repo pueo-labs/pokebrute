@@ -2393,6 +2393,16 @@ fn reach_stop(
     }
 }
 
+/// The stop `--until` names, from the one list of stops.
+fn reach_until(asked: Option<&str>) -> Result<&'static str> {
+    let stops = game::CRYSTAL_STOPS.map(|(stop, _)| stop);
+    let asked = asked.unwrap_or(stops[0]);
+    stops
+        .into_iter()
+        .find(|stop| *stop == asked)
+        .ok_or_else(|| format!("--until takes {}, not {asked}", stops.join(", ")).into())
+}
+
 fn reach(options: &BTreeMap<String, String>) -> Result<()> {
     use pokebrute::{client::Client, routine::WorkerDriver, search};
     let directory = Path::new(options.get("--session").ok_or("Missing --session")?);
@@ -2410,19 +2420,7 @@ fn reach(options: &BTreeMap<String, String>) -> Result<()> {
         .map(search::CrystalStarter::parse)
         .transpose()?
         .unwrap_or(search::CrystalStarter::Cyndaquil);
-    let until = match options.get("--until").map(String::as_str) {
-        None | Some("grass") => "grass",
-        Some("poke-balls") => "poke-balls",
-        Some("old-rod") => "old-rod",
-        Some("headbutt") => "headbutt",
-        Some("day-care") => "day-care",
-        Some(other) => {
-            return Err(format!(
-                "--until takes grass, poke-balls, old-rod, headbutt, or day-care, not {other}"
-            )
-            .into());
-        }
-    };
+    let until = reach_until(options.get("--until").map(String::as_str))?;
     let (stop_map, stop_key) = if until == "day-care" {
         ("DAY_CARE", game::methods::map_key("DAY_CARE"))
     } else if until == "headbutt" {
@@ -3386,7 +3384,14 @@ mod tests {
         .unwrap();
         assert_eq!(until.get("--until").map(String::as_str), Some("poke-balls"));
         assert!(until.contains_key("--trace"));
-        assert!(command_help("reach").contains("poke-balls"));
+        let help = command_help("reach");
+        for (stop, _) in game::CRYSTAL_STOPS {
+            assert_eq!(reach_until(Some(stop)).unwrap(), stop);
+            assert!(help.contains(stop), "{stop} is not in the help");
+        }
+        assert_eq!(reach_until(None).unwrap(), "grass");
+        let refused = reach_until(Some("league")).unwrap_err().to_string();
+        assert!(refused.contains("day-care"), "{refused}");
     }
 
     #[test]
