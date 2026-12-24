@@ -797,6 +797,79 @@ fn a_killed_worker_and_a_signal_end_a_hunt_with_a_report() {
     }
 }
 
+/// Processor time of a process so far, in ticks.
+#[cfg(target_os = "linux")]
+fn ticks(pid: u32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let fields: Vec<_> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+    Some(fields[11].parse::<u64>().ok()? + fields[12].parse::<u64>().ok()?)
+}
+
+/// Workers on one processor add nothing to each other, so the later ones
+/// rest. A hunt is stopped, and one is killed, while a worker rests.
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "Requires the private Crystal ROM and built native bridge; see docs/development.md"]
+fn a_hunt_can_be_stopped_or_killed_while_a_worker_rests() {
+    let scratch = Scratch::new();
+    let session = on_route_29(&scratch);
+    let hunt = ["--map", "ROUTE_29", "--workers", "4", "--pass-shinies"];
+    let hunt = [&hunt[..], &["--frames", "2000000"]].concat();
+    for name in ["-INT", "-TERM", "-KILL"] {
+        let child = start(&session, &hunt);
+        let limit = Instant::now() + Duration::from_secs(240);
+        let mut pinned = BTreeSet::new();
+        let mut still = 0;
+        // Three looks in a row at which one worker stood still and another
+        // one did not.
+        while still < 3 {
+            assert!(Instant::now() < limit, "no worker rested");
+            let workers = workers_of(child.id());
+            for &worker in &workers {
+                if pinned.insert(worker) {
+                    let worker = worker.to_string();
+                    output(Command::new("taskset").args(["-a", "-c", "-p", "0", &worker]));
+                }
+            }
+            let before: Vec<_> = workers.iter().map(|&pid| ticks(pid)).collect();
+            thread::sleep(Duration::from_millis(400));
+            let after = workers.iter().map(|&pid| ticks(pid));
+            let ran: Vec<_> = before
+                .into_iter()
+                .zip(after)
+                .map(|(before, after)| after != before)
+                .collect();
+            let rests = ran.contains(&true) && ran.contains(&false);
+            still = if rests { still + 1 } else { 0 };
+        }
+        let asked = Instant::now();
+        signal(child.id(), name);
+        let output = child.wait_with_output().unwrap();
+        assert!(asked.elapsed() < Duration::from_secs(20));
+        if name == "-KILL" {
+            // Its workers end when they notice.
+            let limit = Instant::now() + Duration::from_secs(20);
+            let list = loop {
+                let list = well("hunt", &session, &["--finds"]);
+                if list.get("branches_left").is_none() {
+                    break list;
+                }
+                assert!(Instant::now() < limit, "{list}");
+            };
+            let unfinished = list["unfinished_hunts"].as_array().unwrap();
+            assert_eq!(unfinished.len(), 1, "{list}");
+        } else {
+            assert!(output.status.success());
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(report["stop"], "interrupted");
+            let seats = report["workers"].as_array().unwrap();
+            assert!(seats.len() > 1);
+            assert!(seats.iter().all(|seat| seat["stop"] == "interrupted"));
+        }
+        assert!(others(&session).is_empty());
+    }
+}
+
 /// A really full disk: a small file system in memory, in a mount namespace
 /// that only this test's processes see.
 #[test]
