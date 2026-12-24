@@ -12,6 +12,7 @@ pub mod grind;
 pub mod handoff;
 pub mod hunt;
 pub mod journey;
+pub mod ledger;
 pub mod observation;
 pub mod probe;
 pub mod protocol;

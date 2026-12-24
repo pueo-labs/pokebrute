@@ -511,7 +511,7 @@ pub fn tools() -> Vec<Value> {
         tool(
             "starter_search",
             "Search starter DVs",
-            "Search the starter's DVs by playing up to the choice in isolated background copies of the session, each trying a different timing. The user's save changes only with keep_best. Needs a new game (Yellow) or a save before the starter (Crystal).",
+            "Search the starter's DVs by playing up to the choice in isolated background copies of the session, each trying a different timing. Calling it again goes on where the last call from the same start stopped; ledger in the result counts new, repeated, and all distinct attempts. The user's save changes only with keep_best. Needs a new game (Yellow) or a save before the starter (Crystal).",
             false,
             &["session", "attempts"],
             |p| {
@@ -535,6 +535,11 @@ pub fn tools() -> Vec<Value> {
                     &STARTERS,
                 );
                 integer(p, "workers", "Parallel workers. Default: 1.", 1, 64);
+                boolean(
+                    p,
+                    "fresh",
+                    "Play from the first timing again. Default: false, which goes on after the timings earlier runs from the same start played.",
+                );
                 boolean(
                     p,
                     "keep_best",
@@ -800,6 +805,7 @@ fn plan(name: &str, given: &Map<String, Value>) -> std::result::Result<Plan, Str
                 "target",
                 "starter",
                 "workers",
+                "fresh",
                 "keep_best",
                 "max_seconds",
             ])?;
@@ -818,6 +824,9 @@ fn plan(name: &str, given: &Map<String, Value>) -> std::result::Result<Plan, Str
             }
             if let Some(workers) = arguments.number("workers", 1, 64)? {
                 push(&["--workers", &workers.to_string()]);
+            }
+            if arguments.flag("fresh")? {
+                push(&["--fresh"]);
             }
             if arguments.flag("keep_best")? {
                 push(&["--save", "best"]);

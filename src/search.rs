@@ -9,6 +9,7 @@ use crate::{
     Result,
     client::Client,
     game::Dvs,
+    ledger::{self, Batch, Journal, Played},
     observation::{Observation, Scene},
     protocol::Segment,
     routine::{self, A, B, DOWN, Driver, START, UP, WorkerDriver},
@@ -187,6 +188,10 @@ pub struct Report {
     /// How the parallel worker count was chosen; None for one worker.
     #[serde(default)]
     pub admission: Option<AdmissionReport>,
+    /// What this run added to the attempts earlier runs from the same start
+    /// had played. None when no ledger was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger: Option<ledger::Summary>,
 }
 
 /// How a parallel search chooses its worker count.
@@ -257,6 +262,10 @@ pub struct Progress {
     ever_returned: Mutex<BTreeSet<u32>>,
     best: Mutex<Option<(u32, Dvs)>>,
     distinct: Mutex<BTreeSet<Dvs>>,
+    /// Where finished attempts are kept for later runs.
+    pub journal: Option<Journal>,
+    /// Delays an earlier run played, which a parallel search passes over.
+    pub skip: Played,
 }
 
 impl Progress {
@@ -1441,6 +1450,7 @@ fn run_attempts(
         }
     };
     let mut failures = 0;
+    let mut played = Batch::new(progress.journal.as_ref());
     while !progress.stopped() && !slot.retire.load(Ordering::Acquire) {
         let Some(delay) = delays.next() else {
             break;
@@ -1515,6 +1525,7 @@ fn run_attempts(
                 progress.unreadable.fetch_add(1, Ordering::Relaxed);
             }
         }
+        played.note(delay, attempt.dvs);
         tally.attempts.push(attempt);
         slot.finished.fetch_add(1, Ordering::Relaxed);
         progress.finished.fetch_add(1, Ordering::Relaxed);
@@ -1613,6 +1624,7 @@ fn report(
         elapsed_ms: started.elapsed().as_millis(),
         worker_failures,
         admission,
+        ledger: None,
     })
 }
 
@@ -1646,21 +1658,37 @@ pub fn search_delays(
     if delays.iter().any(|&delay| delay >= MAX_ATTEMPTS) {
         return Err(format!("Delays must be below {MAX_ATTEMPTS} frames").into());
     }
-    let started = Instant::now();
-    let progress = Progress::default();
-    let tally = run_attempts(
+    search_with(
         driver,
         base,
         delays.iter().copied(),
         target,
-        &progress,
+        &Progress::default(),
+    )
+}
+
+/// `search_delays` with progress the caller can watch, cancel, and keep.
+pub fn search_with(
+    driver: &mut impl SearchDriver,
+    base: &str,
+    delays: impl Iterator<Item = u32>,
+    target: Option<Target>,
+    progress: &Progress,
+) -> Result<Report> {
+    let started = Instant::now();
+    let tally = run_attempts(
+        driver,
+        base,
+        delays,
+        target,
+        progress,
         &Slot::default(),
         None,
     );
     report(
         base,
         target,
-        &progress,
+        progress,
         vec![tally],
         Vec::new(),
         None,
@@ -1678,8 +1706,9 @@ pub struct Parallel<'a> {
     /// Workers to run (fixed) or the most to admit (measured).
     pub workers: usize,
     pub admission: Admission,
-    /// Delays `first_delay` up to `first_delay + attempts` are tried, so a
-    /// later search can continue where an earlier one stopped.
+    /// The first `attempts` delays from `first_delay` on are tried, passing
+    /// over the ones in `Progress::skip`, so a later search can continue
+    /// where an earlier one stopped.
     pub first_delay: u32,
     pub attempts: u32,
     pub target: Option<Target>,
@@ -1843,10 +1872,11 @@ pub fn search_parallel(options: &Parallel, progress: &Progress) -> Result<Report
         memory,
     } = options;
     check_attempts(attempts)?;
-    let end = first_delay
+    first_delay
         .checked_add(attempts)
         .filter(|&end| end <= MAX_ATTEMPTS)
         .ok_or_else(|| format!("Delays must stay below {MAX_ATTEMPTS} frames"))?;
+    let std::ops::Range { start, end } = progress.skip.span(first_delay, attempts);
     if workers == 0 {
         return Err("At least one worker is required".into());
     }
@@ -1860,7 +1890,7 @@ pub fn search_parallel(options: &Parallel, progress: &Progress) -> Result<Report
         .map_or(1, |cpus| cpus.get())
         .saturating_sub(1)
         .max(1);
-    let next = AtomicU32::new(first_delay);
+    let next = AtomicU32::new(start);
     let slots: Vec<Slot> = (0..workers).map(|_| Slot::default()).collect();
     let over = |handles: &[Handle<'_>]| {
         progress.stopped()
@@ -1894,8 +1924,15 @@ pub fn search_parallel(options: &Parallel, progress: &Progress) -> Result<Report
                     if let Some(delay) = progress.returned.lock().unwrap().pop_first() {
                         return Some(delay);
                     }
-                    let delay = next.fetch_add(1, Ordering::Relaxed);
-                    (delay < end).then_some(delay)
+                    loop {
+                        let delay = next.fetch_add(1, Ordering::Relaxed);
+                        if delay >= end {
+                            return None;
+                        }
+                        if !progress.skip.contains(delay) {
+                            return Some(delay);
+                        }
+                    }
                 });
                 let session = directory.to_string_lossy().into_owned();
                 progress.workers.fetch_add(1, Ordering::Relaxed);
@@ -2035,6 +2072,29 @@ pub fn search_parallel(options: &Parallel, progress: &Progress) -> Result<Report
         Some(admitted),
         started,
     )
+}
+
+/// Add an earlier find, played again on its own, to a search's report. The
+/// better of the two is the report's best, and only its copy is kept.
+pub fn join(report: &mut Report, again: Report) {
+    report.attempts.extend(again.attempts);
+    report.attempts.sort_by_key(|attempt| attempt.index);
+    report.completed += again.completed;
+    report.frames += again.frames;
+    report.elapsed_ms += again.elapsed_ms;
+    let outcomes: BTreeSet<Dvs> = report.attempts.iter().filter_map(|a| a.dvs).collect();
+    report.distinct_outcomes = u32::try_from(outcomes.len()).unwrap_or(u32::MAX);
+    report.duplicate_outcomes = report.completed.saturating_sub(report.distinct_outcomes);
+    let rank = |best: &Candidate| Target::rank(report.target, &best.dvs);
+    if let Some(earlier) = again.best
+        && report
+            .best
+            .as_ref()
+            .is_none_or(|best| rank(&earlier) >= rank(best))
+        && let Some(session) = report.best.replace(earlier).and_then(|best| best.session)
+    {
+        let _ = session::remove_branch(Path::new(&session));
+    }
 }
 
 /// Poll `condition` until it holds (true) or `over` does first (false).
@@ -2572,6 +2632,49 @@ mod tests {
         assert_eq!(failed, vec![3]);
         assert_eq!(*progress.returned.lock().unwrap(), BTreeSet::from([4]));
         assert_eq!(next_batch_delay(0, &attempts), 4);
+    }
+
+    #[test]
+    fn a_resumed_search_plays_what_an_uninterrupted_one_would_have() {
+        let key = |directory: &Path| {
+            let key = ledger::Key {
+                schema_version: ledger::SCHEMA_VERSION,
+                schedule_version: ledger::SCHEDULE_VERSION,
+                rom_sha256: "rom".into(),
+                engine: "stand-in".into(),
+                bridge_abi: 1,
+                bridge_sha256: "bridge".into(),
+                start_sha256: "start".into(),
+                state_sha256: None,
+                method: "starter".into(),
+            };
+            ledger::Ledger::open(directory, &key).unwrap()
+        };
+        let run = |directory: &Path, attempts, fail_from| {
+            let ledger = key(directory);
+            let progress = Progress {
+                skip: ledger.played(),
+                journal: Some(Journal::new(ledger)),
+                ..Progress::default()
+            };
+            let mut emulator = Emulator {
+                fail_from,
+                dies: true,
+                ..Emulator::default()
+            };
+            let delays = progress.skip.span(0, attempts);
+            search_with(&mut emulator, "base", delays, None, &progress).unwrap();
+            progress.journal.unwrap().finish("done", None)
+        };
+        let whole = crate::testkit::Scratch::new("search");
+        let parts = crate::testkit::Scratch::new("search");
+        let uninterrupted = run(&whole.0, 40, None);
+        // The worker dies during delay 13, which is not in the ledger.
+        assert_eq!(run(&parts.0, 40, Some(13)).next_delay, 13);
+        let resumed = run(&parts.0, 27, None);
+        assert_eq!((resumed.new, resumed.repeated), (27, 0));
+        assert_eq!(resumed.cumulative, uninterrupted.cumulative);
+        assert_eq!(uninterrupted.cumulative.best.unwrap().delay, 31);
     }
 
     #[test]

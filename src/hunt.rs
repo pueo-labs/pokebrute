@@ -681,6 +681,21 @@ pub fn play_passing(
     budget: u64,
     pass_shinies: bool,
 ) -> crate::Result<Played> {
+    play_logged(driver, method, target, budget, pass_shinies, &mut |_, _| {})
+}
+
+/// `play_passing`, giving `logged` each trial as it is logged, so a caller
+/// can keep it before the hunt ends. The number with it is the driver's frame
+/// count when the encounter was judged. The same start meets the same
+/// encounters at the same frames, whatever the target and the budget are.
+pub fn play_logged(
+    driver: &mut impl Driver,
+    method: Method,
+    target: Target,
+    budget: u64,
+    pass_shinies: bool,
+    logged: &mut dyn FnMut(u64, &Trial),
+) -> crate::Result<Played> {
     admit(Game::Crystal, method)?;
     let Some(map) = method.map() else {
         return Err(
@@ -713,7 +728,13 @@ pub fn play_passing(
     let mut outside = 0u8;
     let mut unread_scene = 0u8;
     let mut odds_repel = None;
+    let mut told = 0;
+    let mut met_at = 0;
     let stop = loop {
+        for trial in &log.trials()[told..] {
+            logged(met_at, trial);
+            told += 1;
+        }
         if observation.game_id != Game::Crystal.id() {
             break "wrong game";
         }
@@ -768,6 +789,7 @@ pub fn play_passing(
                 awaiting = false;
             }
             if pending.is_none() {
+                met_at = driver.frames();
                 odds_repel = observation.repel_steps;
                 let seen = Seen::from_observation(&observation, method);
                 // An unread battle type or contest timer is not a grass
@@ -1120,6 +1142,9 @@ pub fn play_passing(
             }
         }
     };
+    for trial in &log.trials()[told..] {
+        logged(met_at, trial);
+    }
     Ok(Played {
         method,
         log,

@@ -6,7 +6,9 @@ use std::{
 #[cfg(feature = "desktop")]
 pub(crate) mod desktop;
 mod doctor;
+mod find;
 mod hostmem;
+mod interrupt;
 mod mcp;
 pub(crate) mod runtime;
 #[cfg(unix)]
@@ -92,6 +94,7 @@ fn run(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
         ),
         "worker" => {
             let video = video_option(&options)?;
+            interrupt::leave_to_supervisor();
             if options.contains_key("--probe") {
                 worker::run_probe(&backend(&options)?, video)?;
             } else {
@@ -356,7 +359,7 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "starter-search",
-        usage: "Usage: pokebrute starter-search --session DIRECTORY [options]\n  --session DIRECTORY  Session to search. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --attempts N  Attempts to run. Default: until the target is met, through\n                5000000 delays; 64 with --target best. Not with --delay.\n  --target SPEC  perfect, shiny, best, ATK,DEF,SPD,SPC (0-15 each), or\n                 shiny:ATK,DEF,SPD,SPC (at least these DVs and shiny).\n                 perfect is the game's best: Crystal 15/10/10/10 shiny,\n                 Red, Blue, and Yellow 15/15/15/15. best keeps the best in\n                 the budget. Default: perfect.\n  --starter NAME  Crystal: chikorita, cyndaquil, or totodile (default\n                  cyndaquil). Red, Blue: charmander, squirtle, bulbasaur\n                  (default charmander).\n  --checkpoint ID  Checkpoint to replay. Default: walk to the starter first.\n  --from-delay N  First delay to try, to continue an earlier hunt. Default: 0.\n  --delay N  Replay one delay. Requires --checkpoint. Default: none.\n  --workers N  Parallel workers, 1 to 64. Default: 1.\n  --admission MODE  measured or fixed. Default: measured.\n  --save VALUE  Only best writes the starter into the game. Default: off.\nSearch starter DVs across parallel worker sessions.",
+        usage: "Usage: pokebrute starter-search --session DIRECTORY [options]\n  --session DIRECTORY  Session to search. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --attempts N  Attempts to run. Default: until the target is met, through\n                5000000 delays; 64 with --target best. Not with --delay.\n  --target SPEC  perfect, shiny, best, ATK,DEF,SPD,SPC (0-15 each), or\n                 shiny:ATK,DEF,SPD,SPC (at least these DVs and shiny).\n                 perfect is the game's best: Crystal 15/10/10/10 shiny,\n                 Red, Blue, and Yellow 15/15/15/15. best keeps the best in\n                 the budget. Default: perfect.\n  --starter NAME  Crystal: chikorita, cyndaquil, or totodile (default\n                  cyndaquil). Red, Blue: charmander, squirtle, bulbasaur\n                  (default charmander).\n  --checkpoint ID  Checkpoint to replay. Default: walk to the starter first.\n  --from-delay N  First delay to try. Default: the first one no earlier\n                  run from the same start has played.\n  --fresh  Play from delay 0 again. Attempts already in the ledger are\n           counted as repeated.\n  --delay N  Replay one delay. Requires --checkpoint. Default: none.\n  --workers N  Parallel workers, 1 to 64. Default: 1.\n  --admission MODE  measured or fixed. Default: measured.\n  --save VALUE  Only best writes the starter into the game. Default: off.\nSearch starter DVs across parallel worker sessions.\nEvery attempt is kept in the session's ledger directory, so running the\nsame command again goes on where it stopped, after Ctrl-C or a crash too.\nThe first Ctrl-C stops the search and prints its report.",
         options: &[
             value("--session"),
             value("--backend"),
@@ -365,6 +368,7 @@ const COMMANDS: &[CommandSpec] = &[
             value("--starter"),
             value("--checkpoint"),
             value("--from-delay"),
+            flag("--fresh"),
             value("--delay"),
             value("--workers"),
             value("--admission"),
@@ -375,7 +379,7 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "hunt",
-        usage: "Usage: pokebrute hunt --session DIRECTORY --map NAME [options]\n  --session DIRECTORY  English Crystal 1.1 session. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --map NAME  Observation map, such as ROUTE_29. Required, except odd-egg.\n  --method NAME  grass, fish, headbutt, or odd-egg. Default: grass.\n  --target SPEC  perfect, shiny, perfect-dvs, species:N, or item:N.\n                 perfect is the best shiny, 15/10/10/10; shiny is any;\n                 perfect-dvs is 15/15/15/15. Default: perfect (shiny\n                 for odd-egg).\n  --frames N  Frames after the continue screen. Default: 20000.\n  --catch  On a match, throw balls from the bag, save in the game, and seal.\n  --checkpoint ID  Start at a hunt's match_checkpoint, to catch it later.\n  --pass-shinies  Also run from a shiny that is not the target. Without\n                  this, any shiny stops the hunt.\n  --trace  Write scene, place, battle, and text changes to standard error.\nWalk visible grass on that map and print each trial. A match stops\nbefore any further button, and its state is kept as a checkpoint.\nThe report names the published save revision the hunt started from.\nWithout --catch this does not save and does not seal.\nWith --catch a match is followed by balls from the Balls pocket. It never\nchooses FIGHT or RUN. A catch is saved in the game, and the keep record\nnames the revision before the encounter, the revision after that save,\nand the four DVs. A Pokemon that breaks out of every ball is not a keep.\nThe save must already be on that map.\nfish casts the rod registered on SELECT at the water the player faces.\nheadbutt answers YES at the tree the player faces. Neither walks, and\neach stops before a button unless the tile in front is water, or a\nheadbutt tree. A headbutt trial names the tree's score and its table.\nThe reach command's old-rod and headbutt stops are where they start.\nodd-egg starts in the Day Care facing the Day-Care Man, where the reach\ncommand's day-care stop ends. Each attempt restores that point, waits its\nown number of frames, talks to him, and reads the egg. An egg that does not\nmatch is never saved. --catch keeps a match: it lets him finish, saves in\nthe game, and seals. Without it a match is reported and not kept.\nThe Odd Egg is 14 in 100 shiny, not one in 8192.",
+        usage: "Usage: pokebrute hunt --session DIRECTORY --map NAME [options]\n  --session DIRECTORY  English Crystal 1.1 session. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --map NAME  Observation map, such as ROUTE_29. Required, except odd-egg.\n  --method NAME  grass, fish, headbutt, or odd-egg. Default: grass.\n  --target SPEC  perfect, shiny, perfect-dvs, species:N, or item:N.\n                 perfect is the best shiny, 15/10/10/10; shiny is any;\n                 perfect-dvs is 15/15/15/15. Default: perfect (shiny\n                 for odd-egg).\n  --frames N  Frames after the continue screen. Default: 20000.\n  --catch  On a match, throw balls from the bag, save in the game, and seal.\n  --checkpoint ID  Start at a hunt's match_checkpoint, to catch it later.\n  --pass-shinies  Also run from a shiny that is not the target. Without\n                  this, any shiny stops the hunt.\n  --fresh  Odd Egg: play from delay 0 again. Default: go on after the\n           delays earlier runs from this save played.\n  --trace  Write scene, place, battle, and text changes to standard error.\nWalk visible grass on that map and print each trial. A match stops\nbefore any further button, and its state is kept as a checkpoint.\nThe report names the published save revision the hunt started from.\nWithout --catch this does not save and does not seal.\nWith --catch a match is followed by balls from the Balls pocket. It never\nchooses FIGHT or RUN. A catch is saved in the game, and the keep record\nnames the revision before the encounter, the revision after that save,\nand the four DVs. A Pokemon that breaks out of every ball is not a keep.\nThe save must already be on that map.\nfish casts the rod registered on SELECT at the water the player faces.\nheadbutt answers YES at the tree the player faces. Neither walks, and\neach stops before a button unless the tile in front is water, or a\nheadbutt tree. A headbutt trial names the tree's score and its table.\nThe reach command's old-rod and headbutt stops are where they start.\nodd-egg starts in the Day Care facing the Day-Care Man, where the reach\ncommand's day-care stop ends. Each attempt restores that point, waits its\nown number of frames, talks to him, and reads the egg. An egg that does not\nmatch is never saved. --catch keeps a match: it lets him finish, saves in\nthe game, and seals. Without it a match is reported and not kept.\nThe Odd Egg is 14 in 100 shiny, not one in 8192.\nTrials are kept in the session's ledger directory. The same save plays\nthe same trials, so ledger in the report counts new ones and repeats.",
         options: &[
             value("--session"),
             value("--backend"),
@@ -386,6 +390,7 @@ const COMMANDS: &[CommandSpec] = &[
             value("--checkpoint"),
             flag("--catch"),
             flag("--pass-shinies"),
+            flag("--fresh"),
             flag("--trace"),
             flag("--help"),
             flag("-h"),
@@ -1324,7 +1329,12 @@ fn hunt_charts(list: &str, out: &Path) -> Result<()> {
 }
 
 fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
-    use pokebrute::{client::Client, routine::WorkerDriver, search};
+    use pokebrute::{
+        client::Client,
+        ledger::{Journal, Ledger},
+        routine::WorkerDriver,
+        search,
+    };
     let game = session_game(Path::new(
         options.get("--session").ok_or("Missing --session")?,
     ))?;
@@ -1334,19 +1344,17 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
     // The default target is the game's perfect starter, and the search runs
     // until it is met, through every delay unless --attempts is given.
     // `--target best` keeps the best found within the budget instead.
-    // --from-delay continues a hunt past the delays an earlier one tried.
-    let first_delay = get("--from-delay").map_or(Ok(0), str::parse::<u32>)?;
-    if first_delay >= search::MAX_ATTEMPTS {
+    // The session's ledger says which delays earlier runs played, and the
+    // search goes on after them. --from-delay names the first delay instead,
+    // and --fresh plays from delay 0 again; both count repeats as repeats.
+    let from_delay = get("--from-delay").map(str::parse::<u32>).transpose()?;
+    if from_delay.is_some_and(|delay| delay >= search::MAX_ATTEMPTS) {
         return Err(format!("--from-delay must be below {}", search::MAX_ATTEMPTS).into());
     }
-    let attempts = get("--attempts").map_or(
-        Ok(if get("--target") == Some("best") {
-            64
-        } else {
-            search::MAX_ATTEMPTS - first_delay
-        }),
-        str::parse::<u32>,
-    )?;
+    let budget = get("--attempts").map(str::parse::<u32>).transpose()?;
+    if budget.is_some_and(|attempts| attempts > search::MAX_ATTEMPTS) {
+        return Err(format!("At most {} attempts are supported", search::MAX_ATTEMPTS).into());
+    }
     let workers = get("--workers").map_or(Ok(1), str::parse::<usize>)?;
     if !(1..=64).contains(&workers) {
         return Err("--workers must be from 1 to 64".into());
@@ -1387,6 +1395,13 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
     {
         return Err("--delay needs --checkpoint and excludes --attempts and --workers".into());
     }
+    let fresh = options.contains_key("--fresh");
+    if fresh && (delay.is_some() || from_delay.is_some()) {
+        return Err("--fresh starts at delay 0 and excludes --from-delay and --delay".into());
+    }
+    if delay.is_some() && from_delay.is_some() {
+        return Err("--delay plays one delay and excludes --from-delay".into());
+    }
     let save_best = match get("--save") {
         None => false,
         Some("best") => true,
@@ -1396,7 +1411,11 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
     let mut client = Client::spawn_headless(&executable, directory, backend)?;
     let mut driver = WorkerDriver::start(&mut client)?;
     let base = match get("--checkpoint") {
-        Some(id) => id.to_owned(),
+        Some(id) => {
+            // The worker checks it here, before the ledger is named for it.
+            driver.restore(id)?;
+            id.to_owned()
+        }
         None => {
             match game {
                 game::Game::Yellow => search::route_to_starter(&mut driver)?,
@@ -1409,33 +1428,104 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
             driver.checkpoint(search::BASE_LABEL)?
         }
     };
-    let report = if let Some(delay) = delay {
-        search::search_delays(&mut driver, &base, &[delay], target)?
-    } else if workers == 1 {
-        search::search(&mut driver, &base, attempts, target)?
-    } else {
-        // Branch sessions only read this one; the parallel workers do the search.
-        let options = search::Parallel {
-            executable: &executable,
-            backend,
-            parent: directory,
-            base: &base,
-            workers,
-            admission,
-            first_delay,
-            attempts,
-            target,
-            memory: Some(hostmem::sample),
-        };
-        let progress = search::Progress::default();
-        let done = std::sync::atomic::AtomicBool::new(false);
-        std::thread::scope(|scope| {
-            scope.spawn(|| report_progress(&progress, &done, attempts));
-            let report = search::search_parallel(&options, &progress);
-            done.store(true, std::sync::atomic::Ordering::Release);
-            report
-        })?
+    // Delays count from the base, so its exact state names the ledger.
+    let start = find::receipt(directory, &base)?;
+    let ledger = Ledger::open(
+        directory,
+        &find::Bridge::read(backend)?.key(
+            game,
+            start.save_sha256,
+            Some(start.state_sha256),
+            "starter".into(),
+        ),
+    )?;
+    let resume = !fresh && from_delay.is_none() && delay.is_none();
+    // An earlier run may already have met this target on the way to another,
+    // or hold a better starter than this run finds. It is played again, not
+    // searched for again.
+    let known = ledger
+        .best(target)
+        .filter(|known| resume && target.is_none_or(|target| target.met(&known.dvs)));
+    let mut progress = search::Progress::default();
+    if resume {
+        progress.skip = ledger.played();
+    }
+    progress.journal = Some(Journal::new(ledger));
+    let first_delay = from_delay.unwrap_or_else(|| progress.skip.span(0, 1).start);
+    let left = search::MAX_ATTEMPTS - first_delay;
+    let attempts = match budget {
+        Some(attempts) if from_delay.is_some() => attempts,
+        Some(attempts) => attempts.min(left),
+        None if delay.is_some() => 1,
+        None if target.is_none() => left.min(64),
+        None => left,
     };
+    let progress = &progress;
+    if workers == 1 {
+        progress
+            .workers
+            .store(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let searched = std::thread::scope(|scope| {
+        let watch = interrupt::watch();
+        scope.spawn(|| report_progress(progress, &done, attempts));
+        let mut played = || -> Result<search::Report> {
+            let again = known
+                .map(|known| {
+                    let once = std::iter::once(known.delay);
+                    search::search_with(&mut driver, &base, once, target, progress)
+                })
+                .transpose()?;
+            let again = match again {
+                Some(met) if met.target_met => return Ok(met),
+                other => other,
+            };
+            let mut report = if let Some(delay) = delay {
+                let once = std::iter::once(delay);
+                search::search_with(&mut driver, &base, once, target, progress)?
+            } else if workers == 1 {
+                let span = progress.skip.span(first_delay, attempts);
+                let delays = span.filter(|&delay| !progress.skip.contains(delay));
+                search::search_with(&mut driver, &base, delays, target, progress)?
+            } else {
+                // Branch sessions only read this one; the parallel workers do
+                // the search.
+                let options = search::Parallel {
+                    executable: &executable,
+                    backend,
+                    parent: directory,
+                    base: &base,
+                    workers,
+                    admission,
+                    first_delay,
+                    attempts,
+                    target,
+                    memory: Some(hostmem::sample),
+                };
+                search::search_parallel(&options, progress)?
+            };
+            if let Some(again) = again {
+                search::join(&mut report, again);
+            }
+            Ok(report)
+        };
+        let searched = played();
+        done.store(true, std::sync::atomic::Ordering::Release);
+        drop(watch);
+        searched
+    });
+    let reason = match &searched {
+        Ok(report) => report.stop_reason.clone(),
+        Err(error) => error.to_string(),
+    };
+    // Written before anything else can fail.
+    let ledger = progress
+        .journal
+        .as_ref()
+        .map(|journal| journal.finish(&reason, target));
+    let mut report = searched?;
+    report.ledger = ledger;
     // A worker that did not stop cleanly must not lose the report of what was
     // found. The client is dropped here, so the session is free again.
     let stop_error = client.stop().err().map(|error| error.to_string());
@@ -1466,6 +1556,12 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
     if let Some(error) = &stop_error {
         output["stop_error"] = serde_json::json!(error);
     }
+    let total = report.ledger.as_ref().map(|ledger| &ledger.cumulative);
+    if report.ledger.as_ref().is_some_and(|l| l.conflicts > 0) {
+        output["warning"] = serde_json::json!(
+            "A repeated delay came out differently, so this engine did not replay exactly here. The ledger's counts cannot be trusted."
+        );
+    }
     if let Some(error) = export_error {
         output["export_error"] = serde_json::json!(error);
         println!("{}", serde_json::to_string_pretty(&output)?);
@@ -1475,10 +1571,13 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
         .into());
     }
     if missed.is_some() {
-        output["note"] = serde_json::json!(match &report.best {
+        let attempts = report.attempts.len();
+        let all = total.map_or(attempts, |total| total.attempts as usize);
+        // The best so far may be an earlier run's, which only its delay keeps.
+        let best = total.and_then(|total| total.best);
+        output["note"] = serde_json::json!(match best {
             Some(best) => format!(
-                "The target was not met in {} attempts, so nothing was saved. The best was {}/{}/{}/{} at delay {}. To keep it: pokebrute starter-search --session {} --checkpoint {} --delay {} --target best --save best",
-                report.attempts.len(),
+                "The target was not met in {attempts} attempts ({all} different ones from this start in all), so nothing was saved. The best was {}/{}/{}/{} at delay {}. To keep it: pokebrute starter-search --session {} --checkpoint {} --delay {} --target best --save best. To go on after the delays already played, run the same command again.",
                 best.dvs.attack,
                 best.dvs.defense,
                 best.dvs.speed,
@@ -1489,12 +1588,21 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
                 best.delay
             ),
             None => format!(
-                "The target was not met in {} attempts, and no attempt gave a starter.",
-                report.attempts.len()
+                "The target was not met in {attempts} attempts, and no attempt gave a starter."
             ),
         });
         println!("{}", serde_json::to_string_pretty(&output)?);
         return Err("The target was not met; the report is printed and nothing was saved".into());
+    }
+    if let (Some(known), Some(best)) = (known, &report.best)
+        && known.delay == best.delay
+        && target.is_some()
+    {
+        output["note"] = serde_json::json!(format!(
+            "An earlier run from this start already met the target at delay {}, so that delay was played again. To look for another, add --from-delay {}.",
+            known.delay,
+            known.delay + 1
+        ));
     }
     if game.gen1() && target.is_some_and(|target| target.shiny) {
         output["note"] = serde_json::json!(
@@ -1537,6 +1645,11 @@ fn report_progress(
     let mut printed = started;
     while !done.load(Ordering::Acquire) {
         std::thread::sleep(std::time::Duration::from_millis(100));
+        if interrupt::requested() && !progress.cancel.swap(true, Ordering::AcqRel) {
+            eprintln!(
+                "Stopping after the attempts now running, then printing the report. Press Ctrl-C again to quit at once."
+            );
+        }
         if printed.elapsed() < std::time::Duration::from_secs(5) {
             continue;
         }
@@ -2062,16 +2175,31 @@ struct Hunted {
 /// Frames a catch may take: five balls, the Pokedex page, and the nickname.
 const CATCH_FRAMES: u64 = 40_000;
 
-fn hunt_once(
-    driver: &mut impl pokebrute::search::SearchDriver,
+/// What a wild hunt was asked for.
+struct WildHunt<'a> {
     method: pokebrute::hunt::Method,
     target: pokebrute::hunt::Target,
     frames: u64,
     catch: bool,
     pass_shinies: bool,
-    from: Option<&str>,
+    /// A kept encounter to open at, instead of walking from the save.
+    from: Option<&'a str>,
+}
+
+fn hunt_once(
+    driver: &mut impl pokebrute::search::SearchDriver,
+    asked: &WildHunt,
+    ledger: Option<&mut pokebrute::ledger::Ledger>,
 ) -> Result<Hunted> {
     use pokebrute::hunt::{self, CatchEnd};
+    let &WildHunt {
+        method,
+        target,
+        frames,
+        catch,
+        pass_shinies,
+        from,
+    } = asked;
     match from {
         // A checkpoint from an earlier hunt opens at its encounter.
         // An observation compares two frames, and a restore leaves none.
@@ -2083,7 +2211,13 @@ fn hunt_once(
             pokebrute::routine::continue_saved_game(driver, 6000)?;
         }
     }
-    let played = hunt::play_passing(driver, method, target, frames, pass_shinies)?;
+    let mut ledger = ledger;
+    let mut keep = |at: u64, trial: &hunt::Trial| {
+        if let Some(ledger) = ledger.as_deref_mut() {
+            ledger.trial(at, trial.into());
+        }
+    };
+    let played = hunt::play_logged(driver, method, target, frames, pass_shinies, &mut keep)?;
     let mut hunted = Hunted {
         played,
         catch: None,
@@ -2145,9 +2279,39 @@ fn hunt_egg_once(
     target: pokebrute::hunt::Target,
     frames: u64,
     keep: bool,
+    fresh: bool,
+    ledger: &mut pokebrute::ledger::Ledger,
 ) -> Result<(Hunted, Vec<pokebrute::egg::Seen>)> {
+    use pokebrute::{egg, hunt, ledger::Trial};
+    // An egg an earlier run read and passed over is played again first when
+    // it is what this run wants. Then come the delays no run has played.
+    let matches = |trial: &Trial| {
+        let reading = hunt::Reading {
+            species_index: trial.species_index,
+            dvs: trial.dvs,
+            held_item: None,
+        };
+        hunt::judge(target, reading) == hunt::Verdict::Keep
+    };
+    let known = ledger.trials().iter().find(|(_, trial)| matches(trial));
+    let mut delays: Vec<u32> = known
+        .filter(|_| !fresh)
+        .and_then(|(&delay, _)| u32::try_from(delay).ok())
+        .into_iter()
+        .collect();
+    delays.extend(
+        (0..egg::MAX_ATTEMPTS)
+            .filter(|&delay| fresh || !ledger.trials().contains_key(&u64::from(delay))),
+    );
     pokebrute::routine::continue_saved_game(driver, 6000)?;
-    let hunt = pokebrute::egg::hunt_odd_egg(driver, target, frames)?;
+    let mut tried = |delay: u32, egg: Option<&egg::Seen>| {
+        let trial = Trial {
+            species_index: egg.map(|egg| egg.species_index),
+            dvs: egg.map(|egg| egg.dvs),
+        };
+        ledger.trial(delay.into(), trial);
+    };
+    let hunt = egg::hunt_odd_egg_over(driver, target, frames, delays.into_iter(), &mut tried)?;
     let mut hunted = Hunted {
         played: hunt.played,
         catch: None,
@@ -2243,6 +2407,10 @@ fn hunt(options: &BTreeMap<String, String>) -> Result<()> {
     let catch = options.contains_key("--catch");
     let pass_shinies = options.contains_key("--pass-shinies");
     let from = options.get("--checkpoint").map(String::as_str);
+    let fresh = options.contains_key("--fresh");
+    if fresh && !odd_egg {
+        return Err("--fresh is for odd-egg. A wild hunt always plays from the save, and its report says which trials were repeated.".into());
+    }
     if odd_egg && (pass_shinies || from.is_some()) {
         return Err("--pass-shinies and --checkpoint are for wild hunts, not odd-egg".into());
     }
@@ -2264,9 +2432,9 @@ fn hunt(options: &BTreeMap<String, String>) -> Result<()> {
     hunt::admit_target(method, target)?;
     // Read the published head before the worker takes the writer lock.
     // That number is the save from before any encounter this command plays.
-    let save_revision = {
+    let (save_revision, start) = {
         let open = session::Session::open(directory)?;
-        open.revision()
+        (open.revision(), open.save.clone())
     };
     let backend = backend(options)?;
     let mut client = Client::spawn_headless(&std::env::current_exe()?, directory, &backend)?;
@@ -2278,43 +2446,72 @@ fn hunt(options: &BTreeMap<String, String>) -> Result<()> {
         )
         .into());
     }
+    // Every hunt plays from power-on on this save. One opened at a kept
+    // encounter does not, and that encounter is in the ledger already.
+    let mut ledger = from
+        .is_none()
+        .then(|| {
+            let method = method.map().map_or(method.name().to_owned(), |map| {
+                format!("{}/{map}", method.name())
+            });
+            let bridge = find::Bridge::read(&backend)?;
+            let key = bridge.key(game::Game::Crystal, game::sha256(&start), None, method);
+            pokebrute::ledger::Ledger::open(directory, &key)
+        })
+        .transpose()?;
+    let asked = WildHunt {
+        method,
+        target,
+        frames,
+        catch,
+        pass_shinies,
+        from,
+    };
     let mut eggs = None;
-    let hunted = if odd_egg {
+    let hunted = if let (true, Some(ledger)) = (odd_egg, ledger.as_mut()) {
         let hunted = if options.contains_key("--trace") {
-            hunt_egg_once(&mut Traced::new(&mut driver), target, frames, catch)
+            let mut traced = Traced::new(&mut driver);
+            hunt_egg_once(&mut traced, target, frames, catch, fresh, ledger)
         } else {
-            hunt_egg_once(&mut driver, target, frames, catch)
+            hunt_egg_once(&mut driver, target, frames, catch, fresh, ledger)
         };
         hunted.map(|(hunted, seen)| {
             eggs = Some(seen);
             hunted
         })
     } else if options.contains_key("--trace") {
-        hunt_once(
-            &mut Traced::new(&mut driver),
-            method,
-            target,
-            frames,
-            catch,
-            pass_shinies,
-            from,
-        )
+        hunt_once(&mut Traced::new(&mut driver), &asked, ledger.as_mut())
     } else {
-        hunt_once(
-            &mut driver,
-            method,
-            target,
-            frames,
-            catch,
-            pass_shinies,
-            from,
-        )
+        hunt_once(&mut driver, &asked, ledger.as_mut())
     };
     // Stop the worker first: that is when the in-game save is published.
     // A failed stop is reported with the match, not raised in its place.
     let stopped = client.stop();
+    let reason = match &hunted {
+        Ok(hunted) => hunted.played.stop.to_owned(),
+        Err(error) => error.to_string(),
+    };
+    let summary = ledger.map(|mut ledger| ledger.finish(&reason, None));
     let mut hunted = hunted?;
     let mut report = hunt::report(&hunted.played, Some(save_revision));
+    if let Some(summary) = summary {
+        if summary.conflicts > 0 {
+            report["warning"] = serde_json::json!(
+                "A repeated trial came out differently, so this engine did not replay exactly here. The ledger's counts cannot be trusted."
+            );
+        } else if summary.new == 0 && summary.repeated > 0 && !odd_egg {
+            report["replayed"] = serde_json::json!(format!(
+                "Every trial here was played before: the same save plays the same trials. More than {frames} --frames goes past them."
+            ));
+        }
+        report["ledger"] = serde_json::to_value(&summary)?;
+        if !odd_egg {
+            // Only delays are resumed. A wild hunt walks from power-on.
+            report["ledger"]
+                .as_object_mut()
+                .map(|ledger| ledger.remove("next_delay"));
+        }
+    }
     if let Err(error) = &stopped {
         report["stop_error"] = serde_json::json!(error.to_string());
         // Without a clean stop the in-game save may not be published, so

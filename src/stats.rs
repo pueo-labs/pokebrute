@@ -47,6 +47,9 @@ pub struct Found {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Luck {
+    /// Attempts with DVs these numbers are over: every distinct one from the
+    /// same start, earlier runs included, when the report names its ledger.
+    pub distinct_attempts: usize,
     /// Attempts a shiny takes on average.
     pub expected_attempts_per_shiny: f64,
     /// Attempt at which the first shiny appeared, if any.
@@ -113,16 +116,31 @@ pub fn analyze(report: &Report) -> Stats {
         .min();
     let chance = |odds: f64, attempt: u32| 1.0 - (1.0 - odds).powf(f64::from(attempt) + 1.0);
     let n = completed as f64;
+    // A resumed run is part of one longer hunt, and a replay is not a second
+    // chance: luck counts every distinct attempt from the same start once.
+    let (lucky, strongest, first, first_strongest) = match &report.ledger {
+        Some(ledger) => {
+            let total = &ledger.cumulative;
+            (
+                f64::from(total.completed),
+                total.strongest_shinies as usize,
+                total.first_shiny.map(|nth| nth.saturating_sub(1)),
+                total.first_strongest.map(|nth| nth.saturating_sub(1)),
+            )
+        }
+        None => {
+            let strongest = shinies.iter().filter(|found| found.dvs.attack == 15);
+            (n, strongest.count(), first, first_strongest)
+        }
+    };
     let luck = Luck {
+        distinct_attempts: lucky as usize,
         expected_attempts_per_shiny: 1.0 / SHINY_ODDS,
         first_shiny_attempt: first,
         chance_by_then: first.map(|attempt| chance(SHINY_ODDS, attempt)),
-        expected_shinies: n * SHINY_ODDS,
-        strongest_shinies: shinies
-            .iter()
-            .filter(|found| found.dvs.attack == 15)
-            .count(),
-        expected_strongest_shinies: n * STRONGEST_SHINY_ODDS,
+        expected_shinies: lucky * SHINY_ODDS,
+        strongest_shinies: strongest,
+        expected_strongest_shinies: lucky * STRONGEST_SHINY_ODDS,
         first_strongest_attempt: first_strongest,
         strongest_chance_by_then: first_strongest
             .map(|attempt| chance(STRONGEST_SHINY_ODDS, attempt)),
@@ -248,6 +266,7 @@ mod tests {
             elapsed_ms: 2000,
             worker_failures: vec![],
             admission: None,
+            ledger: None,
         }
     }
 
@@ -299,5 +318,40 @@ mod tests {
         assert!((chance - (1.0 - (1.0 - SHINY_ODDS).powi(100))).abs() < 1e-12);
         assert!((stats.attempts_per_second - 50.0).abs() < 1e-9);
         assert!((stats.frames_per_attempt - 10.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn luck_counts_every_distinct_attempt_a_resumed_hunt_took() {
+        use crate::ledger::{Cumulative, Summary};
+        // This run played 100 attempts; earlier ones played 8,000 more.
+        let mut rolled = vec![dvs(1, 2, 3, 4); 99];
+        rolled.push(dvs(15, 10, 10, 10));
+        let mut resumed = report(rolled);
+        resumed.ledger = Some(Summary {
+            key: "key".into(),
+            file: "file".into(),
+            new: 100,
+            repeated: 0,
+            conflicts: 0,
+            damaged_lines: 0,
+            next_delay: 8100,
+            cumulative: Cumulative {
+                attempts: 8100,
+                completed: 8100,
+                shinies: 1,
+                strongest_shinies: 1,
+                first_shiny: Some(8100),
+                first_strongest: Some(8100),
+                ..Cumulative::default()
+            },
+            error: None,
+        });
+        let stats = analyze(&resumed);
+        assert_eq!(stats.completed, 100);
+        assert_eq!(stats.luck.distinct_attempts, 8100);
+        assert_eq!(stats.luck.first_shiny_attempt, Some(8099));
+        assert!((stats.luck.expected_shinies - 8100.0 * SHINY_ODDS).abs() < 1e-12);
+        let chance = stats.luck.chance_by_then.unwrap();
+        assert!((chance - (1.0 - (1.0 - SHINY_ODDS).powi(8100))).abs() < 1e-12);
     }
 }

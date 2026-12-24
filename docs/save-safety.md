@@ -17,6 +17,7 @@ it does not preserve the current battle or every frame of unsaved play.
 | `keeps/keep-N/` | Sealed keep: `keep.json` names the save before an encounter, the published revision N after the in-game save, and the four DVs. Published once and never rewritten |
 | `exports/GAME-UNIQUE/` | Separate cartridge SRAM and receipt, named for the game (`red`, `blue`, `yellow`, or `crystal`) and a unique suffix; use its `save.sav` for the intended transfer workflow |
 | `checkpoints/checkpoint-ID/` | Immutable runtime checkpoint: raw engine `state.bin`, the SRAM captured with it, and a receipt binding session, ROM, engine build, model, frame, and hashes (schema 2 adds the origin of a branched copy). Never exported as a cartridge save |
+| `ledger/KEY.jsonl` | What hunts from one start have played: delays or frames with the DVs met. Append-only, and not a save: losing it costs only replays (see [the hunt ledger](development.md#the-hunt-ledger)) |
 
 A branch session (`GAME-branch-ID`, session schema 3) starts from another
 session's checkpoint. Its manifest records the parent session, checkpoint, and
