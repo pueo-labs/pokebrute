@@ -4,9 +4,9 @@
 use crate::runtime::{self, Runtime};
 use pokebrute::{
     Result,
-    game::{self, Dvs, Game},
+    game::{self, Game},
     ledger,
-    proof::{self, Check, Found, Machine, Place, Proof, Saved, Taken},
+    proof::{self, Check, Found, Machine, Place, Proof, Saved, Taken, Values},
     session::{
         checkpoint::{self, Receipt},
         evidence,
@@ -81,7 +81,7 @@ pub struct Evidence<'a> {
     pub start: Option<&'a [u8]>,
     pub place: Place,
     pub species_index: u8,
-    pub dvs: Dvs,
+    pub values: Values,
 }
 
 impl Evidence<'_> {
@@ -96,11 +96,16 @@ impl Evidence<'_> {
         let start = self.start.ok_or(UNKNOWN)?;
         let found = found.ok_or(UNKNOWN)?;
         let mut inputs = found.log.whole(None).ok_or(UNKNOWN)?;
+        let (schema_version, dvs, starter) = match self.values {
+            Values::Dvs(dvs) => (proof::SCHEMA_VERSION, Some(dvs), None),
+            Values::Starter(starter) => (proof::GEN3_SCHEMA_VERSION, None, Some(starter)),
+        };
         let found = Found {
             frame: inputs.frames(),
             place: self.place,
             species_index: self.species_index,
-            dvs: self.dvs,
+            dvs,
+            starter,
             memory_sha256: found.memory_sha256.clone(),
         };
         let saved = match saved {
@@ -115,7 +120,7 @@ impl Evidence<'_> {
             }
         };
         let proof = Proof {
-            schema_version: proof::SCHEMA_VERSION,
+            schema_version,
             game_id: self.game.id().into(),
             rom_sha256: self.game.rom_sha256().into(),
             engine: self.bridge.engine.clone(),
@@ -225,12 +230,15 @@ fn print(proof: &Proof, result: &str, checks: &[Check], note: Option<&str>) -> R
         "method": proof.method,
         "method_checked": false,
         "species_index": proof.found.species_index,
-        "dvs": proof.found.dvs,
         "frames": proof.frames,
         "saved": proof.saved.is_some(),
         "checks": checks,
         "does_not_show": proof::DOES_NOT_SHOW,
     });
+    match proof.found.starter {
+        Some(starter) => output["starter"] = serde_json::json!(starter),
+        None => output["dvs"] = serde_json::json!(proof.found.dvs),
+    }
     if result == "verified" {
         output["shows"] = serde_json::json!(proof::SHOWS);
     }

@@ -70,7 +70,7 @@ pub fn load_route(session: &Path, checkpoint: &str) -> Result<Way> {
         proof::MAX_BYTES,
         "checkpoint route",
     )?)?;
-    let start = game::read_bounded(&directory.join(START), game::SAVE_SIZE, "starting save")?;
+    let start = game::read_bounded(&directory.join(START), game::MAX_SAVE_SIZE, "starting save")?;
     if route.schema_version != ROUTE_SCHEMA
         || route.checkpoint != checkpoint
         || route.start_sha256 != game::sha256(&start)
@@ -96,8 +96,9 @@ pub fn save_proof(session: &Path, proof: &Proof, start: &[u8]) -> Result<PathBuf
 pub fn load_proof(directory: &Path) -> Result<(Proof, Vec<u8>)> {
     let bytes = game::read_bounded(&directory.join(PROOF), proof::MAX_BYTES, "proof")?;
     let proof = Proof::read(&bytes)?;
-    let start = game::read_bounded(&directory.join(START), game::SAVE_SIZE, "starting save")?;
-    if start.len() != game::SAVE_SIZE {
+    let start = game::read_bounded(&directory.join(START), game::MAX_SAVE_SIZE, "starting save")?;
+    let bytes = game::Game::from_id(&proof.game_id).map_or(game::SAVE_SIZE, game::Game::save_bytes);
+    if start.len() != bytes {
         return Err("The proof's start.sav has the wrong size".into());
     }
     Ok((proof, start))

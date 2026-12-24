@@ -1,8 +1,9 @@
-//! Starter search for Yellow and Crystal. Candidates come from ordinary
+//! Starter search. This file plays the Game Boy games; `leafgreen` plays
+//! LeafGreen, and `roll` names what differs. Candidates come from ordinary
 //! gameplay: each attempt restores the same pre-starter checkpoint, waits a
 //! distinct number of frames, then advances the dialogue until the starter
-//! (Yellow's Pikachu from Oak, or a Crystal starter from Elm) joins the party.
-//! DVs are read exactly from memory (memory-assisted policy); nothing writes
+//! (such as Yellow's Pikachu from Oak, or a Crystal starter from Elm) joins the
+//! party. Its values are read exactly from memory (memory-assisted policy); nothing writes
 //! game memory.
 
 use crate::{
@@ -21,12 +22,16 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
     sync::{
-        Mutex, PoisonError,
+        Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
     thread,
     time::{Duration, Instant},
 };
+
+pub mod leafgreen;
+mod roll;
+pub use roll::{Attempt, Candidate, Roll};
 
 pub const REPORT_SCHEMA: u32 = 2;
 pub const BASE_LABEL: &str = "before starter";
@@ -140,50 +145,26 @@ pub fn score(dvs: &Dvs) -> (u32, u8) {
     )
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Attempt {
-    pub index: u32,
-    /// Idle frames after the base checkpoint before the first press.
-    pub delay: u32,
-    /// None when the attempt ended without a stable, valid starter record.
-    pub dvs: Option<Dvs>,
-    pub failure: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Candidate {
-    pub attempt: u32,
-    pub delay: u32,
-    pub dvs: Dvs,
-    /// Checkpoint just after the starter joined, preserved before the next
-    /// attempt.
-    pub checkpoint: String,
-    /// Branch session holding the checkpoint; None for the searched session.
-    pub session: Option<String>,
-    /// The inputs that led here, for a proof. Not part of the report.
-    #[serde(skip)]
-    pub replay: Option<Taken>,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Report {
+#[serde(bound = "")]
+pub struct Report<V: Roll = Dvs> {
     pub schema_version: u32,
     pub game_id: String,
     pub policy: String,
     pub base_checkpoint: String,
-    pub target: Option<Target>,
+    pub target: Option<V::Target>,
     pub target_met: bool,
     pub stop_reason: String,
     /// Isolated workers used; attempts are split by delay across them.
     pub workers: u32,
-    pub attempts: Vec<Attempt>,
-    /// Attempts with exact DVs.
+    pub attempts: Vec<Attempt<V>>,
+    /// Attempts with exact DVs, or a Gen 3 starter's exact numbers.
     pub completed: u32,
-    /// Distinct DV outcomes among completed attempts. Every attempt used a
+    /// Distinct outcomes among completed attempts. Every attempt used a
     /// distinct input schedule; equal DVs do not show a repeated RNG sequence.
     pub distinct_outcomes: u32,
     pub duplicate_outcomes: u32,
-    pub best: Option<Candidate>,
+    pub best: Option<Candidate<V>>,
     pub frames: u64,
     pub elapsed_ms: u128,
     /// Workers that stopped early, with the reason.
@@ -195,7 +176,7 @@ pub struct Report {
     /// What this run added to the attempts earlier runs from the same start
     /// had played. None when no ledger was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ledger: Option<ledger::Summary>,
+    pub ledger: Option<ledger::Summary<V>>,
 }
 
 /// How a parallel search chooses its worker count.
@@ -245,8 +226,8 @@ pub struct MemorySample {
 }
 
 /// Live state of a search, shared by its workers and whoever displays it.
-#[derive(Debug, Default)]
-pub struct Progress {
+#[derive(Debug)]
+pub struct Progress<V: Roll = Dvs> {
     /// Attempts finished, with or without DVs.
     pub finished: AtomicU32,
     /// Attempts where observation produced valid DVs.
@@ -264,25 +245,76 @@ pub struct Progress {
     /// Delays returned at any time. One that ends a second worker is a failed
     /// attempt, so it cannot end them all.
     ever_returned: Mutex<BTreeSet<u32>>,
-    best: Mutex<Option<(u32, Dvs)>>,
-    distinct: Mutex<BTreeSet<Dvs>>,
+    best: Mutex<Option<(u32, V)>>,
+    distinct: Mutex<BTreeSet<V>>,
     /// Where finished attempts are kept for later runs.
-    pub journal: Option<Journal>,
-    /// Delays an earlier run played, which a parallel search passes over.
+    pub journal: Option<Journal<V>>,
+    /// Delays an earlier run played, which a search passes over.
     pub skip: Played,
+    /// The new game each trainer's ids were first seen in. Two games with the
+    /// same ids are the same game, and only the first is searched.
+    pub trainers: Mutex<BTreeMap<u32, u32>>,
+    /// New games that turned out to repeat another one.
+    repeats: Mutex<BTreeSet<u32>>,
 }
 
-impl Progress {
+impl<V: Roll> Default for Progress<V> {
+    fn default() -> Self {
+        Self {
+            finished: AtomicU32::default(),
+            readable: AtomicU32::default(),
+            unreadable: AtomicU32::default(),
+            workers: AtomicU32::default(),
+            cancel: AtomicBool::default(),
+            target_met: AtomicBool::default(),
+            returned: Mutex::default(),
+            ever_returned: Mutex::default(),
+            best: Mutex::default(),
+            distinct: Mutex::default(),
+            journal: None,
+            skip: Played::default(),
+            trainers: Mutex::default(),
+            repeats: Mutex::default(),
+        }
+    }
+}
+
+/// Which new game a delay is played in, and the first delay of that game.
+fn game_of<V: Roll>(delay: u32) -> (u32, u32) {
+    let game = delay / V::GAME_DELAYS;
+    (game, game * V::GAME_DELAYS)
+}
+
+impl<V: Roll> Progress<V> {
+    /// Whether `game` is the one that holds this trainer's ids. A game that
+    /// repeats another is noted, and its delays are passed over.
+    fn claim(&self, trainer: u32, game: u32) -> bool {
+        let holder = *lock(&self.trainers).entry(trainer).or_insert(game);
+        if holder != game {
+            lock(&self.repeats).insert(game);
+        }
+        holder == game
+    }
+
+    /// New games passed over because their trainer's ids repeat another's.
+    pub fn repeated_games(&self) -> usize {
+        lock(&self.repeats).len()
+    }
+
+    fn repeats(&self, delay: u32) -> bool {
+        lock(&self.repeats).contains(&game_of::<V>(delay).0)
+    }
+
     fn stopped(&self) -> bool {
         self.cancel.load(Ordering::Acquire) || self.target_met.load(Ordering::Acquire)
     }
 
-    /// Best DVs so far and the delay that produced them.
-    pub fn best(&self) -> Option<(u32, Dvs)> {
+    /// Best outcome so far and the delay that produced it.
+    pub fn best(&self) -> Option<(u32, V)> {
         *self.best.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Number of distinct DV outcomes observed so far.
+    /// Number of distinct outcomes observed so far.
     pub fn distinct_outcomes(&self) -> usize {
         self.distinct
             .lock()
@@ -290,22 +322,26 @@ impl Progress {
             .len()
     }
 
-    /// Record a finished attempt's DVs, keeping the best by the target's
+    /// Record a finished attempt's outcome, keeping the best by the target's
     /// ranking and then the earliest delay.
-    pub fn offer(&self, target: Option<Target>, delay: u32, dvs: Dvs) {
+    pub fn offer(&self, target: Option<V::Target>, delay: u32, dvs: V) {
         self.distinct
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(dvs);
         let mut best = self.best.lock().unwrap_or_else(PoisonError::into_inner);
         let better = best.is_none_or(|(known, current)| {
-            (Target::rank(target, &dvs), std::cmp::Reverse(delay))
-                > (Target::rank(target, &current), std::cmp::Reverse(known))
+            (dvs.rank(target), std::cmp::Reverse(delay))
+                > (current.rank(target), std::cmp::Reverse(known))
         });
         if better {
             *best = Some((delay, dvs));
         }
     }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Find the first untried delay starting from `start`, given the set of delays already tried.
@@ -1247,22 +1283,35 @@ fn text_schedule(mut frame: u32, count: u32) -> Vec<Segment> {
 /// took before; a new worker looks every 2 frames to learn it. Where it looks
 /// never changes the inputs, so it cannot change the outcome.
 fn receive(driver: &mut impl Driver, seen: &mut Option<u32>) -> Result<Dvs> {
+    receive_with(driver, seen, |driver, segments| {
+        let observation = driver.run(segments)?;
+        if let Some(dvs) = received_starter(&observation) {
+            return Ok(Some(dvs));
+        }
+        let extra = observation.party.is_some_and(|party| party.len() > 1);
+        if extra {
+            return Err("Unexpected party contents".into());
+        }
+        Ok(None)
+    })
+}
+
+/// `receive` for any game: `look` plays a schedule and reads the starter if
+/// it is there.
+fn receive_with<D: Driver, V>(
+    driver: &mut D,
+    seen: &mut Option<u32>,
+    mut look: impl FnMut(&mut D, &[Segment]) -> Result<Option<V>>,
+) -> Result<V> {
     let limit = u32::try_from(ATTEMPT_BUDGET)?;
     let mut played = 0;
     let mut next = seen.unwrap_or(2);
     while played < limit {
-        let observation = driver.run(&text_schedule(played, next))?;
+        let found = look(driver, &text_schedule(played, next))?;
         played += next;
-        if let Some(dvs) = received_starter(&observation) {
+        if let Some(starter) = found {
             *seen = Some(played);
-            return Ok(dvs);
-        }
-        if observation
-            .party
-            .as_ref()
-            .is_some_and(|party| party.len() > 1)
-        {
-            return Err("Unexpected party contents".into());
+            return Ok(starter);
         }
         next = 2;
     }
@@ -1283,6 +1332,31 @@ fn first_button(driver: &mut impl SearchDriver, base: &str) -> Result<u8> {
     }
 }
 
+/// What a worker learns about the Game Boy dialogue: the button an attempt
+/// starts with, and when the starter appears.
+pub struct DialoguePlan {
+    first: u8,
+    presses: Option<u32>,
+    seen: Option<u32>,
+}
+
+impl DialoguePlan {
+    fn learn(driver: &mut impl SearchDriver, base: &str) -> Result<Self> {
+        Ok(Self {
+            first: first_button(driver, base)?,
+            presses: None,
+            seen: None,
+        })
+    }
+
+    fn play(&mut self, driver: &mut impl Driver) -> Result<Dvs> {
+        match self.first {
+            B => receive(driver, &mut self.seen),
+            _ => obtain(driver, &mut self.presses),
+        }
+    }
+}
+
 /// The longest delay a search tries, which bounds a hunt that never meets
 /// its target. At 1 in 65,536 odds, a combination the game can roll is
 /// missed in this many attempts with a chance of about e^-76; a target
@@ -1298,6 +1372,11 @@ pub trait SearchDriver: Driver {
     fn rewind(&mut self) -> Result<()>;
     fn idle(&mut self, frames: u64) -> Result<()>;
     fn checkpoint(&mut self, label: &str) -> Result<String>;
+    /// Run a schedule and read memory, without decoding it. For games that
+    /// have no `Observation`.
+    fn play(&mut self, segments: &[Segment]) -> Result<()> {
+        self.run(segments).map(|_| ())
+    }
     /// False once the worker process is gone. An attempt it was running then
     /// was not played.
     fn alive(&mut self) -> bool {
@@ -1341,6 +1420,10 @@ impl SearchDriver for WorkerDriver<'_> {
         WorkerDriver::checkpoint(self, label)
     }
 
+    fn play(&mut self, segments: &[Segment]) -> Result<()> {
+        WorkerDriver::play(self, segments)
+    }
+
     fn alive(&mut self) -> bool {
         self.client.alive()
     }
@@ -1375,6 +1458,10 @@ impl<D: SearchDriver> SearchDriver for crate::routine::Traced<'_, D> {
         self.inner.checkpoint(label)
     }
 
+    fn play(&mut self, segments: &[Segment]) -> Result<()> {
+        self.inner.play(segments)
+    }
+
     fn alive(&mut self) -> bool {
         self.inner.alive()
     }
@@ -1401,27 +1488,45 @@ struct Cursor {
     at: Option<u32>,
 }
 
+/// Where a worker got to on its way to a delay.
+#[derive(Debug, PartialEq, Eq)]
+enum Reached {
+    Delay,
+    /// Its new game only repeats another one, so nothing is played there.
+    Repeat,
+    /// The search was stopped during the wait.
+    Stopped,
+}
+
 impl Cursor {
     /// Longest wait between two looks at `stopped`: under a second of play.
     const CHUNK: u32 = 3_600;
 
-    /// Reach `delay`. False when `stopped` became true on the way: the worker
-    /// is then somewhere before it, and the delay was not played.
-    fn seek(
+    /// Stand where the attempt at `delay` starts. When `stopped` becomes true
+    /// on the way, the worker is somewhere before it, and the delay was not
+    /// played.
+    fn seek<V: Roll>(
         &mut self,
         driver: &mut impl SearchDriver,
+        choice: V::Choice,
         delay: u32,
+        progress: &Progress<V>,
         stopped: impl Fn() -> bool,
-    ) -> Result<bool> {
+    ) -> Result<Reached> {
+        let (game, first) = game_of::<V>(delay);
         let from = match self.at {
-            Some(at) if at <= delay => {
+            Some(at) if (first..=delay).contains(&at) => {
                 driver.rewind()?;
                 at
             }
             _ => {
-                driver.restore(&self.base)?;
                 self.at = None;
-                0
+                if let Some(trainer) = V::enter(driver, choice, &self.base, game)?
+                    && !progress.claim(trainer, game)
+                {
+                    return Ok(Reached::Repeat);
+                }
+                first
             }
         };
         if self.at != Some(delay) {
@@ -1430,7 +1535,7 @@ impl Cursor {
                 if stopped() {
                     // The game has left the mark, so it cannot be reused.
                     self.at = None;
-                    return Ok(false);
+                    return Ok(Reached::Stopped);
                 }
                 let frames = left.min(Self::CHUNK);
                 driver.idle(u64::from(frames))?;
@@ -1439,15 +1544,111 @@ impl Cursor {
             driver.mark()?;
             self.at = Some(delay);
         }
-        Ok(true)
+        Ok(Reached::Delay)
+    }
+}
+
+/// Hands out delays to a search's workers, each delay once.
+///
+/// Where every delay is in one game, a worker takes the next one whenever it
+/// finishes an attempt. Where the search plays several new games, a worker
+/// takes a whole game, so that it never waits through the delays of others.
+struct Share<'a, V: Roll> {
+    progress: &'a Progress<V>,
+    first_delay: u32,
+    /// The next delay, or the next new game.
+    next: AtomicU32,
+    end: u32,
+    /// Attempts left, where whole games are taken.
+    left: AtomicU32,
+}
+
+impl<'a, V: Roll> Share<'a, V> {
+    const WHOLE_GAMES: bool = V::GAME_DELAYS != u32::MAX;
+
+    fn new(progress: &'a Progress<V>, first_delay: u32, attempts: u32) -> Self {
+        let std::ops::Range { start, end } = if Self::WHOLE_GAMES {
+            game_of::<V>(first_delay).0..MAX_ATTEMPTS.div_ceil(V::GAME_DELAYS)
+        } else {
+            progress.skip.span(first_delay, attempts)
+        };
+        Self {
+            progress,
+            first_delay,
+            next: AtomicU32::new(start),
+            end,
+            left: AtomicU32::new(attempts),
+        }
+    }
+
+    /// Nothing is left to hand out.
+    fn over(&self) -> bool {
+        if Self::WHOLE_GAMES {
+            self.left.load(Ordering::Relaxed) == 0
+        } else {
+            self.next.load(Ordering::Relaxed) >= self.end
+        }
+    }
+
+    /// One worker's delays.
+    fn delays(&self) -> impl Iterator<Item = u32> {
+        let mut own = 0..0;
+        let mut last = None;
+        std::iter::from_fn(move || {
+            let returned = lock(&self.progress.returned).pop_first();
+            if returned.is_some() {
+                return returned;
+            }
+            if Self::WHOLE_GAMES {
+                return self.next_in_own_game(&mut own, &mut last);
+            }
+            loop {
+                let delay = self.next.fetch_add(1, Ordering::Relaxed);
+                if delay >= self.end {
+                    return None;
+                }
+                if !self.progress.skip.contains(delay) {
+                    return Some(delay);
+                }
+            }
+        })
+    }
+
+    fn next_in_own_game(
+        &self,
+        own: &mut std::ops::Range<u32>,
+        last: &mut Option<u32>,
+    ) -> Option<u32> {
+        // The delay that showed its game to be a repeat was not played.
+        if last.take().is_some_and(|last| self.progress.repeats(last)) {
+            self.left.fetch_add(1, Ordering::Relaxed);
+            *own = 0..0;
+        }
+        loop {
+            let skipped =
+                |delay: &u32| *delay < self.first_delay || self.progress.skip.contains(*delay);
+            if let Some(delay) = own.find(|delay| !skipped(delay)) {
+                let take = |left: u32| left.checked_sub(1);
+                let order = Ordering::Relaxed;
+                self.left.try_update(order, order, take).ok()?;
+                *last = Some(delay);
+                return Some(delay);
+            }
+            let game = self.next.fetch_add(1, Ordering::Relaxed);
+            if game >= self.end {
+                return None;
+            }
+            let first = game * V::GAME_DELAYS;
+            *own = first..first.saturating_add(V::GAME_DELAYS).min(MAX_ATTEMPTS);
+        }
     }
 }
 
 /// Attempts and the best candidate from one worker.
-struct Tally {
+struct Tally<V: Roll> {
     game: crate::game::Game,
-    attempts: Vec<Attempt>,
-    best: Option<Candidate>,
+    attempts: Vec<Attempt<V>>,
+    best: Option<Candidate<V>>,
     frames: u64,
     /// Why the worker stopped before the search ended.
     failure: Option<String>,
@@ -1456,6 +1657,12 @@ struct Tally {
 /// Consecutive failed attempts after which a worker stops, so a broken
 /// worker cannot use up the search's delays as failures.
 const MAX_CONSECUTIVE_FAILURES: u32 = 3;
+
+/// Where a search's attempts start.
+struct Start<'a, V: Roll> {
+    base: &'a str,
+    choice: V::Choice,
+}
 
 /// One worker's controls within a search.
 #[derive(Debug, Default)]
@@ -1473,15 +1680,16 @@ struct Slot {
 /// Run delays from `base` until they run out, the search stops, or the slot
 /// retires, preserving each new best in the worker session before the next
 /// attempt. A delay is taken only when it will be attempted.
-fn run_attempts(
+fn run_attempts<V: Roll>(
     driver: &mut impl SearchDriver,
-    base: &str,
+    from: Start<'_, V>,
     mut delays: impl Iterator<Item = u32>,
-    target: Option<Target>,
-    progress: &Progress,
+    target: Option<V::Target>,
+    progress: &Progress<V>,
     slot: &Slot,
     session: Option<&str>,
-) -> Tally {
+) -> Tally<V> {
+    let Start { base, choice } = from;
     let start_frames = driver.frames();
     let mut tally = Tally {
         game: driver.game(),
@@ -1494,9 +1702,8 @@ fn run_attempts(
         base: base.to_owned(),
         at: None,
     };
-    let (mut plan, mut seen) = (None, None);
-    let first = match first_button(driver, base) {
-        Ok(first) => first,
+    let mut plan = match V::plan(driver, base) {
+        Ok(plan) => plan,
         Err(error) => {
             tally.failure = Some(format!("Could not read the starting point: {error}"));
             return tally;
@@ -1515,24 +1722,23 @@ fn run_attempts(
             failure: None,
         };
         let stopped = || progress.stopped() || slot.retire.load(Ordering::Acquire);
-        let result = match cursor.seek(driver, delay, stopped) {
-            Ok(false) => {
-                progress.returned.lock().unwrap().insert(delay);
+        let result = match cursor.seek(driver, choice, delay, progress, stopped) {
+            Ok(Reached::Delay) => V::attempt(driver, choice, &mut plan),
+            Ok(Reached::Repeat) => continue,
+            Ok(Reached::Stopped) => {
+                lock(&progress.returned).insert(delay);
                 break;
             }
-            Ok(true) => match first {
-                B => receive(driver, &mut seen),
-                _ => obtain(driver, &mut plan),
-            },
             Err(error) => Err(error),
         };
         match result {
             Ok(dvs) => {
                 failures = 0;
                 attempt.dvs = Some(dvs);
-                let better = tally.best.as_ref().is_none_or(|best| {
-                    Target::rank(target, &dvs) > Target::rank(target, &best.dvs)
-                });
+                let better = tally
+                    .best
+                    .as_ref()
+                    .is_none_or(|best| dvs.rank(target) > best.dvs.rank(target));
                 if better {
                     match driver.checkpoint(&format!("starter candidate {delay}")) {
                         Ok(checkpoint) => {
@@ -1560,7 +1766,7 @@ fn run_attempts(
                     && tally
                         .best
                         .as_ref()
-                        .is_some_and(|best| target.met(&best.dvs))
+                        .is_some_and(|best| best.dvs.met(&target))
                 {
                     progress.target_met.store(true, Ordering::Release);
                 }
@@ -1613,27 +1819,25 @@ fn run_attempts(
     tally
 }
 
-fn report(
+fn report<V: Roll>(
     base: &str,
-    target: Option<Target>,
-    progress: &Progress,
-    mut tallies: Vec<Tally>,
+    target: Option<V::Target>,
+    progress: &Progress<V>,
+    mut tallies: Vec<Tally<V>>,
     mut worker_failures: Vec<String>,
     admission: Option<AdmissionReport>,
     started: Instant,
-) -> Result<Report> {
+) -> Result<Report<V>> {
     let workers = u32::try_from(tallies.len() + worker_failures.len())?;
     worker_failures.extend(tallies.iter().filter_map(|tally| tally.failure.clone()));
-    let mut attempts: Vec<Attempt> = tallies
+    let mut attempts: Vec<Attempt<V>> = tallies
         .iter_mut()
         .flat_map(|tally| tally.attempts.drain(..))
         .collect();
     attempts.sort_by_key(|attempt| attempt.index);
-    let mut outcomes: BTreeMap<[u8; 4], u32> = BTreeMap::new();
+    let mut outcomes: BTreeMap<V, u32> = BTreeMap::new();
     for dvs in attempts.iter().filter_map(|attempt| attempt.dvs) {
-        *outcomes
-            .entry([dvs.attack, dvs.defense, dvs.speed, dvs.special])
-            .or_default() += 1;
+        *outcomes.entry(dvs).or_default() += 1;
     }
     let completed = outcomes.values().sum::<u32>();
     // Highest score wins; ties go to the earliest attempt.
@@ -1641,12 +1845,13 @@ fn report(
         .iter()
         .filter_map(|tally| tally.best.clone())
         .max_by(|a, b| {
-            Target::rank(target, &a.dvs)
-                .cmp(&Target::rank(target, &b.dvs))
+            a.dvs
+                .rank(target)
+                .cmp(&b.dvs.rank(target))
                 .then(b.attempt.cmp(&a.attempt))
         });
     let target_met =
-        target.is_some_and(|target| best.as_ref().is_some_and(|best| target.met(&best.dvs)));
+        target.is_some_and(|target| best.as_ref().is_some_and(|best| best.dvs.met(&target)));
     let best_session = best.as_ref().and_then(|b| b.session.as_deref());
     for tally in &tallies {
         if let Some(candidate) = &tally.best
@@ -1741,10 +1946,37 @@ pub fn search_with(
     target: Option<Target>,
     progress: &Progress,
 ) -> Result<Report> {
+    search_these(driver, base, (), delays, target, progress)
+}
+
+/// Run up to `attempts` attempts in one worker, from the first unplayed
+/// delay at or after `first_delay` on.
+pub fn search_from<V: Roll>(
+    driver: &mut impl SearchDriver,
+    base: &str,
+    choice: V::Choice,
+    first_delay: u32,
+    attempts: u32,
+    target: Option<V::Target>,
+    progress: &Progress<V>,
+) -> Result<Report<V>> {
+    let share = Share::new(progress, first_delay, attempts);
+    search_these(driver, base, choice, share.delays(), target, progress)
+}
+
+/// `search_with` for any game.
+pub fn search_these<V: Roll>(
+    driver: &mut impl SearchDriver,
+    base: &str,
+    choice: V::Choice,
+    delays: impl Iterator<Item = u32>,
+    target: Option<V::Target>,
+    progress: &Progress<V>,
+) -> Result<Report<V>> {
     let started = Instant::now();
     let tally = run_attempts(
         driver,
-        base,
+        Start { base, choice },
         delays,
         target,
         progress,
@@ -1764,7 +1996,7 @@ pub fn search_with(
 
 /// A parallel search: attempts from `base` in `parent`, spread across
 /// isolated headless workers.
-pub struct Parallel<'a> {
+pub struct Parallel<'a, V: Roll = Dvs> {
     pub executable: &'a Path,
     pub backend: &'a Path,
     pub parent: &'a Path,
@@ -1777,7 +2009,7 @@ pub struct Parallel<'a> {
     /// where an earlier one stopped.
     pub first_delay: u32,
     pub attempts: u32,
-    pub target: Option<Target>,
+    pub target: Option<V::Target>,
     /// Reads available memory and one worker's resident size. `None` leaves
     /// the memory budget unused; CPU and throughput limits still apply.
     /// `--admission fixed` does not call it.
@@ -1916,7 +2148,7 @@ fn read_memory(read: Option<fn(u32) -> Option<MemorySample>>, slot: &Slot) -> Op
 
 const MAX_WINDOW: Duration = Duration::from_secs(30);
 
-type Handle<'scope> = thread::ScopedJoinHandle<'scope, Result<Tally>>;
+type Handle<'scope, V> = thread::ScopedJoinHandle<'scope, Result<Tally<V>>>;
 
 /// Run attempts across isolated headless workers. Each worker owns a session
 /// branched from the `base` checkpoint of `parent` and takes the next untried
@@ -1925,6 +2157,16 @@ type Handle<'scope> = thread::ScopedJoinHandle<'scope, Result<Tally>>;
 /// branch sessions; separate branches are separate collections. A worker that
 /// fails stops alone and is reported; the search fails only if none starts.
 pub fn search_parallel(options: &Parallel, progress: &Progress) -> Result<Report> {
+    search_parallel_for(options, (), progress)
+}
+
+/// `search_parallel` for any game. Where the search plays several new games,
+/// each worker takes whole games instead of single delays.
+pub fn search_parallel_for<V: Roll>(
+    options: &Parallel<V>,
+    choice: V::Choice,
+    progress: &Progress<V>,
+) -> Result<Report<V>> {
     let &Parallel {
         executable,
         backend,
@@ -1942,7 +2184,7 @@ pub fn search_parallel(options: &Parallel, progress: &Progress) -> Result<Report
         .checked_add(attempts)
         .filter(|&end| end <= MAX_ATTEMPTS)
         .ok_or_else(|| format!("Delays must stay below {MAX_ATTEMPTS} frames"))?;
-    let std::ops::Range { start, end } = progress.skip.span(first_delay, attempts);
+    let share = Share::new(progress, first_delay, attempts);
     if workers == 0 {
         return Err("At least one worker is required".into());
     }
@@ -1956,17 +2198,14 @@ pub fn search_parallel(options: &Parallel, progress: &Progress) -> Result<Report
         .map_or(1, |cpus| cpus.get())
         .saturating_sub(1)
         .max(1);
-    let next = AtomicU32::new(start);
     let slots: Vec<Slot> = (0..workers).map(|_| Slot::default()).collect();
-    let over = |handles: &[Handle<'_>]| {
-        progress.stopped()
-            || next.load(Ordering::Relaxed) >= end
-            || handles.iter().all(|handle| handle.is_finished())
+    let over = |handles: &[Handle<'_, V>]| {
+        progress.stopped() || share.over() || handles.iter().all(|handle| handle.is_finished())
     };
     let (outcomes, admitted) = thread::scope(|scope| {
-        let spawn = |index: usize| -> Handle<'_> {
-            let (next, slot) = (&next, &slots[index]);
-            scope.spawn(move || -> Result<Tally> {
+        let spawn = |index: usize| -> Handle<'_, V> {
+            let (share, slot) = (&share, &slots[index]);
+            scope.spawn(move || -> Result<Tally<V>> {
                 let (directory, checkpoint) = session::branch(parent, base, root)?;
                 let client = Client::spawn_headless(executable, &directory, backend);
                 let mut client = match client {
@@ -1986,26 +2225,15 @@ pub fn search_parallel(options: &Parallel, progress: &Progress) -> Result<Report
                         return Err(error);
                     }
                 };
-                let delays = std::iter::from_fn(|| {
-                    if let Some(delay) = progress.returned.lock().unwrap().pop_first() {
-                        return Some(delay);
-                    }
-                    loop {
-                        let delay = next.fetch_add(1, Ordering::Relaxed);
-                        if delay >= end {
-                            return None;
-                        }
-                        if !progress.skip.contains(delay) {
-                            return Some(delay);
-                        }
-                    }
-                });
                 let session = directory.to_string_lossy().into_owned();
                 progress.workers.fetch_add(1, Ordering::Relaxed);
                 let mut tally = run_attempts(
                     &mut Recorder::new(&mut driver),
-                    &checkpoint,
-                    delays,
+                    Start {
+                        base: &checkpoint,
+                        choice,
+                    },
+                    share.delays(),
                     target,
                     progress,
                     slot,
@@ -2046,7 +2274,7 @@ pub fn search_parallel(options: &Parallel, progress: &Progress) -> Result<Report
                     // attempt, which includes its startup and plan learning.
                     let started = |index: usize| slots[index].finished.load(Ordering::Relaxed) >= 1;
                     let running = || newest.clone().all(started);
-                    let lost = |handles: &[Handle<'_>]| {
+                    let lost = |handles: &[Handle<'_, V>]| {
                         newest
                             .clone()
                             .filter(|&index| {
@@ -2118,7 +2346,7 @@ pub fn search_parallel(options: &Parallel, progress: &Progress) -> Result<Report
             memory_available,
             worker_resident,
         };
-        let outcomes: Vec<Result<Tally>> = handles
+        let outcomes: Vec<Result<Tally<V>>> = handles
             .into_iter()
             .map(|handle| {
                 handle
@@ -2149,16 +2377,16 @@ pub fn search_parallel(options: &Parallel, progress: &Progress) -> Result<Report
 
 /// Add an earlier find, played again on its own, to a search's report. The
 /// better of the two is the report's best, and only its copy is kept.
-pub fn join(report: &mut Report, again: Report) {
+pub fn join<V: Roll>(report: &mut Report<V>, again: Report<V>) {
     report.attempts.extend(again.attempts);
     report.attempts.sort_by_key(|attempt| attempt.index);
     report.completed += again.completed;
     report.frames += again.frames;
     report.elapsed_ms += again.elapsed_ms;
-    let outcomes: BTreeSet<Dvs> = report.attempts.iter().filter_map(|a| a.dvs).collect();
+    let outcomes: BTreeSet<V> = report.attempts.iter().filter_map(|a| a.dvs).collect();
     report.distinct_outcomes = u32::try_from(outcomes.len()).unwrap_or(u32::MAX);
     report.duplicate_outcomes = report.completed.saturating_sub(report.distinct_outcomes);
-    let rank = |best: &Candidate| Target::rank(report.target, &best.dvs);
+    let rank = |best: &Candidate<V>| best.dvs.rank(report.target);
     if let Some(earlier) = again.best
         && report
             .best
@@ -2307,6 +2535,11 @@ mod tests {
     use crate::{
         observation::{Moves, Pokemon, Stats},
         protocol::Command,
+    };
+
+    const BASE: Start<'static, Dvs> = Start {
+        base: "base",
+        choice: (),
     };
 
     /// A text-screen observation whose party is empty or holds Pikachu.
@@ -2660,7 +2893,7 @@ mod tests {
         };
         let progress = Progress::default();
         let slot = Slot::default();
-        let tally = run_attempts(&mut emulator, "base", 0..10, None, &progress, &slot, None);
+        let tally = run_attempts(&mut emulator, BASE, 0..10, None, &progress, &slot, None);
         let played: Vec<u32> = tally.attempts.iter().map(|attempt| attempt.delay).collect();
         assert_eq!(played, vec![0, 1, 2]);
         assert!(
@@ -2693,7 +2926,7 @@ mod tests {
             };
             let slot = Slot::default();
             attempts.extend(
-                run_attempts(&mut emulator, "base", delays, None, &progress, &slot, None).attempts,
+                run_attempts(&mut emulator, BASE, delays, None, &progress, &slot, None).attempts,
             );
         }
         // The second worker recorded delay 3; the third went on to delay 4.
@@ -2780,7 +3013,7 @@ mod tests {
         let progress = Progress::default();
         let tally = run_attempts(
             &mut emulator,
-            "base",
+            BASE,
             0..100,
             None,
             &progress,
@@ -2812,7 +3045,7 @@ mod tests {
         let delays = std::iter::from_fn(|| Some(next.fetch_add(1, Ordering::Relaxed)));
         let tally = run_attempts(
             &mut Emulator::default(),
-            "base",
+            BASE,
             delays,
             None,
             &Progress::default(),
@@ -3355,10 +3588,10 @@ mod tests {
     }
 
     /// One worker's tally over the given delays, sharing `progress`.
-    fn worker(table: &[[u8; 2]], delays: &[u32], progress: &Progress, session: &str) -> Tally {
+    fn worker(table: &[[u8; 2]], delays: &[u32], progress: &Progress, session: &str) -> Tally<Dvs> {
         run_attempts(
             &mut scripted(table.to_vec()),
-            "base",
+            BASE,
             delays.iter().copied(),
             Some(target()),
             progress,
@@ -3660,10 +3893,13 @@ mod tests {
         };
         let looks = std::cell::Cell::new(0);
         let stopped = || looks.replace(looks.get() + 1) == 2;
-        assert!(!cursor.seek(&mut driver, 1_000_000, stopped).unwrap());
+        let progress = Progress::<Dvs>::default();
+        let reached = cursor.seek(&mut driver, (), 1_000_000, &progress, stopped);
+        assert_eq!(reached.unwrap(), Reached::Stopped);
         assert_eq!(driver.at, 2 * Cursor::CHUNK);
         // The next seek starts from the base again, not from halfway.
-        assert!(cursor.seek(&mut driver, 5, || false).unwrap());
+        let reached = cursor.seek(&mut driver, (), 5, &progress, || false);
+        assert_eq!(reached.unwrap(), Reached::Delay);
         assert_eq!(driver.at, 5);
     }
 }

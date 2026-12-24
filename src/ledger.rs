@@ -16,16 +16,26 @@
 //! {"stop":"target met","new":3,"repeated":0}
 //! ```
 //!
+//! A LeafGreen starter has other numbers, and which trainer it belongs to is
+//! part of what was rolled, so a line names both trainer ids:
+//!
+//! ```text
+//! {"from":0,"species":4,"trainer":[16560,1876],"starters":"6f1c2a90071c2d4e"}
+//! ```
+//!
+//! Sixteen hexadecimal digits a delay: the personality, then the six IVs
+//! packed as the game packs them.
+//!
 //! A line that cannot be read, such as the last one after a power cut, is
 //! counted and skipped. Losing it costs a replay of what it held.
 
 use crate::{
     Result,
-    game::{self, Dvs, gen2_shiny},
+    game::{self, Dvs},
     hunt,
-    search::{MAX_ATTEMPTS, Target},
+    search::{MAX_ATTEMPTS, Roll},
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer, ser::SerializeStruct};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
@@ -46,7 +56,8 @@ const SYNC_EVERY: Duration = Duration::from_secs(1);
 /// How long one worker keeps outcomes to itself, so that attempts do not
 /// contend for a lock.
 const BATCH_EVERY: Duration = Duration::from_millis(250);
-/// Every delay takes four characters; the rest is room for line overhead.
+/// Every delay takes four characters, or sixteen in Gen 3; the rest is room
+/// for line overhead.
 const MAX_BYTES: usize = 256 * 1024 * 1024;
 
 /// Everything that decides an outcome. A change to any field is another
@@ -95,6 +106,12 @@ struct Line<'a> {
     /// Four hexadecimal digits a delay: Attack, Defense, Speed, Special.
     #[serde(borrow, default, skip_serializing_if = "Option::is_none")]
     dvs: Option<&'a str>,
+    /// Trainer id and secret id of every starter in the line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trainer: Option<[u16; 2]>,
+    /// Sixteen hexadecimal digits a delay: personality, then packed IVs.
+    #[serde(borrow, default, skip_serializing_if = "Option::is_none")]
+    starters: Option<&'a str>,
     /// Why a run ended.
     #[serde(borrow, default, skip_serializing_if = "Option::is_none")]
     stop: Option<std::borrow::Cow<'a, str>>,
@@ -102,6 +119,38 @@ struct Line<'a> {
     new: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     repeated: Option<u32>,
+}
+
+/// Outcomes at consecutive delays, as one line holds them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Run {
+    pub species: Option<u8>,
+    pub trainer: Option<[u16; 2]>,
+    pub dvs: Option<String>,
+    pub starters: Option<String>,
+}
+
+impl Run {
+    pub fn of_dvs(outcomes: impl Iterator<Item = Option<Dvs>>) -> Self {
+        let mut text = String::new();
+        for dvs in outcomes {
+            write_dvs(&mut text, dvs.as_ref());
+        }
+        Self {
+            dvs: Some(text),
+            ..Self::default()
+        }
+    }
+
+    /// The DVs of a line that holds nothing else.
+    pub fn dvs(&self) -> Option<Vec<Option<Dvs>>> {
+        if self.starters.is_some() || self.trainer.is_some() {
+            return None;
+        }
+        let (groups, rest) = self.dvs.as_ref()?.as_bytes().as_chunks::<4>();
+        rest.is_empty()
+            .then(|| groups.iter().map(|text| read_dvs(text)).collect())?
+    }
 }
 
 /// One encounter: a wild battle by its frame, or an egg by its delay.
@@ -121,24 +170,27 @@ impl From<&hunt::Trial> for Trial {
     }
 }
 
-/// A delay's outcome, packed: 5,000,000 of them fit in 20 MB.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-struct Cell(u32);
+/// A delay's outcome: not played, played but not read, or read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Cell<V>(Option<Option<V>>);
 
-impl Cell {
-    const PLAYED: u32 = 1 << 31;
-    const READ: u32 = 1 << 30;
+impl<V> Default for Cell<V> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
 
-    fn new(dvs: Option<Dvs>) -> Self {
-        Self(Self::PLAYED | dvs.map_or(0, |dvs| Self::READ | u32::from(pack(&dvs))))
+impl<V: Copy> Cell<V> {
+    fn new(dvs: Option<V>) -> Self {
+        Self(Some(dvs))
     }
 
     fn played(self) -> bool {
-        self.0 & Self::PLAYED != 0
+        self.0.is_some()
     }
 
-    fn dvs(self) -> Option<Dvs> {
-        (self.0 & Self::READ != 0).then(|| unpack(self.0 as u16))
+    fn dvs(self) -> Option<V> {
+        self.0.flatten()
     }
 }
 
@@ -212,17 +264,29 @@ impl Played {
 }
 
 /// A delay whose outcome is known, enough to play it again.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Known {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(bound = "")]
+pub struct Known<V: Roll = Dvs> {
     pub delay: u32,
-    pub dvs: Dvs,
+    #[serde(alias = "starter")]
+    pub dvs: V,
+}
+
+impl<V: Roll> Serialize for Known<V> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut form = serializer.serialize_struct("Known", 2)?;
+        form.serialize_field("delay", &self.delay)?;
+        form.serialize_field(V::FIELD, &self.dvs)?;
+        form.end()
+    }
 }
 
 /// Every distinct attempt a ledger holds, whichever run played it.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Cumulative {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(bound = "")]
+pub struct Cumulative<V: Roll = Dvs> {
     pub attempts: u32,
-    /// Attempts with exact DVs.
+    /// Attempts whose outcome was read exactly.
     pub completed: u32,
     pub distinct_outcomes: u32,
     pub shinies: u32,
@@ -233,12 +297,29 @@ pub struct Cumulative {
     pub first_strongest: Option<u32>,
     /// The same for the first attempt that met this run's target.
     pub first_met: Option<u32>,
-    pub best: Option<Known>,
+    pub best: Option<Known<V>>,
+}
+
+impl<V: Roll> Default for Cumulative<V> {
+    fn default() -> Self {
+        Self {
+            attempts: 0,
+            completed: 0,
+            distinct_outcomes: 0,
+            shinies: 0,
+            strongest_shinies: 0,
+            first_shiny: None,
+            first_strongest: None,
+            first_met: None,
+            best: None,
+        }
+    }
 }
 
 /// What one run added to its ledger.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Summary {
+#[serde(bound = "")]
+pub struct Summary<V: Roll = Dvs> {
     pub key: String,
     pub file: String,
     /// Attempts no earlier run had played.
@@ -252,17 +333,17 @@ pub struct Summary {
     pub damaged_lines: u32,
     /// The delay the next run starts at.
     pub next_delay: u32,
-    pub cumulative: Cumulative,
+    pub cumulative: Cumulative<V>,
     /// Why outcomes could not be written, if they could not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
-pub struct Ledger {
+pub struct Ledger<V: Roll = Dvs> {
     id: String,
     path: PathBuf,
     file: File,
-    delays: Vec<Cell>,
+    delays: Vec<Cell<V>>,
     trials: BTreeMap<u64, Trial>,
     new: u32,
     repeated: u32,
@@ -276,7 +357,7 @@ pub struct Ledger {
     error: Option<String>,
 }
 
-impl Ledger {
+impl<V: Roll> Ledger<V> {
     /// Open or start the ledger for `key` in a session. The caller holds the
     /// session through its worker, so there is one writer.
     pub fn open(session: &Path, key: &Key) -> Result<Self> {
@@ -375,13 +456,17 @@ impl Ledger {
     /// Take one outcome line. False when it makes no sense.
     fn load(&mut self, line: &Line) -> bool {
         match (line.from, line.trial, line.dvs) {
-            (Some(from), None, Some(dvs)) => {
-                let (groups, rest) = dvs.as_bytes().as_chunks::<4>();
-                let outcomes: Option<Vec<_>> = groups.iter().map(|text| read_dvs(text)).collect();
-                let end = from as usize + groups.len();
-                let Some(outcomes) = outcomes.filter(|_| rest.is_empty()) else {
+            (Some(from), None, _) => {
+                let run = Run {
+                    species: line.species,
+                    trainer: line.trainer,
+                    dvs: line.dvs.map(str::to_owned),
+                    starters: line.starters.map(str::to_owned),
+                };
+                let Some(outcomes) = V::read_run(&run) else {
                     return false;
                 };
+                let end = from as usize + outcomes.len();
                 if end > MAX_ATTEMPTS as usize {
                     return false;
                 }
@@ -410,7 +495,7 @@ impl Ledger {
     }
 
     /// Record an outcome unless one with DVs is already there.
-    fn put(&mut self, delay: usize, dvs: Option<Dvs>) {
+    fn put(&mut self, delay: usize, dvs: Option<V>) {
         if self.delays.len() <= delay {
             self.delays.resize(delay + 1, Cell::default());
         }
@@ -436,17 +521,28 @@ impl Ledger {
 
     /// The best starter played so far: by the target's ranking, then the
     /// earliest delay.
-    pub fn best(&self, target: Option<Target>) -> Option<Known> {
-        let mut best: Option<Known> = None;
+    pub fn best(&self, target: Option<V::Target>) -> Option<Known<V>> {
+        let mut best: Option<Known<V>> = None;
         for (delay, dvs) in (0..).zip(self.delays.iter().map(|cell| cell.dvs())) {
             if let Some(dvs) = dvs
-                && best
-                    .is_none_or(|best| Target::rank(target, &dvs) > Target::rank(target, &best.dvs))
+                && best.is_none_or(|best| dvs.rank(target) > best.dvs.rank(target))
             {
                 best = Some(Known { delay, dvs });
             }
         }
         best
+    }
+
+    /// The first new game each trainer's ids were seen in.
+    pub fn trainers(&self) -> BTreeMap<u32, u32> {
+        let mut trainers = BTreeMap::new();
+        for (delay, cell) in (0..).zip(&self.delays) {
+            if let Some(trainer) = cell.dvs().and_then(|starter| starter.trainer()) {
+                let game: u32 = delay / V::GAME_DELAYS;
+                trainers.entry(trainer).or_insert(game);
+            }
+        }
+        trainers
     }
 
     /// Encounters already played, by frame or delay.
@@ -455,7 +551,7 @@ impl Ledger {
     }
 
     /// Add played delays, in any order, and queue the new ones to be written.
-    pub fn add(&mut self, mut outcomes: Vec<(u32, Option<Dvs>)>) {
+    pub fn add(&mut self, mut outcomes: Vec<(u32, Option<V>)>) {
         outcomes.retain(|&(delay, dvs)| {
             let known = self.delays.get(delay as usize).copied().unwrap_or_default();
             if !known.played() {
@@ -474,15 +570,20 @@ impl Ledger {
             }
         });
         outcomes.sort_unstable_by_key(|&(delay, _)| delay);
-        for run in outcomes.chunk_by(|a, b| b.0 == a.0 + 1) {
-            let mut text = String::with_capacity(run.len() * 4);
+        let together = |a: &(u32, Option<V>), b: &(u32, Option<V>)| {
+            b.0 == a.0 + 1 && V::same_line(a.1.as_ref(), b.1.as_ref())
+        };
+        for run in outcomes.chunk_by(together) {
             for (delay, dvs) in run {
                 self.put(*delay as usize, *dvs);
-                write_dvs(&mut text, dvs.as_ref());
             }
+            let text = V::write_run(run);
             self.line(&Line {
                 from: Some(run[0].0),
-                dvs: Some(&text),
+                species: text.species,
+                trainer: text.trainer,
+                dvs: text.dvs.as_deref(),
+                starters: text.starters.as_deref(),
                 ..Line::default()
             });
         }
@@ -558,7 +659,7 @@ impl Ledger {
     }
 
     /// Note why the run ended, write everything, and say what it added.
-    pub fn finish(&mut self, reason: &str, target: Option<Target>) -> Summary {
+    pub fn finish(&mut self, reason: &str, target: Option<V::Target>) -> Summary<V> {
         self.line(&Line {
             stop: Some(reason.into()),
             new: Some(self.new),
@@ -590,37 +691,53 @@ impl Ledger {
         played.span(0, 1).start
     }
 
-    fn cumulative(&self, target: Option<Target>) -> Cumulative {
+    fn cumulative(&self, target: Option<V::Target>) -> Cumulative<V> {
         let mut total = Cumulative {
             best: self.best(target),
             ..Cumulative::default()
         };
-        let mut seen = vec![false; 1 << 16];
         let delays = self
             .delays
             .iter()
             .filter(|cell| cell.played())
             .map(|cell| cell.dvs());
-        for dvs in delays.chain(self.trials.values().map(|trial| trial.dvs)) {
-            total.attempts += 1;
-            let Some(dvs) = dvs else { continue };
-            total.completed += 1;
-            if !std::mem::replace(&mut seen[usize::from(pack(&dvs))], true) {
-                total.distinct_outcomes += 1;
-            }
-            if target.is_some_and(|target| target.met(&dvs)) {
-                total.first_met.get_or_insert(total.attempts);
-            }
-            if gen2_shiny(&dvs) {
-                total.shinies += 1;
-                total.first_shiny.get_or_insert(total.attempts);
-                if dvs.attack == 15 {
-                    total.strongest_shinies += 1;
-                    total.first_strongest.get_or_insert(total.attempts);
-                }
+        // A ledger holds delays or encounters, and only a Game Boy hunt has
+        // encounters.
+        let trials = self.trials.values().map(|trial| trial.dvs);
+        let mut seen = Vec::with_capacity(self.delays.len());
+        for dvs in delays {
+            total.count(dvs, target);
+            seen.extend(dvs);
+        }
+        for dvs in trials {
+            let dvs = dvs.and_then(V::from_dvs);
+            total.count(dvs, target);
+            seen.extend(dvs);
+        }
+        seen.sort_unstable();
+        seen.dedup();
+        total.distinct_outcomes = u32::try_from(seen.len()).unwrap_or(u32::MAX);
+        total
+    }
+}
+
+impl<V: Roll> Cumulative<V> {
+    /// Count one more attempt, in delay order.
+    fn count(&mut self, dvs: Option<V>, target: Option<V::Target>) {
+        self.attempts += 1;
+        let Some(dvs) = dvs else { return };
+        self.completed += 1;
+        if target.is_some_and(|target| dvs.met(&target)) {
+            self.first_met.get_or_insert(self.attempts);
+        }
+        if dvs.is_shiny() {
+            self.shinies += 1;
+            self.first_shiny.get_or_insert(self.attempts);
+            if dvs.is_strongest_shiny() {
+                self.strongest_shinies += 1;
+                self.first_strongest.get_or_insert(self.attempts);
             }
         }
-        total
     }
 }
 
@@ -631,26 +748,26 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// A ledger shared by a search's workers. Each keeps its outcomes for a
 /// quarter of a second, and whichever worker finds the last write a second
 /// old writes for all of them while the others play on.
-pub struct Journal {
-    pending: Mutex<Vec<(u32, Option<Dvs>)>>,
-    ledger: Mutex<Ledger>,
+pub struct Journal<V: Roll = Dvs> {
+    pending: Mutex<Vec<(u32, Option<V>)>>,
+    ledger: Mutex<Ledger<V>>,
 }
 
-impl std::fmt::Debug for Journal {
+impl<V: Roll> std::fmt::Debug for Journal<V> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.debug_struct("Journal").finish_non_exhaustive()
     }
 }
 
-impl Journal {
-    pub fn new(ledger: Ledger) -> Self {
+impl<V: Roll> Journal<V> {
+    pub fn new(ledger: Ledger<V>) -> Self {
         Self {
             pending: Mutex::default(),
             ledger: Mutex::new(ledger),
         }
     }
 
-    fn push(&self, outcomes: &mut Vec<(u32, Option<Dvs>)>) {
+    fn push(&self, outcomes: &mut Vec<(u32, Option<V>)>) {
         lock(&self.pending).append(outcomes);
         if let Ok(mut ledger) = self.ledger.try_lock()
             && ledger.synced.elapsed() >= SYNC_EVERY
@@ -662,7 +779,7 @@ impl Journal {
     }
 
     /// See `Ledger::finish`.
-    pub fn finish(&self, reason: &str, target: Option<Target>) -> Summary {
+    pub fn finish(&self, reason: &str, target: Option<V::Target>) -> Summary<V> {
         let mut ledger = lock(&self.ledger);
         ledger.add(std::mem::take(&mut *lock(&self.pending)));
         ledger.finish(reason, target)
@@ -671,14 +788,14 @@ impl Journal {
 
 /// One worker's outcomes on their way to the journal. Dropping it hands over
 /// the rest.
-pub struct Batch<'a> {
-    journal: Option<&'a Journal>,
-    outcomes: Vec<(u32, Option<Dvs>)>,
+pub struct Batch<'a, V: Roll = Dvs> {
+    journal: Option<&'a Journal<V>>,
+    outcomes: Vec<(u32, Option<V>)>,
     handed: Instant,
 }
 
-impl<'a> Batch<'a> {
-    pub fn new(journal: Option<&'a Journal>) -> Self {
+impl<'a, V: Roll> Batch<'a, V> {
+    pub fn new(journal: Option<&'a Journal<V>>) -> Self {
         Self {
             journal,
             outcomes: Vec::new(),
@@ -686,7 +803,7 @@ impl<'a> Batch<'a> {
         }
     }
 
-    pub fn note(&mut self, delay: u32, dvs: Option<Dvs>) {
+    pub fn note(&mut self, delay: u32, dvs: Option<V>) {
         let Some(journal) = self.journal else { return };
         self.outcomes.push((delay, dvs));
         if self.handed.elapsed() >= BATCH_EVERY {
@@ -696,7 +813,7 @@ impl<'a> Batch<'a> {
     }
 }
 
-impl Drop for Batch<'_> {
+impl<V: Roll> Drop for Batch<'_, V> {
     fn drop(&mut self) {
         if let Some(journal) = self.journal {
             journal.push(&mut self.outcomes);
@@ -707,7 +824,7 @@ impl Drop for Batch<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testkit::Scratch;
+    use crate::{search::Target, testkit::Scratch};
 
     fn key(method: &str) -> Key {
         Key {
@@ -735,7 +852,7 @@ mod tests {
     #[test]
     fn a_later_run_goes_on_after_the_first_and_counts_overlap_as_repeated() {
         let scratch = Scratch::new("ledger");
-        let mut first = Ledger::open(&scratch.0, &key("starter")).unwrap();
+        let mut first: Ledger = Ledger::open(&scratch.0, &key("starter")).unwrap();
         assert_eq!(first.played().span(0, 4), 0..4);
         // Workers finish out of order and leave a gap.
         first.add(vec![(2, dvs(2)), (0, dvs(0)), (1, None), (5, dvs(5))]);
@@ -745,7 +862,7 @@ mod tests {
         assert_eq!(done.cumulative.completed, 3);
         assert_eq!(done.error, None);
 
-        let mut second = Ledger::open(&scratch.0, &key("starter")).unwrap();
+        let mut second: Ledger = Ledger::open(&scratch.0, &key("starter")).unwrap();
         // Four unplayed delays: 3, 4, 6, and 7.
         assert_eq!(second.played().span(0, 4), 3..8);
         assert!(second.played().contains(5) && !second.played().contains(4));
@@ -758,7 +875,7 @@ mod tests {
 
         // A third run that only repeats adds no attempts to the file.
         let size = |path: &Path| fs::metadata(path).unwrap().len();
-        let mut third = Ledger::open(&scratch.0, &key("starter")).unwrap();
+        let mut third: Ledger = Ledger::open(&scratch.0, &key("starter")).unwrap();
         let before = size(third.path());
         third.add(outcomes(0..8));
         third.sync();
@@ -774,7 +891,7 @@ mod tests {
     #[test]
     fn a_torn_or_damaged_line_costs_only_itself() {
         let scratch = Scratch::new("ledger");
-        let mut ledger = Ledger::open(&scratch.0, &key("starter")).unwrap();
+        let mut ledger: Ledger = Ledger::open(&scratch.0, &key("starter")).unwrap();
         ledger.add(outcomes(0..10));
         ledger.finish("budget", None);
         let path = ledger.path().to_owned();
@@ -784,7 +901,7 @@ mod tests {
             file.write_all(bytes).unwrap();
         };
         append(b"{\"from\":10,\"dvs\":\"000a0");
-        let mut ledger = Ledger::open(&scratch.0, &key("starter")).unwrap();
+        let mut ledger: Ledger = Ledger::open(&scratch.0, &key("starter")).unwrap();
         assert_eq!((ledger.damaged, ledger.played().span(0, 1).start), (1, 10));
         // What follows the torn line starts a line of its own.
         ledger.add(outcomes(10..12));
@@ -792,16 +909,16 @@ mod tests {
         // Zeros a file system may leave after a power cut, half a delay, a
         // delay past the last one, and a letter that is no digit.
         append(b"\0\0\0\0\n{\"from\":20,\"dvs\":\"000\"}\n{\"from\":4999999,\"dvs\":\"00000000\"}\n{\"from\":20,\"dvs\":\"00zz\"}\n");
-        let mut ledger = Ledger::open(&scratch.0, &key("starter")).unwrap();
+        let mut ledger: Ledger = Ledger::open(&scratch.0, &key("starter")).unwrap();
         let done = ledger.finish("budget", None);
         assert_eq!((done.damaged_lines, done.cumulative.attempts), (5, 12));
 
         // A file torn in its very first line gets its key again.
         fs::write(&path, b"{\"key\":{\"sche").unwrap();
-        let mut ledger = Ledger::open(&scratch.0, &key("starter")).unwrap();
+        let mut ledger: Ledger = Ledger::open(&scratch.0, &key("starter")).unwrap();
         ledger.add(outcomes(0..3));
         ledger.finish("budget", None);
-        let mut ledger = Ledger::open(&scratch.0, &key("starter")).unwrap();
+        let mut ledger: Ledger = Ledger::open(&scratch.0, &key("starter")).unwrap();
         assert_eq!(ledger.finish("budget", None).cumulative.attempts, 3);
     }
 
@@ -809,7 +926,7 @@ mod tests {
     fn another_start_never_shares_a_ledger() {
         let scratch = Scratch::new("ledger");
         let own = key("starter");
-        let mut ledger = Ledger::open(&scratch.0, &own).unwrap();
+        let mut ledger: Ledger = Ledger::open(&scratch.0, &own).unwrap();
         ledger.add(outcomes(0..3));
         ledger.finish("budget", None);
         let changes: [fn(&mut Key); 8] = [
@@ -825,23 +942,23 @@ mod tests {
         for change in changes {
             let mut other = own.clone();
             change(&mut other);
-            let opened = Ledger::open(&scratch.0, &other).unwrap();
+            let opened: Ledger = Ledger::open(&scratch.0, &other).unwrap();
             assert_ne!(opened.path(), ledger.path());
             assert_eq!(opened.played().span(0, 1).start, 0);
             // A file under the wrong name is refused, not merged.
             fs::copy(ledger.path(), opened.path()).unwrap();
-            assert!(Ledger::open(&scratch.0, &other).is_err());
+            assert!(Ledger::<Dvs>::open(&scratch.0, &other).is_err());
         }
         // So are outcomes with no key above them.
         fs::write(ledger.path(), "{\"from\":0,\"dvs\":\"0000\"}\n").unwrap();
-        assert!(Ledger::open(&scratch.0, &own).is_err());
+        assert!(Ledger::<Dvs>::open(&scratch.0, &own).is_err());
     }
 
     #[test]
     fn luck_and_the_best_come_from_every_distinct_attempt() {
         let scratch = Scratch::new("ledger");
         let shiny = Target::parse("shiny").unwrap();
-        let mut ledger = Ledger::open(&scratch.0, &key("starter")).unwrap();
+        let mut ledger: Ledger = Ledger::open(&scratch.0, &key("starter")).unwrap();
         ledger.add(vec![(0, dvs(0xffff)), (3, dvs(0x2aaa)), (4, dvs(0xfaaa))]);
         // Without a target the highest total is the best; a shiny target
         // ranks the shinies first.
@@ -866,11 +983,11 @@ mod tests {
             species_index: Some(species),
             dvs: dvs(packed),
         };
-        let mut ledger = Ledger::open(&scratch.0, &key("wild_grass/ROUTE_29")).unwrap();
+        let mut ledger: Ledger = Ledger::open(&scratch.0, &key("wild_grass/ROUTE_29")).unwrap();
         ledger.trial(400, met(19, 1));
         ledger.trial(900, met(16, 2));
         ledger.finish("frame budget", None);
-        let mut again = Ledger::open(&scratch.0, &key("wild_grass/ROUTE_29")).unwrap();
+        let mut again: Ledger = Ledger::open(&scratch.0, &key("wild_grass/ROUTE_29")).unwrap();
         for (at, trial) in [(400, met(19, 1)), (900, met(16, 2)), (1300, met(16, 2))] {
             again.trial(at, trial);
         }
@@ -897,7 +1014,7 @@ mod tests {
         });
         let done = journal.finish("budget", None);
         assert_eq!((done.new, done.repeated), (40_000, 0));
-        let mut ledger = Ledger::open(&scratch.0, &key("starter")).unwrap();
+        let mut ledger: Ledger = Ledger::open(&scratch.0, &key("starter")).unwrap();
         assert_eq!(ledger.finish("budget", None).cumulative.attempts, 40_000);
         // Consecutive delays share one line, so the file stays near four
         // bytes an attempt.
@@ -909,11 +1026,11 @@ mod tests {
     #[test]
     fn a_link_is_not_followed() {
         let scratch = Scratch::new("ledger");
-        let ledger = Ledger::open(&scratch.0, &key("starter")).unwrap();
+        let ledger: Ledger = Ledger::open(&scratch.0, &key("starter")).unwrap();
         let path = ledger.path().to_owned();
         let elsewhere = scratch.0.join("elsewhere");
         fs::rename(&path, &elsewhere).unwrap();
         std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
-        assert!(Ledger::open(&scratch.0, &key("starter")).is_err());
+        assert!(Ledger::<Dvs>::open(&scratch.0, &key("starter")).is_err());
     }
 }

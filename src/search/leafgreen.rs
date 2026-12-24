@@ -1,0 +1,643 @@
+//! LeafGreen's starter, played from the moment a new game is switched on.
+//!
+//! The base of a search is the screen where the player is named. Leaving that
+//! screen a frame later gives the new trainer other ids, so each new game of
+//! a search waits its own number of frames there. From the name the game is
+//! played to Oak's table and up to the last text box before the starter is
+//! made. There each attempt waits one frame longer than the one before,
+//! closes the box, and reads the party. The game rolls every starter: nothing
+//! here predicts one, and nothing writes to the game.
+
+use super::{KantoStarter, Roll, SearchDriver, receive_with};
+use crate::{
+    Result,
+    game::{
+        Dvs, Game,
+        gen3::{self, NATURES, Starter},
+        leafgreen::{BEDROOM, HOUSE, MENU_SAVE, OAKS_LAB, PALLET_TOWN, Place, Ram, SaveStep},
+    },
+    ledger::Run,
+    protocol::Segment,
+    routine::{A, B, DOWN, LEFT, RIGHT, START, UP},
+};
+use serde::{Deserialize, Serialize};
+
+pub const BASE_LABEL: &str = "naming the player";
+
+/// Frames the naming screen is left alone before it becomes the base, so
+/// that every new game's button lands on a screen that takes it.
+const NAMING_SETTLED: u64 = 60;
+
+/// The most the six IVs add up to.
+const PERFECT_TOTAL: u32 = 186;
+
+/// What a LeafGreen starter has to be. Every condition has to hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Wish {
+    pub shiny: bool,
+    pub nature: Option<Nature>,
+    /// The least the six IVs add up to.
+    pub iv_total: u32,
+}
+
+/// A nature by its place in `NATURES`, written by its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(into = "String", try_from = "String")]
+pub struct Nature(usize);
+
+impl From<Nature> for String {
+    fn from(nature: Nature) -> Self {
+        NATURES[nature.0].into()
+    }
+}
+
+impl TryFrom<String> for Nature {
+    type Error = String;
+
+    fn try_from(name: String) -> std::result::Result<Self, String> {
+        NATURES
+            .iter()
+            .position(|known| known.eq_ignore_ascii_case(&name))
+            .map(Self)
+            .ok_or_else(|| format!("'{name}' is not a nature"))
+    }
+}
+
+impl Wish {
+    /// `shiny`, a nature, `total:N`, or several of them with commas.
+    pub fn parse(text: &str) -> Result<Self> {
+        let mut wish = Self {
+            shiny: false,
+            nature: None,
+            iv_total: 0,
+        };
+        let mut totals = 0;
+        for part in text.split(',').map(str::trim) {
+            let repeated = match part.strip_prefix("total:") {
+                Some(total) => {
+                    wish.iv_total = total.parse()?;
+                    totals += 1;
+                    totals > 1
+                }
+                None if part == "shiny" => std::mem::replace(&mut wish.shiny, true),
+                None => match Nature::try_from(part.to_owned()) {
+                    Ok(nature) => wish.nature.replace(nature).is_some(),
+                    Err(_) => {
+                        return Err(format!(
+                            "'{part}' is not a LeafGreen target. Use shiny, a nature such as timid, total:N for the least the six IVs add up to, or several with commas: shiny,timid"
+                        )
+                        .into());
+                    }
+                },
+            };
+            if repeated {
+                return Err(format!("'{text}' asks for the same thing twice").into());
+            }
+        }
+        wish.possible()?;
+        Ok(wish)
+    }
+
+    /// Refuse what the game cannot give. The game rolls the personality and
+    /// the IVs in one go, so not every pair of them exists: all six at 31
+    /// come with four natures only (counted over every state of its random
+    /// numbers by `six_perfect_ivs_have_four_natures`).
+    fn possible(&self) -> Result<()> {
+        if self.iv_total > PERFECT_TOTAL {
+            return Err("Six IVs add up to 186 at most".into());
+        }
+        let nature = self.nature.map(|nature| NATURES[nature.0]);
+        if self.iv_total == PERFECT_TOTAL
+            && let Some(nature) = nature
+            && !["Modest", "Timid", "Calm", "Docile"].contains(&nature)
+        {
+            return Err(format!(
+                "LeafGreen never gives a {nature} starter with six IVs of 31. It makes the nature and the IVs together, and six of 31 only come with Modest, Timid, Calm, or Docile."
+            )
+            .into());
+        }
+        Ok(())
+    }
+}
+
+impl Starter {
+    /// For a line of text: `shiny Timid, IVs 31/20/5/31/30/12`.
+    pub fn describe(&self) -> String {
+        let ivs = self.ivs.values().map(|value| value.to_string()).join("/");
+        let shiny = if self.shiny() { "shiny " } else { "" };
+        format!("{shiny}{}, IVs {ivs}", NATURES[self.nature()])
+    }
+}
+
+impl KantoStarter {
+    /// Its number in the Gen 3 games.
+    pub fn gen3_species(self) -> u16 {
+        match self {
+            Self::Bulbasaur => 1,
+            Self::Charmander => 4,
+            Self::Squirtle => 7,
+        }
+    }
+
+    /// Where its Poke Ball is on Oak's table in LeafGreen.
+    fn leafgreen_ball_x(self) -> i16 {
+        match self {
+            Self::Bulbasaur => 8,
+            Self::Squirtle => 9,
+            Self::Charmander => 10,
+        }
+    }
+}
+
+/// What a worker learns: how many frames after the last box closes the
+/// starter is in the party.
+#[derive(Default)]
+pub struct Seen(Option<u32>);
+
+impl Roll for Starter {
+    const FIELD: &'static str = "starter";
+    /// Playing to the last box takes about as long as a thousand attempts,
+    /// so a new game is worth starting only after many more than that.
+    const GAME_DELAYS: u32 = 32_768;
+    type Target = Wish;
+    type Choice = KantoStarter;
+    type Plan = Seen;
+    /// Met, shiny and nature where they are asked for, then the IV total.
+    type Rank = (bool, bool, bool, u32);
+
+    fn met(&self, wish: &Wish) -> bool {
+        (!wish.shiny || self.shiny())
+            && wish.nature.is_none_or(|nature| nature.0 == self.nature())
+            && self.ivs.total() >= wish.iv_total
+    }
+
+    fn rank(&self, wish: Option<Wish>) -> Self::Rank {
+        let asked = |holds: &dyn Fn(Wish) -> bool| wish.is_some_and(holds);
+        (
+            asked(&|wish| self.met(&wish)),
+            asked(&|wish| wish.shiny && self.shiny()),
+            asked(&|wish| wish.nature.is_some_and(|nature| nature.0 == self.nature())),
+            self.ivs.total(),
+        )
+    }
+
+    fn is_shiny(&self) -> bool {
+        self.shiny()
+    }
+
+    fn is_strongest_shiny(&self) -> bool {
+        self.shiny() && self.ivs.total() == PERFECT_TOTAL
+    }
+
+    fn describe(&self) -> String {
+        Starter::describe(self)
+    }
+
+    fn trainer(&self) -> Option<u32> {
+        Some(Starter::trainer(self))
+    }
+
+    fn from_dvs(_: Dvs) -> Option<Self> {
+        None
+    }
+
+    fn same_line(a: Option<&Self>, b: Option<&Self>) -> bool {
+        // Unread outcomes get lines of their own, which name no trainer.
+        a.map(|a| (a.species_index, a.trainer())) == b.map(|b| (b.species_index, b.trainer()))
+    }
+
+    fn write_run(outcomes: &[(u32, Option<Self>)]) -> Run {
+        let text = outcomes.iter().map(|(_, outcome)| match outcome {
+            Some(starter) => format!("{:08x}{:08x}", starter.personality, starter.ivs.packed()),
+            None => ".".repeat(16),
+        });
+        let first = outcomes.first().and_then(|(_, starter)| starter.as_ref());
+        Run {
+            species: first.and_then(|starter| u8::try_from(starter.species_index).ok()),
+            trainer: first.map(|starter| [starter.trainer_id, starter.secret_id]),
+            dvs: None,
+            starters: Some(text.collect()),
+        }
+    }
+
+    fn read_run(run: &Run) -> Option<Vec<Option<Self>>> {
+        if run.dvs.is_some() {
+            return None;
+        }
+        let word = |digits: &[u8]| -> Option<u32> {
+            digits.iter().try_fold(0, |word, &digit| {
+                Some(word << 4 | char::from(digit).to_digit(16)?)
+            })
+        };
+        let (groups, rest) = run.starters.as_ref()?.as_bytes().as_chunks::<16>();
+        let read = |text: &[u8; 16]| -> Option<Option<Self>> {
+            if text == &[b'.'; 16] {
+                return Some(None);
+            }
+            let packed = word(&text[8..]).filter(|packed| packed >> 30 == 0)?;
+            let [trainer_id, secret_id] = run.trainer?;
+            Some(Some(Self {
+                species_index: run.species?.into(),
+                trainer_id,
+                secret_id,
+                personality: word(&text[..8])?,
+                ivs: gen3::Ivs::from_packed(packed),
+            }))
+        };
+        rest.is_empty().then(|| groups.iter().map(read).collect())?
+    }
+
+    fn plan(_: &mut impl SearchDriver, _base: &str) -> Result<Seen> {
+        Ok(Seen::default())
+    }
+
+    fn enter(
+        driver: &mut impl SearchDriver,
+        starter: KantoStarter,
+        base: &str,
+        game: u32,
+    ) -> Result<Option<u32>> {
+        driver.restore(base)?;
+        driver.idle(u64::from(game))?;
+        play_to_last_box(driver, starter).map(Some)
+    }
+
+    fn attempt(
+        driver: &mut impl SearchDriver,
+        starter: KantoStarter,
+        plan: &mut Seen,
+    ) -> Result<Self> {
+        receive_with(driver, &mut plan.0, |driver, segments| {
+            driver.play(segments)?;
+            let ram = see(driver)?;
+            if ram.party_count() > 1 {
+                return Err("Unexpected party contents".into());
+            }
+            match ram.only_member() {
+                Some((found, 5)) if found.species_index == starter.gen3_species() => {
+                    Ok(Some(found))
+                }
+                Some((found, level)) => Err(format!(
+                    "The game gave species {} at level {level}, not {}",
+                    found.species_index,
+                    starter.name()
+                )
+                .into()),
+                None => Ok(None),
+            }
+        })
+    }
+
+    fn save(&self, driver: &mut impl SearchDriver) -> Result<()> {
+        leave_the_table(driver)?;
+        holds(driver, self)?;
+        save_in_game(driver)?;
+        holds(driver, self)
+    }
+
+    fn saved_in(&self, game: Game, save: &[u8]) -> Result<Option<u8>> {
+        let party = gen3::saved_starters(game, save)?;
+        match party.first().filter(|member| *member == self) {
+            Some(member) => Ok(Some(u8::try_from(member.species_index)?)),
+            None => Ok(None),
+        }
+    }
+
+    const COLD_BOOTS: bool = true;
+
+    fn continued(&self, driver: &mut impl SearchDriver) -> Result<()> {
+        continue_saved_game(driver)?;
+        holds(driver, self)
+    }
+}
+
+/// Memory at the last frame played.
+fn see<D: SearchDriver>(driver: &D) -> Result<Ram<'_>> {
+    Ram::new(driver.memory())
+}
+
+/// Fail with what memory showed unless `holds`.
+fn need(driver: &impl SearchDriver, holds: bool, what: &str) -> Result<()> {
+    if holds {
+        return Ok(());
+    }
+    Err(format!(
+        "LeafGreen: {what} at frame {}: {:?}",
+        driver.frames(),
+        see(driver)?
+    )
+    .into())
+}
+
+/// The party is this starter alone.
+fn holds(driver: &impl SearchDriver, starter: &Starter) -> Result<()> {
+    let same = see(driver)?
+        .only_member()
+        .is_some_and(|(found, _)| found == *starter);
+    need(driver, same, "the party is not the chosen starter")
+}
+
+/// Hold `keys`, let go, and look. Two frames at the least are played, since
+/// memory is read from two.
+fn press(driver: &mut impl SearchDriver, keys: u8, hold: u16, wait: u16) -> Result<()> {
+    driver.play(&[
+        Segment { keys, frames: hold },
+        Segment {
+            keys: 0,
+            frames: wait,
+        },
+    ])
+}
+
+fn tap(driver: &mut impl SearchDriver, keys: u8) -> Result<()> {
+    press(driver, keys, 4, 12)
+}
+
+fn wait(driver: &mut impl SearchDriver, frames: u16) -> Result<()> {
+    driver.play(&[Segment { keys: 0, frames }])
+}
+
+/// Repeat `step` until memory shows `done`, for at most `budget` frames.
+fn until<D: SearchDriver>(
+    driver: &mut D,
+    budget: u64,
+    what: &str,
+    done: impl Fn(Ram) -> bool,
+    mut step: impl FnMut(&mut D) -> Result<()>,
+) -> Result<()> {
+    let limit = driver.frames() + budget;
+    while !done(see(driver)?) {
+        need(driver, driver.frames() < limit, what)?;
+        step(driver)?;
+    }
+    Ok(())
+}
+
+/// Wait until the player has stood still, free to walk, for three looks.
+fn settle(driver: &mut impl SearchDriver) -> Result<()> {
+    let limit = driver.frames() + 2000;
+    let mut still = 0;
+    while still < 3 {
+        need(
+            driver,
+            driver.frames() < limit,
+            "the player did not get control",
+        )?;
+        wait(driver, 2)?;
+        let ram = see(driver)?;
+        still = if ram.control() && !ram.moving() {
+            still + 1
+        } else {
+            0
+        };
+    }
+    Ok(())
+}
+
+/// Hold a direction until the step onto (x, y) starts, and let it end.
+fn walk(driver: &mut impl SearchDriver, keys: u8, map: (u8, u8), x: i16, y: i16) -> Result<()> {
+    let limit = driver.frames() + 600;
+    let goal = Place { map, x, y };
+    while see(driver)?.place() != Some(goal) {
+        let ram = see(driver)?;
+        let walking = ram.control() && ram.place().is_some_and(|place| place.map == map);
+        let what = format!("could not walk to {x},{y}");
+        need(driver, walking && driver.frames() < limit, &what)?;
+        driver.play(&[Segment { keys, frames: 2 }])?;
+    }
+    settle(driver)
+}
+
+/// Hold a direction onto a door or stairs until the next map.
+fn leave(driver: &mut impl SearchDriver, keys: u8, to: (u8, u8)) -> Result<()> {
+    let arrived = |ram: Ram| ram.place().is_some_and(|place| place.map == to);
+    until(driver, 600, "the way out did not open", arrived, |driver| {
+        driver.play(&[Segment { keys, frames: 2 }])
+    })?;
+    settle(driver)
+}
+
+fn stands_at(driver: &impl SearchDriver, map: (u8, u8), x: i16, y: i16) -> Result<()> {
+    let there = see(driver)?.place() == Some(Place { map, x, y });
+    need(driver, there, &format!("the player is not at {x},{y}"))
+}
+
+/// From power-on with no save, through the title and Oak's welcome, to the
+/// screen where the player is named. The search's base.
+pub fn route_to_naming(driver: &mut impl SearchDriver) -> Result<()> {
+    wait(driver, 2)?;
+    let limit = driver.frames() + 12_000;
+    while !see(driver)?.naming_screen() {
+        let ram = see(driver)?;
+        if ram.has_save() && (ram.main_menu() || ram.in_overworld()) {
+            return Err("This session already holds a saved game. A LeafGreen starter search plays a new game from the start, so prepare a session without --save".into());
+        }
+        need(
+            driver,
+            driver.frames() < limit,
+            "the naming screen did not open",
+        )?;
+        tap(driver, A)?;
+    }
+    driver.idle(NAMING_SETTLED)?;
+    wait(driver, 2)?;
+    let named = see(driver)?.naming_screen();
+    need(driver, named, "the naming screen closed by itself")
+}
+
+/// Name the player and the rival with the game's own suggestions, get out of
+/// bed, and play to the text box after which the starter is made. Returns
+/// the trainer's ids.
+fn play_to_last_box(driver: &mut impl SearchDriver, starter: KantoStarter) -> Result<u32> {
+    wait(driver, 2)?;
+    until(
+        driver,
+        12_000,
+        "the new game did not start",
+        |ram| ram.control(),
+        |driver| {
+            let ram = see(driver)?;
+            if ram.naming_screen() {
+                // START goes to OK. An empty name becomes one of the game's own.
+                tap(driver, START)?;
+                tap(driver, A)
+            } else if ram.rival_names() && ram.cursor() == 0 {
+                // Off NEW NAME, onto the first suggestion.
+                tap(driver, DOWN)
+            } else {
+                tap(driver, A)
+            }
+        },
+    )?;
+    stands_at(driver, BEDROOM, 6, 6)?;
+    walk(driver, RIGHT, BEDROOM, 10, 6)?;
+    walk(driver, UP, BEDROOM, 10, 2)?;
+    leave(driver, LEFT, HOUSE)?;
+    let x = see(driver)?.place().map_or(0, |place| place.x);
+    // Around the table and Mom to the mat at the door.
+    walk(driver, DOWN, HOUSE, x, 6)?;
+    walk(driver, LEFT, HOUSE, 4, 6)?;
+    walk(driver, DOWN, HOUSE, 4, 8)?;
+    leave(driver, DOWN, PALLET_TOWN)?;
+    stands_at(driver, PALLET_TOWN, 6, 8)?;
+    walk(driver, RIGHT, PALLET_TOWN, 12, 8)?;
+    // Oak stops the player here and takes them to his lab.
+    let exit = Place {
+        map: PALLET_TOWN,
+        x: 12,
+        y: 1,
+    };
+    let stopped = |ram: Ram| ram.place() == Some(exit);
+    until(
+        driver,
+        600,
+        "could not walk to the north exit",
+        stopped,
+        |driver| {
+            driver.play(&[Segment {
+                keys: UP,
+                frames: 2,
+            }])
+        },
+    )?;
+    let in_lab = |ram: Ram| ram.control() && ram.place().is_some_and(|p| p.map == OAKS_LAB);
+    until(
+        driver,
+        12_000,
+        "Oak did not finish talking",
+        in_lab,
+        |driver| tap(driver, A),
+    )?;
+    settle(driver)?;
+    stands_at(driver, OAKS_LAB, 6, 4)?;
+    walk(driver, DOWN, OAKS_LAB, 6, 5)?;
+    walk(driver, RIGHT, OAKS_LAB, starter.leafgreen_ball_x(), 5)?;
+    press(driver, UP, 2, 14)?;
+    settle(driver)?;
+    stands_at(driver, OAKS_LAB, starter.leafgreen_ball_x(), 5)?;
+    let faces = see(driver)?.faces_up();
+    need(driver, faces, "the player does not face the Poke Ball")?;
+    tap(driver, A)?;
+    until(
+        driver,
+        1500,
+        "the starter was not offered",
+        |ram| ram.yes_no_ready(),
+        |driver| {
+            // Only text is advanced here: an A too early for YES would be lost,
+            // and a later B would decline the starter.
+            if see(driver)?.text_waits() {
+                press(driver, A, 2, 2)
+            } else {
+                wait(driver, 2)
+            }
+        },
+    )?;
+    let ram = see(driver)?;
+    let offered =
+        ram.text_has(&starter.name().to_uppercase()) && ram.cursor() == 0 && ram.party_count() == 0;
+    need(
+        driver,
+        offered,
+        "another question than the chosen starter's",
+    )?;
+    tap(driver, A)?;
+    let ram = see(driver)?;
+    let accepted = !ram.yes_no() && ram.answered_yes();
+    need(driver, accepted, "YES was not taken")?;
+    let last_box = |ram: Ram| ram.box_waits() && ram.text_has("energetic");
+    until(
+        driver,
+        600,
+        "the last text box did not open",
+        last_box,
+        |driver| wait(driver, 2),
+    )?;
+    wait(driver, 8)?;
+    let ram = see(driver)?;
+    let ready = last_box(ram) && ram.party_count() == 0;
+    need(driver, ready, "the last text box did not wait")?;
+    let trainer = ram.trainer().ok_or("The trainer's ids were not read")?;
+    Ok(trainer)
+}
+
+/// B through the rest of the scene until the player can walk. It declines
+/// the nickname, which is offered with YES first, and never opens a menu.
+fn leave_the_table(driver: &mut impl SearchDriver) -> Result<()> {
+    wait(driver, 2)?;
+    let what = "the starter's scene did not end";
+    until(
+        driver,
+        6000,
+        what,
+        |ram| ram.control(),
+        |driver| tap(driver, B),
+    )?;
+    settle(driver)
+}
+
+/// Save through the start menu. What the screen says is not enough: the
+/// game's own record of the attempt has to say it worked, and its count of
+/// saves has to have moved.
+fn save_in_game(driver: &mut impl SearchDriver) -> Result<()> {
+    settle(driver)?;
+    press(driver, START, 2, 2)?;
+    let open = |ram: Ram| ram.start_menu_entry().is_some();
+    until(driver, 200, "the start menu did not open", open, |driver| {
+        wait(driver, 2)
+    })?;
+    let on_save = |ram: Ram| ram.start_menu_entry() == Some(MENU_SAVE);
+    until(driver, 100, "SAVE was not found", on_save, |driver| {
+        press(driver, DOWN, 2, 6)
+    })?;
+    let before = see(driver)?.save_counter();
+    press(driver, A, 2, 2)?;
+    let saved = |ram: Ram| ram.save_step() == SaveStep::Saved;
+    until(
+        driver,
+        3000,
+        "the game did not confirm saving",
+        saved,
+        |driver| {
+            let ram = see(driver)?;
+            match ram.save_step() {
+                SaveStep::Failed => need(driver, false, "the game could not save"),
+                SaveStep::Ask | SaveStep::AskOverwrite if ram.cursor() == 0 => {
+                    press(driver, A, 2, 2)
+                }
+                SaveStep::Ask | SaveStep::AskOverwrite => press(driver, UP, 2, 2),
+                _ if ram.text_waits() => press(driver, A, 2, 2),
+                _ => wait(driver, 2),
+            }
+        },
+    )?;
+    settle(driver)?;
+    let ram = see(driver)?;
+    let written = ram.save_succeeded() && ram.save_counter() == before.wrapping_add(1);
+    need(
+        driver,
+        written,
+        "the game's record of the save does not confirm it",
+    )?;
+    // The worker publishes a save it has seen unchanged for 60 frames.
+    wait(driver, 180)
+}
+
+/// From power-on: CONTINUE, past the replay of the last quest, to control.
+fn continue_saved_game(driver: &mut impl SearchDriver) -> Result<()> {
+    wait(driver, 2)?;
+    let what = "the save could not be continued";
+    until(
+        driver,
+        8000,
+        what,
+        |ram| ram.control(),
+        |driver| {
+            // A chooses CONTINUE. In the world, B skips the replay.
+            let keys = if see(driver)?.in_overworld() { B } else { A };
+            tap(driver, keys)
+        },
+    )?;
+    settle(driver)
+}
