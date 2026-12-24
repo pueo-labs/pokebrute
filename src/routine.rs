@@ -202,20 +202,17 @@ impl<'a> WorkerDriver<'a> {
 
     /// Decode a reply with the session ROM where decoders need it.
     pub fn decode(reply: &Reply, rom: Option<&[u8]>) -> Result<Observation> {
+        let game = crate::game::Game::from_id(&reply.header.game_id)
+            .ok_or("Worker reported an unsupported game")?;
+        if game.gen3() {
+            return Err(crate::game::unread(game));
+        }
         if reply.memory.len() != 2 * SNAPSHOT_BYTES {
             return Err("Worker returned no memory samples".into());
         }
         let previous = Snapshot::new(reply.memory[..SNAPSHOT_BYTES].to_vec())?;
         let current = Snapshot::new(reply.memory[SNAPSHOT_BYTES..].to_vec())?;
-        let game = crate::game::Game::from_id(&reply.header.game_id)
-            .ok_or("Worker reported an unsupported game")?;
-        Ok(crate::game::observe(
-            game,
-            rom,
-            &previous,
-            &current,
-            reply.header.frame,
-        ))
+        crate::game::observe(game, rom, &previous, &current, reply.header.frame)
     }
 }
 

@@ -8,7 +8,9 @@
 //! hash. Each session is counted on its own; collections are not merged
 //! across sessions.
 
-use super::{Manifest, SCHEMA_VERSION as SESSION_SCHEMA, manifest_game, store};
+use super::{
+    Manifest, SCHEMA_VERSION as SESSION_SCHEMA, Skipped, acknowledged, manifest_game, store,
+};
 use crate::{
     Result,
     game::{
@@ -36,8 +38,58 @@ pub struct RevisionView {
     pub player: Option<String>,
     pub location: Option<String>,
     pub party: Vec<Held>,
+    /// The party of a Gen 3 save. What else such a save holds is not counted
+    /// yet, so the session then has no `dex`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gen3_party: Option<Vec<game::gen3::Gen3Member>>,
+    /// The other slot of a Gen 3 save is damaged, so this may be an older
+    /// save than the last one the game wrote.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub damaged_slot: bool,
     /// Why this revision was not read. Its contents are then not counted.
     pub problem: Option<String>,
+}
+
+impl RevisionView {
+    fn unread(sequence: u64, written_unix: Option<u64>) -> Self {
+        Self {
+            sequence,
+            written_unix,
+            save_sha256: None,
+            player: None,
+            location: None,
+            party: Vec::new(),
+            gen3_party: None,
+            damaged_slot: false,
+            problem: None,
+        }
+    }
+
+    /// Read what `save` holds, as far as this game's saves are read.
+    fn holds_save(&mut self, game: Game, save: &[u8]) {
+        let read = if game.gen3() {
+            self.damaged_slot = game::gen3::damaged_slot(game, save);
+            game.inspect_save(save)
+                .map(|summary| self.gen3_party = summary.gen3_party)
+        } else {
+            game.collection(save)
+                .map(|collection| self.holds(&collection))
+        };
+        if let Err(error) = read {
+            self.problem = Some(error.to_string());
+        }
+    }
+
+    fn holds(&mut self, collection: &Collection) {
+        self.player.clone_from(&collection.player);
+        self.location.clone_from(&collection.location);
+        self.party = collection
+            .held
+            .iter()
+            .filter(|held| held.place == Place::Party)
+            .cloned()
+            .collect();
+    }
 }
 
 /// What one session holds at its newest readable revision.
@@ -85,6 +137,15 @@ pub struct SessionView {
     pub problem: Option<String>,
     /// Publications that were started and never finished.
     pub unfinished: u32,
+    /// When the session was created, in seconds since 1970, by the file time
+    /// of its manifest.
+    pub created_unix: Option<u64>,
+    /// The save the session was created from, as revision 0. None for a new
+    /// game or a branch. It is shown, and never counted in `dex`.
+    pub imported: Option<RevisionView>,
+    /// What opening this session would pass over and nobody has accepted
+    /// yet. With any, it opens paused at the newest revision that reads.
+    pub recovery: Vec<Skipped>,
     /// Oldest first.
     pub revisions: Vec<RevisionView>,
     pub dex: Option<Dex>,
@@ -120,11 +181,9 @@ fn dex(sequence: u64, collection: &Collection) -> Dex {
     }
 }
 
-fn written(path: &Path) -> Option<u64> {
-    let modified = fs::metadata(path.join("receipt.json"))
-        .ok()?
-        .modified()
-        .ok()?;
+/// A file's modification time, in seconds since 1970.
+fn written(file: &Path) -> Option<u64> {
+    let modified = fs::metadata(file).ok()?.modified().ok()?;
     Some(modified.duration_since(UNIX_EPOCH).ok()?.as_secs())
 }
 
@@ -157,6 +216,9 @@ pub fn session(directory: &Path) -> SessionView {
         parent_session_id: None,
         problem: None,
         unfinished: 0,
+        created_unix: written(&directory.join("session.json")),
+        imported: None,
+        recovery: Vec::new(),
         revisions: Vec::new(),
         dex: None,
     };
@@ -184,30 +246,51 @@ fn fill(view: &mut SessionView, directory: &Path, manifest: &Manifest, game: Gam
             return;
         }
     };
-    view.unfinished = unfinished;
+    if manifest.source_save.is_some() {
+        let mut imported = RevisionView::unread(0, view.created_unix);
+        match game::read_bounded(&directory.join("working.sav"), game.save_bytes(), "save") {
+            Ok(save) => imported.holds_save(game, &save),
+            Err(error) => imported.problem = Some(error.to_string()),
+        }
+        view.imported = Some(imported);
+    }
+    view.unfinished = u32::try_from(unfinished.len()).unwrap_or(u32::MAX);
+    view.recovery = unfinished
+        .into_iter()
+        .map(|entry| Skipped {
+            entry,
+            reason: store::UNFINISHED.into(),
+        })
+        .collect();
+    // Unreadable revisions after the newest one that reads: open passes over
+    // these. One before it changes nothing.
+    let mut passed_over = Vec::new();
     for (sequence, path) in entries {
-        let mut revision = RevisionView {
-            sequence,
-            written_unix: written(&path),
-            save_sha256: None,
-            player: None,
-            location: None,
-            party: Vec::new(),
-            problem: None,
-        };
-        let read = store::read_revision(&path, &manifest.session_id, game, sequence)
-            .and_then(|(receipt, save)| Ok((receipt, game.collection(&save)?)));
+        let mut revision = RevisionView::unread(sequence, written(&path.join("receipt.json")));
+        let opened = store::read_revision(&path, &manifest.session_id, game, sequence);
+        match &opened {
+            Ok(_) => passed_over.clear(),
+            Err(error) => passed_over.push(Skipped {
+                entry: format!("revision-{sequence:020}"),
+                reason: error.to_string(),
+            }),
+        }
+        if game.gen3() {
+            match opened {
+                Ok((receipt, save)) => {
+                    revision.save_sha256 = Some(receipt.save_sha256);
+                    revision.holds_save(game, &save);
+                }
+                Err(error) => revision.problem = Some(error.to_string()),
+            }
+            view.revisions.push(revision);
+            continue;
+        }
+        let read = opened.and_then(|(receipt, save)| Ok((receipt, game.collection(&save)?)));
         match read {
             Ok((receipt, collection)) => {
                 revision.save_sha256 = Some(receipt.save_sha256);
-                revision.player = collection.player.clone();
-                revision.location = collection.location.clone();
-                revision.party = collection
-                    .held
-                    .iter()
-                    .filter(|held| held.place == Place::Party)
-                    .cloned()
-                    .collect();
+                revision.holds(&collection);
                 // Later revisions replace earlier ones: the newest readable
                 // revision is what the session holds now.
                 view.dex = Some(dex(sequence, &collection));
@@ -223,6 +306,10 @@ fn fill(view: &mut SessionView, directory: &Path, manifest: &Manifest, game: Gam
         }
         view.revisions.push(revision);
     }
+    view.recovery.extend(passed_over);
+    let accepted = acknowledged(directory, &manifest.session_id).entries;
+    view.recovery
+        .retain(|skipped| !accepted.contains(&skipped.entry));
 }
 
 /// Every session directory directly under `root`, by name. A directory
@@ -384,6 +471,72 @@ mod tests {
         assert!(missing.starts_with("No sessions folder at"), "{missing}");
         assert!(list(&directory.join("session.json")).is_err());
         assert!(!root.0.join("missing").exists());
+    }
+
+    /// The listing must name exactly what open would pass over: accepting it
+    /// from the listing compares the two.
+    #[test]
+    fn a_recovery_is_listed_until_it_is_accepted() {
+        let root = scratch("recovery");
+        let save = crystal_save(&[(155, PLAIN)], &[]);
+        let directory = session_with(&root.0, "one", &[save.clone(), save]);
+        fs::write(directory.join("game.gb"), vec![0u8; 1024]).unwrap();
+        assert!(read(&directory).recovery.is_empty());
+        let revisions = directory.join("revisions");
+        fs::create_dir(revisions.join(".pending-9")).unwrap();
+        // One that does not read, before a good one, changes nothing.
+        fs::write(
+            revisions.join("revision-00000000000000000001/save.sav"),
+            [0],
+        )
+        .unwrap();
+        let entries = |view: &SessionView| -> Vec<String> {
+            view.recovery
+                .iter()
+                .map(|skipped| skipped.entry.clone())
+                .collect()
+        };
+        assert_eq!(entries(&read(&directory)), [".pending-9"]);
+        fs::write(
+            revisions.join("revision-00000000000000000002/save.sav"),
+            [0],
+        )
+        .unwrap();
+        let view = read(&directory);
+        let listed = entries(&view);
+        assert_eq!(
+            listed,
+            [
+                ".pending-9",
+                "revision-00000000000000000001",
+                "revision-00000000000000000002"
+            ]
+        );
+        let store = store::Store::open(
+            revisions,
+            view.session_id.as_deref().unwrap(),
+            Game::Crystal,
+            game::blank_save(),
+        )
+        .unwrap();
+        let mut opened: Vec<String> = store
+            .skipped()
+            .iter()
+            .map(|skipped| skipped.entry.clone())
+            .collect();
+        opened.sort();
+        assert_eq!(opened, listed);
+        fs::write(
+            directory.join("recovery-acknowledged.json"),
+            serde_json::json!({
+                "schema_version": 1,
+                "session_id": view.session_id,
+                "entries": listed,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(read(&directory).recovery.is_empty());
     }
 
     #[test]

@@ -2,30 +2,47 @@ use crate::Result;
 
 mod battle_tables;
 pub mod collection;
+pub mod gen3;
 mod method_tables;
 pub mod methods;
 pub mod observe;
 pub mod observe_crystal;
+pub mod platform;
 mod tables;
+pub use platform::Platform;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{io::Read, path::Path};
 
 pub const YELLOW_SHA256: &str = "8cbaa499397e4f1a679c992ea9382a2dd7942ab398b48c19829c2d9529de47bf";
-/// Crystal (USA, Europe) Rev A, built as pokecrystal11.gbc by pret/pokecrystal.
 /// English Pokemon Blue (UE), the build pret/pokered reproduces (SHA-1
 /// d7037c83e1ae5b39bde3c30787637ba1d4c48ce2).
 pub const BLUE_SHA256: &str = "2a951313c2640e8c2cb21f25d1db019ae6245d9c7121f754fa61afd7bee6452d";
 /// English Pokemon Red (UE), the build pret/pokered reproduces (SHA-1
 /// ea9bcae617fdf159b045185467ae58b2e4a48b9a).
 pub const RED_SHA256: &str = "5ca7ba01642a3b27b0cc0b5349b52792795b62d3ed977e98a09390659af96b7b";
+/// Crystal (USA, Europe) Rev A, built as pokecrystal11.gbc by pret/pokecrystal.
 pub const CRYSTAL_SHA256: &str = "fdcc3c8c43813cf8731fc037d2a6d191bac75439c34b24ba1c27526e6acdc8a2";
-pub const SAVE_SIZE: usize = 32_768;
+/// English LeafGreen 1.0, the build pret/pokefirered reproduces (SHA-1
+/// 574fa542ffebb14be69902d1d36f1ec0a4afd71e).
+pub const LEAFGREEN_SHA256: &str =
+    "78d310d557ceebc593bd393acc52d1b19a8f023fec40bc200e6063880d8531fc";
+/// English Emerald, the build pret/pokeemerald reproduces (SHA-1
+/// f3ae088181bf583e55daf962a92bb46f4f1d07b7).
+pub const EMERALD_SHA256: &str = "a9dec84dfe7f62ab2220bafaef7479da0929d066ece16a6885f6226db19085af";
+/// Game Boy cartridge SRAM. `Game::save_bytes` is a given game's size.
+pub const SAVE_SIZE: usize = Platform::GameBoy.save_bytes();
+/// The largest save any supported cartridge holds.
+pub const MAX_SAVE_SIZE: usize = Platform::GameBoyAdvance.save_bytes();
 pub const ROM_SIZE: usize = 1_048_576;
-pub const MAX_ROM_SIZE: usize = 2_097_152;
+pub const MAX_ROM_SIZE: usize = 0x100_0000;
 /// Emulators append a 48-byte real-time clock footer to MBC3 saves.
 pub const RTC_FOOTER_SIZE: usize = 48;
-pub const MAX_IMPORTED_SAVE: usize = SAVE_SIZE + RTC_FOOTER_SIZE;
+/// mGBA appends its 16-byte clock state to the save of a GBA game with a
+/// clock, such as Emerald.
+pub const GBA_RTC_FOOTER_SIZE: usize = 16;
+/// The longest save file an import reads.
+pub const MAX_IMPORTED_SAVE: usize = MAX_SAVE_SIZE + GBA_RTC_FOOTER_SIZE;
 
 /// A game build with a verified adapter. Identity is the exact ROM hash;
 /// headers and file names never select an adapter.
@@ -35,10 +52,44 @@ pub enum Game {
     Crystal,
     Blue,
     Red,
+    LeafGreen,
+    Emerald,
 }
 
 impl Game {
-    pub const ALL: [Game; 4] = [Game::Yellow, Game::Crystal, Game::Blue, Game::Red];
+    pub const ALL: [Game; 6] = [
+        Game::Yellow,
+        Game::Crystal,
+        Game::Blue,
+        Game::Red,
+        Game::LeafGreen,
+        Game::Emerald,
+    ];
+
+    /// The machine this game runs on, and with it every size.
+    pub fn platform(self) -> Platform {
+        if self.gen3() {
+            Platform::GameBoyAdvance
+        } else {
+            Platform::GameBoy
+        }
+    }
+
+    /// The length of this game's cartridge save.
+    pub fn save_bytes(self) -> usize {
+        self.platform().save_bytes()
+    }
+
+    /// Unwritten save memory as a new game sees it; never a valid save.
+    pub fn blank_save(self) -> Vec<u8> {
+        self.platform().blank_save()
+    }
+
+    /// LeafGreen and Emerald: played by hand so far. There is no reading of
+    /// their memory yet, so nothing that plays by itself accepts them.
+    pub fn gen3(self) -> bool {
+        matches!(self, Game::LeafGreen | Game::Emerald)
+    }
 
     /// Red, Blue, and Yellow: no shinies, one Special DV, and the Gen 1 save.
     pub fn gen1(self) -> bool {
@@ -58,6 +109,8 @@ impl Game {
         match self {
             Game::Yellow | Game::Blue | Game::Red => 0..0x598,
             Game::Crystal => 0..0x600,
+            // Flash is written only by saving, never as scratch memory.
+            Game::LeafGreen | Game::Emerald => 0..0,
         }
     }
 
@@ -68,6 +121,8 @@ impl Game {
         match self {
             Game::Yellow | Game::Blue | Game::Red => 0x2598..0x3524,
             Game::Crystal => bank1(0xa008)..bank1(0xad10),
+            // Saves alternate between the two slots.
+            Game::LeafGreen | Game::Emerald => 0..gen3::SLOTS_BYTES,
         }
     }
 
@@ -94,6 +149,8 @@ impl Game {
             Game::Blue => "blue-en",
             Game::Red => "red-en",
             Game::Crystal => "crystal-en-1.1",
+            Game::LeafGreen => "leafgreen-en-1.0",
+            Game::Emerald => "emerald-en",
         }
     }
 
@@ -103,6 +160,8 @@ impl Game {
             Game::Blue => "Blue",
             Game::Red => "Red",
             Game::Crystal => "Crystal",
+            Game::LeafGreen => "LeafGreen",
+            Game::Emerald => "Emerald",
         }
     }
 
@@ -112,6 +171,8 @@ impl Game {
             Game::Blue => BLUE_SHA256,
             Game::Red => RED_SHA256,
             Game::Crystal => CRYSTAL_SHA256,
+            Game::LeafGreen => LEAFGREEN_SHA256,
+            Game::Emerald => EMERALD_SHA256,
         }
     }
 
@@ -131,7 +192,7 @@ impl Game {
             .into_iter()
             .find(|game| game.rom_sha256() == hash)
             .ok_or_else(|| {
-                "Unsupported ROM: no adapter exists for this exact build (supported: English Red, Blue, Yellow, Crystal 1.1)"
+                "Unsupported ROM: no adapter exists for this exact build (supported: English Red, Blue, Yellow, Crystal 1.1, LeafGreen 1.0, Emerald)"
                     .into()
             })
     }
@@ -195,6 +256,16 @@ impl Game {
                 ),
                 can("export", "A 32,768-byte cartridge save with a receipt."),
             ],
+            Game::LeafGreen | Game::Emerald => [
+                can(
+                    "play",
+                    "Keyboard or gamepad without the L and R buttons, with in-game saves kept as revisions.",
+                ),
+                cannot("co-play", "The co-player cannot read this game yet."),
+                cannot("starter search", "Not written for this game yet."),
+                cannot("shiny hunt", "Not written for this game yet."),
+                can("export", "A 131,072-byte cartridge save with a receipt."),
+            ],
         }
     }
 
@@ -205,6 +276,7 @@ impl Game {
             // ram/sram.asm), checked symbol by symbol.
             Game::Yellow | Game::Blue | Game::Red => inspect_yellow_save(save),
             Game::Crystal => inspect_crystal_save(save),
+            Game::LeafGreen | Game::Emerald => gen3::inspect_save(self, save),
         }
     }
 }
@@ -220,15 +292,16 @@ pub struct Capability {
 
 /// Decode an observation from two consecutive memory samples of `game`.
 /// `rom` is the session's verified ROM. Crystal needs it for collision, and
-/// both games need it for the whole-map `area`.
+/// both games need it for the whole-map `area`. Games whose memory is not
+/// read yet are refused.
 pub fn observe(
     game: Game,
     rom: Option<&[u8]>,
     previous: &observe::Snapshot,
     current: &observe::Snapshot,
     frame: u64,
-) -> crate::observation::Observation {
-    match game {
+) -> Result<crate::observation::Observation> {
+    Ok(match game {
         Game::Yellow => observe::observe(rom, previous, current, frame),
         Game::Red | Game::Blue => {
             let mut observation = observe::observe(
@@ -241,22 +314,35 @@ pub fn observe(
             observation
         }
         Game::Crystal => observe_crystal::observe(rom, previous, current, frame),
-    }
+        Game::LeafGreen | Game::Emerald => return Err(unread(game)),
+    })
 }
 
-/// Cartridge SRAM from an imported save file: exactly 32 KiB, optionally
-/// followed by an emulator clock footer, which is not cartridge data.
+/// Why nothing that plays by itself accepts `game`.
+pub fn unread(game: Game) -> Box<dyn std::error::Error + Send + Sync> {
+    format!(
+        "There is no reading of {}'s memory yet, so it can only be played by hand",
+        game.name()
+    )
+    .into()
+}
+
+/// The cartridge's save from an imported save file: 32 KiB of Game Boy SRAM
+/// or 128 KiB of GBA flash, optionally followed by an emulator's clock
+/// footer, which is not cartridge data. Whether the length is right for the
+/// game is `inspect_save`'s to say.
 pub fn cartridge_sram(bytes: &[u8]) -> Result<&[u8]> {
     match bytes.len() {
-        SAVE_SIZE => Ok(bytes),
-        MAX_IMPORTED_SAVE => Ok(&bytes[..SAVE_SIZE]),
-        _ => Err("Save must be 32768 bytes, optionally with a 48-byte clock footer".into()),
+        SAVE_SIZE | MAX_SAVE_SIZE => Ok(bytes),
+        length if length == SAVE_SIZE + RTC_FOOTER_SIZE => Ok(&bytes[..SAVE_SIZE]),
+        length if length == MAX_SAVE_SIZE + GBA_RTC_FOOTER_SIZE => Ok(&bytes[..MAX_SAVE_SIZE]),
+        _ => Err("Save must be 32768 bytes, optionally with a 48-byte clock footer, or 131072 bytes for a Game Boy Advance game, optionally with a 16-byte one".into()),
     }
 }
 
-/// Uninitialized cartridge SRAM as a new game sees it; never a valid save.
+/// Uninitialized Game Boy SRAM as a new game sees it; never a valid save.
 pub fn blank_save() -> Vec<u8> {
-    vec![0xff; SAVE_SIZE]
+    Platform::GameBoy.blank_save()
 }
 
 pub fn sha256(bytes: &[u8]) -> String {
@@ -389,10 +475,54 @@ pub struct PartyMember {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(into = "SaveSummaryForm", try_from = "SaveSummaryForm")]
 pub struct SaveSummary {
     pub sha256: String,
+    /// The party of a Gen 1 or Gen 2 save.
     pub party: Vec<PartyMember>,
+    /// The party of a Gen 3 save, whose members have other values. `party`
+    /// is then empty and is not written.
+    pub gen3_party: Option<Vec<gen3::Gen3Member>>,
     pub validation_scope: String,
+}
+
+/// `SaveSummary` as it is written: exactly one of the two parties, so that
+/// an empty list always means an empty party.
+#[derive(Serialize, Deserialize)]
+struct SaveSummaryForm {
+    sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    party: Option<Vec<PartyMember>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gen3_party: Option<Vec<gen3::Gen3Member>>,
+    validation_scope: String,
+}
+
+impl From<SaveSummary> for SaveSummaryForm {
+    fn from(summary: SaveSummary) -> Self {
+        Self {
+            sha256: summary.sha256,
+            party: summary.gen3_party.is_none().then_some(summary.party),
+            gen3_party: summary.gen3_party,
+            validation_scope: summary.validation_scope,
+        }
+    }
+}
+
+impl TryFrom<SaveSummaryForm> for SaveSummary {
+    type Error = &'static str;
+
+    fn try_from(form: SaveSummaryForm) -> std::result::Result<Self, Self::Error> {
+        if form.party.is_some() == form.gen3_party.is_some() {
+            return Err("a save summary has one party");
+        }
+        Ok(Self {
+            sha256: form.sha256,
+            party: form.party.unwrap_or_default(),
+            gen3_party: form.gen3_party,
+            validation_scope: form.validation_scope,
+        })
+    }
 }
 
 /// Checks the main Yellow checksum and party records, not every stored box or flag.
@@ -443,6 +573,7 @@ pub fn inspect_yellow_save(save: &[u8]) -> Result<SaveSummary> {
     Ok(SaveSummary {
         sha256: sha256(save),
         party,
+        gen3_party: None,
         validation_scope: "main_checksum_and_party_only".into(),
     })
 }
@@ -552,6 +683,7 @@ pub fn inspect_crystal_save(save: &[u8]) -> Result<SaveSummary> {
     Ok(SaveSummary {
         sha256: sha256(save),
         party,
+        gen3_party: None,
         validation_scope: "check_values_main_checksum_and_party_only".into(),
     })
 }
@@ -622,6 +754,7 @@ pub fn move_data(game: Game, id: u8) -> Option<MoveData> {
         // in the two ROMs, and so are the species types in its base stats.
         Game::Yellow | Game::Blue | Game::Red => &tables::MOVES,
         Game::Crystal => &battle_tables::CRYSTAL_MOVES,
+        Game::LeafGreen | Game::Emerald => &[],
     };
     let (name, effect, power, kind, accuracy, pp) =
         table.get(usize::from(id)).copied().flatten()?;
@@ -639,6 +772,7 @@ pub fn species_types(game: Game, species: u8) -> Option<[u8; 2]> {
     let table: &[Option<[u8; 2]>] = match game {
         Game::Yellow | Game::Blue | Game::Red => &tables::SPECIES_TYPES,
         Game::Crystal => &battle_tables::CRYSTAL_SPECIES_TYPES,
+        Game::LeafGreen | Game::Emerald => &[],
     };
     table.get(usize::from(species)).copied().flatten()
 }
@@ -649,6 +783,7 @@ pub fn effectiveness(game: Game, kind: u8, defender: [u8; 2]) -> u32 {
     let chart: &[(u8, u8, u8)] = match game {
         Game::Yellow | Game::Blue | Game::Red => &tables::TYPE_MATCHUPS,
         Game::Crystal => &battle_tables::CRYSTAL_TYPE_MATCHUPS,
+        Game::LeafGreen | Game::Emerald => &[],
     };
     let one = |target: u8| {
         chart
@@ -981,9 +1116,16 @@ pub(crate) mod tests {
         assert!(inspect_crystal_save(&save).is_err());
         assert!(Game::Yellow.inspect_save(&save).is_err());
         assert_eq!(
-            cartridge_sram(&vec![0; MAX_IMPORTED_SAVE]).unwrap().len(),
+            cartridge_sram(&vec![0; SAVE_SIZE + RTC_FOOTER_SIZE])
+                .unwrap()
+                .len(),
             SAVE_SIZE
         );
+        assert_eq!(
+            cartridge_sram(&vec![0; MAX_IMPORTED_SAVE]).unwrap().len(),
+            MAX_SAVE_SIZE
+        );
+        assert!(cartridge_sram(&vec![0; MAX_SAVE_SIZE + RTC_FOOTER_SIZE]).is_err());
         assert!(cartridge_sram(&[0; 100]).is_err());
         assert_eq!(Game::from_id("crystal-en-1.1"), Some(Game::Crystal));
         assert!(Game::identify(&[0; 16]).is_err());

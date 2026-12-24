@@ -57,14 +57,27 @@ fn clock_note(directory: &Path) -> Result<&'static str> {
         return Ok("No imported save. There is no clock footer on this export.");
     }
     let len = fs::metadata(&path)?.len();
-    if len == game::SAVE_SIZE as u64 {
-        Ok("The imported save had no clock footer. This file is the 32768-byte cartridge SRAM.")
-    } else if len == game::MAX_IMPORTED_SAVE as u64 {
-        Ok(
+    const GB: u64 = game::SAVE_SIZE as u64;
+    const GB_CLOCK: u64 = GB + game::RTC_FOOTER_SIZE as u64;
+    const GBA: u64 = game::MAX_SAVE_SIZE as u64;
+    const GBA_CLOCK: u64 = GBA + game::GBA_RTC_FOOTER_SIZE as u64;
+    match len {
+        GB => {
+            Ok("The imported save had no clock footer. This file is the 32768-byte cartridge SRAM.")
+        }
+        GB_CLOCK => Ok(
             "The imported save had a 48-byte clock footer. That footer stays on source.sav and is not in this file.",
-        )
-    } else {
-        Err("Imported save length is not 32768 bytes or 32768 plus a 48-byte clock footer".into())
+        ),
+        GBA => Ok(
+            "The imported save had no clock footer. This file is the 131072-byte cartridge flash.",
+        ),
+        GBA_CLOCK => Ok(
+            "The imported save had a 16-byte clock footer. That footer stays on source.sav and is not in this file.",
+        ),
+        _ => Err(
+            "Imported save length is not that of a cartridge save with or without a clock footer"
+                .into(),
+        ),
     }
 }
 
@@ -83,6 +96,8 @@ fn prefix(game: Game) -> &'static str {
         Game::Blue => "blue",
         Game::Red => "red",
         Game::Crystal => "crystal",
+        Game::LeafGreen => "leafgreen",
+        Game::Emerald => "emerald",
     }
 }
 
@@ -111,7 +126,7 @@ pub fn prepare(rom_path: &Path, save_path: Option<&Path>, root: &Path) -> Result
             let summary = game.inspect_save(&sram)?;
             (Some(source), sram, Some(summary))
         }
-        None => (None, game::blank_save(), None),
+        None => (None, game.blank_save(), None),
     };
     durable::create_dir_all(root)?;
     // Time, process id, and a per-process counter: two prepares in one
@@ -429,7 +444,7 @@ impl Session {
         if Game::identify(&rom)? != game {
             return Err("Session ROM differs from its manifest".into());
         }
-        let save = game::read_bounded(&directory.join("working.sav"), game::SAVE_SIZE, "save")?;
+        let save = game::read_bounded(&directory.join("working.sav"), game.save_bytes(), "save")?;
         match (&manifest.source_save, &manifest.parent) {
             (_, Some(parent)) => {
                 if directory.join("source.sav").exists()
@@ -452,7 +467,7 @@ impl Session {
                 }
             }
             (None, None) => {
-                if directory.join("source.sav").exists() || save != game::blank_save() {
+                if directory.join("source.sav").exists() || save != game.blank_save() {
                     return Err("New-game session files differ from blank SRAM".into());
                 }
             }
@@ -654,7 +669,7 @@ impl Session {
         let before_save = if claim.before_revision == 0 {
             game::read_bounded(
                 &self.directory.join("working.sav"),
-                game::SAVE_SIZE,
+                self.game.save_bytes(),
                 "starting save",
             )?
         } else {
@@ -1079,7 +1094,7 @@ mod tests {
         let blank = game::sha256(&vec![0u8; game::SAVE_SIZE]);
         assert_eq!(plain_receipt["source_sram_sha256"], blank.as_str());
 
-        let mut imported = vec![0u8; game::MAX_IMPORTED_SAVE];
+        let mut imported = vec![0u8; game::SAVE_SIZE + game::RTC_FOOTER_SIZE];
         imported[game::SAVE_SIZE] = 0xab;
         fs::write(directory.join("source.sav"), &imported).unwrap();
         let again = session.export(&save).unwrap();

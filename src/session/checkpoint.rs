@@ -3,16 +3,15 @@
 //! is never a cartridge save and is never offered for export.
 
 use super::store::{publish, unique_name};
-use crate::{Result, game};
+use crate::{
+    Result,
+    game::{self, Game, Platform},
+};
 use serde::{Deserialize, Serialize};
 use std::{fs, path::Path};
 
 /// Schema 2 adds `origin`; schema 1 receipts remain readable.
 pub const SCHEMA_VERSION: u32 = 2;
-/// Raw mGBA GB core state size.
-pub const STATE_BYTES: usize = 0x11800;
-/// mGBA GB state header: magic 0x00400000 plus serialization version 3.
-pub const STATE_MAGIC: u32 = 0x0040_0003;
 const MAX_LABEL: usize = 64;
 const PREFIX: &str = "checkpoint-";
 
@@ -26,7 +25,8 @@ pub struct Receipt {
     /// Exact engine build; restores require the same value.
     pub engine: String,
     pub state_format: u32,
-    /// Emulated hardware model recorded in the state header.
+    /// Emulated Game Boy model recorded in the state header. A Game Boy
+    /// Advance has one model, recorded as 0.
     pub model: u8,
     pub frame: u64,
     pub label: String,
@@ -52,16 +52,29 @@ pub struct Checkpoint {
     pub save: Vec<u8>,
 }
 
-/// Header fields of a raw GB state, checked before any file is written.
-pub fn state_header(state: &[u8]) -> Result<(u32, u8)> {
-    if state.len() != STATE_BYTES {
+/// The platform a ROM's checkpoints belong to. The doctor's probe is a Game
+/// Boy program without a game of its own.
+fn platform(rom_sha256: &str) -> Platform {
+    Game::ALL
+        .into_iter()
+        .find(|game| game.rom_sha256() == rom_sha256)
+        .map_or(Platform::GameBoy, Game::platform)
+}
+
+/// Header fields of a raw state, checked before any file is written.
+pub fn state_header(platform: Platform, state: &[u8]) -> Result<(u32, u8)> {
+    if state.len() != platform.state_bytes() {
         return Err("Engine state has the wrong size".into());
     }
     let format = u32::from_le_bytes([state[0], state[1], state[2], state[3]]);
-    if format != STATE_MAGIC {
+    if format != platform.state_magic() {
         return Err("Engine state format is not supported".into());
     }
-    Ok((format, state[8]))
+    let model = match platform {
+        Platform::GameBoy => state[8],
+        Platform::GameBoyAdvance => 0,
+    };
+    Ok((format, model))
 }
 
 fn valid_label(label: &str) -> bool {
@@ -94,10 +107,11 @@ pub fn create(root: &Path, capture: Capture) -> Result<String> {
     if !valid_label(capture.label) {
         return Err("Checkpoint labels use 1-64 letters, digits, spaces, or -_.".into());
     }
-    if capture.save.len() != game::SAVE_SIZE {
+    let platform = platform(capture.rom_sha256);
+    if capture.save.len() != platform.save_bytes() {
         return Err("Checkpoint SRAM has the wrong size".into());
     }
-    let (state_format, model) = state_header(capture.state)?;
+    let (state_format, model) = state_header(platform, capture.state)?;
     let id = format!("{PREFIX}{}", unique_name()?);
     let receipt = Receipt {
         schema_version: SCHEMA_VERSION,
@@ -179,20 +193,21 @@ pub(super) fn load_verified(
     {
         return Err("Checkpoint identity differs from this session".into());
     }
+    let platform = platform(rom_sha256);
     let state = game::read_bounded(
         &directory.join("state.bin"),
-        STATE_BYTES,
+        platform.state_bytes(),
         "checkpoint state",
     )?;
     let save = game::read_bounded(
         &directory.join("save.sav"),
-        game::SAVE_SIZE,
+        platform.save_bytes(),
         "checkpoint save",
     )?;
-    if save.len() != game::SAVE_SIZE
+    if save.len() != platform.save_bytes()
         || game::sha256(&state) != receipt.state_sha256
         || game::sha256(&save) != receipt.save_sha256
-        || state_header(&state)? != (receipt.state_format, receipt.model)
+        || state_header(platform, &state)? != (receipt.state_format, receipt.model)
     {
         return Err("Checkpoint contents do not match their receipt".into());
     }
@@ -244,8 +259,8 @@ mod tests {
     }
 
     fn state() -> Vec<u8> {
-        let mut state = vec![7; STATE_BYTES];
-        state[..4].copy_from_slice(&STATE_MAGIC.to_le_bytes());
+        let mut state = vec![7; Platform::GameBoy.state_bytes()];
+        state[..4].copy_from_slice(&Platform::GameBoy.state_magic().to_le_bytes());
         state[8] = 0x80;
         state
     }
@@ -357,5 +372,40 @@ mod tests {
         assert!(create(&scratch.0, capture(&state(), &save, "../x")).is_err());
         assert!(create(&scratch.0, capture(&state(), &save, "")).is_err());
         assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_checkpoint_has_its_own_platform_s_sizes_and_format() {
+        let scratch = Scratch(
+            fs::canonicalize(std::env::temp_dir())
+                .unwrap()
+                .join(format!(
+                    "pokebrute-gba-checkpoint-{}",
+                    unique_name().unwrap()
+                )),
+        );
+        fs::create_dir_all(&scratch.0).unwrap();
+        let gba = Platform::GameBoyAdvance;
+        let mut wide = vec![7; gba.state_bytes()];
+        wide[..4].copy_from_slice(&gba.state_magic().to_le_bytes());
+        let flash = gba.blank_save();
+        let (small, sram) = (state(), Platform::GameBoy.blank_save());
+        let with = |rom: &'static str, state, save| {
+            let capture = Capture {
+                rom_sha256: rom,
+                ..capture(state, save, "wide")
+            };
+            create(&scratch.0, capture)
+        };
+        let leafgreen = Game::LeafGreen.rom_sha256();
+        let id = with(leafgreen, &wide, &flash).unwrap();
+        let loaded = load(&scratch.0, &id, "session", leafgreen, "engine-a").unwrap();
+        assert_eq!((loaded.state, loaded.save), (wide.clone(), flash.clone()));
+        assert_eq!(loaded.receipt.model, 0);
+        // Neither platform's checkpoint is taken for the other's.
+        assert!(with(leafgreen, &small, &sram).is_err());
+        assert!(with(leafgreen, &wide, &sram).is_err());
+        assert!(with(game::YELLOW_SHA256, &wide, &flash).is_err());
+        assert!(load(&scratch.0, &id, "session", game::YELLOW_SHA256, "engine-a").is_err());
     }
 }

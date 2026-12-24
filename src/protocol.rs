@@ -1,11 +1,17 @@
-use crate::{Result, control::Owner, game::observe::SNAPSHOT_BYTES};
+use crate::{
+    Result,
+    control::Owner,
+    game::{Game, Platform},
+};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 
 pub const VERSION: u32 = 6;
-pub const FRAME_BYTES: usize = 160 * 144 * 4;
-/// Two snapshots from consecutive frames, so readers can reject torn state.
-pub const MEMORY_BYTES: usize = 2 * SNAPSHOT_BYTES;
+/// One Game Boy frame. A reply carries a frame of its own game's platform.
+pub const FRAME_BYTES: usize = Platform::GameBoy.frame_bytes();
+/// Two Game Boy snapshots from consecutive frames, so readers can reject
+/// torn state.
+pub const MEMORY_BYTES: usize = 2 * Platform::GameBoy.snapshot_bytes();
 /// Upper bound for one reply's stereo audio frames (about 1.4 s at 48 kHz).
 pub const MAX_AUDIO_FRAMES: usize = 65_536;
 pub const MAX_RUN_FRAMES: u32 = 7200;
@@ -32,7 +38,7 @@ pub enum Command {
         owner: Owner,
     },
     /// Run an input schedule. `video` returns the final frame; `observe`
-    /// returns WRAM/HRAM from the last two frames.
+    /// returns work memory from the last two frames.
     Run {
         segments: Vec<Segment>,
         epoch: u64,
@@ -119,16 +125,18 @@ pub struct Header {
 pub struct Reply {
     pub header: Header,
     pub pixels: Vec<u8>,
-    /// Empty, or two consecutive WRAM/HRAM snapshots.
+    /// Empty, or two consecutive work memory snapshots.
     pub memory: Vec<u8>,
     /// Interleaved stereo i16 samples.
     pub audio: Vec<i16>,
 }
 
 fn valid_sizes(header: &Header) -> bool {
+    // The doctor's probe is a Game Boy program and names no game.
+    let platform = Game::from_id(&header.game_id).map_or(Platform::GameBoy, Game::platform);
     header.protocol == VERSION
-        && (header.pixel_bytes == 0 || header.pixel_bytes == FRAME_BYTES)
-        && (header.memory_bytes == 0 || header.memory_bytes == MEMORY_BYTES)
+        && (header.pixel_bytes == 0 || header.pixel_bytes == platform.frame_bytes())
+        && (header.memory_bytes == 0 || header.memory_bytes == 2 * platform.snapshot_bytes())
         && header.audio_frames <= MAX_AUDIO_FRAMES
 }
 
@@ -210,6 +218,40 @@ pub fn read_reply_with(reader: &mut impl Read, publishing: impl FnOnce()) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn payload_sizes_are_those_of_the_reply_s_own_game() {
+        for (game, other) in [
+            (Game::Yellow, Platform::GameBoyAdvance),
+            (Game::LeafGreen, Platform::GameBoy),
+        ] {
+            let own = game.platform();
+            for (platform, accepted) in [(own, true), (other, false)] {
+                let reply = Reply {
+                    header: Header {
+                        game_id: game.id().into(),
+                        pixel_bytes: platform.frame_bytes(),
+                        memory_bytes: 2 * platform.snapshot_bytes(),
+                        audio_frames: 0,
+                        ..header()
+                    },
+                    pixels: vec![1; platform.frame_bytes()],
+                    memory: vec![2; 2 * platform.snapshot_bytes()],
+                    audio: Vec::new(),
+                };
+                let mut bytes = Vec::new();
+                assert_eq!(
+                    write_reply(&mut bytes, &reply).is_ok(),
+                    accepted,
+                    "{game:?}"
+                );
+                if accepted {
+                    let back = read_reply(&mut bytes.as_slice()).unwrap();
+                    assert_eq!((back.pixels, back.memory), (reply.pixels, reply.memory));
+                }
+            }
+        }
+    }
 
     fn header() -> Header {
         Header {

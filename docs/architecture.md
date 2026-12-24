@@ -34,7 +34,7 @@ These components are logical modules, not mandatory services or dependencies. Pr
 
 ## Game runtime boundary
 
-The implemented runtime is a Rust worker with a narrow C interface to pinned `libmgba` (ABI 5). <!-- current:abi --> It exposes per-frame input schedules, side-effect-free `rawRead8` memory snapshots, raw engine state paired with SRAM, and audio capture. Gen1Recomp is deferred; its sandboxed mod API has no external control path (see the [assessment](gen1recomp.md)). Keep API credentials in the Rust supervisor, outside any game bridge. PyBoy remains reference material, not an application dependency.
+The implemented runtime is a Rust worker with a narrow C interface to pinned `libmgba` (ABI 6). <!-- current:abi --> It exposes per-frame input schedules, side-effect-free `rawRead8` memory snapshots, raw engine state paired with SRAM, and audio capture. Gen1Recomp is deferred; its sandboxed mod API has no external control path (see the [assessment](gen1recomp.md)). Keep API credentials in the Rust supervisor, outside any game bridge. PyBoy remains reference material, not an application dependency.
 
 The wrapper should expose capabilities equivalent to:
 

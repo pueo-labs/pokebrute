@@ -1,5 +1,5 @@
 use libloading::Library;
-use pokebrute::{Result, game::observe::SNAPSHOT_BYTES, session::checkpoint::STATE_BYTES};
+use pokebrute::{Result, game::Platform};
 use std::{
     ffi::{CStr, c_char, c_void},
     marker::PhantomData,
@@ -8,8 +8,7 @@ use std::{
     rc::Rc,
 };
 
-pub use pokebrute::protocol::FRAME_BYTES as PIXELS;
-pub const ABI_VERSION: u32 = 5;
+pub const ABI_VERSION: u32 = 6;
 
 /// ABI and engine string from a bridge library, without loading a ROM.
 pub struct BridgeInfo {
@@ -42,6 +41,7 @@ pub fn describe(path: &Path) -> Result<BridgeInfo> {
 }
 
 const HEADLESS: u32 = 1;
+const GBA: u32 = 2;
 pub const MAX_RUN_FRAMES: usize = pokebrute::protocol::MAX_RUN_FRAMES as usize;
 
 type Create = unsafe extern "C" fn(*const u8, usize, *const u8, usize, u32) -> *mut c_void;
@@ -56,6 +56,7 @@ type StateLoad = unsafe extern "C" fn(*mut c_void, *const u8, usize, *const u8, 
 
 /// A single-thread owner of our pinned C bridge. The library outlives its handle.
 pub struct Runtime {
+    platform: Platform,
     handle: NonNull<c_void>,
     destroy: Destroy,
     run: Run,
@@ -72,22 +73,42 @@ pub struct Runtime {
 }
 
 impl Runtime {
+    /// The console this handle emulates.
+    pub fn platform(&self) -> Platform {
+        self.platform
+    }
+
     /// Open the bridge. Headless runtimes use mGBA's dummy renderer and cannot
     /// return pixels; emulated state is identical.
-    pub fn open(path: &Path, rom: &[u8], save: &[u8], headless: bool) -> Result<Self> {
+    pub fn open(
+        path: &Path,
+        platform: Platform,
+        rom: &[u8],
+        save: &[u8],
+        headless: bool,
+    ) -> Result<Self> {
         // SAFETY: This developer-selected path must be the trusted bridge built from
         // native/CMakeLists.txt. ROMs never select executable libraries.
         let library = unsafe { Library::new(path)? };
-        // SAFETY: Each signature below matches native/bridge.c for ABI version 5,
+        // SAFETY: Each signature below matches native/bridge.c for ABI version 6,
         // which is verified first. Copied function pointers stay valid because
         // the Library is stored in the returned Runtime and dropped after the handle.
         let runtime = unsafe {
             let version = library.get::<unsafe extern "C" fn() -> u32>(b"pb_abi_version\0")?;
-            if version() != ABI_VERSION {
-                return Err("Unsupported native bridge ABI".into());
+            let found = version();
+            if found != ABI_VERSION {
+                return Err(format!(
+                    "Unsupported native bridge ABI: this one is {found} and this program needs {ABI_VERSION}. Build the bridge again from the same source."
+                )
+                .into());
             }
-            let state_size = library.get::<unsafe extern "C" fn() -> usize>(b"pb_state_size\0")?;
-            if state_size() != STATE_BYTES {
+            let mut flags = if headless { HEADLESS } else { 0 };
+            if platform == Platform::GameBoyAdvance {
+                flags |= GBA;
+            }
+            let state_size =
+                library.get::<unsafe extern "C" fn(u32) -> usize>(b"pb_state_size\0")?;
+            if state_size(flags) != platform.state_bytes() {
                 return Err("Native bridge reports an unexpected checkpoint size".into());
             }
             let engine = library.get::<unsafe extern "C" fn() -> *const c_char>(b"pb_engine\0")?;
@@ -106,7 +127,6 @@ impl Runtime {
             // Create last so no fallible lookup can leak the native handle.
             // pb_create copies both live slices into native memory and returns an
             // exclusively owned handle or null.
-            let flags = if headless { HEADLESS } else { 0 };
             let handle = NonNull::new(create(
                 rom.as_ptr(),
                 rom.len(),
@@ -116,6 +136,7 @@ impl Runtime {
             ))
             .ok_or("The native core could not load this session")?;
             Self {
+                platform,
                 handle,
                 destroy,
                 run,
@@ -143,7 +164,11 @@ impl Runtime {
         if keys.is_empty() || keys.len() > MAX_RUN_FRAMES {
             return Err("Frame schedule is empty or exceeds the run budget".into());
         }
-        let mut rgba = if video { vec![0; PIXELS] } else { Vec::new() };
+        let mut rgba = if video {
+            vec![0; self.platform.frame_bytes()]
+        } else {
+            Vec::new()
+        };
         let (pointer, length) = if video {
             (rgba.as_mut_ptr(), rgba.len())
         } else {
@@ -179,9 +204,9 @@ impl Runtime {
         samples
     }
 
-    /// Side-effect-free copy of WRAM then HRAM.
+    /// Side-effect-free copy of WRAM then HRAM, or of EWRAM then IWRAM.
     pub fn read_memory(&mut self) -> Result<Vec<u8>> {
-        let mut bytes = vec![0; SNAPSHOT_BYTES];
+        let mut bytes = vec![0; self.platform.snapshot_bytes()];
         // SAFETY: The output buffer has exactly the size the bridge requires.
         if unsafe { (self.read_memory)(self.handle.as_ptr(), bytes.as_mut_ptr(), bytes.len()) } != 1
         {
@@ -190,14 +215,16 @@ impl Runtime {
         Ok(bytes)
     }
 
-    /// Read a ROM byte (0000-7FFF) without bus side effects.
-    pub fn read_rom8(&mut self, address: u16) -> u8 {
+    /// First letter of the title in the cartridge header, read from the ROM
+    /// the core has mapped, without bus side effects.
+    pub fn title_byte(&mut self) -> u8 {
+        let offset = self.platform.title_offset();
         // SAFETY: The handle is live and exclusively borrowed; the bridge bounds the address.
-        unsafe { (self.read8)(self.handle.as_ptr(), address.into()) as u8 }
+        unsafe { (self.read8)(self.handle.as_ptr(), offset.into()) as u8 }
     }
 
     pub fn save(&mut self) -> Result<Vec<u8>> {
-        let mut save = vec![0; pokebrute::game::SAVE_SIZE];
+        let mut save = vec![0; self.platform.save_bytes()];
         // SAFETY: The bridge copies SRAM into this exactly sized output buffer.
         if unsafe { (self.save)(self.handle.as_ptr(), save.as_mut_ptr(), save.len()) } != 1 {
             return Err("Native SRAM size is incompatible with the session game".into());
@@ -207,7 +234,7 @@ impl Runtime {
 
     /// Raw engine state without SRAM. Pair it with `save()` for a checkpoint.
     pub fn save_state(&mut self) -> Result<Vec<u8>> {
-        let mut state = vec![0; STATE_BYTES];
+        let mut state = vec![0; self.platform.state_bytes()];
         // SAFETY: The buffer has exactly the fixed state size checked at open.
         if unsafe { (self.state_save)(self.handle.as_ptr(), state.as_mut_ptr(), state.len()) } != 1
         {
@@ -219,7 +246,7 @@ impl Runtime {
     /// Restore engine state and SRAM together; the bridge reinstates the
     /// previous pair if either half fails.
     pub fn load_state(&mut self, state: &[u8], save: &[u8]) -> Result<()> {
-        if state.len() != STATE_BYTES || save.len() != pokebrute::game::SAVE_SIZE {
+        if state.len() != self.platform.state_bytes() || save.len() != self.platform.save_bytes() {
             return Err("Checkpoint has the wrong size".into());
         }
         // SAFETY: Both slices are live, exactly sized, and only read by the bridge.

@@ -1,7 +1,7 @@
 use super::durable::{self, sync_directory, write_new};
 use crate::{
     Result,
-    game::{self, Game},
+    game::{self, Game, gen3},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -31,7 +31,7 @@ pub struct Skipped {
     pub reason: String,
 }
 
-const UNFINISHED: &str = "unfinished publication";
+pub(super) const UNFINISHED: &str = "unfinished publication";
 
 /// The owning Session must hold its writer lock for this store's entire lifetime.
 pub(super) struct Store {
@@ -222,6 +222,10 @@ impl Store {
         if self.game.same_progress(bytes, &self.save) {
             return Ok(self.sequence());
         }
+        // Half a save holds nothing new. The finished one is published.
+        if gen3::half_written(self.game, &self.save, bytes) {
+            return Ok(self.sequence());
+        }
         let summary = self.game.inspect_save(bytes)?;
         self.catch_up()?;
         if self.game.same_progress(bytes, &self.save) {
@@ -254,16 +258,20 @@ impl Store {
     }
 }
 
-/// The published revision directories under `root`, oldest first, and how
-/// many unfinished publications sit beside them. Reads only: a missing
+/// Revision directories by sequence, oldest first, and the names of
+/// unfinished publications.
+pub(super) type Published = (Vec<(u64, PathBuf)>, Vec<String>);
+
+/// The published revision directories under `root`, oldest first, and the
+/// names of the unfinished publications beside them. Reads only: a missing
 /// directory is an empty store, and nothing is created.
-pub(super) fn published(root: &Path) -> Result<(Vec<(u64, PathBuf)>, u32)> {
+pub(super) fn published(root: &Path) -> Result<Published> {
     let mut entries = BTreeMap::new();
-    let mut unfinished = 0;
+    let mut unfinished = Vec::new();
     let listing = match fs::read_dir(root) {
         Ok(listing) => listing,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok((Vec::new(), 0));
+            return Ok((Vec::new(), Vec::new()));
         }
         Err(error) => return Err(error.into()),
     };
@@ -272,7 +280,7 @@ pub(super) fn published(root: &Path) -> Result<(Vec<(u64, PathBuf)>, u32)> {
         let name = entry.file_name();
         let name = name.to_str().ok_or("Non-UTF8 entry in revision store")?;
         if name.starts_with(".pending-") {
-            unfinished += 1;
+            unfinished.push(name.to_owned());
             continue;
         }
         let sequence: u64 = name
@@ -316,7 +324,7 @@ pub(super) fn read_revision(
     {
         return Err("Revision identity or schema differs from its session".into());
     }
-    let bytes = game::read_bounded(&path.join("save.sav"), game::SAVE_SIZE, "revision save")?;
+    let bytes = game::read_bounded(&path.join("save.sav"), game.save_bytes(), "revision save")?;
     if game.inspect_save(&bytes)?.sha256 != revision.save_sha256 {
         return Err("Revision fingerprint does not match its receipt".into());
     }

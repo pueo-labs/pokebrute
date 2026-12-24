@@ -551,7 +551,7 @@ pub fn tools() -> Vec<Value> {
         tool(
             "export",
             "Export the saved progress",
-            "Write the session's newest saved revision as a labeled cartridge save file with a receipt that names the game, its 32,768 bytes, and the clock handling. Returns the path. The application does not write a cartridge: the user carries the file to their own dumper after their own backup.",
+            "Write the session's newest saved revision as a labeled cartridge save file with a receipt that names the game, its length (32,768 bytes, or 131,072 for a Game Boy Advance game), and the clock handling. Returns the path. The application does not write a cartridge: the user carries the file to their own dumper after their own backup.",
             false,
             &["session"],
             |p| string(p, "session", SESSION),

@@ -8,14 +8,14 @@ it does not preserve the current battle or every frame of unsaved play.
 
 | Artifact | Meaning |
 | --- | --- |
-| `game.gb`, `source.sav`, `working.sav` | Exact imported ROM, immutable source backup, and immutable starting save. New-game sessions have no `source.sav` and start from blank SRAM, which is never published as a revision or export |
+| `game.gb`, `source.sav`, `working.sav` | Exact imported ROM (`game.gb` is its name for a Game Boy Advance game too), immutable source backup, and immutable starting save. New-game sessions have no `source.sav` and start from blank SRAM or erased flash, which is never published as a revision or export |
 | `session.json` | Session identity (schema 3): game, exact ROM fingerprint, source fingerprint, limited validation summary, and branch lineage |
 | `writer.lock` | OS exclusive lock held for the session owner's lifetime |
 | `revisions/revision-N/` | Published revision: `save.sav` plus `receipt.json`; N is a zero-padded 20-digit sequence |
 | `revisions/.pending-*/` | Unfinished publication, never selected for play or automatically deleted |
 | `recovery-acknowledged.json` | Entries in `revisions/` whose recovery was accepted with `pokebrute recover --acknowledge`. The entries themselves stay |
 | `keeps/keep-N/` | Sealed keep: `keep.json` names the save before an encounter, the published revision N after the in-game save, and the four DVs. Published once and never rewritten |
-| `exports/GAME-UNIQUE/` | Separate cartridge SRAM and receipt, named for the game (`red`, `blue`, `yellow`, or `crystal`) and a unique suffix; use its `save.sav` for the intended transfer workflow |
+| `exports/GAME-UNIQUE/` | Separate cartridge SRAM and receipt, named for the game (`red`, `blue`, `yellow`, `crystal`, `leafgreen`, or `emerald`) and a unique suffix; use its `save.sav` for the intended transfer workflow |
 | `checkpoints/checkpoint-ID/` | Immutable runtime checkpoint: raw engine `state.bin`, the SRAM captured with it, and a receipt binding session, ROM, engine build, model, frame, and hashes (schema 2 adds the origin of a branched copy). Never exported as a cartridge save |
 | `ledger/KEY.jsonl` | What hunts from one start have played: delays or frames with the DVs met. Append-only, and not a save: losing it costs only replays (see [the hunt ledger](development.md#the-hunt-ledger)) |
 | `proofs/proof-ID/` | Immutable proof of a find: every input from power-on and the starting save, which can hold the player's name (see [proofs of a find](development.md#proofs-of-a-find)). A branch that holds one is not removed |
@@ -75,7 +75,9 @@ numbers skip them. The window's acknowledgment lasts for that opening, so the sa
 evidence asks again next time. Without the window, `pokebrute recover --session DIR`
 prints the recovered revision and the entries behind the notice, and changes
 nothing. With `--acknowledge` it records those entries as accepted, and they raise
-no further notice; a new one still does. Never delete evidence merely to dismiss
+no further notice; a new one still does. The start screen of `pokebrute play` shows
+the same notice on the game's card and records the same acceptance, only for the
+entries it showed. Never delete evidence merely to dismiss
 the warning. Copy the complete session before attempting manual repair, and keep
 independent backups outside this store.
 

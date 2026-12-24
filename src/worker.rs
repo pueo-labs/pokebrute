@@ -24,7 +24,7 @@ pub(crate) trait CoreRuntime {
     fn configure_audio(&mut self, rate: u32) -> Result<()>;
     fn read_audio(&mut self, max_frames: usize) -> Vec<i16>;
     fn read_memory(&mut self) -> Result<Vec<u8>>;
-    fn read_rom8(&mut self, address: u16) -> u8;
+    fn title_byte(&mut self) -> u8;
     fn save(&mut self) -> Result<Vec<u8>>;
     fn save_state(&mut self) -> Result<Vec<u8>>;
     fn load_state(&mut self, state: &[u8], save: &[u8]) -> Result<()>;
@@ -46,8 +46,8 @@ impl CoreRuntime for Runtime {
     fn read_memory(&mut self) -> Result<Vec<u8>> {
         self.read_memory()
     }
-    fn read_rom8(&mut self, address: u16) -> u8 {
-        self.read_rom8(address)
+    fn title_byte(&mut self) -> u8 {
+        self.title_byte()
     }
     fn save(&mut self) -> Result<Vec<u8>> {
         self.save()
@@ -378,6 +378,11 @@ impl<R: CoreRuntime> Worker<R> {
                     if !exporting && self.session.game.inspect_save(&bytes).is_err() {
                         return Ok(());
                     }
+                    if exporting
+                        && game::gen3::half_written(self.session.game, &self.session.save, &bytes)
+                    {
+                        return Err("The game is still saving, or was stopped while it saved. Nothing was exported; save in the game and export again".into());
+                    }
                     self.session.persist(&bytes)?;
                     if exporting {
                         out.export =
@@ -400,7 +405,8 @@ impl<R: CoreRuntime> Worker<R> {
 
 pub fn run(session_path: &Path, backend: &Path, video: bool) -> Result<()> {
     let session = Session::open(session_path)?;
-    let runtime = Runtime::open(backend, &session.rom, &session.save, !video)?;
+    let platform = session.game.platform();
+    let runtime = Runtime::open(backend, platform, &session.rom, &session.save, !video)?;
     let mut worker = Worker::new(session, runtime, video);
     serve(&mut worker, io::stdin().lock(), io::stdout().lock())
 }
@@ -472,7 +478,7 @@ fn serve_lines<R: CoreRuntime, I: Read, O: Write>(
             frame: worker.frame,
             epoch: worker.control.epoch(),
             owner: worker.control.owner(),
-            title_byte: worker.runtime.read_rom8(0x134),
+            title_byte: worker.runtime.title_byte(),
             pixel_bytes: out.pixels.len(),
             memory_bytes: out.memory.len(),
             audio_frames: audio.len() / 2,
@@ -509,7 +515,7 @@ impl Drop for ProbeCleanup {
 pub fn run_probe(backend: &Path, video: bool) -> Result<()> {
     let rom = probe::rom();
     let save = game::blank_save();
-    let runtime = Runtime::open(backend, rom, &save, !video)?;
+    let runtime = Runtime::open(backend, game::Platform::GameBoy, rom, &save, !video)?;
     let root = std::env::temp_dir().join(format!(
         "pokebrute-probe-{}-{}",
         std::process::id(),
@@ -547,7 +553,7 @@ pub fn run_probe(backend: &Path, video: bool) -> Result<()> {
             frame: probe_worker.frame,
             epoch: probe_worker.control.epoch(),
             owner: probe_worker.control.owner(),
-            title_byte: probe_worker.runtime.read_rom8(0x134),
+            title_byte: probe_worker.runtime.title_byte(),
             pixel_bytes: out.pixels.len(),
             memory_bytes: out.memory.len(),
             audio_frames: 0,
@@ -786,7 +792,7 @@ impl CoreRuntime for MockRuntime {
     fn read_memory(&mut self) -> Result<Vec<u8>> {
         Ok(self.memory.clone())
     }
-    fn read_rom8(&mut self, _address: u16) -> u8 {
+    fn title_byte(&mut self) -> u8 {
         self.rom8
     }
     fn save(&mut self) -> Result<Vec<u8>> {
@@ -832,7 +838,7 @@ mod tests {
             engine: "test-engine-v1".into(),
             memory: vec![0; SNAPSHOT_BYTES],
             save_bytes: game::make_valid_yellow_save(),
-            state_bytes: vec![0; pokebrute::session::checkpoint::STATE_BYTES],
+            state_bytes: vec![0; game::Platform::GameBoy.state_bytes()],
             audio_samples: Vec::new(),
             rom8: b'P',
             save_error: None,
@@ -1199,7 +1205,7 @@ mod tests {
     fn restore_refuses_a_checkpoint_older_than_a_newer_save() {
         let (mut worker, dir) = new_mock_worker(false);
         worker.runtime.state_bytes[..4]
-            .copy_from_slice(&pokebrute::session::checkpoint::STATE_MAGIC.to_le_bytes());
+            .copy_from_slice(&game::Platform::GameBoy.state_magic().to_le_bytes());
         worker.control.transition(Owner::Agent);
         let epoch = worker.control.epoch();
         let progress = worker.runtime.save_bytes.clone();
@@ -1250,7 +1256,7 @@ mod tests {
         // saving; going back to try again must stay allowed.
         let (mut worker, dir) = new_mock_worker(false);
         worker.runtime.state_bytes[..4]
-            .copy_from_slice(&pokebrute::session::checkpoint::STATE_MAGIC.to_le_bytes());
+            .copy_from_slice(&game::Platform::GameBoy.state_magic().to_le_bytes());
         worker.control.transition(Owner::Agent);
         let epoch = worker.control.epoch();
         let mut out = Outcome::default();
@@ -1293,7 +1299,7 @@ mod tests {
     fn rewind_and_restore_refuse_to_lose_a_save() {
         let (mut worker, dir) = new_mock_worker(false);
         worker.runtime.state_bytes[..4]
-            .copy_from_slice(&pokebrute::session::checkpoint::STATE_MAGIC.to_le_bytes());
+            .copy_from_slice(&game::Platform::GameBoy.state_magic().to_le_bytes());
         worker.control.transition(Owner::Agent);
         let epoch = worker.control.epoch();
         let progress = worker.runtime.save_bytes.clone();
@@ -1360,7 +1366,7 @@ mod tests {
     fn restore_clears_previous_mark() {
         let (mut worker, dir) = new_mock_worker(false);
         worker.runtime.state_bytes[..4]
-            .copy_from_slice(&pokebrute::session::checkpoint::STATE_MAGIC.to_le_bytes());
+            .copy_from_slice(&game::Platform::GameBoy.state_magic().to_le_bytes());
         worker.control.transition(Owner::Agent);
         let epoch = worker.control.epoch();
 

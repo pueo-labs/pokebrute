@@ -138,6 +138,7 @@ mod tests {
                     egg: false,
                 })
                 .collect(),
+            gen3_party: None,
             validation_scope: "test".into(),
         }
     }

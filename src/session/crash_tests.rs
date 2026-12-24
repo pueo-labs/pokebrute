@@ -14,14 +14,13 @@
 
 use super::{
     Session, branch,
-    checkpoint::{STATE_BYTES, STATE_MAGIC},
     durable::record::{self, Op},
     keep, prepare,
     starter_result::{self, StarterCandidateParams, StarterResultReceipt},
     store,
     tests::{claim, crystal_save},
 };
-use crate::game::{self, Dvs, Game};
+use crate::game::{self, Dvs, Game, Platform};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -163,8 +162,8 @@ fn everything(scratch: &Scratch) -> Run {
     let export = session.export(&caught).unwrap();
     run.ack(Ack::Export(run.relative(&export), caught.clone()));
 
-    let mut state = vec![7; STATE_BYTES];
-    state[..4].copy_from_slice(&STATE_MAGIC.to_le_bytes());
+    let mut state = vec![7; Platform::GameBoy.state_bytes()];
+    state[..4].copy_from_slice(&Platform::GameBoy.state_magic().to_le_bytes());
     let id = session
         .checkpoint(ENGINE, 99, "found", &state, &caught)
         .unwrap();

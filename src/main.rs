@@ -79,13 +79,14 @@ fn run(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
                 game::MAX_IMPORTED_SAVE,
                 "save",
             )?;
-            let summary = game.inspect_save(game::cartridge_sram(&save)?)?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(
-                    &serde_json::json!({ "game": game.id(), "save": summary })
-                )?
-            );
+            let save = game::cartridge_sram(&save)?;
+            let mut output =
+                serde_json::json!({ "game": game.id(), "save": game.inspect_save(save)? });
+            if game.gen3() {
+                output["other_slot_damaged"] =
+                    serde_json::json!(game::gen3::damaged_slot(game, save));
+            }
+            println!("{}", serde_json::to_string_pretty(&output)?);
         }
         "prepare" => println!(
             "{}",
@@ -132,11 +133,32 @@ fn run(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
         "reach" => reach(&options)?,
         "travel" => travel(&options)?,
         #[cfg(feature = "desktop")]
-        "play" => desktop::run(
-            Path::new(option("--session")?),
-            &backend(&options)?,
-            options.get("--checkpoint").map(String::as_str),
-        )?,
+        "play" => match (options.get("--session"), options.get("--sessions")) {
+            (Some(_), Some(_)) => {
+                return Err(
+                    "Use --session for one game or --sessions for a folder, not both".into(),
+                );
+            }
+            (Some(session), None) => desktop::run(
+                Path::new(session),
+                &backend(&options)?,
+                options.get("--checkpoint").map(String::as_str),
+            )?,
+            (None, _) if options.contains_key("--checkpoint") => {
+                return Err("--checkpoint needs the --session it belongs to".into());
+            }
+            (None, folder) => {
+                // A mistyped folder is not an empty library. The default one
+                // need not exist before the first game is added.
+                if let Some(folder) = folder
+                    && !Path::new(folder).is_dir()
+                {
+                    return Err(format!("No sessions folder at {folder}").into());
+                }
+                let root = folder.map_or_else(doctor::session_root, PathBuf::from);
+                desktop::start(&root, &backend(&options)?)?;
+            }
+        },
         "library" => {
             let root = options
                 .get("--sessions")
@@ -340,7 +362,7 @@ this engine, which says nothing about the proof.",
     },
     CommandSpec {
         name: "export",
-        usage: "Usage: pokebrute export --session DIRECTORY\n  --session DIRECTORY  Session to export. Required.\nWrite the newest saved revision as exports/NAME/save.sav with a receipt\nthat names the game, its 32768 bytes, and the clock handling, and print\nboth as JSON. Earlier exports are kept. Refused while a window or a\nworker owns the session, when no revision has been saved yet, and\nwhen the newest revision could not be read and an older one was\nrecovered. This does not write a cartridge.",
+        usage: "Usage: pokebrute export --session DIRECTORY\n  --session DIRECTORY  Session to export. Required.\nWrite the newest saved revision as exports/NAME/save.sav with a receipt\nthat names the game, its length (32768 bytes, or 131072 for a Game Boy\nAdvance game), and the clock handling, and print both as JSON. Earlier\nexports are kept. Refused while a window or a worker owns the session,\nwhen no revision has been saved yet, and when the newest revision could\nnot be read and an older one was recovered. This does not write a cartridge.",
         options: &[value("--session"), flag("--help"), flag("-h")],
     },
     CommandSpec {
@@ -371,9 +393,10 @@ this engine, which says nothing about the proof.",
     },
     CommandSpec {
         name: "play",
-        usage: "Usage: pokebrute play --session DIRECTORY [options]\nRun the desktop window with live game view and controller handoff.\n  --session DIRECTORY  Session to open. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --checkpoint ID  Start paused at this checkpoint, such as a hunt's match.",
+        usage: "Usage: pokebrute play [--session DIRECTORY | --sessions DIRECTORY]\n       [--checkpoint ID] [--backend LIBRARY]\n  --session DIRECTORY  Open this game. Default: choose one in the window.\n  --checkpoint ID  With --session, start paused at this\n                   checkpoint, such as a hunt's match.\n  --sessions DIRECTORY  Folder of games to choose from. Default: the app's\n                        sessions.\nRun the desktop window with live game view and controller handoff. Without\n--session it opens on your games, where you can add one from files or read\none from a cartridge in a GB Operator. The cartridge is only read.",
         options: &[
             value("--session"),
+            value("--sessions"),
             value("--backend"),
             value("--checkpoint"),
             flag("--help"),
@@ -533,6 +556,15 @@ this engine, which says nothing about the proof.",
         ],
     },
 ];
+
+/// Whether a GB Operator is plugged in where this program can find it.
+#[cfg(feature = "desktop")]
+fn cart_reader_attached() -> Result<()> {
+    #[cfg(unix)]
+    return serial::find().map(|_| ());
+    #[cfg(not(unix))]
+    Err("The cartridge reader works on Linux and macOS for now.".into())
+}
 
 #[cfg(unix)]
 fn cart_reader(
@@ -910,6 +942,17 @@ fn cart_verify(file: &Path, options: &BTreeMap<String, String>) -> Result<()> {
 /// and the two reads must match byte for byte; a clock cartridge also gets
 /// the 48-byte footer emulators expect. Only read commands exist.
 fn cart_dump(out: &Path, options: &BTreeMap<String, String>) -> Result<()> {
+    println!("{}", dump_cartridge(out, options, |_| Ok(()))?);
+    Ok(())
+}
+
+/// `cart-dump` without the printing: returns the receipt. `accept` sees what
+/// the reader says about the cartridge and can refuse it before the long read.
+fn dump_cartridge(
+    out: &Path,
+    options: &BTreeMap<String, String>,
+    accept: impl FnOnce(&pokebrute::cart::Cartridge) -> Result<()>,
+) -> Result<String> {
     use pokebrute::cart::Header;
     let started = std::time::Instant::now();
     if out.exists() {
@@ -923,6 +966,7 @@ fn cart_dump(out: &Path, options: &BTreeMap<String, String>) -> Result<()> {
         return Err(format!("{} is not a directory", parent.display()).into());
     }
     let (mut reader, signature, cartridge) = any_cartridge(options)?;
+    accept(&cartridge)?;
     let (rom, rom_read) = reader.read_game_agreed(&cartridge, 4)?;
     if cartridge.platform == "gba" {
         return gba_dump(out, reader, signature, cartridge, (rom, rom_read), started);
@@ -1016,8 +1060,7 @@ fn cart_dump(out: &Path, options: &BTreeMap<String, String>) -> Result<()> {
             ("receipt.json", text.as_bytes()),
         ],
     )?;
-    println!("{text}");
-    Ok(())
+    Ok(text)
 }
 
 /// Write a dump's files into a hidden staging directory beside `out`, then
@@ -1062,7 +1105,7 @@ fn gba_dump(
     mut cartridge: pokebrute::cart::Cartridge,
     (rom, rom_read): (Vec<u8>, pokebrute::cart::RomRead),
     started: std::time::Instant,
-) -> Result<()> {
+) -> Result<String> {
     let header = pokebrute::cart::GbaHeader::parse(&rom)?;
     if !header.header_checksum_ok {
         return Err(
@@ -1116,8 +1159,7 @@ fn gba_dump(
             ("receipt.json", text.as_bytes()),
         ],
     )?;
-    println!("{text}");
-    Ok(())
+    Ok(text)
 }
 
 fn command_spec(command: &str) -> Option<&'static CommandSpec> {
@@ -1206,7 +1248,7 @@ fn print_version(options: &BTreeMap<String, String>) -> Result<()> {
 fn smoke(directory: &Path, options: &BTreeMap<String, String>) -> Result<()> {
     use pokebrute::control::Owner;
     use pokebrute::{client::Client, protocol::Command};
-    session::require_session(directory)?;
+    let game = session_game(directory)?;
     let backend = backend(options)?;
     let started = std::time::Instant::now();
     let mut client = Client::spawn(&std::env::current_exe()?, directory, &backend)?;
@@ -1220,7 +1262,7 @@ fn smoke(directory: &Path, options: &BTreeMap<String, String>) -> Result<()> {
         epoch: agent_epoch,
         owner: Owner::Agent,
     })?;
-    if reply.header.title_byte != b'P' || reply.pixels.len() != runtime::PIXELS {
+    if reply.header.title_byte != b'P' || reply.pixels.len() != game.platform().frame_bytes() {
         return Err("ROM memory/frame check failed".into());
     }
     // Bounded title/menu inputs on an isolated branch, never the source save.
@@ -1280,8 +1322,8 @@ fn smoke(directory: &Path, options: &BTreeMap<String, String>) -> Result<()> {
             .or(exported.header.save_error)
             .unwrap_or_else(|| "No export returned".into())
     })?;
-    let bytes = game::read_bounded(Path::new(&export), game::SAVE_SIZE, "export")?;
-    let summary = session_game(directory)?.inspect_save(&bytes)?;
+    let bytes = game::read_bounded(Path::new(&export), game.save_bytes(), "export")?;
+    let summary = game.inspect_save(&bytes)?;
     client.stop()?;
     drop(client);
     let reopened = session::Session::open(directory)?;
@@ -1291,7 +1333,8 @@ fn smoke(directory: &Path, options: &BTreeMap<String, String>) -> Result<()> {
     if !reopened.game.same_progress(&reopened.save, &bytes) {
         return Err("Reopened session differs from the exported saved progress".into());
     }
-    let mut ppm = b"P6\n160 144\n255\n".to_vec();
+    let (width, height) = game.platform().screen();
+    let mut ppm = format!("P6\n{width} {height}\n255\n").into_bytes();
     for pixel in reply.pixels.as_chunks::<4>().0 {
         ppm.extend_from_slice(&pixel[..3]);
     }
@@ -1378,6 +1421,9 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
     let game = session_game(Path::new(
         options.get("--session").ok_or("Missing --session")?,
     ))?;
+    if game.gen3() {
+        return Err(game::unread(game));
+    }
     let get = |key: &str| options.get(key).map(String::as_str);
     let directory = Path::new(get("--session").ok_or("Missing --session")?);
     let backend = &backend(options)?;
@@ -1472,6 +1518,7 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
                 game::Game::Red | game::Game::Blue => {
                     search::route_to_kanto_starter(&mut driver, kanto_starter)?
                 }
+                game::Game::LeafGreen | game::Game::Emerald => return Err(game::unread(game)),
             };
             search::approach_roll(&mut driver)?;
             driver.checkpoint(search::BASE_LABEL)?

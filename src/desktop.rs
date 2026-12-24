@@ -2,11 +2,11 @@ mod audio;
 mod gamepad;
 mod library;
 mod notify;
+mod start;
 mod tasks;
 mod theme;
 mod view;
 
-use crate::runtime;
 use pokebrute::{
     Result,
     client::Client,
@@ -171,6 +171,17 @@ struct State {
 const PLAYING: &str =
     "Use the keyboard or a gamepad. Hand over when you want the co-player to take a turn.";
 
+/// What the window says while the player has the controller. It promises no
+/// co-player for a game whose memory is not read.
+fn playing(game: Option<Game>) -> Activity {
+    let text = if game.is_some_and(Game::gen3) {
+        "Use the keyboard or a gamepad. The co-player cannot play this game yet, and L and R have no key."
+    } else {
+        PLAYING
+    };
+    Activity::idle("You're playing", text)
+}
+
 impl State {
     pub(crate) fn new() -> Self {
         Self {
@@ -196,7 +207,7 @@ impl State {
             intent_generation: 0,
             task_running: false,
             panel: None,
-            activity: Activity::idle("You're playing", PLAYING),
+            activity: playing(None),
             hunt: None,
             choice: None,
             choosing: false,
@@ -364,12 +375,14 @@ fn tasks(
         (Game::Yellow | Game::Blue | Game::Red, true) => {
             ("Needs a Pokémon first.".to_owned(), false)
         }
-        (Game::Crystal, _) => (
+        (Game::Crystal | Game::LeafGreen | Game::Emerald, _) => (
             "Co-play routes are written for Red, Blue, and Yellow so far.".to_owned(),
             false,
         ),
     };
-    let starter = if has_team {
+    let starter = if game.gen3() {
+        (format!("Not written for {} yet.", game.name()), false)
+    } else if has_team {
         (
             "This game already has a Pokémon. Start from a new game (Yellow, Blue) or a save before the starter (Crystal).".to_owned(),
             false,
@@ -380,7 +393,7 @@ fn tasks(
                 "Tries many timings for Pikachu's hidden stats in background copies, then lets you keep the best.".to_owned(),
                 true,
             ),
-            Game::Crystal | Game::Blue | Game::Red => (
+            Game::Crystal | Game::Blue | Game::Red | Game::LeafGreen | Game::Emerald => (
                 "Tries many timings for the starter's hidden stats or a shiny in background copies, then lets you keep it.".to_owned(),
                 true,
             ),
@@ -417,17 +430,39 @@ pub fn gamepad_names() -> Result<Vec<String>> {
     gamepad::list_names()
 }
 
+/// Open one session's window, paused at `checkpoint` if one is named.
 pub fn run(session: &Path, backend: &Path, checkpoint: Option<&str>) -> Result<()> {
-    // The worker and the supervisor keep the path as it was given. Only the
-    // library compares it with the folders it lists, so only that gets the
-    // canonical form.
-    let listed_as = &pokebrute::session::require_session(session)?;
+    pokebrute::session::require_session(session)?;
+    select_renderer()?;
+    play(session, backend, ThemeKind::Night, checkpoint)
+}
+
+/// Open the Library start screen on the sessions in `root`, then the window
+/// of the session the player opens there.
+pub fn start(root: &Path, backend: &Path) -> Result<()> {
+    select_renderer()?;
+    match start::choose(root)? {
+        Some((session, theme)) => play(&session, backend, theme, None),
+        None => Ok(()),
+    }
+}
+
+fn select_renderer() -> Result<()> {
     // Select the only renderer in this experimental build explicitly.
     slint::BackendSelector::new()
         .backend_name("winit".into())
         .renderer_name("software".into())
         .select()?;
+    Ok(())
+}
+
+fn play(session: &Path, backend: &Path, theme: ThemeKind, checkpoint: Option<&str>) -> Result<()> {
+    // The worker and the supervisor keep the path as it was given. Only the
+    // library compares it with the folders it lists, so only that gets the
+    // canonical form.
+    let listed_as = &pokebrute::session::require_session(session)?;
     let app = App::new()?;
+    theme::apply(&app, theme);
     // The game comes from the session manifest; the worker validates it again.
     let manifest: pokebrute::session::Manifest = serde_json::from_slice(
         &pokebrute::game::read_bounded(&session.join("session.json"), 16384, "session manifest")?,
@@ -435,10 +470,16 @@ pub fn run(session: &Path, backend: &Path, checkpoint: Option<&str>) -> Result<(
     let game = Game::from_id(&manifest.game_id).ok_or("Unsupported session game")?;
     // Only Crystal shows shiny Pokémon; Crystal and Blue offer three starters.
     app.set_shiny_supported(game == Game::Crystal);
+    app.set_tasks_supported(!game.gen3());
     app.set_choose_starter(matches!(game, Game::Crystal | Game::Blue | Game::Red));
     app.set_kanto_starters(game.red_or_blue());
     let state = Arc::new(Mutex::new(State::new()));
-    state.lock().unwrap().game = Some(game);
+    {
+        let mut state = state.lock().unwrap();
+        state.game = Some(game);
+        state.activity = playing(state.game);
+        state.theme = theme;
+    }
     // The stream stays on this thread; the supervisor only feeds its queue.
     let (_output, sink) = match audio::Output::start() {
         Ok((output, sink)) => {
@@ -567,7 +608,7 @@ fn answer(state: &mut State, choice: Choice) {
         Choice::More => state.panel = Some("search-setup"),
         Choice::Later => {
             state.panel = Some("play");
-            state.activity = Activity::idle("You're playing", PLAYING);
+            state.activity = playing(state.game);
         }
     }
 }
@@ -688,7 +729,7 @@ fn connect(app: &App, state: &Arc<Mutex<State>>, game: Game, session: &Path) {
                         state.reviewing = true;
                         let name = match game {
                             Game::Yellow => "Pikachu",
-                            Game::Crystal | Game::Blue | Game::Red => "Starter",
+                            _ => "Starter",
                         };
                         state.activity = Activity {
                             title: if saved.shiny {
@@ -913,7 +954,9 @@ fn search_activity(hunt: &HuntView, title: &str) -> Activity {
 
 fn render(app: &App, state: &mut State, game: Game, shown: &mut Shown) {
     if let Some(pixels) = state.pixels.take() {
-        let buffer = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&pixels, 160, 144);
+        let (width, height) = game.platform().screen();
+        let buffer =
+            SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&pixels, width as u32, height as u32);
         app.set_game_image(Image::from_rgba8(buffer));
     }
     if let Some(panel) = state.panel.take() {
@@ -997,6 +1040,7 @@ fn render(app: &App, state: &mut State, game: Game, shown: &mut Shown) {
         app.set_team_note(
             match &state.team {
                 Some(_) => "No Pokémon yet.",
+                None if game.gen3() => "This game's team is not read during play. The Library shows the team in each save.",
                 None => "Your team appears once the game shows it.",
             }
             .into(),
@@ -1192,9 +1236,19 @@ fn supervise(
     }
     if let Some(checkpoint) = checkpoint {
         let shown = open_checkpoint(&mut client, checkpoint)?;
-        let observed = pokebrute::routine::WorkerDriver::decode(&shown, rom.as_deref())?;
+        // A game whose memory is not read still opens at its checkpoint.
+        let gen3 = state.lock().unwrap().game.is_some_and(Game::gen3);
+        let observed = match gen3 {
+            true => None,
+            false => Some(pokebrute::routine::WorkerDriver::decode(
+                &shown,
+                rom.as_deref(),
+            )?),
+        };
         let mut state = state.lock().unwrap();
-        state.note(&observed);
+        if let Some(observed) = &observed {
+            state.note(observed);
+        }
         state.frame = shown.header.frame;
         state.pixels = Some(shown.pixels);
         state.owner = Owner::Paused;
@@ -1338,7 +1392,7 @@ fn supervise(
                         "The game is stopped. Save inside the game to keep new progress.",
                     )
                 } else {
-                    Activity::idle("You're playing", PLAYING)
+                    playing(state.game)
                 };
             }
         }
@@ -1394,7 +1448,7 @@ fn supervise(
             if let Some(error) = reply.header.error {
                 return Err(error.into());
             }
-            if reply.pixels.len() != runtime::PIXELS {
+            if reply.pixels.is_empty() {
                 return Err("Worker returned no frame".into());
             }
             epoch = reply.header.epoch;
@@ -1511,6 +1565,10 @@ mod tests {
         // the party itself.
         assert!(tasks(Game::Yellow, None, None)[0].2 && tasks(Game::Yellow, None, None)[1].2);
         assert!(!tasks(Game::Yellow, Some(&[]), None)[0].2);
+        for game in [Game::LeafGreen, Game::Emerald] {
+            assert!(!playing(Some(game)).text.contains("Hand over"));
+            assert!(tasks(game, None, None).iter().all(|task| !task.2));
+        }
     }
 
     #[test]

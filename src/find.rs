@@ -172,7 +172,7 @@ impl Machine for Runtime {
     }
 
     fn model(&mut self) -> Result<u8> {
-        Ok(checkpoint::state_header(&self.save_state()?)?.1)
+        Ok(checkpoint::state_header(self.platform(), &self.save_state()?)?.1)
     }
 }
 
@@ -207,7 +207,7 @@ pub fn verify(directory: &Path, rom: &Path, backend: &Path) -> Result<i32> {
         "The bridge file is another build of the same engine version, so a failure may be the build's and not the proof's.",
     );
     eprintln!("Playing {} frames from power-on.", proof.frames);
-    let mut machine = Runtime::open(backend, &rom, &start, true)?;
+    let mut machine = Runtime::open(backend, game.platform(), &rom, &start, true)?;
     let replayed = proof::replay(&mut machine, &inputs, proof.found.frame)?;
     checks.extend(proof::compare(&proof, game, &rom, &start, &replayed)?);
     let result = if failed(&checks) {
@@ -262,7 +262,14 @@ mod tests {
         let play = |inputs: &str, found| {
             let inputs = Inputs::decode(inputs).unwrap();
             let start = game::blank_save();
-            let mut machine = Runtime::open(&backend, probe::rom(), &start, true).unwrap();
+            let mut machine = Runtime::open(
+                &backend,
+                game::Platform::GameBoy,
+                probe::rom(),
+                &start,
+                true,
+            )
+            .unwrap();
             proof::replay(&mut machine, &inputs, found).unwrap()
         };
         // Past one request's frames, so a run is split.
