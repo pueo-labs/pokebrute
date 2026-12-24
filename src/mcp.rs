@@ -300,6 +300,7 @@ const SEARCH_STARTERS: [&str; 6] = [
 ];
 const WILD: [&str; 3] = ["fight", "flee", "catch"];
 /// The played hunt methods.
+const ADMISSION: [&str; 2] = ["measured", "fixed"];
 const HUNT_METHODS: [&str; 4] = ["grass", "fish", "headbutt", "odd-egg"];
 const REACH_STOPS: [&str; crate::game::CRYSTAL_STOPS.len()] = {
     let mut names = [""; crate::game::CRYSTAL_STOPS.len()];
@@ -467,6 +468,19 @@ pub fn tools() -> Vec<Value> {
                     "Frames the first worker waits before its first step, only to play an earlier hunt's encounters again, as a play_again or again line says. Default: the first number no hunt from this save has planned, which plays new ones.",
                     0,
                     1 << 20,
+                );
+                choices(
+                    p,
+                    "admission",
+                    "measured adds workers while they help, fixed starts all of them at once. Pass fixed when a play_again or again line says so. Default: measured.",
+                    &ADMISSION,
+                );
+                integer(
+                    p,
+                    "from_revision",
+                    "Hunt from the save of this older revision, only when an again or meet_again line says so. It plays on copies and saves nothing here. Not with catch.",
+                    0,
+                    1_000_000_000,
                 );
                 boolean(
                     p,
@@ -798,6 +812,8 @@ fn plan(name: &str, given: &Map<String, Value>) -> std::result::Result<Plan, Str
                 "pass_shinies",
                 "workers",
                 "wait",
+                "admission",
+                "from_revision",
                 "ask_if_several",
                 "instead_of",
                 "max_seconds",
@@ -831,6 +847,12 @@ fn plan(name: &str, given: &Map<String, Value>) -> std::result::Result<Plan, Str
             }
             if let Some(wait) = arguments.number("wait", 0, 1 << 20)? {
                 push(&["--wait", &wait.to_string()]);
+            }
+            if let Some(mode) = arguments.choice("admission", &ADMISSION)? {
+                push(&["--admission", mode]);
+            }
+            if let Some(revision) = arguments.number("from_revision", 0, 1_000_000_000)? {
+                push(&["--from-revision", &revision.to_string()]);
             }
             if arguments.flag("ask_if_several")? {
                 push(&["--ask-if-several"]);
@@ -1996,6 +2018,23 @@ mod tests {
         assert!(!planned("hunt", bare).unwrap().contains(&"--map".into()));
         let again = json!({ "session": "s", "map": "M", "frames": 5, "wait": 7 });
         assert_eq!(planned("hunt", again).unwrap()[7..], ["--wait", "7"]);
+        // Everything a printed again line can hold can be passed on.
+        let same = json!({ "session": "s", "map": "M", "frames": 5, "wait": 7, "workers": 4, "admission": "fixed", "from_revision": 2 });
+        assert_eq!(
+            planned("hunt", same).unwrap()[7..],
+            [
+                "--workers",
+                "4",
+                "--wait",
+                "7",
+                "--admission",
+                "fixed",
+                "--from-revision",
+                "2"
+            ]
+        );
+        let odd = json!({ "session": "s", "map": "M", "frames": 5, "admission": "--catch" });
+        assert!(planned("hunt", odd).is_err());
         let many = json!({ "session": "s", "map": "M", "frames": 5, "catch": true, "workers": 8, "ask_if_several": true });
         assert_eq!(
             planned("hunt", many).unwrap()[7..],

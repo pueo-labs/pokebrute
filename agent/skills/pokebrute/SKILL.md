@@ -77,9 +77,11 @@ exists only on the server.
   set aside, and until then `hunt` starts no other hunt in the session.
   Show the user the list and ask. To catch one, call `hunt` with what its
   `catch` line says. To set one aside, pass its checkpoint as `set_aside`:
-  nothing is deleted. Never do either without the user's word.
-  `unfinished_hunts` names hunts that were cut short: tell the user, and
-  offer the `again` command. `branches_left` names folders
+  nothing is deleted. Never do either without the user's word. That is an
+  instruction to you: the server cannot check it and does not stop you.
+  `unfinished_hunts` names hunts that were cut short or lost an encounter:
+  tell the user, and offer the `again` command. Nothing is caught from that
+  save until it was played, or the user lets it go with its `set_aside`. `branches_left` names folders
   that may hold a find and stop the next hunt; read its `what_to_do` to the
   user and never delete one. A find with `trouble` may be damaged: say so.
 - `grind` (Red, Blue, Yellow): battles on Route 1 until the lead reaches
