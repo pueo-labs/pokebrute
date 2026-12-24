@@ -76,7 +76,8 @@ exists only on the server.
   Center.
 - `starter_search`: tries starter timings in isolated copies. The user's
   save changes only with `keep_best: true`. Ask first. Calling it again
-  goes on where the last call stopped. In the result, `ledger.new` is what
+  goes on where the last call stopped, and when the target was already met
+  it gives that starter again. `another: true` looks for one more. In the result, `ledger.new` is what
   this call added and `ledger.cumulative.attempts` is every distinct
   attempt so far: quote that one for luck, and never add calls together.
   A `hunt` in grass, water, or a tree replays the same trials from the same

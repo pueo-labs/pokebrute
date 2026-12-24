@@ -48,7 +48,7 @@ pokebrute library [--sessions DIRECTORY]
 pokebrute prepare --rom FILE [--save FILE] --sessions DIRECTORY
 pokebrute doctor [--json] [--verbose] [--backend LIBRARY]
 pokebrute smoke --session DIRECTORY [--backend LIBRARY]
-pokebrute starter-search --session DIRECTORY [--backend LIBRARY] [--attempts N] [--target perfect|shiny|best|ATK,DEF,SPD,SPC|shiny:ATK,DEF,SPD,SPC|LeafGreen: shiny,NATURE,total:N] [--starter cyndaquil|totodile|chikorita|charmander|squirtle|bulbasaur] [--checkpoint ID [--delay N]] [--from-delay N | --fresh] [--workers N [--admission measured|fixed]] [--save best]
+pokebrute starter-search --session DIRECTORY [--backend LIBRARY] [--attempts N] [--target perfect|shiny|best|ATK,DEF,SPD,SPC|shiny:ATK,DEF,SPD,SPC|LeafGreen: shiny,NATURE,total:N] [--starter cyndaquil|totodile|chikorita|charmander|squirtle|bulbasaur] [--checkpoint ID [--delay N]] [--from-delay N | --another | --fresh] [--workers N [--admission measured|fixed]] [--save best]
 pokebrute grind --session DIRECTORY [--backend LIBRARY] --target-level N [--heal-below PERCENT] [--heal-at auto|home|center] [--wild fight|flee|catch] [--max-battles N] [--save]
 pokebrute travel --session DIRECTORY [--backend LIBRARY] --to viridian-city|center|route-1 [--wild fight|flee|catch] [--save] [--trace]
 pokebrute hunt --session DIRECTORY [--map NAME] [--backend LIBRARY] [--method grass|fish|headbutt|odd-egg] [--target perfect|shiny|perfect-dvs|species:N|item:N] [--frames N] [--catch] [--checkpoint ID] [--pass-shinies] [--fresh] [--trace]
@@ -264,7 +264,7 @@ Evidence on 2026-12-23 (Linux, release build, `tests/native_leafgreen.rs`, a mac
 | 8 | 989 | 544 | 6.2 and 13.2 |
 
 - One real shiny hunt, `--starter squirtle --target shiny --workers 8 --save best`: a shiny Bold Squirtle (IVs 27/4/15/21/30/14 in the order HP, Attack, Defense, Special Attack, Special Defense, Speed) after 24,284 attempts, all different, in 31.9 s, and 35.7 s with the save and the cold boot. That is three times the average of 8,192 attempts. Eight workers were admitted. The one-minute load average was 3.1 before the hunt and 4.7 after it. The summary screen after a cold boot showed the shiny star, the nature, and the trainer id that the report named.
-- The same command on 2026-12-24, with this build's bridge and a one-minute load average of 10 to 11 from other work, was given one worker: a second one raised the measured rate too little. It kept a shiny Quiet Squirtle after 17,944 attempts, all different, in 109.8 s, and 115 s with the save and the cold boot. Its proof verified from power-on. One worker alternating between the old and the new bridge made 146 and 156 attempts per second at that load, so the bridge was not the reason. The throughput table was measured on 2026-12-23 at a load of 3 to 10 before each run.
+- The same command on 2026-12-24, with this build's bridge and a one-minute load average of 10 to 11 from other work, was given one worker: a second one raised the measured rate too little. That was the retired rule, which measured the single worker once and never again; see [worker admission](#worker-admission). It kept a shiny Quiet Squirtle after 17,944 attempts, all different, in 109.8 s, and 115 s with the save and the cold boot. Its proof verified from power-on. One worker alternating between the old and the new bridge made 146 and 156 attempts per second at that load, so the bridge was not the reason. The throughput table was measured on 2026-12-23 at a load of 3 to 10 before each run.
 
 ### The hunt ledger
 
