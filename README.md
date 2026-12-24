@@ -27,7 +27,7 @@ Your saves get the same care. Every write is backed up first, checked before and
 
 ![The Library screen: what each saved game holds, read only, and the steps for taking a save to a cartridge](docs/images/library.png)
 
-Supported builds are English Red, Blue, and Yellow, and Crystal 1.1, identified by exact ROM hash. Other builds are refused. Details and evidence for each feature are in the [development guide](docs/development.md#what-works-now).
+Supported builds are English Red, Blue, and Yellow, and Crystal 1.1, identified by exact ROM hash. English LeafGreen 1.0 and Emerald open for manual play, without the L and R buttons, with checked saves and export but no hunts or co-player. Other builds are refused. Details and evidence for each feature are in the [development guide](docs/development.md#what-works-now).
 
 ## Hunts so far
 
@@ -78,7 +78,7 @@ With a GB Operator, `pokebrute cart-dump` reads your cartridge and `cart-write` 
 
 - An autopilot that plays and beats games well, which you can also point at a goal such as levelling up: like passing the controller to a friend.
 - An agent interface (skill, plugin, and MCP) that lets any AI play well, with the same play-only rule.
-- More hunts (gifts, breeding, roaming Pokémon), more games, and Game Boy Advance play, each through its own tested adapter.
+- More hunts (gifts, breeding, roaming Pokémon), more games, and hunts and co-play for LeafGreen and Emerald, each through its own tested adapter.
 - Fan games and ROM hacks are research candidates, not supported games. See [compatibility](docs/compatibility.md).
 
 The [roadmap](ROADMAP.md) has the order and the completion criteria.

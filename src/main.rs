@@ -340,7 +340,7 @@ this engine, which says nothing about the proof.",
     },
     CommandSpec {
         name: "export",
-        usage: "Usage: pokebrute export --session DIRECTORY\n  --session DIRECTORY  Session to export. Required.\nWrite the newest saved revision as exports/NAME/save.sav with a receipt\nthat names the game, its 32768 bytes, and the clock handling, and print\nboth as JSON. Earlier exports are kept. Refused while a window or a\nworker owns the session, when no revision has been saved yet, and\nwhen the newest revision could not be read and an older one was\nrecovered. This does not write a cartridge.",
+        usage: "Usage: pokebrute export --session DIRECTORY\n  --session DIRECTORY  Session to export. Required.\nWrite the newest saved revision as exports/NAME/save.sav with a receipt\nthat names the game, its length (32768 bytes, or 131072 for a Game Boy\nAdvance game), and the clock handling, and print both as JSON. Earlier\nexports are kept. Refused while a window or a worker owns the session,\nwhen no revision has been saved yet, and when the newest revision could\nnot be read and an older one was recovered. This does not write a cartridge.",
         options: &[value("--session"), flag("--help"), flag("-h")],
     },
     CommandSpec {
@@ -1206,7 +1206,7 @@ fn print_version(options: &BTreeMap<String, String>) -> Result<()> {
 fn smoke(directory: &Path, options: &BTreeMap<String, String>) -> Result<()> {
     use pokebrute::control::Owner;
     use pokebrute::{client::Client, protocol::Command};
-    session::require_session(directory)?;
+    let game = session_game(directory)?;
     let backend = backend(options)?;
     let started = std::time::Instant::now();
     let mut client = Client::spawn(&std::env::current_exe()?, directory, &backend)?;
@@ -1220,7 +1220,7 @@ fn smoke(directory: &Path, options: &BTreeMap<String, String>) -> Result<()> {
         epoch: agent_epoch,
         owner: Owner::Agent,
     })?;
-    if reply.header.title_byte != b'P' || reply.pixels.len() != runtime::PIXELS {
+    if reply.header.title_byte != b'P' || reply.pixels.len() != game.platform().frame_bytes() {
         return Err("ROM memory/frame check failed".into());
     }
     // Bounded title/menu inputs on an isolated branch, never the source save.
@@ -1280,8 +1280,8 @@ fn smoke(directory: &Path, options: &BTreeMap<String, String>) -> Result<()> {
             .or(exported.header.save_error)
             .unwrap_or_else(|| "No export returned".into())
     })?;
-    let bytes = game::read_bounded(Path::new(&export), game::SAVE_SIZE, "export")?;
-    let summary = session_game(directory)?.inspect_save(&bytes)?;
+    let bytes = game::read_bounded(Path::new(&export), game.save_bytes(), "export")?;
+    let summary = game.inspect_save(&bytes)?;
     client.stop()?;
     drop(client);
     let reopened = session::Session::open(directory)?;
@@ -1291,7 +1291,8 @@ fn smoke(directory: &Path, options: &BTreeMap<String, String>) -> Result<()> {
     if !reopened.game.same_progress(&reopened.save, &bytes) {
         return Err("Reopened session differs from the exported saved progress".into());
     }
-    let mut ppm = b"P6\n160 144\n255\n".to_vec();
+    let (width, height) = game.platform().screen();
+    let mut ppm = format!("P6\n{width} {height}\n255\n").into_bytes();
     for pixel in reply.pixels.as_chunks::<4>().0 {
         ppm.extend_from_slice(&pixel[..3]);
     }
@@ -1378,6 +1379,9 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
     let game = session_game(Path::new(
         options.get("--session").ok_or("Missing --session")?,
     ))?;
+    if game.gen3() {
+        return Err(game::unread(game));
+    }
     let get = |key: &str| options.get(key).map(String::as_str);
     let directory = Path::new(get("--session").ok_or("Missing --session")?);
     let backend = &backend(options)?;
@@ -1472,6 +1476,7 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
                 game::Game::Red | game::Game::Blue => {
                     search::route_to_kanto_starter(&mut driver, kanto_starter)?
                 }
+                game::Game::LeafGreen | game::Game::Emerald => return Err(game::unread(game)),
             };
             search::approach_roll(&mut driver)?;
             driver.checkpoint(search::BASE_LABEL)?

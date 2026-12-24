@@ -372,7 +372,7 @@ fn crystal_sessions_replay_deterministically_and_export_cartridge_sram() {
     let original = fs::read(&save_path).unwrap();
     assert_eq!(
         original.len(),
-        game::MAX_IMPORTED_SAVE,
+        game::SAVE_SIZE + game::RTC_FOOTER_SIZE,
         "fixture carries a clock footer"
     );
     let scratch = Scratch::new();

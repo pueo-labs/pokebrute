@@ -18,7 +18,7 @@ pub struct Shown {
 pub const CARTRIDGE: [&str; 5] = [
     "This window does not write to a cartridge and never saves onto one. You carry the file yourself, or with a GB Operator run pokebrute cart-write, which backs up the cartridge's save first and reads the result back.",
     "1. In your dumper's own software, back up the save that is on the cartridge now. For a GB Operator that is Epilogue Playback.",
-    "2. Choose Export saved progress in More. The export is a save.sav with a receipt that names the game, its 32,768 bytes, and what happened to any clock data. Clock data from an imported save stays on the source backup and is left out of this file.",
+    "2. Choose Export saved progress in More. The export is a save.sav with a receipt that names the game, its length (32,768 bytes, or 131,072 bytes for a Game Boy Advance game), and what happened to any clock data. Clock data from an imported save stays on the source backup and is left out of this file.",
     "3. In the dumper's software, upload that save.sav. The upload replaces the save on the cartridge.",
     "A checkpoint is the emulator's state, not a cartridge save. It is never the file to upload.",
 ];
@@ -168,7 +168,7 @@ fn row(
         }
         (None, None) => "No saved revision could be read, so nothing is counted.".into(),
         (None, Some(revision)) => {
-            let team: Vec<String> = revision
+            let mut team: Vec<String> = revision
                 .party
                 .iter()
                 .map(|member| {
@@ -184,6 +184,27 @@ fn row(
                     )
                 })
                 .collect();
+            // Species names are not listed for these games yet.
+            if let Some(party) = revision
+                .gen3_party
+                .as_ref()
+                .filter(|party| !party.is_empty())
+            {
+                let levels: Vec<String> = party
+                    .iter()
+                    .map(|member| member.level.to_string())
+                    .collect();
+                let shiny = party.iter().filter(|member| member.shiny).count();
+                team.push(format!(
+                    "{} Pok\u{e9}mon, Lv {}{}",
+                    party.len(),
+                    levels.join("/"),
+                    match shiny {
+                        0 => String::new(),
+                        shiny => format!(", {shiny} shiny"),
+                    }
+                ));
+            }
             let unread = |newer: bool| {
                 session
                     .revisions
@@ -233,6 +254,17 @@ pub fn shown(
                 "No saved revision yet. Save inside the game, and what it holds is counted here."
                     .into(),
             ],
+            (None, None)
+                if session
+                    .revisions
+                    .iter()
+                    .any(|revision| revision.gen3_party.is_some()) =>
+            {
+                vec![format!(
+                    "What a {} save holds is not counted yet. Its saves are kept below.",
+                    session.game.as_deref().unwrap_or("Gen 3")
+                )]
+            }
             (None, None) => vec![
                 "No saved revision could be read, so nothing is counted. That is unknown, not empty."
                     .into(),
@@ -308,6 +340,7 @@ mod tests {
             player: Some("GOLD".into()),
             location: Some("ROUTE_29".into()),
             party,
+            gen3_party: None,
             problem: None,
         }
     }

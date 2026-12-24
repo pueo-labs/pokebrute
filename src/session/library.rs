@@ -36,6 +36,10 @@ pub struct RevisionView {
     pub player: Option<String>,
     pub location: Option<String>,
     pub party: Vec<Held>,
+    /// The party of a Gen 3 save. What else such a save holds is not counted
+    /// yet, so the session then has no `dex`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gen3_party: Option<Vec<game::gen3::Gen3Member>>,
     /// Why this revision was not read. Its contents are then not counted.
     pub problem: Option<String>,
 }
@@ -193,8 +197,22 @@ fn fill(view: &mut SessionView, directory: &Path, manifest: &Manifest, game: Gam
             player: None,
             location: None,
             party: Vec::new(),
+            gen3_party: None,
             problem: None,
         };
+        if game.gen3() {
+            match store::read_revision(&path, &manifest.session_id, game, sequence)
+                .and_then(|(receipt, save)| Ok((receipt, game.inspect_save(&save)?)))
+            {
+                Ok((receipt, summary)) => {
+                    revision.save_sha256 = Some(receipt.save_sha256);
+                    revision.gen3_party = summary.gen3_party;
+                }
+                Err(error) => revision.problem = Some(error.to_string()),
+            }
+            view.revisions.push(revision);
+            continue;
+        }
         let read = store::read_revision(&path, &manifest.session_id, game, sequence)
             .and_then(|(receipt, save)| Ok((receipt, game.collection(&save)?)));
         match read {

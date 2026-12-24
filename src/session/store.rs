@@ -316,7 +316,7 @@ pub(super) fn read_revision(
     {
         return Err("Revision identity or schema differs from its session".into());
     }
-    let bytes = game::read_bounded(&path.join("save.sav"), game::SAVE_SIZE, "revision save")?;
+    let bytes = game::read_bounded(&path.join("save.sav"), game.save_bytes(), "revision save")?;
     if game.inspect_save(&bytes)?.sha256 != revision.save_sha256 {
         return Err("Revision fingerprint does not match its receipt".into());
     }

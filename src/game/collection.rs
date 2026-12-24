@@ -10,7 +10,7 @@
 //! come from pret/pokeyellow symbols (symbols branch
 //! 573535d742a347c6b20ab74f962df4c9820a0bbb).
 
-use super::{CRYSTAL_EGG as GEN2_EGG, Game, SAVE_SIZE, gen2_shiny, observe::decode_text, tables};
+use super::{CRYSTAL_EGG as GEN2_EGG, Game, gen2_shiny, observe::decode_text, tables};
 use crate::{Result, game::Dvs};
 use serde::{Deserialize, Serialize};
 
@@ -339,11 +339,14 @@ impl Game {
     /// this checks that again.
     pub fn collection(self, save: &[u8]) -> Result<Collection> {
         self.inspect_save(save)?;
-        debug_assert_eq!(save.len(), SAVE_SIZE);
-        Ok(match self {
-            Game::Yellow | Game::Blue | Game::Red => yellow(save),
-            Game::Crystal => crystal(save),
-        })
+        debug_assert_eq!(save.len(), self.save_bytes());
+        match self {
+            Game::Yellow | Game::Blue | Game::Red => Ok(yellow(save)),
+            Game::Crystal => Ok(crystal(save)),
+            Game::LeafGreen | Game::Emerald => {
+                Err(format!("What a {} save holds is not counted yet", self.name()).into())
+            }
+        }
     }
 }
 
@@ -356,7 +359,7 @@ pub(crate) mod tests {
     /// species with their packed DV bytes; `boxed` goes into the open box.
     /// Synthetic: no game wrote this.
     pub(crate) fn crystal_save(party: &[(u8, [u8; 2])], boxed: &[(u8, [u8; 2])]) -> Vec<u8> {
-        let mut save = vec![0u8; SAVE_SIZE];
+        let mut save = vec![0u8; crate::game::SAVE_SIZE];
         save[bank1(0xa008)] = 99;
         save[bank1(0xad0f)] = 127;
         let start = bank1(0xa865);

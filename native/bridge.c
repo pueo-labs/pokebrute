@@ -144,17 +144,21 @@ PB_API struct pb_runtime* pb_create(const unsigned char* rom, size_t rom_size,
      * Color, as Color-capable cartridges (Yellow, Crystal) already run. */
     mCoreConfigSetDefaultValue(&runtime->core->config, "sgb.model", "CGB");
     mCoreConfigSetDefaultValue(&runtime->core->config, "gb.model", "CGB");
-    /* No BIOS file: the engine's built-in calls are used, as with the Game
-     * Boy. Idle-loop detection changes emulated state, so it stays off. */
-    mCoreConfigSetDefaultIntValue(&runtime->core->config, "useBios", 0);
-    mCoreConfigSetDefaultIntValue(&runtime->core->config, "skipBios", 1);
-    mCoreConfigSetDefaultValue(&runtime->core->config, "idleOptimization", "ignore");
+    if (platform->id == mPLATFORM_GBA) {
+        /* No BIOS file: the engine's built-in calls are used. Idle-loop
+         * detection changes emulated state, so it stays off. These are not set
+         * for a Game Boy, where skipBios would run mGBA's startup a second
+         * time and give Red and Blue an original Game Boy's registers. */
+        mCoreConfigSetDefaultIntValue(&runtime->core->config, "useBios", 0);
+        mCoreConfigSetDefaultIntValue(&runtime->core->config, "skipBios", 1);
+        mCoreConfigSetDefaultValue(&runtime->core->config, "idleOptimization", "ignore");
+    }
     /* Map only these explicit defaults. mCoreLoadConfig would also read a user's
      * installed mGBA configuration (BIOS, model, buffers) and change emulation. */
     mCoreLoadForeignConfig(runtime->core, &runtime->core->config);
     runtime->headless = (flags & PB_HEADLESS) != 0;
     /* The renderer is chosen at reset: no buffer selects the dummy renderer. */
-    if (!runtime->headless) 
+    if (!runtime->headless)
         runtime->core->setVideoBuffer(runtime->core, runtime->pixels, platform->width);
     struct VFile* rom_file = VFileMemChunk(rom, rom_size);
     if (!rom_file || !runtime->core->loadROM(runtime->core, rom_file)) {

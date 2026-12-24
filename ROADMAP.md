@@ -117,7 +117,7 @@ Requirements: [PLAT-01](docs/specification.md#plat-01-native-desktop-application
 
 **Current evidence:**
 - The Windows Rust build identifies the exact Yellow ROM, creates isolated sessions, and boots mGBA 0.10.5 in a child process.
-- Native bridge ABI 5 provides input schedules, side-effect-free memory reads, raw state checkpoints, and audio capture. It maps only explicit mGBA defaults, so a user's installed mGBA configuration cannot change emulation. <!-- current:abi -->
+- Native bridge ABI 6 provides input schedules, side-effect-free memory reads, raw state checkpoints, and audio capture. It maps only explicit mGBA defaults, so a user's installed mGBA configuration cannot change emulation. <!-- current:abi -->
 - Worker protocol 6 carries schedules, checkpoints, and memory and audio payloads. <!-- current:protocol -->
 - Real frames reach Slint, stale and paused actions are rejected, and exported SRAM passes checksum and party checks.
 - The dependency graph is recorded, and CI enforces cargo-deny.
@@ -222,7 +222,7 @@ Requirements: [GAME-01](docs/specification.md#game-01-exact-game-identity-and-ca
 
 **Current evidence:** sessions, save validation, checkpoints with a pinned clock, exports, memory-assisted observation, ROM-backed navigation, and starter search work for Crystal 1.1 on Windows with a private pre-starter save; see [supported game builds](docs/development.md#supported-game-builds). Yellow's checks still pass. No fan game has been selected. The played wild method in [issue 82](https://github.com/pueo-labs/pokebrute/issues/82) was sealed on 2026-12-18, so a fan adapter may now be chosen; none has been. Polished Crystal does not use the retail DV shiny rule, so a Crystal shiny test must not be reused on it.
 
-- Target Crystal after Yellow as the second official rules family. Establish its stat and shiny rule fixtures for milestone 6. Emerald or LeafGreen are subsequent Gen 3 candidates.
+- Target Crystal after Yellow as the second official rules family. Establish its stat and shiny rule fixtures for milestone 6. English LeafGreen 1.0 and Emerald followed on 2026-12-23 with sessions, save validation, checkpoints, and export only; see [Game Boy Advance sessions](docs/development.md#game-boy-advance-sessions). Reading their memory, and with it any hunt, is not built.
 - Crystal needs pinned pokecrystal symbols for the exact revision (1.0 and 1.1 differ), the shiny DV rule, and explicit MBC3 clock handling: pin the clock in workers and strip the 48-byte clock footer so the export is exactly 32,768 bytes.
 - Polished Crystal publishes symbol files with releases. Crystal Legacy and Emerald Legacy publish patches only; rebuild from the tagged source and confirm the output matches the released patch before trusting symbols.
 - Select one fan game with accessible source and a reproducible build, such as Crystal Legacy or Emerald Legacy.

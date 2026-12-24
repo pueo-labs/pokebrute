@@ -546,6 +546,8 @@ fn species(game: Game, request: &HuntRequest) -> &'static str {
             search::CrystalStarter::Totodile => "Totodile",
             search::CrystalStarter::Chikorita => "Chikorita",
         },
+        // The task is not offered for these games.
+        Game::LeafGreen | Game::Emerald => "Starter",
     }
 }
 
@@ -682,9 +684,8 @@ fn keep(
     let export = reply.header.export.ok_or_else(|| {
         format!("the save was not confirmed, so the found starter stays in {kept_copy}")
     })?;
-    let saved =
-        pokebrute::game::read_bounded(Path::new(&export), pokebrute::game::SAVE_SIZE, "export")
-            .and_then(|bytes| game.inspect_save(&bytes));
+    let saved = pokebrute::game::read_bounded(Path::new(&export), game.save_bytes(), "export")
+        .and_then(|bytes| game.inspect_save(&bytes));
     let confirmed = saved
         .as_ref()
         // The starter is the first member, as the command line checks.
@@ -801,6 +802,7 @@ fn run_hunt(
         Game::Yellow => search::route_to_starter(driver)?,
         Game::Crystal => search::route_to_crystal_starter(driver, request.starter)?,
         Game::Red | Game::Blue => search::route_to_kanto_starter(driver, request.kanto)?,
+        Game::LeafGreen | Game::Emerald => return Err(pokebrute::game::unread(game)),
     };
     // Finding the point to search from plays the dialogue a few times.
     driver.rush = true;
