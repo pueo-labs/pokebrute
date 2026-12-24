@@ -99,7 +99,7 @@ Verify completion across multiple starting fixtures and record interventions/fai
 
 Targets must follow the selected game's rules and distinguish a proven ceiling, a known impossible combination, an unproven reachable target, and the best observed candidate. Gen 1 uses four 0-15 DVs and derived HP; screen-only evaluation must preserve ambiguity. Gen 2 shiny constraints and Gen 3 IV/nature rules require separate validators.
 
-Generate candidates through gameplay without stat/RNG editing. Yellow starter rerolls require a fresh branch or a verified checkpoint before generation. Preserve the best candidate before another attempt, vary attempts through supported gameplay, and record repeated sequences where observable. Verify rule fixtures, candidate protection, stopping limits, and fresh-boot persistence of the selected starter.
+Generate candidates through gameplay without stat/RNG editing. Yellow starter rerolls require a fresh branch or a verified checkpoint before generation. Preserve the best candidate before another attempt, vary attempts through supported gameplay, and record repeated sequences where observable. A Gen 3 outcome includes the trainer's ids, because shininess depends on them; a search over several new games must not count a game whose ids repeat an earlier one's. A target is refused only with the reason the game cannot give it or the search cannot reach it, and no random number table or prediction chooses a wait. Verify rule fixtures, candidate protection, stopping limits, and fresh-boot persistence of the selected starter.
 
 ### SHINY-01 Detection through acquisition
 

@@ -3,6 +3,7 @@ use crate::Result;
 mod battle_tables;
 pub mod collection;
 pub mod gen3;
+pub mod leafgreen;
 mod method_tables;
 pub mod methods;
 pub mod observe;
@@ -85,8 +86,10 @@ impl Game {
         self.platform().blank_save()
     }
 
-    /// LeafGreen and Emerald: played by hand so far. There is no reading of
-    /// their memory yet, so nothing that plays by itself accepts them.
+    /// LeafGreen and Emerald: 128 KiB of flash, and a personality, IVs, and a
+    /// nature in place of DVs. No observation is decoded from their memory, so
+    /// only LeafGreen's starter search, which has its own reading, plays
+    /// either by itself.
     pub fn gen3(self) -> bool {
         matches!(self, Game::LeafGreen | Game::Emerald)
     }
@@ -320,6 +323,9 @@ pub fn observe(
 
 /// Why nothing that plays by itself accepts `game`.
 pub fn unread(game: Game) -> Box<dyn std::error::Error + Send + Sync> {
+    if game == Game::LeafGreen {
+        return "Only the starter search plays LeafGreen by itself so far (pokebrute starter-search, from a new game). Everything else in it is played by hand".into();
+    }
     format!(
         "There is no reading of {}'s memory yet, so it can only be played by hand",
         game.name()

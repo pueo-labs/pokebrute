@@ -56,7 +56,7 @@ impl Layout {
 }
 
 /// Individual values, 0 to 31 each.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Ivs {
     pub hp: u8,
     pub attack: u8,
@@ -78,6 +78,32 @@ impl Ivs {
             special_attack: value(4),
             special_defense: value(5),
         }
+    }
+
+    /// HP, Attack, Defense, Speed, Special Attack, Special Defense: the order
+    /// the games keep them in.
+    pub fn values(&self) -> [u8; 6] {
+        [
+            self.hp,
+            self.attack,
+            self.defense,
+            self.speed,
+            self.special_attack,
+            self.special_defense,
+        ]
+    }
+
+    /// The packed word `from_packed` reads, without the egg and ability bits.
+    pub fn packed(&self) -> u32 {
+        let values = self.values().into_iter().zip(0..);
+        values.fold(0, |word, (value, index)| {
+            word | u32::from(value & 31) << (5 * index)
+        })
+    }
+
+    /// Their sum, at most 186.
+    pub fn total(&self) -> u32 {
+        self.values().into_iter().map(u32::from).sum()
     }
 }
 
@@ -105,6 +131,99 @@ pub struct Gen3Member {
     /// An unhatched egg. The species and values are what will hatch.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub egg: bool,
+}
+
+/// What a game rolled for a gift Pokemon, with the trainer ids that decide
+/// whether it is shiny. Nature and shininess follow from the rest, so they
+/// are written out but not kept, and a file where they disagree is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(into = "StarterForm", try_from = "StarterForm")]
+pub struct Starter {
+    pub species_index: u16,
+    pub trainer_id: u16,
+    pub secret_id: u16,
+    pub personality: u32,
+    pub ivs: Ivs,
+}
+
+impl Starter {
+    /// From a 100-byte party record, with its level.
+    pub fn read(record: &[u8]) -> Result<(Self, u8)> {
+        let member = party_member(record)?;
+        if member.egg {
+            return Err("It is an egg".into());
+        }
+        let starter = Self {
+            species_index: member.species_index,
+            trainer_id: u16_at(record, 4),
+            secret_id: u16_at(record, 6),
+            personality: member.personality,
+            ivs: member.ivs,
+        };
+        Ok((starter, member.level))
+    }
+
+    /// Both trainer ids as the game keeps them, the secret one on top.
+    pub fn trainer(&self) -> u32 {
+        u32::from(self.secret_id) << 16 | u32::from(self.trainer_id)
+    }
+
+    pub fn shiny(&self) -> bool {
+        shiny(self.personality, self.trainer())
+    }
+
+    /// Its place in `NATURES`.
+    pub fn nature(&self) -> usize {
+        self.personality as usize % NATURES.len()
+    }
+}
+
+/// `Starter` as it is written.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StarterForm {
+    species_index: u16,
+    trainer_id: u16,
+    secret_id: u16,
+    personality: u32,
+    nature: String,
+    ivs: Ivs,
+    shiny: bool,
+}
+
+impl From<Starter> for StarterForm {
+    fn from(starter: Starter) -> Self {
+        Self {
+            species_index: starter.species_index,
+            trainer_id: starter.trainer_id,
+            secret_id: starter.secret_id,
+            personality: starter.personality,
+            nature: NATURES[starter.nature()].into(),
+            ivs: starter.ivs,
+            shiny: starter.shiny(),
+        }
+    }
+}
+
+impl TryFrom<StarterForm> for Starter {
+    type Error = &'static str;
+
+    fn try_from(form: StarterForm) -> std::result::Result<Self, Self::Error> {
+        let starter = Self {
+            species_index: form.species_index,
+            trainer_id: form.trainer_id,
+            secret_id: form.secret_id,
+            personality: form.personality,
+            ivs: form.ivs,
+        };
+        if form.nature != NATURES[starter.nature()] || form.shiny != starter.shiny() {
+            return Err("its nature or shininess does not follow from its personality");
+        }
+        if form.ivs.values().iter().any(|&value| value > 31) {
+            return Err("an IV is above 31");
+        }
+        Ok(starter)
+    }
 }
 
 /// Gen 3 shininess: the trainer's two ids and both halves of the
@@ -294,6 +413,31 @@ pub fn half_written(game: Game, before: &[u8], now: &[u8]) -> bool {
         && slot(now, other, &layout).is_none()
 }
 
+/// The party records of the save the game would load.
+fn party_records<'a>(save: &'a [u8], layout: &Layout) -> Result<&'a [[u8; MEMBER]]> {
+    let (_, sections) = active(save, layout)?;
+    let block = &save[sections[1]..sections[1] + SECTOR_DATA];
+    let count = u32_at(block, layout.party_count) as usize;
+    if count > 6 {
+        return Err("Invalid Gen 3 party count".into());
+    }
+    let first = layout.party_count + 4;
+    Ok(block[first..first + count * MEMBER].as_chunks().0)
+}
+
+/// The party of a save with the trainer ids each Pokemon carries, which a
+/// summary does not name.
+pub fn saved_starters(game: Game, save: &[u8]) -> Result<Vec<Starter>> {
+    inspect_save(game, save)?;
+    let layout = layout(game).ok_or("This game has no Gen 3 save")?;
+    let records = party_records(save, &layout)?.iter();
+    // An egg is in the party but is nobody's starter.
+    Ok(records
+        .filter_map(|record| Starter::read(record).ok())
+        .map(|(starter, _)| starter)
+        .collect())
+}
+
 /// Checks every section of the save the game would load, and its party.
 /// Boxes are covered by their sections' checksums and are not decoded.
 pub fn inspect_save(game: Game, save: &[u8]) -> Result<SaveSummary> {
@@ -306,21 +450,14 @@ pub fn inspect_save(game: Game, save: &[u8]) -> Result<SaveSummary> {
         )
         .into());
     }
-    let (_, sections) = active(save, &layout)?;
-    let block = &save[sections[1]..sections[1] + SECTOR_DATA];
-    let count = u32_at(block, layout.party_count) as usize;
-    if count > 6 {
-        return Err("Invalid Gen 3 party count".into());
-    }
-    let first = layout.party_count + 4;
-    let mut party = Vec::with_capacity(count);
-    for index in 0..count {
-        let start = first + index * MEMBER;
-        party.push(
-            party_member(&block[start..start + MEMBER])
-                .map_err(|error| format!("Invalid Gen 3 party record {}: {error}", index + 1))?,
-        );
-    }
+    let party = party_records(save, &layout)?
+        .iter()
+        .enumerate()
+        .map(|(index, record)| {
+            party_member(record)
+                .map_err(|error| format!("Invalid Gen 3 party record {}: {error}", index + 1))
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(SaveSummary {
         sha256: sha256(save),
         party: Vec::new(),
@@ -444,6 +581,38 @@ pub(crate) mod tests {
         assert!(!shiny(0x3333_0000, 0x2222_1191));
         let member = party_member(&record(7, 0x3333_0007, trainer, 1 << 30)).unwrap();
         assert!(member.shiny && member.egg);
+    }
+
+    #[test]
+    fn a_starter_is_written_with_its_nature_and_shininess_and_read_back() {
+        let packed = 31 | 1 << 5 | 2 << 10 | 3 << 15 | 4 << 20 | 30 << 25;
+        let record = record(7, 0x3333_0007, 0x2222_1111, packed);
+        let (starter, level) = Starter::read(&record).unwrap();
+        assert_eq!((starter.trainer_id, starter.secret_id), (0x1111, 0x2222));
+        assert_eq!((level, starter.trainer()), (5, 0x2222_1111));
+        assert_eq!((starter.ivs.packed(), starter.ivs.total()), (packed, 71));
+        assert_eq!(Ivs::from_packed(packed), starter.ivs);
+        assert!(starter.shiny());
+        let mut save = Game::LeafGreen.blank_save();
+        assert!(saved_starters(Game::LeafGreen, &save).is_err());
+        write_slot(Game::LeafGreen, &mut save, 1, &[record]);
+        assert_eq!(saved_starters(Game::LeafGreen, &save).unwrap(), [starter]);
+        let value = serde_json::to_value(starter).unwrap();
+        assert_eq!(value["shiny"], true);
+        assert_eq!(value["nature"], NATURES[0x3333_0007 % 25]);
+        assert_eq!(
+            serde_json::from_value::<Starter>(value.clone()).unwrap(),
+            starter
+        );
+        for (field, wrong) in [
+            ("shiny", serde_json::json!(false)),
+            ("nature", serde_json::json!("Adamantine")),
+            ("personality", serde_json::json!(8)),
+        ] {
+            let mut value = value.clone();
+            value[field] = wrong;
+            assert!(serde_json::from_value::<Starter>(value).is_err(), "{field}");
+        }
     }
 
     #[test]

@@ -8,7 +8,12 @@
 
 use crate::{
     Result,
-    game::{self, Dvs, Game, observe::Snapshot},
+    game::{
+        self, Dvs, Game,
+        gen3::{self, Starter},
+        leafgreen::Ram,
+        observe::Snapshot,
+    },
     observation::Observation,
     protocol::{MAX_RUN_FRAMES, Segment},
     routine::Driver,
@@ -18,6 +23,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub const SCHEMA_VERSION: u32 = 1;
+/// The same proof of a Gen 3 Pokemon, which has other values than DVs.
+pub const GEN3_SCHEMA_VERSION: u32 = 2;
 /// Where the bridge starts the cartridge clock, `PB_RTC_EPOCH_MS` in
 /// native/bridge.c.
 pub const CLOCK_EPOCH_MS: i64 = 1_767_268_800_000;
@@ -247,6 +254,14 @@ impl<D: SearchDriver> SearchDriver for Recorder<'_, D> {
         self.track(result)
     }
 
+    fn play(&mut self, segments: &[Segment]) -> Result<()> {
+        let result = self.inner.play(segments);
+        for segment in segments {
+            self.now.inputs.push(segment.keys, segment.frames.into());
+        }
+        self.track(result)
+    }
+
     fn checkpoint(&mut self, label: &str) -> Result<String> {
         let id = self.inner.checkpoint(label)?;
         self.checkpoints.insert(id.clone(), self.now.clone());
@@ -283,6 +298,45 @@ pub enum Place {
     Party,
 }
 
+/// The values that tell one Pokemon from another of its species.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Values {
+    Dvs(Dvs),
+    Starter(Starter),
+}
+
+impl From<Dvs> for Values {
+    fn from(dvs: Dvs) -> Self {
+        Self::Dvs(dvs)
+    }
+}
+
+impl From<Starter> for Values {
+    fn from(starter: Starter) -> Self {
+        Self::Starter(starter)
+    }
+}
+
+impl std::fmt::Display for Values {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Dvs(dvs) => write!(
+                formatter,
+                "{}/{}/{}/{}",
+                dvs.attack, dvs.defense, dvs.speed, dvs.special
+            ),
+            Self::Starter(starter) => write!(
+                formatter,
+                "{}, personality {:#010x}, trainer {}/{}",
+                starter.describe(),
+                starter.personality,
+                starter.trainer_id,
+                starter.secret_id
+            ),
+        }
+    }
+}
+
 /// The frame a find was read at, and what was read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -290,7 +344,12 @@ pub struct Found {
     pub frame: u64,
     pub place: Place,
     pub species_index: u8,
-    pub dvs: Dvs,
+    /// Gen 1 and 2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dvs: Option<Dvs>,
+    /// Gen 3, in a proof of schema 2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starter: Option<Starter>,
     pub memory_sha256: String,
 }
 
@@ -331,8 +390,17 @@ impl Proof {
     pub fn read(bytes: &[u8]) -> Result<Self> {
         let proof: Self = serde_json::from_slice(bytes)
             .map_err(|error| format!("This is not a proof this version can read: {error}"))?;
-        if proof.schema_version != SCHEMA_VERSION {
-            return Err(format!("Proof schema {} is not supported", proof.schema_version).into());
+        let supported = match proof.schema_version {
+            SCHEMA_VERSION => proof.found.dvs.is_some() && proof.found.starter.is_none(),
+            GEN3_SCHEMA_VERSION => proof.found.dvs.is_none() && proof.found.starter.is_some(),
+            _ => {
+                return Err(
+                    format!("Proof schema {} is not supported", proof.schema_version).into(),
+                );
+            }
+        };
+        if !supported {
+            return Err("The proof does not name its find the way its schema does".into());
         }
         Ok(proof)
     }
@@ -433,18 +501,14 @@ impl Check {
     }
 }
 
-fn describe(species: u8, dvs: &Dvs) -> String {
-    format!(
-        "species {species} with {}/{}/{}/{}",
-        dvs.attack, dvs.defense, dvs.speed, dvs.special
-    )
+type Seen = (u16, Values);
+
+fn describe((species, values): &Seen) -> String {
+    format!("species {species} with {values}")
 }
 
-fn list(found: &[(u8, Dvs)]) -> String {
-    let found: Vec<String> = found
-        .iter()
-        .map(|(species, dvs)| describe(*species, dvs))
-        .collect();
+fn list(found: &[Seen]) -> String {
+    let found: Vec<String> = found.iter().map(describe).collect();
     if found.is_empty() {
         "no Pokemon read".into()
     } else {
@@ -452,23 +516,84 @@ fn list(found: &[(u8, Dvs)]) -> String {
     }
 }
 
+impl Found {
+    /// What the proof says was found.
+    fn seen(&self) -> Result<Seen> {
+        let values = match (self.dvs, self.starter) {
+            (Some(dvs), None) => dvs.into(),
+            (None, Some(starter)) => starter.into(),
+            _ => return Err("The proof does not name one Pokemon".into()),
+        };
+        Ok((self.species_index.into(), values))
+    }
+}
+
 /// Whether `found` holds the proof's Pokemon.
-fn holds(name: &'static str, proof: &Proof, found: &[(u8, Dvs)]) -> Check {
+fn holds(name: &'static str, wanted: &Seen, found: &[Seen]) -> Check {
     Check {
         name,
-        ok: found.contains(&(proof.found.species_index, proof.found.dvs)),
-        expected: describe(proof.found.species_index, &proof.found.dvs),
+        ok: found.contains(wanted),
+        expected: describe(wanted),
         got: list(found),
     }
 }
 
-fn saved_party(game: Game, save: &[u8]) -> Vec<(u8, Dvs)> {
+/// The party of a save; empty when the save is not valid.
+fn saved_party(game: Game, save: &[u8]) -> Vec<Seen> {
+    if game.gen3() {
+        let party = gen3::saved_starters(game, save).unwrap_or_default();
+        return party
+            .into_iter()
+            .map(|member| (member.species_index, member.into()))
+            .collect();
+    }
     game.inspect_save(save)
         .map(|save| save.party)
         .unwrap_or_default()
         .into_iter()
-        .map(|member| (member.species_index, member.dvs))
+        .map(|member| (member.species_index.into(), member.dvs.into()))
         .collect()
+}
+
+/// Every Pokemon that is at `place` in the memory of the find.
+fn there(
+    game: Game,
+    rom: &[u8],
+    place: Place,
+    frame: u64,
+    replayed: &Replayed,
+) -> Result<Vec<Seen>> {
+    if game == Game::LeafGreen {
+        let found = Ram::new(&replayed.found)?.only_member();
+        return Ok(found
+            .filter(|_| place == Place::Party)
+            .map(|(starter, _)| (starter.species_index, starter.into()))
+            .into_iter()
+            .collect());
+    }
+    let seen = game::observe(
+        game,
+        Some(rom),
+        &Snapshot::new(replayed.before.clone())?,
+        &Snapshot::new(replayed.found.clone())?,
+        frame,
+    )?;
+    Ok(match place {
+        Place::Opponent => seen
+            .battle
+            .into_iter()
+            .map(|battle| {
+                let opponent = battle.opponent;
+                (opponent.species_index.into(), opponent.dvs.into())
+            })
+            .collect(),
+        Place::Party => seen
+            .party
+            .unwrap_or_default()
+            .into_iter()
+            .map(|member| (member.species_index.into(), member.dvs.into()))
+            .collect(),
+    })
 }
 
 /// Compare a replay with everything the proof says.
@@ -487,30 +612,17 @@ pub fn compare(
             game::sha256(&replayed.found),
         ),
     ];
-    let seen = game::observe(
-        game,
-        Some(rom),
-        &Snapshot::new(replayed.before.clone())?,
-        &Snapshot::new(replayed.found.clone())?,
-        proof.found.frame,
-    )?;
-    let party = |observation: Observation| observation.party.unwrap_or_default();
-    let there: Vec<(u8, Dvs)> = match proof.found.place {
-        Place::Opponent => seen
-            .battle
-            .into_iter()
-            .map(|battle| (battle.opponent.species_index, battle.opponent.dvs))
-            .collect(),
-        Place::Party => party(seen)
-            .into_iter()
-            .map(|member| (member.species_index, member.dvs))
-            .collect(),
+    let wanted = proof.found.seen()?;
+    let there = there(game, rom, proof.found.place, proof.found.frame, replayed)?;
+    let name = match wanted.1 {
+        Values::Dvs(_) => "species and DVs",
+        Values::Starter(_) => "species, personality, IVs, and trainer",
     };
-    checks.push(holds("species and DVs", proof, &there));
+    checks.push(holds(name, &wanted, &there));
     // A Pokemon the starting save already carries was not found here. Only
     // the party is looked at. The game can still load a save that does not
     // read here, from its backup copy, so such a save proves nothing.
-    let blank = start == game::blank_save();
+    let blank = start == game.blank_save();
     let start_reads = match game.inspect_save(start) {
         Ok(_) => "reads".to_owned(),
         Err(_) if blank => "blank".to_owned(),
@@ -525,11 +637,8 @@ pub fn compare(
     let carried = saved_party(game, start);
     checks.push(Check {
         name: "not in the starting party",
-        ok: !holds("", proof, &carried).ok,
-        expected: format!(
-            "no {}",
-            describe(proof.found.species_index, &proof.found.dvs)
-        ),
+        ok: !carried.contains(&wanted),
+        expected: format!("no {}", describe(&wanted)),
         got: list(&carried),
     });
     if let Some(saved) = &proof.saved {
@@ -544,7 +653,7 @@ pub fn compare(
             game::sha256(&replayed.sram),
         ));
         let kept = saved_party(game, &replayed.sram);
-        checks.push(holds("party in the final save", proof, &kept));
+        checks.push(holds("party in the final save", &wanted, &kept));
     }
     Ok(checks)
 }
@@ -660,7 +769,8 @@ mod tests {
                 frame: find,
                 place: Place::Party,
                 species_index: 0x54,
-                dvs: Dvs::from_packed([0xa7, 0x3c]),
+                dvs: Some(Dvs::from_packed([0xa7, 0x3c])),
+                starter: None,
                 memory_sha256: game::sha256(&played.found),
             },
             saved: Some(Saved {
@@ -700,7 +810,7 @@ mod tests {
                 &["species and DVs", "party in the final save"],
             ),
             (
-                |p| p.found.dvs.attack = 15,
+                |p| p.found.dvs.as_mut().unwrap().attack = 15,
                 &["species and DVs", "party in the final save"],
             ),
             (|p| p.found.memory_sha256.push('0'), &["memory at the find"]),
@@ -915,5 +1025,66 @@ mod tests {
             ..Worker::default()
         };
         assert!(Recorder::new(&mut late).log().whole(None).is_none());
+    }
+
+    #[test]
+    fn a_gen_3_proof_compares_the_whole_starter_from_a_blank_flash() {
+        use crate::game::{
+            gen3::tests::{record, write_slot},
+            leafgreen::tests::Memory,
+        };
+        let game = Game::LeafGreen;
+        let team = [record(4, 0x1234_5678, 0x0007_0009, 0x2bad_cafe)];
+        let mut memory = Memory::blank();
+        memory.give(&team[0]);
+        let mut sram = game.blank_save();
+        write_slot(game, &mut sram, 1, &team);
+        let played = Replayed {
+            before: memory.0.clone(),
+            model: 0,
+            found: memory.0.clone(),
+            end: memory.0,
+            sram,
+        };
+        let (mut proof, _) = proven();
+        let starter = Starter::read(&team[0]).unwrap().0;
+        proof.schema_version = GEN3_SCHEMA_VERSION;
+        proof.game_id = game.id().into();
+        proof.model = 0;
+        proof.found.species_index = 4;
+        proof.found.dvs = None;
+        proof.found.starter = Some(starter);
+        proof.found.memory_sha256 = game::sha256(&played.found);
+        proof.saved = Some(Saved {
+            memory_sha256: game::sha256(&played.end),
+            sram_sha256: game::sha256(&played.sram),
+        });
+        let failed = |proof: &Proof, start: &[u8]| -> Vec<&'static str> {
+            compare(proof, game, ROM, start, &played)
+                .unwrap()
+                .into_iter()
+                .filter(|check| !check.ok)
+                .map(|check| check.name)
+                .collect()
+        };
+        let read = Proof::read(&serde_json::to_vec(&proof).unwrap()).unwrap();
+        assert_eq!(read, proof);
+        assert_eq!(failed(&read, &game.blank_save()), [""; 0]);
+        // A flash of zeros is neither new nor a save, and the finished save
+        // already carries the starter.
+        assert_eq!(
+            failed(&proof, &vec![0; game.save_bytes()]),
+            ["starting save is blank or reads"]
+        );
+        assert_eq!(failed(&proof, &played.sram), ["not in the starting party"]);
+        // The same roll for another trainer is another starter.
+        proof.found.starter.as_mut().unwrap().secret_id += 1;
+        assert_eq!(
+            failed(&proof, &game.blank_save()),
+            [
+                "species, personality, IVs, and trainer",
+                "party in the final save"
+            ]
+        );
     }
 }

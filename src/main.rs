@@ -260,7 +260,7 @@ Start here:
 {play}
 
 Search:
-  starter-search  Search starter DVs across parallel worker sessions
+  starter-search  Search starter DVs or IVs across parallel worker sessions
   hunt-stats      Speed, luck, and DV fairness of a starter-search report
   hunt-charts     Charts and a table comparing starter-search reports
   hunt            Walk Crystal grass on one map and print the trial log
@@ -420,7 +420,7 @@ this engine, which says nothing about the proof.",
     },
     CommandSpec {
         name: "starter-search",
-        usage: "Usage: pokebrute starter-search --session DIRECTORY [options]\n  --session DIRECTORY  Session to search. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --attempts N  Attempts to run. Default: until the target is met, through\n                5000000 delays; 64 with --target best. Not with --delay.\n  --target SPEC  perfect, shiny, best, ATK,DEF,SPD,SPC (0-15 each), or\n                 shiny:ATK,DEF,SPD,SPC (at least these DVs and shiny).\n                 perfect is the game's best: Crystal 15/10/10/10 shiny,\n                 Red, Blue, and Yellow 15/15/15/15. best keeps the best in\n                 the budget. Default: perfect.\n  --starter NAME  Crystal: chikorita, cyndaquil, or totodile (default\n                  cyndaquil). Red, Blue: charmander, squirtle, bulbasaur\n                  (default charmander).\n  --checkpoint ID  Checkpoint to replay. Default: walk to the starter first.\n  --from-delay N  First delay to try. Default: the first one no earlier\n                  run from the same start has played.\n  --fresh  Play from delay 0 again. Attempts already in the ledger are\n           counted as repeated.\n  --delay N  Replay one delay. Requires --checkpoint. Default: none.\n  --workers N  Parallel workers, 1 to 64. Default: 1.\n  --admission MODE  measured or fixed. Default: measured.\n  --save VALUE  Only best writes the starter into the game. Default: off.\nSearch starter DVs across parallel worker sessions.\nEvery attempt is kept in the session's ledger directory, so running the\nsame command again goes on where it stopped, after Ctrl-C or a crash too.\nThe first Ctrl-C stops the search and prints its report.",
+        usage: "Usage: pokebrute starter-search --session DIRECTORY [options]\n  --session DIRECTORY  Session to search. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --attempts N  Attempts to run. Default: until the target is met, through\n                5000000 delays; 64 with --target best. Not with --delay.\n  --target SPEC  perfect, shiny, best, ATK,DEF,SPD,SPC (0-15 each), or\n                 shiny:ATK,DEF,SPD,SPC (at least these DVs and shiny).\n                 perfect is the game's best: Crystal 15/10/10/10 shiny,\n                 Red, Blue, and Yellow 15/15/15/15. best keeps the best in\n                 the budget. Default: perfect.\n                 LeafGreen: shiny, a nature, total:N (the least the six\n                 IVs add up to), several of them with commas\n                 (shiny,timid), or best. Default: shiny.\n  --starter NAME  Crystal: chikorita, cyndaquil, or totodile (default\n                  cyndaquil). Red, Blue, LeafGreen: charmander, squirtle,\n                  bulbasaur (default charmander).\n  --checkpoint ID  Checkpoint to replay. Default: walk to the starter first.\n  --from-delay N  First delay to try. Default: the first one no earlier\n                  run from the same start has played.\n  --another  Look for one more: go on after the delays already played, and\n             leave out the starter an earlier run found.\n  --fresh  Play from delay 0 again. Attempts already in the ledger are\n           counted as repeated.\n  --delay N  Replay one delay. Requires --checkpoint. Default: none.\n  --workers N  Parallel workers, 1 to 64. Default: 1.\n  --admission MODE  measured or fixed. Default: measured.\n  --save VALUE  Only best writes the starter into the game. Default: off.\nSearch starter DVs, or LeafGreen's IVs, nature, and shininess, across\nparallel worker sessions. LeafGreen needs a new game, and --save best also\ncontinues the save from power-on to check it.\nEvery attempt is kept in the session's ledger directory, so running the\nsame command again goes on where it stopped, after Ctrl-C or a crash too.\nThe first Ctrl-C stops the search and prints its report.",
         options: &[
             value("--session"),
             value("--backend"),
@@ -429,6 +429,7 @@ this engine, which says nothing about the proof.",
             value("--starter"),
             value("--checkpoint"),
             value("--from-delay"),
+            flag("--another"),
             flag("--fresh"),
             value("--delay"),
             value("--workers"),
@@ -1371,6 +1372,19 @@ fn read_report(file: &Path) -> Result<pokebrute::search::Report> {
     let text = game::read_bounded(file, 256 * 1024 * 1024, "report")?;
     let value: serde_json::Value = serde_json::from_slice(&text)?;
     let report = value.get("report").cloned().unwrap_or(value);
+    let gen3 = report["game_id"]
+        .as_str()
+        .and_then(game::Game::from_id)
+        .filter(|game| game.gen3());
+    if let Some(game) = gen3 {
+        return Err(format!(
+            "{} is a {} report. Statistics and charts read DVs, so they cover Game Boy reports only; a {} report counts its own attempts, repeats, and shinies under ledger.cumulative",
+            file.display(),
+            game.name(),
+            game.name()
+        )
+        .into());
+    }
     Ok(serde_json::from_value(report)
         .map_err(|error| format!("{} is not a starter-search report: {error}", file.display()))?)
 }
@@ -1409,7 +1423,124 @@ fn hunt_charts(list: &str, out: &Path) -> Result<()> {
     Ok(())
 }
 
+/// What differs between the games in one `starter-search` command.
+struct Setup<V: pokebrute::search::Roll> {
+    game: game::Game,
+    choice: V::Choice,
+    target: Option<V::Target>,
+    /// What a proof calls this search.
+    method: String,
+    /// The same in the ledger's key, which also has to say how a delay's
+    /// number is played.
+    ledger_method: String,
+    /// What a command that plays one delay again must also be given, when the
+    /// checkpoint comes before the choice of starter.
+    replay: String,
+    /// Printed with a report that met its target.
+    note: Option<&'static str>,
+}
+
 fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
+    use pokebrute::{
+        game::{Dvs, Game, gen3},
+        search::{self, KantoStarter, Roll, SearchDriver, leafgreen},
+    };
+    let get = |key: &str| options.get(key).map(String::as_str);
+    let game = session_game(Path::new(get("--session").ok_or("Missing --session")?))?;
+    if game == Game::Emerald {
+        return Err(game::unread(game));
+    }
+    let kanto = || {
+        get("--starter")
+            .map(KantoStarter::parse)
+            .transpose()
+            .map(|starter| starter.unwrap_or(KantoStarter::Charmander))
+    };
+    if game == Game::LeafGreen {
+        let starter = kanto()?;
+        let target = match get("--target") {
+            None => Some(leafgreen::Wish::parse("shiny")?),
+            Some("best") => None,
+            Some("perfect") => {
+                return Err("LeafGreen has no perfect target: a starter with six IVs of 31 is about 1 in 716 million, and a search ends after 5,000,000 delays. Use shiny, a nature such as timid, total:N for the least the six IVs add up to, or several with commas: shiny,timid".into());
+            }
+            Some(text) => Some(leafgreen::Wish::parse(text)?),
+        };
+        let method = format!("starter/{}", starter.name().to_lowercase());
+        let setup = Setup::<gen3::Starter> {
+            game,
+            choice: starter,
+            target,
+            ledger_method: format!("{method}/{} delays a game", gen3::Starter::GAME_DELAYS),
+            method,
+            replay: format!(" --starter {}", starter.name().to_lowercase()),
+            note: None,
+        };
+        return search_starters(options, setup, |driver| {
+            leafgreen::route_to_naming(driver)?;
+            driver.checkpoint(leafgreen::BASE_LABEL)
+        });
+    }
+    // The default target is the game's perfect starter, and the search runs
+    // until it is met, through every delay unless --attempts is given.
+    // `--target best` keeps the best found within the budget instead.
+    let target = match get("--target") {
+        None | Some("perfect") => Some(search::Target::perfect(game)),
+        Some("best") => None,
+        Some(text) => Some(search::Target::parse(text)?),
+    };
+    if game == Game::Yellow && get("--starter").is_some() {
+        return Err(
+            "--starter applies to Crystal, Red, Blue, and LeafGreen; Yellow's starter is Pikachu"
+                .into(),
+        );
+    }
+    // Crystal's starter is chosen on Elm's table, Red and Blue's on Oak's.
+    let crystal_starter = match game {
+        Game::Crystal => get("--starter")
+            .map(search::CrystalStarter::parse)
+            .transpose()?
+            .unwrap_or(search::CrystalStarter::Cyndaquil),
+        _ => search::CrystalStarter::Cyndaquil,
+    };
+    let kanto_starter = match game {
+        Game::Red | Game::Blue => kanto()?,
+        _ => KantoStarter::Charmander,
+    };
+    let time_capsule = game.gen1() && target.is_some_and(|target| target.shiny);
+    let setup = Setup::<Dvs> {
+        game,
+        choice: (),
+        target,
+        method: "starter".into(),
+        ledger_method: "starter".into(),
+        replay: String::new(),
+        note: time_capsule.then_some(
+            "Red, Blue, and Yellow show no shinies. These DVs are shiny once the Pokemon is traded to Gold, Silver, or Crystal through the Time Capsule, which keeps DVs as they are.",
+        ),
+    };
+    search_starters(options, setup, |driver| {
+        match game {
+            Game::Yellow => search::route_to_starter(driver)?,
+            Game::Crystal => search::route_to_crystal_starter(driver, crystal_starter)?,
+            Game::Red | Game::Blue => search::route_to_kanto_starter(driver, kanto_starter)?,
+            Game::LeafGreen | Game::Emerald => return Err(game::unread(game)),
+        };
+        search::approach_roll(driver)?;
+        driver.checkpoint(search::BASE_LABEL)
+    })
+}
+
+/// Search, print the report, and keep the best when it is asked for. `route`
+/// plays from power-on to the point the delays count from, and returns its
+/// checkpoint.
+fn search_starters<V: pokebrute::search::Roll>(
+    options: &BTreeMap<String, String>,
+    setup: Setup<V>,
+    route: impl FnOnce(
+        &mut pokebrute::proof::Recorder<'_, pokebrute::routine::WorkerDriver<'_>>,
+    ) -> Result<String>,
+) -> Result<()> {
     use pokebrute::{
         client::Client,
         ledger::{Journal, Ledger},
@@ -1418,18 +1549,18 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
         search::{self, SearchDriver},
         session::evidence::{self, Way},
     };
-    let game = session_game(Path::new(
-        options.get("--session").ok_or("Missing --session")?,
-    ))?;
-    if game.gen3() {
-        return Err(game::unread(game));
-    }
+    let Setup {
+        game,
+        choice,
+        target,
+        method,
+        ledger_method,
+        replay,
+        note,
+    } = setup;
     let get = |key: &str| options.get(key).map(String::as_str);
     let directory = Path::new(get("--session").ok_or("Missing --session")?);
     let backend = &backend(options)?;
-    // The default target is the game's perfect starter, and the search runs
-    // until it is met, through every delay unless --attempts is given.
-    // `--target best` keeps the best found within the budget instead.
     // The session's ledger says which delays earlier runs played, and the
     // search goes on after them. --from-delay names the first delay instead,
     // and --fresh plays from delay 0 again; both count repeats as repeats.
@@ -1445,31 +1576,6 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
     if !(1..=64).contains(&workers) {
         return Err("--workers must be from 1 to 64".into());
     }
-    let target = match get("--target") {
-        None | Some("perfect") => Some(search::Target::perfect(game)),
-        Some("best") => None,
-        Some(text) => Some(search::Target::parse(text)?),
-    };
-    if game == game::Game::Yellow && get("--starter").is_some() {
-        return Err(
-            "--starter applies to Crystal, Red, and Blue; Yellow's starter is Pikachu".into(),
-        );
-    }
-    // Crystal's starter is chosen on Elm's table, Red and Blue's on Oak's.
-    let starter = match game {
-        game::Game::Crystal => get("--starter")
-            .map(search::CrystalStarter::parse)
-            .transpose()?
-            .unwrap_or(search::CrystalStarter::Cyndaquil),
-        _ => search::CrystalStarter::Cyndaquil,
-    };
-    let kanto_starter = match game {
-        game::Game::Red | game::Game::Blue => get("--starter")
-            .map(search::KantoStarter::parse)
-            .transpose()?
-            .unwrap_or(search::KantoStarter::Charmander),
-        _ => search::KantoStarter::Charmander,
-    };
     let admission = match get("--admission") {
         None | Some("measured") => search::Admission::Measured,
         Some("fixed") => search::Admission::Fixed,
@@ -1487,6 +1593,10 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
     }
     if delay.is_some() && from_delay.is_some() {
         return Err("--delay plays one delay and excludes --from-delay".into());
+    }
+    let another = options.contains_key("--another");
+    if another && (fresh || delay.is_some() || from_delay.is_some()) {
+        return Err("--another goes on after the delays already played and excludes --fresh, --from-delay, and --delay".into());
     }
     let save_best = match get("--save") {
         None => false,
@@ -1511,18 +1621,7 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
             driver.restore(id)?;
             id.to_owned()
         }
-        None => {
-            match game {
-                game::Game::Yellow => search::route_to_starter(&mut driver)?,
-                game::Game::Crystal => search::route_to_crystal_starter(&mut driver, starter)?,
-                game::Game::Red | game::Game::Blue => {
-                    search::route_to_kanto_starter(&mut driver, kanto_starter)?
-                }
-                game::Game::LeafGreen | game::Game::Emerald => return Err(game::unread(game)),
-            };
-            search::approach_roll(&mut driver)?;
-            driver.checkpoint(search::BASE_LABEL)?
-        }
+        None => route(&mut driver)?,
     };
     let mut unproven = None;
     let way = match earlier {
@@ -1547,13 +1646,13 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
     // Delays count from the base, so its exact state names the ledger.
     let start = find::receipt(directory, &base)?;
     let model = start.model;
-    let ledger = Ledger::open(
+    let ledger: Ledger<V> = Ledger::open(
         directory,
         &bridge.key(
             game,
             start.save_sha256,
             Some(start.state_sha256),
-            "starter".into(),
+            ledger_method,
         ),
     )?;
     let resume = !fresh && from_delay.is_none() && delay.is_none();
@@ -1562,10 +1661,12 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
     // searched for again.
     let known = ledger
         .best(target)
-        .filter(|known| resume && target.is_none_or(|target| target.met(&known.dvs)));
-    let mut progress = search::Progress::default();
+        .filter(|known| target.is_none_or(|target| known.dvs.met(&target)))
+        .filter(|_| resume && !another);
+    let mut progress = search::Progress::<V>::default();
     if resume {
         progress.skip = ledger.played();
+        progress.trainers = std::sync::Mutex::new(ledger.trainers());
     }
     progress.journal = Some(Journal::new(ledger));
     let first_delay = from_delay.unwrap_or_else(|| progress.skip.span(0, 1).start);
@@ -1587,11 +1688,11 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
     let searched = std::thread::scope(|scope| {
         let watch = interrupt::watch();
         scope.spawn(|| report_progress(progress, &done, attempts));
-        let mut played = || -> Result<search::Report> {
+        let mut played = || -> Result<search::Report<V>> {
             let again = known
                 .map(|known| {
                     let once = std::iter::once(known.delay);
-                    search::search_with(&mut driver, &base, once, target, progress)
+                    search::search_these(&mut driver, &base, choice, once, target, progress)
                 })
                 .transpose()?;
             let again = match again {
@@ -1600,11 +1701,17 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
             };
             let mut report = if let Some(delay) = delay {
                 let once = std::iter::once(delay);
-                search::search_with(&mut driver, &base, once, target, progress)?
+                search::search_these(&mut driver, &base, choice, once, target, progress)?
             } else if workers == 1 {
-                let span = progress.skip.span(first_delay, attempts);
-                let delays = span.filter(|&delay| !progress.skip.contains(delay));
-                search::search_with(&mut driver, &base, delays, target, progress)?
+                search::search_from(
+                    &mut driver,
+                    &base,
+                    choice,
+                    first_delay,
+                    attempts,
+                    target,
+                    progress,
+                )?
             } else {
                 // Branch sessions only read this one; the parallel workers do
                 // the search.
@@ -1620,7 +1727,7 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
                     target,
                     memory: Some(hostmem::sample),
                 };
-                search::search_parallel(&options, progress)?
+                search::search_parallel_for(&options, choice, progress)?
             };
             if let Some(again) = again {
                 search::join(&mut report, again);
@@ -1653,10 +1760,8 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
         report
             .best
             .as_ref()
-            .is_none_or(|best| !target.met(&best.dvs))
+            .is_none_or(|best| !best.dvs.met(target))
     });
-    // A failed save or export must not lose the report of what was found.
-    let mut export_error = None;
     if let Some(best) = &mut report.best {
         // From power-on instead of from the branch's checkpoint.
         best.replay = best.replay.take().and_then(|taken| {
@@ -1667,22 +1772,48 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
             })
         });
     }
+    // A failed save or export must not lose the report of what was found.
     let finished = match (&report.best, save_best, missed) {
-        (Some(best), true, None) => finish_best(
+        (Some(best), true, None) => Some(finish_best(
             &executable,
             backend,
             best.session.as_deref().map_or(directory, Path::new),
             best,
             target,
-        )
-        .map_err(|error| export_error = Some(error.to_string()))
-        .ok(),
+        )),
         _ => None,
     };
-    let export = finished.as_ref().map(|finished| &finished.export);
-    let mut output = serde_json::json!({ "report": report, "export": export });
+    let keep = |delay: u32| {
+        format!(
+            "pokebrute starter-search --session {} --checkpoint {} --delay {delay}{replay} --target best --save best",
+            shell_word(&directory.to_string_lossy()),
+            report.base_checkpoint
+        )
+    };
+    let mut output = serde_json::json!({ "report": report, "export": null });
+    let unfinished = match (&finished, &report.best) {
+        (Some(finished), Some(best)) => {
+            let holder = best.session.as_deref().map_or(directory, Path::new);
+            // The game may have been saved before something else failed. Its
+            // session then holds the starter, and going back to a checkpoint
+            // from before that save is refused.
+            let saved = finished.is_err()
+                && session::Session::open(holder)
+                    .is_ok_and(|held| matches!(best.dvs.saved_in(game, &held.save), Ok(Some(_))));
+            let keep = match saved {
+                true => Keep::Export(holder),
+                false => Keep::Again(keep(best.delay)),
+            };
+            tell_of_save(&mut output, finished, &keep)
+        }
+        _ => None,
+    };
+    let finished = finished.and_then(Result::ok);
     if let Some(error) = &stop_error {
         output["stop_error"] = serde_json::json!(error);
+    }
+    if progress.repeated_games() > 0 {
+        output["repeated_games"] = serde_json::json!(progress.repeated_games());
     }
     if let (Some(finished), Some(best)) = (&finished, &report.best) {
         let proven = find::Evidence {
@@ -1690,11 +1821,11 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
             bridge: &bridge,
             game,
             model,
-            method: "starter".into(),
+            method,
             start: way.as_ref().map(|way| way.start.as_slice()),
             place: Place::Party,
             species_index: finished.species_index,
-            dvs: best.dvs,
+            values: best.dvs.into(),
         }
         .publish(
             best.replay.as_ref(),
@@ -1709,13 +1840,9 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
             "A repeated delay came out differently, so this engine did not replay exactly here. The ledger's counts cannot be trusted."
         );
     }
-    if let Some(error) = export_error {
-        output["export_error"] = serde_json::json!(error);
+    if let Some(error) = unfinished {
         println!("{}", serde_json::to_string_pretty(&output)?);
-        return Err(format!(
-            "The search is printed, but its best was not saved and exported: {error}"
-        )
-        .into());
+        return Err(error.into());
     }
     if missed.is_some() {
         let attempts = report.attempts.len();
@@ -1723,17 +1850,22 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
         // The best so far may be an earlier run's, which only its delay keeps.
         let best = total.and_then(|total| total.best);
         output["note"] = serde_json::json!(match best {
-            Some(best) => format!(
-                "The target was not met in {attempts} attempts ({all} different ones from this start in all), so nothing was saved. The best was {}/{}/{}/{} at delay {}. To keep it: pokebrute starter-search --session {} --checkpoint {} --delay {} --target best --save best. To go on after the delays already played, run the same command again.",
-                best.dvs.attack,
-                best.dvs.defense,
-                best.dvs.speed,
-                best.dvs.special,
-                best.delay,
-                shell_word(&directory.to_string_lossy()),
-                report.base_checkpoint,
-                best.delay
-            ),
+            Some(best) => {
+                // With --another, the starter an earlier run found is still
+                // the best from this start.
+                let met = target.is_some_and(|target| best.dvs.met(&target));
+                format!(
+                    "{} in {attempts} attempts ({all} different ones from this start in all), so nothing was saved. The best was {} at delay {}. To keep it: {}. To go on after the delays already played, run the same command again.",
+                    if met {
+                        "The target was not met again"
+                    } else {
+                        "The target was not met"
+                    },
+                    best.dvs.describe(),
+                    best.delay,
+                    keep(best.delay)
+                )
+            }
             None => format!(
                 "The target was not met in {attempts} attempts, and no attempt gave a starter."
             ),
@@ -1745,16 +1877,11 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
         && known.delay == best.delay
         && target.is_some()
     {
-        output["note"] = serde_json::json!(format!(
-            "An earlier run from this start already met the target at delay {}, so that delay was played again. To look for another, add --from-delay {}.",
-            known.delay,
-            known.delay + 1
-        ));
+        let saved_here = finished.is_some() && best.session.is_none();
+        output["note"] = serde_json::json!(found_before(known.delay, saved_here));
     }
-    if game.gen1() && target.is_some_and(|target| target.shiny) {
-        output["note"] = serde_json::json!(
-            "Red, Blue, and Yellow show no shinies. These DVs are shiny once the Pokemon is traded to Gold, Silver, or Crystal through the Time Capsule, which keeps DVs as they are."
-        );
+    if let Some(note) = note {
+        output["note"] = serde_json::json!(note);
     }
     println!("{}", serde_json::to_string_pretty(&output)?);
     match stop_error {
@@ -1763,6 +1890,82 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
         )
         .into()),
         None => Ok(()),
+    }
+}
+
+/// How a best that was not kept is kept after all.
+enum Keep<'a> {
+    /// The command that plays its delay again and saves it.
+    Again(String),
+    /// The game in this session was saved with it.
+    Export(&'a Path),
+}
+
+/// Add what became of saving the best to the printed report, with the command
+/// that keeps it when that failed. Returns the command's own error, if it is
+/// one.
+fn tell_of_save(
+    output: &mut serde_json::Value,
+    finished: &Result<Finished>,
+    keep: &Keep<'_>,
+) -> Option<String> {
+    let finished = match finished {
+        Ok(finished) => finished,
+        Err(error) => {
+            output["export_error"] = serde_json::json!(error.to_string());
+            let (failed, note) = match keep {
+                Keep::Again(command) => (
+                    "its best was not saved and exported",
+                    format!("To keep the best: {command}"),
+                ),
+                Keep::Export(session) => (
+                    "its best, which was saved in the game, was not exported",
+                    format!(
+                        "The best was saved in the game. To export it: pokebrute export --session {}",
+                        shell_word(&session.to_string_lossy())
+                    ),
+                ),
+            };
+            output["note"] = serde_json::json!(note);
+            return Some(format!(
+                "The search is printed, but {failed}: {error}. {note}"
+            ));
+        }
+    };
+    let export = &finished.export;
+    output["export"] = serde_json::json!(export);
+    match finished.cold_boot.as_ref()? {
+        Ok(()) => {
+            output["cold_boot"] = serde_json::json!(
+                "The save was continued from power-on, and the same starter was read from the party."
+            );
+            None
+        }
+        Err(error) => {
+            output["cold_boot_error"] = serde_json::json!(error);
+            output["note"] = serde_json::json!(
+                "The best was saved in the game and exported, and it was read back from the export. Only continuing that save from power-on failed."
+            );
+            Some(format!(
+                "The best was saved and exported to {export}, but continuing that save from power-on did not show it: {error}"
+            ))
+        }
+    }
+}
+
+/// Said when the result is a starter that an earlier run found.
+fn found_before(delay: u32, saved_here: bool) -> String {
+    let again = format!(
+        "An earlier run from this start already met the target at delay {delay}, so that delay was played again."
+    );
+    if saved_here {
+        // The search plays a game from before its first Pokemon.
+        format!(
+            "{again} This session's game now holds that starter. To look for another, prepare a new session from the same ROM and save, and search there with --from-delay {}.",
+            delay + 1
+        )
+    } else {
+        format!("{again} To look for another, add --another.")
     }
 }
 
@@ -1782,8 +1985,8 @@ fn shell_word(text: &str) -> String {
 }
 
 /// Print a progress line to stderr every five seconds until `done` is set.
-fn report_progress(
-    progress: &pokebrute::search::Progress,
+fn report_progress<V: pokebrute::search::Roll>(
+    progress: &pokebrute::search::Progress<V>,
     done: &std::sync::atomic::AtomicBool,
     attempts: u32,
 ) {
@@ -1805,10 +2008,7 @@ fn report_progress(
         let best = progress
             .best()
             .map_or("none yet".to_owned(), |(delay, dvs)| {
-                format!(
-                    "{}/{}/{}/{} at delay {delay}",
-                    dvs.attack, dvs.defense, dvs.speed, dvs.special
-                )
+                format!("{} at delay {delay}", dvs.describe())
             });
         eprintln!(
             "{finished} of {attempts} attempts, {:.1} per second, {} workers, best {best}",
@@ -1819,25 +2019,21 @@ fn report_progress(
 }
 
 /// Save the chosen candidate in game from the session that holds it, export it,
-/// and confirm the export contains that starter.
-fn finish_best(
+/// and confirm the export contains that starter. For a game that asks for it,
+/// also continue the save from power-on and read the starter again.
+fn finish_best<V: pokebrute::search::Roll>(
     executable: &Path,
     backend: &Path,
     session: &Path,
-    best: &pokebrute::search::Candidate,
-    target: Option<pokebrute::search::Target>,
+    best: &pokebrute::search::Candidate<V>,
+    target: Option<V::Target>,
 ) -> Result<Finished> {
     if let Some(target) = target
-        && !target.met(&best.dvs)
+        && !best.dvs.met(&target)
     {
         return Err("Selected starter does not meet the requested target".into());
     }
-    use pokebrute::{
-        client::Client,
-        proof::Recorder,
-        routine::WorkerDriver,
-        search::{self, SearchDriver},
-    };
+    use pokebrute::{client::Client, proof::Recorder, routine::WorkerDriver, search::SearchDriver};
     let mut client = Client::spawn_headless(executable, session, backend)?;
     let mut worker = WorkerDriver::start(&mut client)?;
     let mut driver = Recorder::new(&mut worker);
@@ -1845,16 +2041,25 @@ fn finish_best(
         driver.know(&best.checkpoint, inputs);
     }
     driver.restore(&best.checkpoint)?;
-    search::save_in_game(&mut driver)?;
+    best.dvs.save(&mut driver)?;
     let end = driver.recorded();
     let path = worker.export()?;
-    let sram = game::read_bounded(Path::new(&path), game::SAVE_SIZE, "export")?;
-    let saved = session_game(session)?.inspect_save(&sram)?;
-    let species_index = match saved.party.first() {
-        Some(member) if member.dvs == best.dvs => member.species_index,
-        _ => return Err("Exported save does not contain the selected starter".into()),
-    };
+    let sram = game::read_bounded(Path::new(&path), game::MAX_SAVE_SIZE, "export")?;
+    let species_index = best
+        .dvs
+        .saved_in(session_game(session)?, &sram)?
+        .ok_or("Exported save does not contain the selected starter")?;
     client.stop()?;
+    drop(client);
+    // The starter is saved and exported by now, whatever comes of this.
+    let cold_boot = V::COLD_BOOTS.then(|| {
+        let again = || -> Result<()> {
+            let mut client = Client::spawn_headless(executable, session, backend)?;
+            best.dvs.continued(&mut WorkerDriver::start(&mut client)?)?;
+            client.stop()
+        };
+        again().map_err(|error| error.to_string())
+    });
     if let Some(session_path) = best.session.as_deref() {
         let p = Path::new(session_path);
         if p != session {
@@ -1866,6 +2071,7 @@ fn finish_best(
         species_index,
         end,
         sram_sha256: game::sha256(&sram),
+        cold_boot,
     })
 }
 
@@ -1877,6 +2083,9 @@ struct Finished {
     /// The last frame, after the save.
     end: Option<pokebrute::proof::Taken>,
     sram_sha256: String,
+    /// Whether the save, continued from power-on, showed the starter. None
+    /// when that is not checked.
+    cold_boot: Option<std::result::Result<(), String>>,
 }
 
 /// The native bridge from --backend, or else next to the executable, or else
@@ -2807,7 +3016,7 @@ fn hunt(options: &BTreeMap<String, String>) -> Result<()> {
                     Place::Opponent
                 },
                 species_index,
-                dvs,
+                values: dvs.into(),
             }
             .publish(found, saved)
         }();
@@ -3178,5 +3387,70 @@ mod tests {
         assert_eq!(until.get("--until").map(String::as_str), Some("poke-balls"));
         assert!(until.contains_key("--trace"));
         assert!(command_help("reach").contains("poke-balls"));
+    }
+
+    #[test]
+    fn a_leafgreen_report_is_refused_by_the_dv_statistics() {
+        let path = std::env::temp_dir().join(format!("pokebrute-gen3-{}.json", std::process::id()));
+        std::fs::write(&path, r#"{"report":{"game_id":"leafgreen-en-1.0"}}"#).unwrap();
+        let error = read_report(&path).unwrap_err().to_string();
+        std::fs::remove_file(&path).unwrap();
+        assert!(error.contains("cover Game Boy reports only"), "{error}");
+    }
+
+    #[test]
+    fn a_failed_save_and_a_failed_cold_boot_are_told_apart() {
+        let again = "pokebrute starter-search --delay 7 --save best";
+        let saved = |cold_boot| {
+            Ok(Finished {
+                export: "/s/save.sav".into(),
+                species_index: 4,
+                end: None,
+                sram_sha256: String::new(),
+                cold_boot,
+            })
+        };
+        let keep = Keep::Again(again.into());
+        let told = |finished: Result<Finished>, keep: &Keep<'_>| {
+            let mut output = serde_json::json!({ "export": null });
+            let error = tell_of_save(&mut output, &finished, keep);
+            (output, error.unwrap_or_default())
+        };
+        let (output, error) = told(Err("disk full".into()), &keep);
+        assert!(output["export"].is_null() && output.get("cold_boot_error").is_none());
+        assert_eq!(output["export_error"], "disk full");
+        assert!(output["note"].as_str().unwrap().ends_with(again));
+        assert!(
+            error.contains("not saved") && error.ends_with(again),
+            "{error}"
+        );
+        // Saved in the game, and then not exported: another command.
+        let held = Keep::Export(Path::new("/s/one"));
+        let (output, error) = told(Err("disk full".into()), &held);
+        let note = output["note"].as_str().unwrap();
+        assert!(note.ends_with("pokebrute export --session /s/one"));
+        assert!(!error.contains("not saved") && !error.contains("--delay"));
+
+        let (output, error) = told(saved(Some(Err("no control".into()))), &keep);
+        assert_eq!(output["export"], "/s/save.sav");
+        assert_eq!(output["cold_boot_error"], "no control");
+        assert!(output.get("export_error").is_none() && output.get("cold_boot").is_none());
+        assert!(!output["note"].as_str().unwrap().contains("pokebrute"));
+        assert!(error.contains("was saved and exported to /s/save.sav"));
+        assert!(!error.contains("not saved"), "{error}");
+
+        let (output, error) = told(saved(Some(Ok(()))), &keep);
+        assert!(output["cold_boot"].is_string() && error.is_empty());
+        let (output, error) = told(saved(None), &keep);
+        assert!(output["export"].is_string() && error.is_empty());
+        assert!(output.get("cold_boot").is_none());
+    }
+
+    #[test]
+    fn a_starter_found_before_is_followed_by_advice_that_works() {
+        let here = found_before(121, true);
+        assert!(here.contains("prepare a new session") && here.contains("--from-delay 122"));
+        let kept = found_before(121, false);
+        assert!(kept.contains("--another") && !kept.contains("--from-delay"));
     }
 }

@@ -553,7 +553,7 @@ slint::slint! {
                                 Text { text: "No games yet"; color: Theme.text; font-size: 22px; font-weight: 600; }
                                 Body { text: "Add a game file you have, with its save if you want to carry on from it. With a GB Operator plugged in, a cartridge can be read here too."; }
                                 Body { text: "Your files are copied. The originals, and the cartridge, are never changed."; }
-                                Body { text: "Works with the English versions of Red, Blue, Yellow, and Crystal. LeafGreen 1.0 and Emerald open for playing only."; color: Theme.text-dim; }
+                                Body { text: "Works with the English versions of Red, Blue, Yellow, and Crystal. LeafGreen 1.0 and Emerald open here for playing only."; color: Theme.text-dim; }
                             }
                         }
 

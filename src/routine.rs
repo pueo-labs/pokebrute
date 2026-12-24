@@ -7,7 +7,7 @@ use crate::{
     control::Owner,
     game::observe::{SNAPSHOT_BYTES, Snapshot},
     observation::{Observation, Scene},
-    protocol::{Command, MAX_RUN_FRAMES, Reply, Segment},
+    protocol::{Command, Reply, Segment},
 };
 
 pub const A: u8 = 1;
@@ -18,6 +18,10 @@ pub const RIGHT: u8 = 16;
 pub const LEFT: u8 = 32;
 pub const UP: u8 = 64;
 pub const DOWN: u8 = 128;
+
+/// Frames of one waiting request. A worker that does not answer in time is
+/// ended, and a wait must not get there on a machine that is full of other work.
+const IDLE_FRAMES: u64 = 120;
 
 /// Executes schedules and returns the observation after them.
 pub trait Driver {
@@ -70,7 +74,7 @@ impl<'a> WorkerDriver<'a> {
 
     /// Memory at the last frame played, or empty when it was not read there.
     pub fn memory(&self) -> &[u8] {
-        self.samples.get(SNAPSHOT_BYTES..).unwrap_or_default()
+        &self.samples[self.samples.len() / 2..]
     }
 
     pub fn checkpoint(&mut self, label: &str) -> Result<String> {
@@ -133,11 +137,40 @@ impl<'a> WorkerDriver<'a> {
         Ok(())
     }
 
+    fn request(&mut self, segments: &[Segment]) -> Result<Reply> {
+        self.samples.clear();
+        let reply = self.client.request(Command::Run {
+            segments: segments.to_vec(),
+            epoch: self.epoch,
+            owner: Owner::Agent,
+            video: false,
+            observe: true,
+        })?;
+        if let Some(error) = reply
+            .header
+            .error
+            .as_ref()
+            .or(reply.header.save_error.as_ref())
+        {
+            let error = error.clone();
+            return Err(error.into());
+        }
+        self.frames += segments.iter().map(|s| u64::from(s.frames)).sum::<u64>();
+        Ok(reply)
+    }
+
+    /// Run a schedule and keep the memory at its end for `memory`, for a game
+    /// that has no `Observation`.
+    pub fn play(&mut self, segments: &[Segment]) -> Result<()> {
+        self.samples = self.request(segments)?.memory;
+        Ok(())
+    }
+
     /// Run `frames` frames without input or observation.
     pub fn idle(&mut self, mut frames: u64) -> Result<()> {
         while frames > 0 {
             self.samples.clear();
-            let step = frames.min(u64::from(MAX_RUN_FRAMES));
+            let step = frames.min(IDLE_FRAMES);
             let reply = self.client.request(Command::Run {
                 segments: vec![Segment {
                     keys: 0,
@@ -218,24 +251,7 @@ impl<'a> WorkerDriver<'a> {
 
 impl Driver for WorkerDriver<'_> {
     fn run(&mut self, segments: &[Segment]) -> Result<Observation> {
-        self.samples.clear();
-        let reply = self.client.request(Command::Run {
-            segments: segments.to_vec(),
-            epoch: self.epoch,
-            owner: Owner::Agent,
-            video: false,
-            observe: true,
-        })?;
-        if let Some(error) = reply
-            .header
-            .error
-            .as_ref()
-            .or(reply.header.save_error.as_ref())
-        {
-            let error = error.clone();
-            return Err(error.into());
-        }
-        self.frames += segments.iter().map(|s| u64::from(s.frames)).sum::<u64>();
+        let reply = self.request(segments)?;
         let observation = Self::decode(&reply, self.rom.as_deref())?;
         self.samples = reply.memory;
         Ok(observation)

@@ -58,7 +58,7 @@ const OUTPUT_LIMIT: u64 = 8 * 1024 * 1024;
 const LINE_LIMIT: usize = 4 * 1024 * 1024;
 const RECORD_LIMIT: usize = 65_536;
 
-const INSTRUCTIONS: &str = "PokeBrute plays the user's own Pokemon Yellow or Crystal 1.1 ROM in a local emulator. Start with doctor, then library to see the sessions. A played tool (reach, hunt, grind, travel, starter_search) needs an explicit budget, takes the session's writer lock, and is refused while a window or another worker owns the session. Every result is the JSON the command of the same name prints. Read its stop reason before the next call: a stop is a handback, not a failure to retry blindly. There is no tool that edits a save, a DV, an item, or memory, no savestate frame search, no button stream, and no cartridge upload. A kept Pokemon is a record of what was preserved, not a claim that it is legitimate or tournament legal. An unread value is unknown, never a negative.";
+const INSTRUCTIONS: &str = "PokeBrute plays the user's own Pokemon Red, Blue, Yellow, or Crystal 1.1 ROM in a local emulator, and searches LeafGreen 1.0's starter. Start with doctor, then library to see the sessions. A played tool (reach, hunt, grind, travel, starter_search) needs an explicit budget, takes the session's writer lock, and is refused while a window or another worker owns the session. Every result is the JSON the command of the same name prints. Read its stop reason before the next call: a stop is a handback, not a failure to retry blindly. There is no tool that edits a save, a DV, an item, or memory, no savestate frame search, no button stream, and no cartridge upload. A kept Pokemon is a record of what was preserved, not a claim that it is legitimate or tournament legal. An unread value is unknown, never a negative.";
 
 type Output = Arc<Mutex<Box<dyn Write + Send>>>;
 
@@ -289,6 +289,15 @@ const SESSION: &str = "Path of the session directory, from library or prepare.";
 const SECONDS: &str =
     "Wall-clock budget in seconds. At the limit the command and its worker are stopped.";
 const STARTERS: [&str; 3] = ["chikorita", "cyndaquil", "totodile"];
+/// Every starter `starter_search` can pick; each game has three of them.
+const SEARCH_STARTERS: [&str; 6] = [
+    "chikorita",
+    "cyndaquil",
+    "totodile",
+    "charmander",
+    "squirtle",
+    "bulbasaur",
+];
 const WILD: [&str; 3] = ["fight", "flee", "catch"];
 /// The played hunt methods.
 const HUNT_METHODS: [&str; 4] = ["grass", "fish", "headbutt", "odd-egg"];
@@ -511,7 +520,7 @@ pub fn tools() -> Vec<Value> {
         tool(
             "starter_search",
             "Search starter DVs",
-            "Search the starter's DVs by playing up to the choice in isolated background copies of the session, each trying a different timing. Calling it again goes on where the last call from the same start stopped; ledger in the result counts new, repeated, and all distinct attempts. The user's save changes only with keep_best. Needs a new game (Yellow) or a save before the starter (Crystal).",
+            "Search the starter's DVs, or in LeafGreen its IVs, nature, and shininess, by playing up to the choice in isolated background copies of the session, each trying a different timing. Calling it again goes on where the last call from the same start stopped; ledger in the result counts new, repeated, and all distinct attempts. The user's save changes only with keep_best. Needs a new game (Yellow, Red, Blue, LeafGreen) or a save before the starter (Crystal).",
             false,
             &["session", "attempts"],
             |p| {
@@ -526,19 +535,24 @@ pub fn tools() -> Vec<Value> {
                 string(
                     p,
                     "target",
-                    "perfect (the game's best: Crystal 15/10/10/10 shiny, Yellow 15/15/15/15), shiny (any), best (best within the attempts), ATK,DEF,SPD,SPC (0 to 15 each), or shiny:ATK,DEF,SPD,SPC. Default: perfect.",
+                    "perfect (the game's best: Crystal 15/10/10/10 shiny, Yellow 15/15/15/15), shiny (any), best (best within the attempts), ATK,DEF,SPD,SPC (0 to 15 each), or shiny:ATK,DEF,SPD,SPC. Default: perfect. LeafGreen: shiny (the default), a nature, total:N (the least the six IVs add up to), several with commas such as shiny,timid, or best.",
                 );
                 choices(
                     p,
                     "starter",
-                    "Crystal starter. Default: cyndaquil.",
-                    &STARTERS,
+                    "Crystal: chikorita, cyndaquil (default), or totodile. Red, Blue, and LeafGreen: charmander (default), squirtle, or bulbasaur. Not for Yellow.",
+                    &SEARCH_STARTERS,
                 );
                 integer(p, "workers", "Parallel workers. Default: 1.", 1, 64);
                 boolean(
                     p,
                     "fresh",
                     "Play from the first timing again. Default: false, which goes on after the timings earlier runs from the same start played.",
+                );
+                boolean(
+                    p,
+                    "another",
+                    "Look for one more: go on after the timings already played and leave out the starter an earlier call found. Default: false. Not with fresh.",
                 );
                 boolean(
                     p,
@@ -806,6 +820,7 @@ fn plan(name: &str, given: &Map<String, Value>) -> std::result::Result<Plan, Str
                 "starter",
                 "workers",
                 "fresh",
+                "another",
                 "keep_best",
                 "max_seconds",
             ])?;
@@ -819,7 +834,7 @@ fn plan(name: &str, given: &Map<String, Value>) -> std::result::Result<Plan, Str
             if let Some(wanted) = arguments.text("target")? {
                 push(&["--target", target(wanted)?]);
             }
-            if let Some(starter) = arguments.choice("starter", &STARTERS)? {
+            if let Some(starter) = arguments.choice("starter", &SEARCH_STARTERS)? {
                 push(&["--starter", starter]);
             }
             if let Some(workers) = arguments.number("workers", 1, 64)? {
@@ -827,6 +842,9 @@ fn plan(name: &str, given: &Map<String, Value>) -> std::result::Result<Plan, Str
             }
             if arguments.flag("fresh")? {
                 push(&["--fresh"]);
+            }
+            if arguments.flag("another")? {
+                push(&["--another"]);
             }
             if arguments.flag("keep_best")? {
                 push(&["--save", "best"]);
@@ -1792,7 +1810,7 @@ mod tests {
         assert_eq!(
             planned(
                 "starter_search",
-                json!({ "session": "s", "attempts": 64, "target": "shiny", "workers": 4 })
+                json!({ "session": "s", "attempts": 64, "target": "shiny", "workers": 4, "another": true })
             )
             .unwrap(),
             [
@@ -1804,7 +1822,8 @@ mod tests {
                 "--target",
                 "shiny",
                 "--workers",
-                "4"
+                "4",
+                "--another"
             ]
         );
         assert_eq!(
