@@ -142,10 +142,29 @@ fn every_starter_is_kept_continued_and_proven() {
         client.stop().unwrap();
         drop(client);
 
-        // A saved game is not a new one.
-        let (code, _, errors) = run(&["starter-search", "--session", fresh.to_str().unwrap()]);
-        assert_eq!(code, 1);
-        assert!(errors.contains("already holds a saved game"), "{errors}");
+        // A saved game is not a new one, and neither is one whose newest
+        // save is damaged: the game goes on from the older one.
+        let mut damaged = flash.clone();
+        let slot = 14 * 4096;
+        let (older, newer) = damaged[..2 * slot].split_at_mut(slot);
+        let (older, newer) = match older[0xff8..0xffc] == [0xff; 4] {
+            true => (newer, older),
+            false => (older, newer),
+        };
+        newer.copy_from_slice(older);
+        for sector in newer.as_chunks_mut::<4096>().0 {
+            let counter = u32::from_le_bytes(sector[0xffc..].try_into().unwrap());
+            sector[0xffc..].copy_from_slice(&(counter + 1).to_le_bytes());
+        }
+        newer[5 * 4096 + 100] ^= 1;
+        let file = scratch.0.join("damaged.sav");
+        fs::write(&file, damaged).unwrap();
+        for session in [&fresh, &scratch.session(Some(&file))] {
+            let (code, _, errors) =
+                run(&["starter-search", "--session", session.to_str().unwrap()]);
+            assert_eq!(code, 1);
+            assert!(errors.contains("already holds a saved game"), "{errors}");
+        }
 
         let proof = output["proof"]["directory"].as_str().unwrap();
         let rom = rom();
@@ -287,6 +306,41 @@ fn workers_play_games_of_their_own_and_a_found_wait_replays() {
         best.dvs.describe(),
         best.delay
     );
+}
+
+#[test]
+#[ignore = "Requires the private LeafGreen ROM and built native bridge; see docs/development.md"]
+fn another_starter_is_found_without_the_first_or_a_replay() {
+    let scratch = Scratch::new("another");
+    let session = scratch.session(None);
+    let search = |more: &[&str]| {
+        let mut arguments = vec!["starter-search", "--session", session.to_str().unwrap()];
+        arguments.extend(["--target", "total:130", "--attempts", "2000"]);
+        arguments.extend(more);
+        let (code, output, errors) = run(&arguments);
+        assert_eq!(code, 0, "{errors}");
+        output
+    };
+    let mut found = BTreeSet::new();
+    let first = search(&[]);
+    assert!(found.insert(first["report"]["best"]["delay"].as_u64().unwrap()));
+    // The same command gives the same starter and says how to go on.
+    let again = search(&[]);
+    assert_eq!(
+        again["report"]["best"]["starter"],
+        first["report"]["best"]["starter"]
+    );
+    assert!(again["note"].as_str().unwrap().contains("--another"));
+    for _ in 0..3 {
+        let next = search(&["--another"]);
+        assert_eq!(next["report"]["ledger"]["repeated"], 0);
+        assert!(found.insert(next["report"]["best"]["delay"].as_u64().unwrap()));
+    }
+    // Once one is saved here, this session has no new game to search.
+    let saved = search(&["--save", "best"]);
+    let note = saved["note"].as_str().unwrap();
+    assert!(note.contains("prepare a new session"), "{note}");
+    println!("found at {found:?}");
 }
 
 #[cfg(unix)]

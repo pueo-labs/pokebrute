@@ -29,6 +29,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod admission;
 pub mod leafgreen;
 mod roll;
 pub use roll::{Attempt, Candidate, Roll};
@@ -185,10 +186,10 @@ pub struct Report<V: Roll = Dvs> {
 pub enum Admission {
     /// Run exactly the requested count.
     Fixed,
-    /// Admit one worker at a time, up to the requested count, while each new
-    /// worker adds at least half of the average worker's measured throughput
-    /// (a short window is measured once more before a worker is retired)
-    /// and the host still has room for that worker plus one of the same size.
+    /// Admit more workers, up to the requested count, while they add enough
+    /// measured throughput and the host has room for one more of the same
+    /// size. Workers that add too little rest, and are compared with again
+    /// later.
     Measured,
 }
 
@@ -203,7 +204,8 @@ pub struct AdmissionReport {
     pub mode: Admission,
     pub requested: u32,
     /// Workers kept running. For a measured search this is the supported
-    /// count for this search on this host at the time.
+    /// count for this search on this host at the time, without workers that
+    /// were resting when the search ended.
     pub admitted: u32,
     pub reason: String,
     /// Logical CPUs available to admission: one fewer than the host reports,
@@ -1521,7 +1523,16 @@ impl Cursor {
             }
             _ => {
                 self.at = None;
-                if let Some(trainer) = V::enter(driver, choice, &self.base, game)?
+                let mut opening = Stoppable {
+                    inner: &mut *driver,
+                    stopped: &stopped,
+                    refused: false,
+                };
+                let entered = V::enter(&mut opening, choice, &self.base, game);
+                if opening.refused {
+                    return Ok(Reached::Stopped);
+                }
+                if let Some(trainer) = entered?
                     && !progress.claim(trainer, game)
                 {
                     return Ok(Reached::Repeat);
@@ -1548,6 +1559,84 @@ impl Cursor {
     }
 }
 
+/// A driver for the way to a new game's first delay, which takes seconds. It
+/// plays nothing more once `stopped`, so that the way ends there.
+struct Stoppable<'a, D, F> {
+    inner: &'a mut D,
+    stopped: F,
+    /// Something was not played because of a stop.
+    refused: bool,
+}
+
+impl<D, F: Fn() -> bool> Stoppable<'_, D, F> {
+    fn check(&mut self) -> Result<()> {
+        if (self.stopped)() {
+            self.refused = true;
+            return Err("The search was stopped".into());
+        }
+        Ok(())
+    }
+}
+
+impl<D: Driver, F: Fn() -> bool> Driver for Stoppable<'_, D, F> {
+    fn run(&mut self, segments: &[Segment]) -> Result<Observation> {
+        self.check()?;
+        self.inner.run(segments)
+    }
+
+    fn frames(&self) -> u64 {
+        self.inner.frames()
+    }
+}
+
+impl<D: SearchDriver, F: Fn() -> bool> SearchDriver for Stoppable<'_, D, F> {
+    fn game(&self) -> crate::game::Game {
+        self.inner.game()
+    }
+
+    fn restore(&mut self, checkpoint: &str) -> Result<()> {
+        self.inner.restore(checkpoint)
+    }
+
+    fn mark(&mut self) -> Result<()> {
+        self.inner.mark()
+    }
+
+    fn rewind(&mut self) -> Result<()> {
+        self.inner.rewind()
+    }
+
+    fn idle(&mut self, frames: u64) -> Result<()> {
+        self.check()?;
+        self.inner.idle(frames)
+    }
+
+    fn checkpoint(&mut self, label: &str) -> Result<String> {
+        self.inner.checkpoint(label)
+    }
+
+    fn play(&mut self, segments: &[Segment]) -> Result<()> {
+        self.check()?;
+        self.inner.play(segments)
+    }
+
+    fn alive(&mut self) -> bool {
+        self.inner.alive()
+    }
+
+    fn memory(&self) -> &[u8] {
+        self.inner.memory()
+    }
+
+    fn recorded(&self) -> Option<Taken> {
+        self.inner.recorded()
+    }
+
+    fn note_match(&mut self) {
+        self.inner.note_match();
+    }
+}
+
 /// Hands out delays to a search's workers, each delay once.
 ///
 /// Where every delay is in one game, a worker takes the next one whenever it
@@ -1561,6 +1650,11 @@ struct Share<'a, V: Roll> {
     end: u32,
     /// Attempts left, where whole games are taken.
     left: AtomicU32,
+    /// What workers that ended early left of their games, for others to play.
+    unfinished: Mutex<Vec<std::ops::Range<u32>>>,
+    /// Games handed back at any time. A game that ends a second worker is not
+    /// handed back again, so it cannot end them all.
+    handed_back: Mutex<BTreeSet<u32>>,
 }
 
 impl<'a, V: Roll> Share<'a, V> {
@@ -1578,6 +1672,8 @@ impl<'a, V: Roll> Share<'a, V> {
             next: AtomicU32::new(start),
             end,
             left: AtomicU32::new(attempts),
+            unfinished: Mutex::default(),
+            handed_back: Mutex::default(),
         }
     }
 
@@ -1591,55 +1687,96 @@ impl<'a, V: Roll> Share<'a, V> {
     }
 
     /// One worker's delays.
-    fn delays(&self) -> impl Iterator<Item = u32> {
-        let mut own = 0..0;
-        let mut last = None;
-        std::iter::from_fn(move || {
-            let returned = lock(&self.progress.returned).pop_first();
-            if returned.is_some() {
-                return returned;
-            }
-            if Self::WHOLE_GAMES {
-                return self.next_in_own_game(&mut own, &mut last);
-            }
-            loop {
-                let delay = self.next.fetch_add(1, Ordering::Relaxed);
-                if delay >= self.end {
-                    return None;
-                }
-                if !self.progress.skip.contains(delay) {
-                    return Some(delay);
-                }
-            }
-        })
+    fn delays(&self) -> Delays<'_, 'a, V> {
+        Delays {
+            share: self,
+            own: 0..0,
+            last: None,
+        }
     }
+}
 
-    fn next_in_own_game(
-        &self,
-        own: &mut std::ops::Range<u32>,
-        last: &mut Option<u32>,
-    ) -> Option<u32> {
-        // The delay that showed its game to be a repeat was not played.
-        if last.take().is_some_and(|last| self.progress.repeats(last)) {
-            self.left.fetch_add(1, Ordering::Relaxed);
-            *own = 0..0;
+/// One worker's delays. What is left of its own game when the worker ends goes
+/// back to the share.
+struct Delays<'s, 'a, V: Roll> {
+    share: &'s Share<'a, V>,
+    /// What is left of the game this worker plays, where it takes whole ones.
+    own: std::ops::Range<u32>,
+    /// The delay it took of that game last.
+    last: Option<u32>,
+}
+
+impl<V: Roll> Iterator for Delays<'_, '_, V> {
+    type Item = u32;
+
+    fn next(&mut self) -> Option<u32> {
+        let share = self.share;
+        let returned = lock(&share.progress.returned).pop_first();
+        if returned.is_some() {
+            return returned;
+        }
+        if Share::<V>::WHOLE_GAMES {
+            return self.next_in_own_game();
         }
         loop {
-            let skipped =
-                |delay: &u32| *delay < self.first_delay || self.progress.skip.contains(*delay);
-            if let Some(delay) = own.find(|delay| !skipped(delay)) {
-                let take = |left: u32| left.checked_sub(1);
-                let order = Ordering::Relaxed;
-                self.left.try_update(order, order, take).ok()?;
-                *last = Some(delay);
+            let delay = share.next.fetch_add(1, Ordering::Relaxed);
+            if delay >= share.end {
+                return None;
+            }
+            if !share.progress.skip.contains(delay) {
                 return Some(delay);
             }
-            let game = self.next.fetch_add(1, Ordering::Relaxed);
-            if game >= self.end {
+        }
+    }
+}
+
+impl<V: Roll> Delays<'_, '_, V> {
+    /// The delay that showed its game to be a repeat was not played, and
+    /// neither is the rest of that game.
+    fn pass_over_a_repeat(&mut self) {
+        let progress = self.share.progress;
+        if self.last.take().is_some_and(|last| progress.repeats(last)) {
+            self.share.left.fetch_add(1, Ordering::Relaxed);
+            self.own = 0..0;
+        }
+    }
+
+    fn next_in_own_game(&mut self) -> Option<u32> {
+        self.pass_over_a_repeat();
+        let share = self.share;
+        loop {
+            let skipped =
+                |delay: &u32| *delay < share.first_delay || share.progress.skip.contains(*delay);
+            if let Some(delay) = self.own.find(|delay| !skipped(delay)) {
+                let take = |left: u32| left.checked_sub(1);
+                let order = Ordering::Relaxed;
+                if share.left.try_update(order, order, take).is_err() {
+                    self.own = 0..0;
+                    return None;
+                }
+                self.last = Some(delay);
+                return Some(delay);
+            }
+            if let Some(rest) = lock(&share.unfinished).pop() {
+                self.own = rest;
+                continue;
+            }
+            let game = share.next.fetch_add(1, Ordering::Relaxed);
+            if game >= share.end {
                 return None;
             }
             let first = game * V::GAME_DELAYS;
-            *own = first..first.saturating_add(V::GAME_DELAYS).min(MAX_ATTEMPTS);
+            self.own = first..first.saturating_add(V::GAME_DELAYS).min(MAX_ATTEMPTS);
+        }
+    }
+}
+
+impl<V: Roll> Drop for Delays<'_, '_, V> {
+    fn drop(&mut self) {
+        self.pass_over_a_repeat();
+        let (game, _) = game_of::<V>(self.own.start);
+        if !self.own.is_empty() && lock(&self.share.handed_back).insert(game) {
+            lock(&self.share.unfinished).push(self.own.clone());
         }
     }
 }
@@ -1652,6 +1789,23 @@ struct Tally<V: Roll> {
     frames: u64,
     /// Why the worker stopped before the search ended.
     failure: Option<String>,
+}
+
+impl Slot {
+    /// Between two attempts: wait here for as long as the worker is asked to
+    /// rest, unless `ended`.
+    fn take_rest(&self, workers: &AtomicU32, ended: impl Fn() -> bool) {
+        if !self.rest.load(Ordering::Acquire) {
+            return;
+        }
+        workers.fetch_sub(1, Ordering::Relaxed);
+        self.resting.store(true, Ordering::Release);
+        while self.rest.load(Ordering::Acquire) && !ended() {
+            thread::sleep(Duration::from_millis(10));
+        }
+        self.resting.store(false, Ordering::Release);
+        workers.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Consecutive failed attempts after which a worker stops, so a broken
@@ -1669,6 +1823,10 @@ struct Start<'a, V: Roll> {
 struct Slot {
     /// Asks the worker to stop taking delays.
     retire: AtomicBool,
+    /// Asks the worker to take no delay for now.
+    rest: AtomicBool,
+    /// The worker is doing so.
+    resting: AtomicBool,
     /// Attempts this worker finished.
     finished: AtomicU32,
     /// The worker ran and found no delay left to take.
@@ -1711,7 +1869,13 @@ fn run_attempts<V: Roll>(
     };
     let mut failures = 0;
     let mut played = Batch::new(progress.journal.as_ref());
-    while !progress.stopped() && !slot.retire.load(Ordering::Acquire) {
+    let ended = || progress.stopped() || slot.retire.load(Ordering::Acquire);
+    while !ended() {
+        if slot.rest.load(Ordering::Acquire) {
+            played.hand_over();
+            slot.take_rest(&progress.workers, ended);
+            continue;
+        }
         let Some(delay) = delays.next() else {
             break;
         };
@@ -1721,8 +1885,7 @@ fn run_attempts<V: Roll>(
             dvs: None,
             failure: None,
         };
-        let stopped = || progress.stopped() || slot.retire.load(Ordering::Acquire);
-        let result = match cursor.seek(driver, choice, delay, progress, stopped) {
+        let result = match cursor.seek(driver, choice, delay, progress, ended) {
             Ok(Reached::Delay) => V::attempt(driver, choice, &mut plan),
             Ok(Reached::Repeat) => continue,
             Ok(Reached::Stopped) => {
@@ -2016,128 +2179,6 @@ pub struct Parallel<'a, V: Roll = Dvs> {
     pub memory: Option<fn(u32) -> Option<MemorySample>>,
 }
 
-/// Next step of measured admission after the latest measurement.
-#[derive(Debug, PartialEq)]
-enum Decision {
-    Admit,
-    Hold(String),
-    /// The newest workers added too little in one window; measure the same
-    /// count once more before deciding, since one window can be noisy.
-    Confirm,
-    /// The newest workers added too little in two windows; retire them and
-    /// hold.
-    Retire(String),
-}
-
-/// How much of an average worker's throughput each new worker must add. Each
-/// worker waits through the delays the others take, so the later ones of a
-/// group always add less than the first, and a group is asked for less.
-fn worthwhile(added: u32) -> f64 {
-    if added == 1 { 0.5 } else { 0.2 }
-}
-
-/// Workers to start next: as many as are running, so that a search on a free
-/// host reaches full speed in a few windows. It is never more than the
-/// request, the CPU budget, or what the memory reading has room for beside
-/// the foreground's reserve, and always at least one.
-fn group(
-    running: usize,
-    requested: usize,
-    cpu_limit: usize,
-    memory: Option<MemorySample>,
-) -> usize {
-    let room = memory
-        .filter(|sample| sample.worker_resident > 0)
-        .map_or(usize::MAX, |sample| {
-            usize::try_from(sample.available / sample.worker_resident)
-                .unwrap_or(usize::MAX)
-                .saturating_sub(1)
-        });
-    running
-        .min(requested.min(cpu_limit).saturating_sub(running))
-        .min(room)
-        .max(1)
-}
-
-/// Decide from measured throughput whether to admit more workers. A new
-/// worker must add at least half of the average worker's throughput before
-/// it joined, and workers admitted together a fifth each. One short window is measured again at the same count, and the
-/// two windows are averaged; a worker is retired only when that average is
-/// still short, which means the host is saturated.
-fn decide(
-    steps: &[AdmissionStep],
-    requested: usize,
-    cpu_limit: usize,
-    memory: Option<MemorySample>,
-) -> Decision {
-    let Some(current) = steps.last() else {
-        return Decision::Admit;
-    };
-    // Windows at one worker count are averaged; a second window at the
-    // newest count is the confirmation of a short first one.
-    let mean_at = |workers: u32| {
-        let windows: Vec<f64> = steps
-            .iter()
-            .filter(|step| step.workers == workers)
-            .map(|step| step.attempts_per_second)
-            .collect();
-        (
-            windows.iter().sum::<f64>() / windows.len() as f64,
-            windows.len(),
-        )
-    };
-    let (measured, windows) = mean_at(current.workers);
-    let confirming = windows > 1;
-    let before = steps
-        .iter()
-        .rev()
-        .find(|step| step.workers < current.workers);
-    if let Some(previous) = before {
-        let (baseline, _) = mean_at(previous.workers);
-        let share = baseline / f64::from(previous.workers);
-        let added = f64::from(current.workers - previous.workers);
-        if measured - baseline < share * added * worthwhile(current.workers - previous.workers) {
-            if !confirming {
-                return Decision::Confirm;
-            }
-            return Decision::Retire(format!(
-                "throughput stopped rising: {:.1} attempts per second with {} workers, {:.1} with {} over two windows",
-                baseline, previous.workers, measured, current.workers
-            ));
-        }
-    }
-    let workers = current.workers as usize;
-    if workers >= requested {
-        Decision::Hold("requested count reached".into())
-    } else if workers >= cpu_limit {
-        Decision::Hold(format!(
-            "CPU budget reached: {cpu_limit} workers, with one logical CPU kept for the foreground"
-        ))
-    } else if let Some(reason) = memory.and_then(memory_limit) {
-        Decision::Hold(reason)
-    } else {
-        Decision::Admit
-    }
-}
-
-/// Hold when available memory cannot cover another worker and still leave a
-/// reserve of that worker's measured resident size for the foreground.
-fn memory_limit(sample: MemorySample) -> Option<String> {
-    let needed = sample.worker_resident.saturating_mul(2);
-    if sample.worker_resident == 0 || sample.available >= needed {
-        None
-    } else {
-        Some(format!(
-            "memory budget: {} bytes available, newest worker resident {}, with one worker of that size kept for the foreground",
-            sample.available, sample.worker_resident
-        ))
-    }
-}
-
-/// Admission measures throughput over at least this long and 20 attempts per
-/// worker, and at most `MAX_WINDOW`.
-const MIN_WINDOW: Duration = Duration::from_secs(1);
-
 fn read_memory(read: Option<fn(u32) -> Option<MemorySample>>, slot: &Slot) -> Option<MemorySample> {
     let pid = slot.pid.load(Ordering::Acquire);
     if pid == 0 {
@@ -2146,9 +2187,84 @@ fn read_memory(read: Option<fn(u32) -> Option<MemorySample>>, slot: &Slot) -> Op
     read?(pid).filter(|sample| sample.worker_resident > 0)
 }
 
-const MAX_WINDOW: Duration = Duration::from_secs(30);
-
 type Handle<'scope, V> = thread::ScopedJoinHandle<'scope, Result<Tally<V>>>;
+
+/// The workers of a running search, for measured admission.
+struct Team<'t, 'scope, V: Roll> {
+    spawn: &'t dyn Fn(usize) -> Handle<'scope, V>,
+    handles: Vec<Handle<'scope, V>>,
+    /// Attempts each worker had finished when it was started or last woken.
+    woken: Vec<u32>,
+    slots: &'t [Slot],
+    progress: &'t Progress<V>,
+    share: &'t Share<'t, V>,
+    memory: Option<fn(u32) -> Option<MemorySample>>,
+    since: Instant,
+}
+
+impl<V: Roll> admission::Crew for Team<'_, '_, V> {
+    fn start(&mut self, workers: usize) {
+        let from = self.handles.len();
+        self.handles
+            .extend((from..from + workers).map(|index| (self.spawn)(index)));
+        self.woken.resize(self.handles.len(), 0);
+    }
+
+    fn rest(&mut self, workers: std::ops::Range<usize>, rest: bool) {
+        for index in workers {
+            let slot = &self.slots[index];
+            self.woken[index] = slot.finished.load(Ordering::Relaxed);
+            slot.rest.store(rest, Ordering::Release);
+        }
+    }
+
+    fn retire(&mut self, workers: std::ops::Range<usize>) {
+        for slot in &self.slots[workers] {
+            slot.retire.store(true, Ordering::Release);
+        }
+    }
+
+    fn resting(&self, worker: usize) -> bool {
+        self.slots[worker].resting.load(Ordering::Acquire)
+    }
+
+    fn played(&self, worker: usize) -> bool {
+        self.slots[worker].finished.load(Ordering::Relaxed) > self.woken[worker]
+    }
+
+    fn ended(&self, worker: usize) -> bool {
+        self.handles[worker].is_finished()
+    }
+
+    fn failed_to_start(&self, worker: usize) -> bool {
+        let slot = &self.slots[worker];
+        self.ended(worker)
+            && slot.finished.load(Ordering::Relaxed) == 0
+            && !slot.unneeded.load(Ordering::Acquire)
+    }
+
+    fn over(&self) -> bool {
+        self.progress.stopped()
+            || self.share.over()
+            || self.handles.iter().all(|handle| handle.is_finished())
+    }
+
+    fn finished(&self) -> u32 {
+        self.progress.finished.load(Ordering::Relaxed)
+    }
+
+    fn memory(&self, worker: usize) -> Option<MemorySample> {
+        read_memory(self.memory, &self.slots[worker])
+    }
+
+    fn now(&self) -> Duration {
+        self.since.elapsed()
+    }
+
+    fn wait(&mut self) {
+        thread::sleep(Duration::from_millis(50));
+    }
+}
 
 /// Run attempts across isolated headless workers. Each worker owns a session
 /// branched from the `base` checkpoint of `parent` and takes the next untried
@@ -2199,9 +2315,6 @@ pub fn search_parallel_for<V: Roll>(
         .saturating_sub(1)
         .max(1);
     let slots: Vec<Slot> = (0..workers).map(|_| Slot::default()).collect();
-    let over = |handles: &[Handle<'_, V>]| {
-        progress.stopped() || share.over() || handles.iter().all(|handle| handle.is_finished())
-    };
     let (outcomes, admitted) = thread::scope(|scope| {
         let spawn = |index: usize| -> Handle<'_, V> {
             let (share, slot) = (&share, &slots[index]);
@@ -2255,96 +2368,34 @@ pub fn search_parallel_for<V: Roll>(
                 Ok(tally)
             })
         };
-        let mut handles = Vec::new();
-        let mut steps = Vec::new();
-        let mut memory_available = None;
-        let mut worker_resident = None;
-        let mut failed_startup: usize = 0;
-        let reason = match admission {
-            Admission::Fixed => {
-                handles.extend((0..workers).map(spawn));
-                "fixed count".to_owned()
-            }
-            Admission::Measured => {
-                handles.push(spawn(0));
-                // The workers admitted last, measured and retired together.
-                let mut newest = 0..1;
-                loop {
-                    // Measure once each new worker has finished its first
-                    // attempt, which includes its startup and plan learning.
-                    let started = |index: usize| slots[index].finished.load(Ordering::Relaxed) >= 1;
-                    let running = || newest.clone().all(started);
-                    let lost = |handles: &[Handle<'_, V>]| {
-                        newest
-                            .clone()
-                            .filter(|&index| {
-                                handles[index].is_finished()
-                                    && !started(index)
-                                    && !slots[index].unneeded.load(Ordering::Acquire)
-                            })
-                            .count()
-                    };
-                    if !wait_until(running, || over(&handles) || lost(&handles) > 0) {
-                        let failed = lost(&handles);
-                        if failed > 0 {
-                            failed_startup += failed;
-                            break "a worker failed during startup while admitting".to_owned();
-                        }
-                        break "the search ended while admitting".to_owned();
-                    }
-                    let from = Instant::now();
-                    let count = progress.finished.load(Ordering::Relaxed);
-                    let enough = || {
-                        let done = progress.finished.load(Ordering::Relaxed) - count;
-                        let elapsed = from.elapsed();
-                        (elapsed >= MIN_WINDOW && done as usize >= 20 * handles.len())
-                            || elapsed >= MAX_WINDOW
-                    };
-                    if !wait_until(enough, || over(&handles)) {
-                        break "the search ended while admitting".to_owned();
-                    }
-                    let done = progress.finished.load(Ordering::Relaxed) - count;
-                    steps.push(AdmissionStep {
-                        workers: u32::try_from(handles.len()).unwrap_or(u32::MAX),
-                        attempts_per_second: f64::from(done) / from.elapsed().as_secs_f64(),
-                    });
-                    let sample = read_memory(memory, &slots[newest.end - 1]);
-                    if let Some(sample) = sample {
-                        memory_available = Some(sample.available);
-                        worker_resident = Some(sample.worker_resident);
-                    }
-                    match decide(&steps, workers, cpu_limit, sample) {
-                        Decision::Admit => {
-                            let from = handles.len();
-                            newest = from..from + group(from, workers, cpu_limit, sample);
-                            handles.extend(newest.clone().map(spawn));
-                        }
-                        Decision::Confirm => {}
-                        Decision::Hold(reason) => break reason,
-                        Decision::Retire(reason) => {
-                            for slot in &slots[newest.clone()] {
-                                slot.retire.store(true, Ordering::Release);
-                            }
-                            break reason;
-                        }
-                    }
-                }
-            }
+        let mut team = Team {
+            spawn: &spawn,
+            handles: Vec::new(),
+            woken: Vec::new(),
+            slots: &slots,
+            progress,
+            share: &share,
+            memory,
+            since: started,
         };
-        let retired = slots
-            .iter()
-            .filter(|slot| slot.retire.load(Ordering::Acquire))
-            .count();
+        use admission::Crew as _;
+        let done = match admission {
+            Admission::Fixed => {
+                team.start(workers);
+                admission::Admitted::fixed(workers)
+            }
+            Admission::Measured => admission::admit(&mut team, workers, cpu_limit),
+        };
+        let handles = team.handles;
         let admitted = AdmissionReport {
             mode: admission,
             requested: u32::try_from(workers).unwrap_or(u32::MAX),
-            admitted: u32::try_from(handles.len().saturating_sub(retired + failed_startup))
-                .unwrap_or(u32::MAX),
-            reason,
+            admitted: u32::try_from(done.admitted).unwrap_or(u32::MAX),
+            reason: done.reason,
             cpu_limit: u32::try_from(cpu_limit).unwrap_or(u32::MAX),
-            steps,
-            memory_available,
-            worker_resident,
+            steps: done.steps,
+            memory_available: done.memory.map(|sample| sample.available),
+            worker_resident: done.memory.map(|sample| sample.worker_resident),
         };
         let outcomes: Vec<Result<Tally<V>>> = handles
             .into_iter()
@@ -2397,20 +2448,6 @@ pub fn join<V: Roll>(report: &mut Report<V>, again: Report<V>) {
         let _ = session::remove_branch(Path::new(&session));
     }
 }
-
-/// Poll `condition` until it holds (true) or `over` does first (false).
-fn wait_until(condition: impl Fn() -> bool, over: impl Fn() -> bool) -> bool {
-    loop {
-        if condition() {
-            return true;
-        }
-        if over() {
-            return false;
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
-}
-
 fn cursor_line(observation: &Observation) -> Option<&str> {
     observation
         .menu
@@ -3126,6 +3163,122 @@ mod tests {
     }
 
     #[test]
+    fn a_game_left_unfinished_is_finished_by_another_worker() {
+        let progress = Progress::<Toy>::default();
+        let share = Share::new(&progress, 0, 1000);
+        let first: Vec<u32> = share.delays().take(3).collect();
+        assert_eq!(first, [0, 1, 2]);
+        let mut second = share.delays();
+        assert_eq!(second.next(), Some(3));
+        // One that is playing its own game goes on with it, and nobody plays
+        // a delay twice.
+        let mut third = share.delays();
+        assert_eq!(third.next(), Some(10));
+        assert_eq!(
+            second.by_ref().take(6).collect::<Vec<_>>(),
+            [4, 5, 6, 7, 8, 9]
+        );
+        assert_eq!((second.next(), third.next()), (Some(20), Some(11)));
+        // A game that ends a second worker is not handed on again.
+        drop(third);
+        let mut fourth = share.delays();
+        assert_eq!(fourth.next(), Some(12));
+        drop(fourth);
+        assert_eq!(share.delays().next(), Some(30));
+    }
+
+    #[test]
+    fn a_whole_game_passes_over_the_delays_that_were_played() {
+        let scratch = crate::testkit::Scratch::new("toy-skip");
+        let key = ledger::Key {
+            schema_version: ledger::SCHEMA_VERSION,
+            schedule_version: ledger::SCHEDULE_VERSION,
+            rom_sha256: "rom".into(),
+            engine: "engine".into(),
+            bridge_abi: 1,
+            bridge_sha256: "bridge".into(),
+            start_sha256: "start".into(),
+            state_sha256: None,
+            method: "starter".into(),
+        };
+        let played = [0, 1, 2, 5, 9, 10, 11, 31].map(|delay| (delay, Some(Toy(outcome(delay)))));
+        let mut ledger = ledger::Ledger::open(&scratch.0, &key).unwrap();
+        ledger.add(played.to_vec());
+        let progress = Progress::<Toy> {
+            skip: ledger.played(),
+            ..Progress::default()
+        };
+        let first = progress.skip.span(0, 1).start;
+        assert_eq!(first, 3);
+        let mut emulator = Emulator::default();
+        let report = search_from(&mut emulator, "base", (), first, 14, None, &progress).unwrap();
+        let delays: Vec<u32> = report.attempts.iter().map(|a| a.delay).collect();
+        // Game 2 repeats game 0 and is passed over whole.
+        assert_eq!(delays, [3, 4, 6, 7, 8, 12, 13, 14, 15, 16, 17, 18, 19, 30]);
+    }
+
+    #[test]
+    fn a_stop_ends_the_way_to_a_new_game() {
+        let progress = Progress::<Toy>::default();
+        let mut emulator = Emulator::default();
+        let mut cursor = Cursor {
+            base: "base".into(),
+            at: None,
+        };
+        let looks = std::cell::Cell::new(0);
+        let stopped = || looks.replace(looks.get() + 1) == 0;
+        let reached = cursor.seek(&mut emulator, (), 30, &progress, stopped);
+        assert_eq!(reached.unwrap(), Reached::Stopped);
+        // The game was not entered, so its trainer is not known.
+        assert_eq!(emulator.restores, 1);
+        assert!(lock(&progress.trainers).is_empty());
+        let reached = cursor.seek(&mut emulator, (), 30, &progress, || false);
+        assert_eq!(reached.unwrap(), Reached::Delay);
+        assert_eq!(emulator.restores, 2);
+    }
+
+    #[test]
+    fn a_resting_worker_takes_no_delay_until_it_is_woken() {
+        let slot = &Slot::default();
+        let progress = &Progress::<Toy>::default();
+        progress.workers.store(1, Ordering::Relaxed);
+        slot.rest.store(true, Ordering::Release);
+        let wait_for = |condition: &dyn Fn() -> bool| {
+            let from = Instant::now();
+            while !condition() {
+                assert!(from.elapsed() < Duration::from_secs(60));
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        thread::scope(|scope| {
+            let worker = scope.spawn(move || {
+                let from = Start {
+                    base: "base",
+                    choice: (),
+                };
+                let mut emulator = Emulator::default();
+                run_attempts(&mut emulator, from, 0..5, None, progress, slot, None)
+            });
+            wait_for(&|| slot.resting.load(Ordering::Acquire));
+            assert_eq!(progress.workers.load(Ordering::Relaxed), 0);
+            thread::sleep(Duration::from_millis(50));
+            assert_eq!(slot.finished.load(Ordering::Relaxed), 0);
+            slot.rest.store(false, Ordering::Release);
+            assert_eq!(worker.join().unwrap().attempts.len(), 5);
+            assert_eq!(progress.workers.load(Ordering::Relaxed), 1);
+            // A search that ends does not wait for the ones that rest.
+            slot.rest.store(true, Ordering::Release);
+            let worker = scope.spawn(move || {
+                slot.take_rest(&progress.workers, || progress.stopped());
+            });
+            wait_for(&|| slot.resting.load(Ordering::Acquire));
+            progress.cancel.store(true, Ordering::Release);
+            worker.join().unwrap();
+            assert_eq!(progress.workers.load(Ordering::Relaxed), 1);
+        });
+    }
+
+    #[test]
     fn a_failing_worker_stops_without_using_up_the_search() {
         let mut emulator = Emulator {
             fail_from: Some(3),
@@ -3175,156 +3328,6 @@ mod tests {
         );
         assert!(tally.attempts.is_empty());
         assert_eq!(next.load(Ordering::Relaxed), 0);
-    }
-
-    #[test]
-    fn admission_doubles_within_every_budget() {
-        let memory = |available, worker_resident| {
-            Some(MemorySample {
-                available,
-                worker_resident,
-            })
-        };
-        let mut running = 1;
-        let mut counts = vec![running];
-        while running < 12 {
-            running += group(running, 12, 15, None);
-            counts.push(running);
-        }
-        assert_eq!(counts, vec![1, 2, 4, 8, 12]);
-        assert_eq!(group(8, 16, 15, None), 7);
-        // Room for five more, with one kept for the foreground.
-        assert_eq!(group(8, 16, 15, memory(600, 100)), 5);
-        // `decide` holds before this point; a single worker is the floor.
-        assert_eq!(group(8, 16, 15, memory(100, 100)), 1);
-        assert_eq!(group(4, 16, 15, memory(1 << 40, 0)), 4);
-
-        let step = |workers, attempts_per_second| AdmissionStep {
-            workers,
-            attempts_per_second,
-        };
-        // Measured on Crystal: 1,041 a second with 4, 1,531 with 8.
-        assert_eq!(
-            decide(&[step(4, 1041.0), step(8, 1531.0)], 16, 15, None),
-            Decision::Admit
-        );
-        // Seven more that add nothing are all retired, after a second look.
-        assert_eq!(
-            decide(&[step(8, 1531.0), step(15, 1542.0)], 16, 15, None),
-            Decision::Confirm
-        );
-        assert!(matches!(
-            decide(
-                &[step(8, 1531.0), step(15, 1542.0), step(15, 1560.0)],
-                16,
-                15,
-                None
-            ),
-            Decision::Retire(_)
-        ));
-    }
-
-    #[test]
-    fn admission_stops_where_a_worker_adds_less_than_half_a_share() {
-        let step = |workers, attempts_per_second| AdmissionStep {
-            workers,
-            attempts_per_second,
-        };
-        assert_eq!(decide(&[], 8, 15, None), Decision::Admit);
-        assert_eq!(decide(&[step(1, 5.5)], 8, 15, None), Decision::Admit);
-        // 5.5 per worker; the second worker adds 6.1, well over 2.75.
-        assert_eq!(
-            decide(&[step(1, 5.5), step(2, 11.6)], 8, 15, None),
-            Decision::Admit
-        );
-        // 43.3 with 12 is 3.6 per worker; a 13th adding 0.7 is measured
-        // again, and retired when the second window is also short.
-        assert_eq!(
-            decide(&[step(12, 43.3), step(13, 44.0)], 16, 15, None),
-            Decision::Confirm
-        );
-        assert!(matches!(
-            decide(
-                &[step(12, 43.3), step(13, 44.0), step(13, 44.4)],
-                16,
-                15,
-                None
-            ),
-            Decision::Retire(_)
-        ));
-        // Lower throughput after adding a worker also retires it, after
-        // the confirmation window.
-        assert!(matches!(
-            decide(&[step(3, 16.0), step(4, 15.0), step(4, 15.5)], 8, 15, None),
-            Decision::Retire(_)
-        ));
-        // Known bad from a real Crystal search: one noisy window at 3
-        // workers (25.0 against a share of 11.0) must not end admission.
-        assert_eq!(
-            decide(&[step(1, 11.7), step(2, 22.0), step(3, 25.0)], 16, 15, None),
-            Decision::Confirm
-        );
-        assert_eq!(
-            decide(
-                &[step(1, 11.7), step(2, 22.0), step(3, 25.0), step(3, 34.0)],
-                16,
-                15,
-                None
-            ),
-            Decision::Admit
-        );
-        // A true plateau still retires: 60 with 6, then 63 twice with 7.
-        assert!(matches!(
-            decide(&[step(6, 60.0), step(7, 63.0), step(7, 63.0)], 16, 15, None),
-            Decision::Retire(_)
-        ));
-        // A confirmed count is the baseline for the next: 29.5 average with
-        // 3 workers, so a 4th at 37.0 adds 7.5 against a half share of 4.9.
-        assert_eq!(
-            decide(
-                &[step(2, 22.0), step(3, 25.0), step(3, 34.0), step(4, 37.0)],
-                16,
-                15,
-                None
-            ),
-            Decision::Admit
-        );
-        assert!(matches!(
-            decide(&[step(3, 16.0), step(4, 21.0)], 4, 15, None),
-            Decision::Hold(reason) if reason == "requested count reached"
-        ));
-        assert!(matches!(
-            decide(&[step(1, 5.0), step(2, 10.0)], 8, 2, None),
-            Decision::Hold(reason) if reason.starts_with("CPU budget")
-        ));
-        let tight = MemorySample {
-            available: 30,
-            worker_resident: 20,
-        };
-        assert!(matches!(
-            decide(&[step(1, 5.0)], 8, 15, Some(tight)),
-            Decision::Hold(reason) if reason.starts_with("memory budget")
-        ));
-        // Twice the resident size covers the next worker and the foreground reserve.
-        let room = MemorySample {
-            available: 40,
-            worker_resident: 20,
-        };
-        assert_eq!(decide(&[step(1, 5.0)], 8, 15, Some(room)), Decision::Admit);
-        // A missing reading does not invent a byte limit.
-        assert_eq!(decide(&[step(1, 5.0)], 8, 15, None), Decision::Admit);
-        // The CPU hold stays the reported reason when memory is also short.
-        assert!(matches!(
-            decide(&[step(2, 10.0)], 8, 2, Some(tight)),
-            Decision::Hold(reason) if reason.starts_with("CPU budget")
-        ));
-        assert_eq!(
-            memory_limit(MemorySample {
-                available: 10,
-                worker_resident: 0
-            }),
-            None
-        );
     }
 
     #[test]

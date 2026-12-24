@@ -420,7 +420,7 @@ this engine, which says nothing about the proof.",
     },
     CommandSpec {
         name: "starter-search",
-        usage: "Usage: pokebrute starter-search --session DIRECTORY [options]\n  --session DIRECTORY  Session to search. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --attempts N  Attempts to run. Default: until the target is met, through\n                5000000 delays; 64 with --target best. Not with --delay.\n  --target SPEC  perfect, shiny, best, ATK,DEF,SPD,SPC (0-15 each), or\n                 shiny:ATK,DEF,SPD,SPC (at least these DVs and shiny).\n                 perfect is the game's best: Crystal 15/10/10/10 shiny,\n                 Red, Blue, and Yellow 15/15/15/15. best keeps the best in\n                 the budget. Default: perfect.\n                 LeafGreen: shiny, a nature, total:N (the least the six\n                 IVs add up to), several of them with commas\n                 (shiny,timid), or best. Default: shiny.\n  --starter NAME  Crystal: chikorita, cyndaquil, or totodile (default\n                  cyndaquil). Red, Blue, LeafGreen: charmander, squirtle,\n                  bulbasaur (default charmander).\n  --checkpoint ID  Checkpoint to replay. Default: walk to the starter first.\n  --from-delay N  First delay to try. Default: the first one no earlier\n                  run from the same start has played.\n  --fresh  Play from delay 0 again. Attempts already in the ledger are\n           counted as repeated.\n  --delay N  Replay one delay. Requires --checkpoint. Default: none.\n  --workers N  Parallel workers, 1 to 64. Default: 1.\n  --admission MODE  measured or fixed. Default: measured.\n  --save VALUE  Only best writes the starter into the game. Default: off.\nSearch starter DVs, or LeafGreen's IVs, nature, and shininess, across\nparallel worker sessions. LeafGreen needs a new game, and --save best also\ncontinues the save from power-on to check it.\nEvery attempt is kept in the session's ledger directory, so running the\nsame command again goes on where it stopped, after Ctrl-C or a crash too.\nThe first Ctrl-C stops the search and prints its report.",
+        usage: "Usage: pokebrute starter-search --session DIRECTORY [options]\n  --session DIRECTORY  Session to search. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --attempts N  Attempts to run. Default: until the target is met, through\n                5000000 delays; 64 with --target best. Not with --delay.\n  --target SPEC  perfect, shiny, best, ATK,DEF,SPD,SPC (0-15 each), or\n                 shiny:ATK,DEF,SPD,SPC (at least these DVs and shiny).\n                 perfect is the game's best: Crystal 15/10/10/10 shiny,\n                 Red, Blue, and Yellow 15/15/15/15. best keeps the best in\n                 the budget. Default: perfect.\n                 LeafGreen: shiny, a nature, total:N (the least the six\n                 IVs add up to), several of them with commas\n                 (shiny,timid), or best. Default: shiny.\n  --starter NAME  Crystal: chikorita, cyndaquil, or totodile (default\n                  cyndaquil). Red, Blue, LeafGreen: charmander, squirtle,\n                  bulbasaur (default charmander).\n  --checkpoint ID  Checkpoint to replay. Default: walk to the starter first.\n  --from-delay N  First delay to try. Default: the first one no earlier\n                  run from the same start has played.\n  --another  Look for one more: go on after the delays already played, and\n             leave out the starter an earlier run found.\n  --fresh  Play from delay 0 again. Attempts already in the ledger are\n           counted as repeated.\n  --delay N  Replay one delay. Requires --checkpoint. Default: none.\n  --workers N  Parallel workers, 1 to 64. Default: 1.\n  --admission MODE  measured or fixed. Default: measured.\n  --save VALUE  Only best writes the starter into the game. Default: off.\nSearch starter DVs, or LeafGreen's IVs, nature, and shininess, across\nparallel worker sessions. LeafGreen needs a new game, and --save best also\ncontinues the save from power-on to check it.\nEvery attempt is kept in the session's ledger directory, so running the\nsame command again goes on where it stopped, after Ctrl-C or a crash too.\nThe first Ctrl-C stops the search and prints its report.",
         options: &[
             value("--session"),
             value("--backend"),
@@ -429,6 +429,7 @@ this engine, which says nothing about the proof.",
             value("--starter"),
             value("--checkpoint"),
             value("--from-delay"),
+            flag("--another"),
             flag("--fresh"),
             value("--delay"),
             value("--workers"),
@@ -1593,6 +1594,10 @@ fn search_starters<V: pokebrute::search::Roll>(
     if delay.is_some() && from_delay.is_some() {
         return Err("--delay plays one delay and excludes --from-delay".into());
     }
+    let another = options.contains_key("--another");
+    if another && (fresh || delay.is_some() || from_delay.is_some()) {
+        return Err("--another goes on after the delays already played and excludes --fresh, --from-delay, and --delay".into());
+    }
     let save_best = match get("--save") {
         None => false,
         Some("best") => true,
@@ -1656,7 +1661,8 @@ fn search_starters<V: pokebrute::search::Roll>(
     // searched for again.
     let known = ledger
         .best(target)
-        .filter(|known| resume && target.is_none_or(|target| known.dvs.met(&target)));
+        .filter(|known| target.is_none_or(|target| known.dvs.met(&target)))
+        .filter(|_| resume && !another);
     let mut progress = search::Progress::<V>::default();
     if resume {
         progress.skip = ledger.played();
@@ -1756,8 +1762,6 @@ fn search_starters<V: pokebrute::search::Roll>(
             .as_ref()
             .is_none_or(|best| !best.dvs.met(target))
     });
-    // A failed save or export must not lose the report of what was found.
-    let mut export_error = None;
     if let Some(best) = &mut report.best {
         // From power-on instead of from the branch's checkpoint.
         best.replay = best.replay.take().and_then(|taken| {
@@ -1768,27 +1772,45 @@ fn search_starters<V: pokebrute::search::Roll>(
             })
         });
     }
+    // A failed save or export must not lose the report of what was found.
     let finished = match (&report.best, save_best, missed) {
-        (Some(best), true, None) => finish_best(
+        (Some(best), true, None) => Some(finish_best(
             &executable,
             backend,
             best.session.as_deref().map_or(directory, Path::new),
             best,
             target,
-        )
-        .map_err(|error| export_error = Some(error.to_string()))
-        .ok(),
+        )),
         _ => None,
     };
-    let export = finished.as_ref().map(|finished| &finished.export);
-    let mut output = serde_json::json!({ "report": report, "export": export });
+    let keep = |delay: u32| {
+        format!(
+            "pokebrute starter-search --session {} --checkpoint {} --delay {delay}{replay} --target best --save best",
+            shell_word(&directory.to_string_lossy()),
+            report.base_checkpoint
+        )
+    };
+    let mut output = serde_json::json!({ "report": report, "export": null });
+    let unfinished = match (&finished, &report.best) {
+        (Some(finished), Some(best)) => {
+            let holder = best.session.as_deref().map_or(directory, Path::new);
+            // The game may have been saved before something else failed. Its
+            // session then holds the starter, and going back to a checkpoint
+            // from before that save is refused.
+            let saved = finished.is_err()
+                && session::Session::open(holder)
+                    .is_ok_and(|held| matches!(best.dvs.saved_in(game, &held.save), Ok(Some(_))));
+            let keep = match saved {
+                true => Keep::Export(holder),
+                false => Keep::Again(keep(best.delay)),
+            };
+            tell_of_save(&mut output, finished, &keep)
+        }
+        _ => None,
+    };
+    let finished = finished.and_then(Result::ok);
     if let Some(error) = &stop_error {
         output["stop_error"] = serde_json::json!(error);
-    }
-    if finished.is_some() && V::COLD_BOOTS {
-        output["cold_boot"] = serde_json::json!(
-            "The save was continued from power-on, and the same starter was read from the party."
-        );
     }
     if progress.repeated_games() > 0 {
         output["repeated_games"] = serde_json::json!(progress.repeated_games());
@@ -1818,13 +1840,9 @@ fn search_starters<V: pokebrute::search::Roll>(
             "A repeated delay came out differently, so this engine did not replay exactly here. The ledger's counts cannot be trusted."
         );
     }
-    if let Some(error) = export_error {
-        output["export_error"] = serde_json::json!(error);
+    if let Some(error) = unfinished {
         println!("{}", serde_json::to_string_pretty(&output)?);
-        return Err(format!(
-            "The search is printed, but its best was not saved and exported: {error}"
-        )
-        .into());
+        return Err(error.into());
     }
     if missed.is_some() {
         let attempts = report.attempts.len();
@@ -1832,14 +1850,22 @@ fn search_starters<V: pokebrute::search::Roll>(
         // The best so far may be an earlier run's, which only its delay keeps.
         let best = total.and_then(|total| total.best);
         output["note"] = serde_json::json!(match best {
-            Some(best) => format!(
-                "The target was not met in {attempts} attempts ({all} different ones from this start in all), so nothing was saved. The best was {} at delay {}. To keep it: pokebrute starter-search --session {} --checkpoint {} --delay {}{replay} --target best --save best. To go on after the delays already played, run the same command again.",
-                best.dvs.describe(),
-                best.delay,
-                shell_word(&directory.to_string_lossy()),
-                report.base_checkpoint,
-                best.delay
-            ),
+            Some(best) => {
+                // With --another, the starter an earlier run found is still
+                // the best from this start.
+                let met = target.is_some_and(|target| best.dvs.met(&target));
+                format!(
+                    "{} in {attempts} attempts ({all} different ones from this start in all), so nothing was saved. The best was {} at delay {}. To keep it: {}. To go on after the delays already played, run the same command again.",
+                    if met {
+                        "The target was not met again"
+                    } else {
+                        "The target was not met"
+                    },
+                    best.dvs.describe(),
+                    best.delay,
+                    keep(best.delay)
+                )
+            }
             None => format!(
                 "The target was not met in {attempts} attempts, and no attempt gave a starter."
             ),
@@ -1851,11 +1877,8 @@ fn search_starters<V: pokebrute::search::Roll>(
         && known.delay == best.delay
         && target.is_some()
     {
-        output["note"] = serde_json::json!(format!(
-            "An earlier run from this start already met the target at delay {}, so that delay was played again. To look for another, add --from-delay {}.",
-            known.delay,
-            known.delay + 1
-        ));
+        let saved_here = finished.is_some() && best.session.is_none();
+        output["note"] = serde_json::json!(found_before(known.delay, saved_here));
     }
     if let Some(note) = note {
         output["note"] = serde_json::json!(note);
@@ -1867,6 +1890,82 @@ fn search_starters<V: pokebrute::search::Roll>(
         )
         .into()),
         None => Ok(()),
+    }
+}
+
+/// How a best that was not kept is kept after all.
+enum Keep<'a> {
+    /// The command that plays its delay again and saves it.
+    Again(String),
+    /// The game in this session was saved with it.
+    Export(&'a Path),
+}
+
+/// Add what became of saving the best to the printed report, with the command
+/// that keeps it when that failed. Returns the command's own error, if it is
+/// one.
+fn tell_of_save(
+    output: &mut serde_json::Value,
+    finished: &Result<Finished>,
+    keep: &Keep<'_>,
+) -> Option<String> {
+    let finished = match finished {
+        Ok(finished) => finished,
+        Err(error) => {
+            output["export_error"] = serde_json::json!(error.to_string());
+            let (failed, note) = match keep {
+                Keep::Again(command) => (
+                    "its best was not saved and exported",
+                    format!("To keep the best: {command}"),
+                ),
+                Keep::Export(session) => (
+                    "its best, which was saved in the game, was not exported",
+                    format!(
+                        "The best was saved in the game. To export it: pokebrute export --session {}",
+                        shell_word(&session.to_string_lossy())
+                    ),
+                ),
+            };
+            output["note"] = serde_json::json!(note);
+            return Some(format!(
+                "The search is printed, but {failed}: {error}. {note}"
+            ));
+        }
+    };
+    let export = &finished.export;
+    output["export"] = serde_json::json!(export);
+    match finished.cold_boot.as_ref()? {
+        Ok(()) => {
+            output["cold_boot"] = serde_json::json!(
+                "The save was continued from power-on, and the same starter was read from the party."
+            );
+            None
+        }
+        Err(error) => {
+            output["cold_boot_error"] = serde_json::json!(error);
+            output["note"] = serde_json::json!(
+                "The best was saved in the game and exported, and it was read back from the export. Only continuing that save from power-on failed."
+            );
+            Some(format!(
+                "The best was saved and exported to {export}, but continuing that save from power-on did not show it: {error}"
+            ))
+        }
+    }
+}
+
+/// Said when the result is a starter that an earlier run found.
+fn found_before(delay: u32, saved_here: bool) -> String {
+    let again = format!(
+        "An earlier run from this start already met the target at delay {delay}, so that delay was played again."
+    );
+    if saved_here {
+        // The search plays a game from before its first Pokemon.
+        format!(
+            "{again} This session's game now holds that starter. To look for another, prepare a new session from the same ROM and save, and search there with --from-delay {}.",
+            delay + 1
+        )
+    } else {
+        format!("{again} To look for another, add --another.")
     }
 }
 
@@ -1952,16 +2051,15 @@ fn finish_best<V: pokebrute::search::Roll>(
         .ok_or("Exported save does not contain the selected starter")?;
     client.stop()?;
     drop(client);
-    if V::COLD_BOOTS {
+    // The starter is saved and exported by now, whatever comes of this.
+    let cold_boot = V::COLD_BOOTS.then(|| {
         let again = || -> Result<()> {
             let mut client = Client::spawn_headless(executable, session, backend)?;
             best.dvs.continued(&mut WorkerDriver::start(&mut client)?)?;
             client.stop()
         };
-        again().map_err(|error| {
-            format!("it was saved and exported to {path}, but continuing that save from power-on did not show it: {error}")
-        })?;
-    }
+        again().map_err(|error| error.to_string())
+    });
     if let Some(session_path) = best.session.as_deref() {
         let p = Path::new(session_path);
         if p != session {
@@ -1973,6 +2071,7 @@ fn finish_best<V: pokebrute::search::Roll>(
         species_index,
         end,
         sram_sha256: game::sha256(&sram),
+        cold_boot,
     })
 }
 
@@ -1984,6 +2083,9 @@ struct Finished {
     /// The last frame, after the save.
     end: Option<pokebrute::proof::Taken>,
     sram_sha256: String,
+    /// Whether the save, continued from power-on, showed the starter. None
+    /// when that is not checked.
+    cold_boot: Option<std::result::Result<(), String>>,
 }
 
 /// The native bridge from --backend, or else next to the executable, or else
@@ -3294,5 +3396,55 @@ mod tests {
         let error = read_report(&path).unwrap_err().to_string();
         std::fs::remove_file(&path).unwrap();
         assert!(error.contains("cover Game Boy reports only"), "{error}");
+    }
+
+    #[test]
+    fn a_failed_save_and_a_failed_cold_boot_are_told_apart() {
+        let again = "pokebrute starter-search --delay 7 --save best";
+        let saved = |cold_boot| {
+            Ok(Finished {
+                export: "/s/save.sav".into(),
+                species_index: 4,
+                end: None,
+                sram_sha256: String::new(),
+                cold_boot,
+            })
+        };
+        let keep = Keep::Again(again.into());
+        let told = |finished: Result<Finished>, keep: &Keep<'_>| {
+            let mut output = serde_json::json!({ "export": null });
+            let error = tell_of_save(&mut output, &finished, keep);
+            (output, error.unwrap_or_default())
+        };
+        let (output, error) = told(Err("disk full".into()), &keep);
+        assert!(output["export"].is_null() && output.get("cold_boot_error").is_none());
+        assert_eq!(output["export_error"], "disk full");
+        assert!(!output["note"].as_str().unwrap().contains("pokebrute"));
+        assert!(
+            error.contains("not saved") && error.ends_with(again),
+            "{error}"
+        );
+
+        let (output, error) = told(saved(Some(Err("no control".into()))), &keep);
+        assert_eq!(output["export"], "/s/save.sav");
+        assert_eq!(output["cold_boot_error"], "no control");
+        assert!(output.get("export_error").is_none() && output.get("cold_boot").is_none());
+        assert!(!output["note"].as_str().unwrap().contains("pokebrute"));
+        assert!(error.contains("was saved and exported to /s/save.sav"));
+        assert!(!error.contains("not saved"), "{error}");
+
+        let (output, error) = told(saved(Some(Ok(()))), &keep);
+        assert!(output["cold_boot"].is_string() && error.is_empty());
+        let (output, error) = told(saved(None), &keep);
+        assert!(output["export"].is_string() && error.is_empty());
+        assert!(output.get("cold_boot").is_none());
+    }
+
+    #[test]
+    fn a_starter_found_before_is_followed_by_advice_that_works() {
+        let here = found_before(121, true);
+        assert!(here.contains("prepare a new session") && here.contains("--from-delay 122"));
+        let kept = found_before(121, false);
+        assert!(kept.contains("--another") && !kept.contains("--from-delay"));
     }
 }

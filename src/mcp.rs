@@ -551,6 +551,11 @@ pub fn tools() -> Vec<Value> {
                 );
                 boolean(
                     p,
+                    "another",
+                    "Look for one more: go on after the timings already played and leave out the starter an earlier call found. Default: false. Not with fresh.",
+                );
+                boolean(
+                    p,
                     "keep_best",
                     "Replay the best result and save it in the game. Default: false.",
                 );
@@ -815,6 +820,7 @@ fn plan(name: &str, given: &Map<String, Value>) -> std::result::Result<Plan, Str
                 "starter",
                 "workers",
                 "fresh",
+                "another",
                 "keep_best",
                 "max_seconds",
             ])?;
@@ -836,6 +842,9 @@ fn plan(name: &str, given: &Map<String, Value>) -> std::result::Result<Plan, Str
             }
             if arguments.flag("fresh")? {
                 push(&["--fresh"]);
+            }
+            if arguments.flag("another")? {
+                push(&["--another"]);
             }
             if arguments.flag("keep_best")? {
                 push(&["--save", "best"]);
@@ -1801,7 +1810,7 @@ mod tests {
         assert_eq!(
             planned(
                 "starter_search",
-                json!({ "session": "s", "attempts": 64, "target": "shiny", "workers": 4 })
+                json!({ "session": "s", "attempts": 64, "target": "shiny", "workers": 4, "another": true })
             )
             .unwrap(),
             [
@@ -1813,7 +1822,8 @@ mod tests {
                 "--target",
                 "shiny",
                 "--workers",
-                "4"
+                "4",
+                "--another"
             ]
         );
         assert_eq!(

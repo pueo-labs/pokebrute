@@ -122,11 +122,21 @@ impl Wish {
 }
 
 impl Starter {
-    /// For a line of text: `shiny Timid, IVs 31/20/5/31/30/12`.
+    /// For a line of text: `shiny Timid, IVs HP 31, Atk 20, Def 5, Spe 31,
+    /// SpA 30, SpD 12`.
     pub fn describe(&self) -> String {
-        let ivs = self.ivs.values().map(|value| value.to_string()).join("/");
+        let ivs = self.ivs;
         let shiny = if self.shiny() { "shiny " } else { "" };
-        format!("{shiny}{}, IVs {ivs}", NATURES[self.nature()])
+        format!(
+            "{shiny}{}, IVs HP {}, Atk {}, Def {}, Spe {}, SpA {}, SpD {}",
+            NATURES[self.nature()],
+            ivs.hp,
+            ivs.attack,
+            ivs.defense,
+            ivs.speed,
+            ivs.special_attack,
+            ivs.special_defense
+        )
     }
 }
 
@@ -431,7 +441,7 @@ pub fn route_to_naming(driver: &mut impl SearchDriver) -> Result<()> {
     while !see(driver)?.naming_screen() {
         let ram = see(driver)?;
         if ram.has_save() && (ram.main_menu() || ram.in_overworld()) {
-            return Err("This session already holds a saved game. A LeafGreen starter search plays a new game from the start, so prepare a session without --save".into());
+            return Err("This session already holds a saved game, whole or damaged. A LeafGreen starter search plays a new game from the start, so prepare a session without --save".into());
         }
         need(
             driver,
@@ -542,10 +552,7 @@ fn play_to_last_box(driver: &mut impl SearchDriver, starter: KantoStarter) -> Re
         offered,
         "another question than the chosen starter's",
     )?;
-    tap(driver, A)?;
-    let ram = see(driver)?;
-    let accepted = !ram.yes_no() && ram.answered_yes();
-    need(driver, accepted, "YES was not taken")?;
+    say_yes(driver)?;
     let last_box = |ram: Ram| ram.box_waits() && ram.text_has("energetic");
     until(
         driver,
@@ -560,6 +567,14 @@ fn play_to_last_box(driver: &mut impl SearchDriver, starter: KantoStarter) -> Re
     need(driver, ready, "the last text box did not wait")?;
     let trainer = ram.trainer().ok_or("The trainer's ids were not read")?;
     Ok(trainer)
+}
+
+/// Answer the question on the screen with YES, and see that it was taken.
+fn say_yes(driver: &mut impl SearchDriver) -> Result<()> {
+    tap(driver, A)?;
+    let ram = see(driver)?;
+    let accepted = !ram.yes_no() && ram.answered_yes();
+    need(driver, accepted, "YES was not taken")
 }
 
 /// B through the rest of the scene until the player can walk. It declines
@@ -817,6 +832,8 @@ mod tests {
         frames: u64,
         given: Option<([u8; 100], u64)>,
         held: Vec<u8>,
+        /// What the game does when A is held.
+        on_a: fn(&mut Memory),
     }
 
     impl Console {
@@ -826,6 +843,7 @@ mod tests {
                 frames: 0,
                 given,
                 held: Vec::new(),
+                on_a: |_| {},
             }
         }
     }
@@ -870,6 +888,9 @@ mod tests {
             for segment in segments {
                 self.held.push(segment.keys);
                 self.frames += u64::from(segment.frames);
+                if segment.keys == A {
+                    (self.on_a)(&mut self.memory);
+                }
             }
             if let Some((record, _)) = self.given.filter(|&(_, at)| self.frames >= at) {
                 self.memory.give(&record);
@@ -913,5 +934,117 @@ mod tests {
         let kept = starter(1, 1);
         assert!(kept.save(&mut Console::new(None)).is_err());
         assert!(kept.continued(&mut Console::new(None)).is_err());
+    }
+
+    #[test]
+    fn a_line_of_text_names_every_iv() {
+        let mut found = starter(personality(10, true), 0);
+        found.ivs = gen3::Ivs {
+            hp: 1,
+            attack: 2,
+            defense: 3,
+            speed: 4,
+            special_attack: 5,
+            special_defense: 6,
+        };
+        assert_eq!(
+            found.describe(),
+            "shiny Timid, IVs HP 1, Atk 2, Def 3, Spe 4, SpA 5, SpD 6"
+        );
+    }
+
+    #[test]
+    fn a_session_with_a_save_is_refused_at_its_menu() {
+        // The game's word for a whole save, and for one whose newest slot is
+        // damaged, which it goes on from after a message.
+        for status in [1, 0xff] {
+            let mut console = Console::new(None);
+            console.memory = Memory::main_menu(status);
+            let error = route_to_naming(&mut console).unwrap_err().to_string();
+            assert!(error.contains("already holds a saved game"), "{error}");
+            assert!(console.held.iter().all(|&keys| keys == 0));
+        }
+        // With no save the menu is passed.
+        let mut console = Console::new(None);
+        console.memory = Memory::main_menu(0);
+        let error = route_to_naming(&mut console).unwrap_err().to_string();
+        assert!(error.contains("naming screen did not open"), "{error}");
+    }
+
+    #[test]
+    fn yes_is_checked_before_the_scene_goes_on() {
+        let asked = || {
+            let mut console = Console::new(None);
+            console.memory = Memory::asking();
+            console
+        };
+        // Nothing happens, and then the question closes with NO.
+        assert!(say_yes(&mut asked()).is_err());
+        let mut console = asked();
+        console.on_a = |memory| memory.answer(false);
+        let error = say_yes(&mut console).unwrap_err().to_string();
+        assert!(error.contains("YES was not taken"), "{error}");
+        let mut console = asked();
+        console.on_a = |memory| memory.answer(true);
+        say_yes(&mut console).unwrap();
+    }
+
+    #[test]
+    fn a_save_counts_only_when_the_game_counted_it() {
+        let menu = || {
+            let mut console = Console::new(None);
+            console.memory = Memory::start_menu();
+            console
+        };
+        // The screen says saved, and the record is still true from an
+        // earlier save: only the count tells the two apart.
+        let mut console = menu();
+        console.on_a = |memory| memory.save(true, false);
+        let error = save_in_game(&mut console).unwrap_err().to_string();
+        assert!(error.contains("record of the save"), "{error}");
+        let mut console = menu();
+        console.on_a = |memory| memory.save(false, true);
+        assert!(save_in_game(&mut console).is_err());
+        let mut console = menu();
+        console.on_a = |memory| memory.save(true, true);
+        save_in_game(&mut console).unwrap();
+    }
+
+    #[test]
+    fn a_save_with_another_pokemon_first_does_not_hold_the_starter() {
+        let kept = starter(77, 5);
+        let mine = record(4, 77, TRAINER, 5);
+        let other = record(4, 78, TRAINER, 5);
+        let holds = |party: &[[u8; 100]]| {
+            let mut save = Game::LeafGreen.blank_save();
+            gen3::tests::write_slot(Game::LeafGreen, &mut save, 1, party);
+            kept.saved_in(Game::LeafGreen, &save).unwrap()
+        };
+        assert_eq!(holds(&[mine]), Some(4));
+        assert_eq!(holds(&[mine, other]), Some(4));
+        assert_eq!(holds(&[other]), None);
+        assert_eq!(holds(&[other, mine]), None);
+        assert_eq!(holds(&[]), None);
+        // The same rolls with another trainer are another starter.
+        assert_eq!(holds(&[record(4, 77, TRAINER ^ 1, 5)]), None);
+        assert!(kept.saved_in(Game::LeafGreen, &[0xff; 9]).is_err());
+    }
+
+    #[test]
+    fn a_continued_game_has_to_show_the_same_starter() {
+        let kept = starter(77, 5);
+        let continued = |given| {
+            let mut console = Console::new(None);
+            console.memory = Memory::walking();
+            if let Some(record) = given {
+                console.memory.give(&record);
+            }
+            kept.continued(&mut console)
+        };
+        continued(Some(record(4, 77, TRAINER, 5))).unwrap();
+        for other in [None, Some(record(4, 77, TRAINER, 6))] {
+            let error = continued(other).unwrap_err().to_string();
+            assert!(error.contains("not the chosen starter"), "{error}");
+        }
     }
 }

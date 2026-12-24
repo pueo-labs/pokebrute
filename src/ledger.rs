@@ -815,6 +815,16 @@ impl<'a, V: Roll> Batch<'a, V> {
             journal.push(&mut self.outcomes);
         }
     }
+
+    /// Hand over what is held now, before a wait.
+    pub fn hand_over(&mut self) {
+        if let Some(journal) = self.journal
+            && !self.outcomes.is_empty()
+        {
+            self.handed = Instant::now();
+            journal.push(&mut self.outcomes);
+        }
+    }
 }
 
 impl<V: Roll> Drop for Batch<'_, V> {

@@ -194,9 +194,12 @@ impl<'a> Ram<'a> {
         self.callback() == CB2_MAIN_MENU
     }
 
-    /// The game found a save it can continue when it was switched on.
+    /// The game found a save when it was switched on, even a damaged one. It
+    /// is 1 for a whole save and 0xff when the newest slot is damaged, which
+    /// the game says and then goes on from the older one. 0 is a new
+    /// cartridge.
     pub fn has_save(&self) -> bool {
-        self.u16(SAVE_FILE_STATUS) == 1
+        self.u16(SAVE_FILE_STATUS) != 0
     }
 
     pub fn naming_screen(&self) -> bool {
@@ -361,7 +364,47 @@ pub(crate) mod tests {
             Ram::new(&self.0).unwrap()
         }
 
-        fn walking() -> Self {
+        /// The menu before a game, with this status of the save.
+        pub(crate) fn main_menu(status: u16) -> Self {
+            let mut memory = Self::blank();
+            memory.word(MAIN + 4, CB2_MAIN_MENU);
+            memory.put(SAVE_FILE_STATUS, &status.to_le_bytes());
+            memory
+        }
+
+        /// A YES/NO question that takes an answer.
+        pub(crate) fn asking() -> Self {
+            let mut memory = Self::walking();
+            memory.word(TASKS, TASK_YES_NO);
+            memory.put(TASKS + 4, &[1]);
+            memory.put(TASKS + 12, &[5]);
+            memory
+        }
+
+        pub(crate) fn answer(&mut self, yes: bool) {
+            self.put(TASKS + 4, &[0]);
+            self.put(SPECIAL_RESULT, &[u8::from(yes)]);
+        }
+
+        /// The start menu on SAVE, after one earlier save.
+        pub(crate) fn start_menu() -> Self {
+            let mut memory = Self::walking();
+            memory.word(START_MENU, START_MENU_INPUT);
+            memory.put(START_MENU + 4, &[0, 1, MENU_SAVE]);
+            memory.word(SAVE_COUNTER, 1);
+            memory.put(SAVE_ATTEMPT_STATUS, &[1]);
+            memory
+        }
+
+        /// The dialog says the game was saved. `whole` is the game's own
+        /// record of it, and `counted` whether its count of saves moved.
+        pub(crate) fn save(&mut self, whole: bool, counted: bool) {
+            self.word(SAVE_DIALOG, thumb(0x0806_f9e0));
+            self.put(SAVE_ATTEMPT_STATUS, &[u8::from(whole)]);
+            self.word(SAVE_COUNTER, 1 + u32::from(counted));
+        }
+
+        pub(crate) fn walking() -> Self {
             let mut memory = Self::blank();
             memory.word(MAIN, CB1_OVERWORLD);
             memory.word(MAIN + 4, CB2_OVERWORLD);
