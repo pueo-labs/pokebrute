@@ -236,7 +236,7 @@ impl<R: CoreRuntime> Worker<R> {
         match command {
             Command::Control { owner } => {
                 if owner != Owner::Paused && self.session.recovery().is_some() {
-                    out.error = Some("Acknowledge recovered progress before taking control".into());
+                    out.error = Some("Acknowledge recovered progress before taking control: in the window, or with `pokebrute recover --session DIRECTORY`".into());
                 } else {
                     self.control.transition(owner);
                 }

@@ -191,6 +191,8 @@ enum Node {
     File(Rc<[u8]>),
 }
 type Tree = BTreeMap<PathBuf, Node>;
+/// What a power cut leaves of contents that were not flushed.
+type Torn = fn(&Rc<[u8]>) -> Rc<[u8]>;
 
 struct Inode {
     directory: bool,
@@ -303,7 +305,7 @@ impl Disk {
 
     /// The tree the disk holds when only these changes reached it. `torn`
     /// says what became of a file whose contents were not flushed.
-    fn tree(&self, reached: &BTreeSet<usize>, torn: fn(&Rc<[u8]>) -> Rc<[u8]>) -> Tree {
+    fn tree(&self, reached: &BTreeSet<usize>, torn: Torn) -> Tree {
         let mut children: BTreeMap<usize, BTreeMap<&str, usize>> = BTreeMap::new();
         for &index in reached {
             let entry = &self.entries[index];
@@ -364,7 +366,7 @@ impl Disk {
         for subset in subsets {
             let mut reached = self.durable.clone();
             reached.extend(subset);
-            let torn: [fn(&Rc<[u8]>) -> Rc<[u8]>; 4] = [
+            let torn: [Torn; 4] = [
                 Rc::clone,
                 |_| Rc::from([]),
                 |data| vec![0; data.len()].into(),

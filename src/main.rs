@@ -137,7 +137,7 @@ fn run(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
             // newest one written. That is not exported as if it were.
             if let Some(recovery) = session.recovery() {
                 return Err(format!(
-                    "The newest saved revision could not be read, so nothing is exported: {recovery}. Run `pokebrute recover --session DIRECTORY` to see what was found and accept it."
+                    "The newest saved revision could not be read, so nothing is exported: {recovery} Run `pokebrute recover --session DIRECTORY` to see what was found and accept it."
                 )
                 .into());
             }

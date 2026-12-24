@@ -142,7 +142,8 @@ Still open: the UI toolkit decision, keyboard/gamepad focus and accessibility ch
 Requirements: [VIEW-01](docs/specification.md#view-01-live-game-and-understandable-controls), [CTRL-01](docs/specification.md#ctrl-01-single-controller-owner), [SAVE-01](docs/specification.md#save-01-source-protection-and-recovery), [SAVE-02](docs/specification.md#save-02-verified-export-and-cartridge-route).
 
 **Current evidence:**
-- Implemented: immutable SRAM revisions, checked directory publication, latest-valid reopen, explicit recovery acknowledgment, and graceful worker shutdown.
+- Implemented: immutable SRAM revisions, checked directory publication, latest-valid reopen, explicit recovery acknowledgment in the window or with `pokebrute recover`, and graceful worker shutdown.
+- A test replays every disk state POSIX allows after a power cut during the store's writes. It is a model; no real filesystem or drive has been cut off, and Windows is not covered (see [power loss](docs/save-safety.md#power-loss)).
 - New-game sessions start from blank SRAM, which is never published.
 - Runtime checkpoints pair the engine state with SRAM, are bound to the session, ROM, and engine build, and replay byte-identically after a restore in a new worker. A restore advances the control epoch.
 - Rust tests exercise write failure, abrupt worker termination, and corrupt-latest recovery with private Yellow inputs on Windows. Native UI checks cover pause/resume, export, and graceful close.

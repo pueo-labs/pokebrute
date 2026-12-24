@@ -55,6 +55,7 @@ pokebrute hunt --session DIRECTORY [--map NAME] [--backend LIBRARY] [--method gr
 pokebrute reach --session DIRECTORY [--backend LIBRARY] [--starter cyndaquil|totodile|chikorita] [--until grass|poke-balls|old-rod|headbutt|day-care] [--trace]
 pokebrute play --session DIRECTORY [--backend LIBRARY]
 pokebrute export --session DIRECTORY
+pokebrute recover --session DIRECTORY [--acknowledge]
 pokebrute hunt-stats --report FILE
 pokebrute hunt-charts --reports LIST --out DIRECTORY
 pokebrute cart-info [--port DEVICE]
@@ -442,7 +443,19 @@ An audit of every path that writes a save, 2026-12-23, found three ways to lose 
 
 `grind --save`, `travel --save`, and `reach` now report saved only after a new revision is published, not from the save message on screen. A branch session that holds saved progress, an export, or a keep is never removed by cleanup. A desktop search that is taken over or closed records its best starter before it stops, and a failure to record it is shown instead of ignored. An independent review of the fix found the rewind, unpublished-save, and closed-output gaps above, now fixed. Unit tests cover the refused restore and rewind, the unpublished save, and the kept branch; the private fixture, recovery, checkpoint, starter, hunt, and journey tests passed on this change.
 
-Still open from the audit: a publish interrupted by a full disk leaves the session needing a recovery decision that only the desktop window can make; the Gen 1 box banks and the Crystal backup copy are not checksum-checked when a stopping worker publishes; and the agent server runs commands that save in the game (it never writes save bytes directly).
+Still open from the audit: the Gen 1 box banks and the Crystal backup copy are not checksum-checked when a stopping worker publishes; and the agent server runs commands that save in the game (it never writes save bytes directly).
+
+### Power cuts
+
+Flushing a file keeps its contents, not its name. POSIX promises a new or renamed entry only once its directory is flushed. The store missed that in places. In a model of that rule, a power cut could lose a whole new session or branch, or the first revision, export, checkpoint, or keep of a session after it was reported as saved, because the folder holding it was new and never flushed into its parent. No such loss has been seen on a real disk, and filesystems such as ext4 usually write more than POSIX promises.
+
+`src/session/durable.rs` now holds the file operations for sessions, revisions, branches, checkpoints, exports, keeps, and starter receipts, and one helper, `sync_parent`, that makes a new name durable. A session's manifest is renamed into place after the files it names are durable, so an interrupted import is not a session. Opening a session flushes three directories, which repairs what a program killed between a rename and its flush left behind. A save after the first in a session costs no more flushes than before. The cartridge dump and the backup made before a cartridge write use the same helpers.
+
+`src/session/crash_tests.rs` keeps this true in the ordinary test run, with no root, virtual machine, or ROM, on Linux and macOS. It runs the real store through a prepare, two revisions, a keep, an export, a checkpoint, two starter receipts, a branch, and a revision in that branch, while test builds record each file operation. It rebuilds the disk after a power cut following any operation, with every subset of the unflushed names, and unflushed contents whole, empty, zeros, or cut in half. The real `Session::open` and loaders judge each state: everything acknowledged is there and correct, anything else in place is valid, every visible session opens, and it can save again. The recorded log must also account for every file on disk except the empty lock. As controls, leaving out any single flush must lose something. The exceptions are flushes that repeat another and the repairs made on open, which have their own test.
+
+What it does not prove: it is a model, not a power cut. It cannot find a bug in a real filesystem or kernel, a drive that ignores or reorders flushes, damage to data already flushed, or a mistake in the model. The power is cut between operations, so a write torn in the middle appears only as those four contents. Windows is not covered, because directories are not flushed there. The block-level replay on a real filesystem in issue 118 would still add evidence.
+
+`pokebrute recover --session DIR` shows what an interrupted save or a damaged revision left, and the revision the session opened at, as JSON. It changes nothing unless `--acknowledge` is given. That writes the names of those entries to `recovery-acknowledged.json` in the session, so the command line can use the session again; the entries stay where they are, and anything found later raises the notice again. The window's Resume still accepts a recovery for that one opening. The agent server has no such tool: accepting an older save is the player's decision.
 
 ### Security review
 
@@ -605,6 +618,7 @@ Reproduce counts with `cargo tree --target x86_64-pc-windows-msvc --features des
 
 - `src/game.rs`: exact ROM identity for Red, Blue, Yellow, and Crystal 1.1, bounded file reading, save checks, DV decoding, Gen 2 shininess, and per-game capabilities.
 - `src/session.rs` and `src/session/store.rs`: session schema 3 (schema 1 and 2 sessions still open; schema 3 adds branch lineage), revision schema 1, isolated copies, new-game sessions from blank SRAM, writer locks, append-only revisions, recovery acknowledgment, and staged multi-file directory publication.
+- `src/session/durable.rs`: file creation, rename, and the directory flushes that make a new name survive a power cut, recorded in test builds for `src/session/crash_tests.rs`.
 - `src/session/checkpoint.rs`: checkpoint schema 1 with state/SRAM hashes, engine build, state format, hardware model, frame, and parent save revision. Identifiers are validated before any path is formed.
 - `src/game/observe.rs` and `src/observation.rs`: pinned pret/pokeyellow symbol addresses, Gen 1 text decoding including menu cursors, observation schema 4 (stored stats, the visible menu cursor, and the walkable map view), <!-- current:observation_schema --> and two-sample stability checks. Title, intro, naming, and save-summary screens are `outside_map`. They are identified from loaded map dimensions and sprite updates, and their stale map coordinates are reported as unknown. This matters in practice: the save-summary screen already holds the loaded save in WRAM, and an earlier fixed input sequence stopped there while a weaker heuristic reported the overworld. Other scene classification is a heuristic validated on the screens the starter route exercises.
 - `src/game.rs` stat rules: Gen 1 `CalcStat` and a consistency check. Stored stats must lie between the values for no stat experience and for the current stat experience, using base stats generated from the pinned pret sources. Observation refuses party records that fit it. All six party members in the private progress and early fixtures pass, and a unit test anchors the formula to Chansey's maximum of 703 HP.
