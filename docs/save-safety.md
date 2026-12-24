@@ -82,10 +82,13 @@ it took, so everything about it is on disk before anything goes on:
    are other workers told to stop, and only then can a ball be thrown.
 3. A write that fails is told of at once, with the Pokemon, the error, and the
    command that meets it again, and is tried again while the other workers play
-   on. If it still fails when nobody plays any more, the command exits with an
-   error, repeats those commands in `play_again`, and names the branch folder if
-   anything is left in it. They need the same save, so such a hunt catches
-   nothing by itself, not even with `--catch`.
+   on. Saying so cannot end the hunt: a message that cannot be written, as on
+   the same full disk or to a closed pipe, is dropped. A worker's thread that
+   ends for any reason with an encounter read and not kept counts as a write
+   that failed. If it still fails when nobody plays any more, the command exits
+   with an error, repeats those commands in `play_again`, and names the branch
+   folder if anything is left in it. They need the same save, so such a hunt
+   catches nothing by itself, not even with `--catch`.
 4. If the worker's process dies, another one plays the same inputs again and
    must arrive at the same memory.
 5. Finds of the same moment are all kept. A branch is removed only after
@@ -111,31 +114,55 @@ it took, so everything about it is on disk before anything goes on:
    manifest it must have the `removing-` name and hold nothing but what a
    worker writes, with no link in it: that is what a removal, or the making of a
    branch, leaves when it is cut short. Anything else is named and stays.
-7. A hunt that was cut short is named in `unfinished_hunts`, with the command
-   that plays it again, until another hunt is planned. If folders of its workers
-   are gone without being settled, `folders_were_in` says where they were, and
-   the notice stays until they are back or `hunt --set-aside hunt-ID` ends it.
+7. A hunt that was cut short, or that lost an encounter, is named in
+   `unfinished_hunts` with the command that plays it again. The next hunt says
+   so on standard error before it plays, and every report after that has it,
+   until each wait that is still open was played again to its end or to a find
+   that is kept, or `hunt --set-aside hunt-ID` lets it go. Being told is not
+   enough. If folders of its workers are gone without being settled,
+   `folders_were_in` says where they were.
+8. The way back to such an encounter is the save it was met on. While a hunt
+   from the newest save is open like that, nothing is caught in the session,
+   because a catch saves. The refusal names the hunt and the command that lets it
+   go. When the save has moved on, the commands have `--from-revision N`: that
+   hunt plays on copies of revision N, saves nothing in this session, and does
+   not take `--catch`. A find it keeps is caught by going back, as below. When
+   revision N does not read back as it was, `cannot_be_met_again` says so and
+   there is no command. A save made in the window is not held back by any of
+   this.
+
+**Told means written out.** Two things are said once: that a catch set a find
+aside (`set_aside_by_a_catch`), and that there are match checkpoints from before
+finds had a state (`older_matches`). They count as told only after a report that
+names them was written to standard output and flushed. A report that cannot be
+written makes the command fail, and then they are named again. What a program
+that reads the report does with it is not known here, so why a find was set
+aside also stays in its entry in `--finds`.
 
 No hunt starts while a branch that may hold a find is not settled. The refusal
 says what is in the way and what to do. A stray file in `finds/` or `hunts/` is
 named in `ignored_files` and stops nothing. A find with a damaged record is
 rebuilt from its checkpoint, or listed with what is wrong in `trouble`. When its
 checkpoint is damaged it is listed with the command that meets it again, and a
-later hunt that meets it does not pass it.
+later hunt that meets it does not pass it. The same goes for a checkpoint of
+another engine build, which a restore refuses. When the state of a find cannot
+be written, as on a full disk, the list is right all the same and `not_written`
+gives the error.
 
 **A find waits for the player.** While one is undecided, no other hunt starts in
 the session. Catching it (`hunt --checkpoint ID --catch`) or setting it aside
 (`hunt --set-aside ID`) decides it. Setting aside deletes nothing, and the find
 can still be caught. A catch counts once a published revision that holds the
-Pokemon was read back, and only as long as that revision still reads back:
-if it is damaged later, the find is undecided again. One catch settles one find.
-When two finds are the same Pokemon and nothing on disk says which was caught,
-both stay undecided. A catch also sets aside the other finds of the same hunt,
-because they continue the same save and one save cannot hold two of them. After
-a failed catch or save everything stays undecided. When a run ends between
-the published save and the record of it, the next one reads the revisions and
-records the catch; the other finds then stay undecided. The next hunt starts from the
-revision with the caught Pokemon, so finds of later hunts add up in one save.
+Pokemon was read back, and only as long as that revision still reads back: if it
+is damaged later, the find is undecided again. One catch settles one find. When
+two finds are the same Pokemon and nothing on disk says which was caught, both
+stay undecided. A catch also sets aside the other finds of the same hunt,
+because they continue the same save and one save cannot hold two of them. Each
+of them says which catch did that. After a failed catch or save everything stays
+undecided. When a run ends between the published save and the record of it, the
+next one reads the revisions and records the catch; the other finds then stay
+undecided. The next hunt starts from the revision with the caught Pokemon, so
+finds of later hunts add up in one save.
 
 **Going back.** A find from before the newest save can be caught instead of what
 was saved since, with `--instead-of N`, where N is the newest revision. The
