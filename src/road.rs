@@ -208,7 +208,8 @@ pub struct Loss {
     pub what: LossKind,
     /// Frames of the recording when it was read.
     pub frame: u64,
-    /// Where it was read. For a blackout, where the player was sent.
+    /// Where the last Pokemon went down. A blackout is read after that, on
+    /// the way to the place the player is sent to.
     pub map: Option<String>,
     /// The Pokemon across from the player.
     pub opponent: Option<String>,
@@ -219,6 +220,7 @@ pub struct Loss {
 #[serde(deny_unknown_fields)]
 struct Beaten {
     place: Option<(MapKey, u8, u8)>,
+    map: Option<String>,
     money: Option<u32>,
 }
 
@@ -300,6 +302,7 @@ impl Losses {
             if self.beaten.is_none() {
                 self.beaten = Some(Beaten {
                     place: place(observation),
+                    map: map_name(observation),
                     money: observation.player.as_ref().map(|player| player.money),
                 });
             }
@@ -312,7 +315,7 @@ impl Losses {
 
     /// Outside battle: decide whether the last defeat was a blackout.
     fn settle(&mut self, able: u32, observation: &Observation) {
-        let Some(beaten) = self.beaten.as_ref() else {
+        let Some(beaten) = self.beaten.take() else {
             return;
         };
         let poorer = matches!(
@@ -326,12 +329,17 @@ impl Losses {
             _ => false,
         };
         if poorer || moved {
-            self.beaten = None;
             self.blackouts += 1;
-            self.add(LossKind::Blackout, observation);
-        } else if able > 0 && observation.scene == Scene::Overworld {
-            // Healed where it stood: the story went on after the defeat.
-            self.beaten = None;
+            self.log.push(Loss {
+                what: LossKind::Blackout,
+                frame: 0,
+                map: beaten.map,
+                opponent: None,
+            });
+        } else if able == 0 || observation.scene != Scene::Overworld {
+            // Not decided yet. A party that is healed and has the controls
+            // where it stood was not sent back: the story went on.
+            self.beaten = Some(beaten);
         }
     }
 
@@ -339,16 +347,17 @@ impl Losses {
         self.log.push(Loss {
             what,
             frame: 0,
-            map: observation
-                .location
-                .as_ref()
-                .and_then(|location| location.map.clone()),
+            map: map_name(observation),
             opponent: observation
                 .battle
                 .as_ref()
                 .and_then(|battle| battle.opponent.species.clone()),
         });
     }
+}
+
+fn map_name(observation: &Observation) -> Option<String> {
+    observation.location.as_ref()?.map.clone()
 }
 
 fn place(observation: &Observation) -> Option<(MapKey, u8, u8)> {
@@ -888,6 +897,8 @@ mod tests {
                 (LossKind::Blackout, 12)
             ]
         );
+        // A blackout names the place of the defeat, not where it led.
+        assert_eq!(losses.log[2].map.as_deref(), Some("AZALEA_GYM"));
         run.rewind().unwrap();
         assert_eq!(run.losses().unwrap().faints, 0);
         run.run(&STEP).unwrap();
