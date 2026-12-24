@@ -310,6 +310,37 @@ fn workers_play_games_of_their_own_and_a_found_wait_replays() {
 
 #[test]
 #[ignore = "Requires the private LeafGreen ROM and built native bridge; see docs/development.md"]
+fn a_starter_saved_but_not_exported_is_exported_by_the_printed_command() {
+    let scratch = Scratch::new("unexported");
+    let session = scratch.session(None);
+    // A file where the exports go makes the export fail, and nothing else.
+    let exports = session.join("exports");
+    let _ = fs::remove_dir(&exports);
+    fs::write(&exports, "").unwrap();
+    let (code, output, errors) = run(&[
+        "starter-search",
+        "--session",
+        session.to_str().unwrap(),
+        "--attempts",
+        "2",
+        "--save",
+        "best",
+    ]);
+    assert_eq!(code, 1);
+    assert!(output["export"].is_null() && output["export_error"].is_string());
+    assert!(output["report"]["best"].is_object());
+    assert!(!errors.contains("was not saved"), "{errors}");
+    let note = output["note"].as_str().unwrap();
+    let (_, command) = note.split_once("pokebrute ").unwrap();
+    assert!(command.starts_with("export "), "{note}");
+    fs::remove_file(&exports).unwrap();
+    let (code, _, errors) = run(&command.split(' ').collect::<Vec<_>>());
+    assert_eq!(code, 0, "{errors}");
+    assert_eq!(fs::read_dir(&exports).unwrap().count(), 1);
+}
+
+#[test]
+#[ignore = "Requires the private LeafGreen ROM and built native bridge; see docs/development.md"]
 fn another_starter_is_found_without_the_first_or_a_replay() {
     let scratch = Scratch::new("another");
     let session = scratch.session(None);

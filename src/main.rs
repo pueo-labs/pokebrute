@@ -3419,11 +3419,17 @@ mod tests {
         let (output, error) = told(Err("disk full".into()), &keep);
         assert!(output["export"].is_null() && output.get("cold_boot_error").is_none());
         assert_eq!(output["export_error"], "disk full");
-        assert!(!output["note"].as_str().unwrap().contains("pokebrute"));
+        assert!(output["note"].as_str().unwrap().ends_with(again));
         assert!(
             error.contains("not saved") && error.ends_with(again),
             "{error}"
         );
+        // Saved in the game, and then not exported: another command.
+        let held = Keep::Export(Path::new("/s/one"));
+        let (output, error) = told(Err("disk full".into()), &held);
+        let note = output["note"].as_str().unwrap();
+        assert!(note.ends_with("pokebrute export --session /s/one"));
+        assert!(!error.contains("not saved") && !error.contains("--delay"));
 
         let (output, error) = told(saved(Some(Err("no control".into()))), &keep);
         assert_eq!(output["export"], "/s/save.sav");
