@@ -262,7 +262,7 @@ impl Game {
                 can("starter search", "The starter's DVs in Elm's lab."),
                 can(
                     "shiny hunt",
-                    "The starter, the Odd Egg, and wild grass, fishing, and headbutt encounters.",
+                    "The starter, in the window too. On the command line only: the Odd Egg, and wild grass, fishing, and headbutt encounters.",
                 ),
                 can("export", "A 32,768-byte cartridge save with a receipt."),
             ],
@@ -1181,6 +1181,12 @@ pub(crate) mod tests {
         let (_, last) = CRYSTAL_STOPS[CRYSTAL_STOPS.len() - 1];
         assert!(road.available && !road.window);
         assert!(road.note.contains(last), "{}", road.note);
+        // The window searches for Crystal's starter and hunts nothing else.
+        let shiny = entry(Game::Crystal, "shiny hunt");
+        assert!(shiny.window);
+        let (window, command) = shiny.note.split_once("On the command line only:").unwrap();
+        assert!(window.contains("starter") && !window.contains("wild"));
+        assert!(command.contains("Odd Egg") && command.contains("wild grass"));
         for name in ["starter search", "shiny hunt"] {
             let found = entry(Game::LeafGreen, name);
             assert!(found.available && !found.window);
