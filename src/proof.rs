@@ -15,7 +15,7 @@ use crate::{
         observe::Snapshot,
     },
     observation::Observation,
-    protocol::{MAX_RUN_FRAMES, Segment},
+    protocol::{MAX_RUN_FRAMES, MAX_SEGMENTS, Segment},
     routine::Driver,
     search::SearchDriver,
 };
@@ -89,6 +89,28 @@ impl Inputs {
             }
         }
         Ok(inputs)
+    }
+
+    /// The same inputs as schedules a worker accepts.
+    pub fn schedules(&self) -> Vec<Vec<Segment>> {
+        let mut schedules: Vec<Vec<Segment>> = Vec::new();
+        let mut room = 0;
+        for &(keys, frames) in &self.0 {
+            let mut left = frames;
+            while left > 0 {
+                if room == 0 || schedules.last().is_none_or(|all| all.len() == MAX_SEGMENTS) {
+                    schedules.push(Vec::new());
+                    room = MAX_RUN_FRAMES;
+                }
+                let step = left.min(room);
+                if let (Some(schedule), Ok(frames)) = (schedules.last_mut(), u16::try_from(step)) {
+                    schedule.push(Segment { keys, frames });
+                }
+                left -= step;
+                room -= step;
+            }
+        }
+        schedules
     }
 
     /// The key mask of every frame.
@@ -207,6 +229,10 @@ impl<D: SearchDriver> Driver for Recorder<'_, D> {
     fn frames(&self) -> u64 {
         self.inner.frames()
     }
+
+    fn sampled(&self) -> &[u8] {
+        self.inner.sampled()
+    }
 }
 
 impl<D: SearchDriver> SearchDriver for Recorder<'_, D> {
@@ -282,6 +308,10 @@ impl<D: SearchDriver> SearchDriver for Recorder<'_, D> {
             log: self.now.clone(),
             memory_sha256: game::sha256(memory),
         })
+    }
+
+    fn way_to(&self, checkpoint: &str) -> Option<Inputs> {
+        self.checkpoints.get(checkpoint)?.whole(None)
     }
 
     fn note_match(&mut self) {

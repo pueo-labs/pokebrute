@@ -101,6 +101,7 @@ fn generated_rom_boots_frames_and_restores_a_checkpoint() {
             checkpoint: id,
             epoch,
             owner: Owner::Agent,
+            instead_of: None,
         })
         .unwrap();
     assert!(

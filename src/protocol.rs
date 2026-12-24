@@ -6,7 +6,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 /// One Game Boy frame. A reply carries a frame of its own game's platform.
 pub const FRAME_BYTES: usize = Platform::GameBoy.frame_bytes();
 /// Two Game Boy snapshots from consecutive frames, so readers can reject
@@ -58,6 +58,10 @@ pub enum Command {
         checkpoint: String,
         epoch: u64,
         owner: Owner,
+        /// Go back past a newer save. It names the session's newest
+        /// revision, so that a request made before a later save is refused.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instead_of: Option<u64>,
     },
     /// Keep the engine state and SRAM in worker memory as a transient mark,
     /// replacing any earlier mark. A mark is never written to disk, is not a

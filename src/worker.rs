@@ -117,8 +117,18 @@ impl<R: CoreRuntime> Worker<R> {
     /// Why loading `save`, captured at published revision `revision`, would
     /// lose a save: one published since, or one the game has written that
     /// is not published yet. None when it is safe.
-    fn rollback(&mut self, save: &[u8], revision: u64, what: &str) -> Result<Option<String>> {
-        if self.session.moved_past(save, revision) {
+    ///
+    /// `instead_of` is the player's explicit word that the newest revision,
+    /// which it names, stays where it is and play goes on from the older one.
+    fn rollback(
+        &mut self,
+        save: &[u8],
+        revision: u64,
+        what: &str,
+        instead_of: Option<u64>,
+    ) -> Result<Option<String>> {
+        let told = instead_of == Some(self.session.revision());
+        if self.session.moved_past(save, revision) && !told {
             return Ok(Some(format!(
                 "The game was saved after {what} (revision {} is newer than {revision}), so going back to it would roll that save back. Nothing was restored. Branch a new session from a checkpoint instead.",
                 self.session.revision()
@@ -304,6 +314,7 @@ impl<R: CoreRuntime> Worker<R> {
                 checkpoint,
                 epoch,
                 owner,
+                instead_of,
             } => {
                 if self.session.recovery().is_some() {
                     out.error = Some("Acknowledge recovered progress before restoring".into());
@@ -316,9 +327,19 @@ impl<R: CoreRuntime> Worker<R> {
                             &loaded.save,
                             loaded.receipt.save_revision,
                             &format!("checkpoint {checkpoint}"),
+                            instead_of,
                         )? {
                             Some(refusal) => out.error = Some(refusal),
                             None => {
+                                // First, so that no later step can publish the
+                                // older save over the newer one.
+                                let revision = loaded.receipt.save_revision;
+                                if self.session.moved_past(&loaded.save, revision)
+                                    && let Err(error) = self.session.go_back(revision, &loaded.save)
+                                {
+                                    out.error = Some(error.to_string());
+                                    return Ok(());
+                                }
                                 self.runtime.load_state(&loaded.state, &loaded.save)?;
                                 self.mark = None;
                                 self.restored(loaded.receipt.frame, owner);
@@ -346,7 +367,7 @@ impl<R: CoreRuntime> Worker<R> {
                 } else if !self.authorized(owner, epoch) {
                     out.error = Some("Rejected stale rewind authority".into());
                 } else if let Some((state, save, frame, revision)) = self.mark.clone() {
-                    if let Some(refusal) = self.rollback(&save, revision, "the mark")? {
+                    if let Some(refusal) = self.rollback(&save, revision, "the mark", None)? {
                         out.error = Some(refusal);
                     } else {
                         self.runtime.load_state(&state, &save)?;
@@ -384,6 +405,9 @@ impl<R: CoreRuntime> Worker<R> {
                         return Err("The game is still saving, or was stopped while it saved. Nothing was exported; save in the game and export again".into());
                     }
                     self.session.persist(&bytes)?;
+                    if exporting && self.session.gone_back() {
+                        return Err("The game went back to an older save and has not saved since. Save in the game first, or export a revision with `pokebrute export --revision N`".into());
+                    }
                     if exporting {
                         out.export =
                             Some(self.session.export(&bytes)?.to_string_lossy().into_owned());
@@ -709,6 +733,7 @@ impl ProbeWorker {
                 checkpoint,
                 epoch,
                 owner,
+                ..
             } => {
                 if !self.authorized(owner, epoch) {
                     out.error = Some("Rejected stale restore authority".into());
@@ -926,6 +951,7 @@ mod tests {
                     checkpoint: "chk-id".into(),
                     epoch: stale_epoch,
                     owner: Owner::Agent,
+                    instead_of: None,
                 },
                 &mut out,
             )
@@ -1238,6 +1264,7 @@ mod tests {
                     checkpoint: before,
                     epoch,
                     owner: Owner::Agent,
+                    instead_of: None,
                 },
                 &mut out,
             )
@@ -1286,6 +1313,7 @@ mod tests {
                     checkpoint: egg,
                     epoch,
                     owner: Owner::Agent,
+                    instead_of: None,
                 },
                 &mut out,
             )
@@ -1337,6 +1365,7 @@ mod tests {
                 checkpoint: before.clone(),
                 epoch,
                 owner: Owner::Agent,
+                instead_of: None,
             },
         )
         .error
@@ -1407,6 +1436,7 @@ mod tests {
                     checkpoint: cp,
                     epoch,
                     owner: Owner::Agent,
+                    instead_of: None,
                 },
                 &mut out,
             )

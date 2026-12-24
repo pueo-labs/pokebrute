@@ -634,7 +634,7 @@ impl<V: Roll> Ledger<V> {
 
     /// Write and sync what is waiting. A failure keeps it for the next try
     /// and is reported at the end: a full disk must not end a hunt.
-    fn sync(&mut self) {
+    pub fn sync(&mut self) {
         self.synced = Instant::now();
         if self.waiting.is_empty() {
             return;

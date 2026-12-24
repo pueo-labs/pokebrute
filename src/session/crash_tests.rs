@@ -199,13 +199,11 @@ struct Inode {
     flushed: bool,
 }
 
-/// A change to one directory: `inode` appears as `name`, and in a rename
-/// `from` goes away.
+/// A change to one directory: `from` goes away, `to` appears, or both.
 struct Entry {
     directory: usize,
     from: Option<String>,
-    name: String,
-    inode: usize,
+    to: Option<(String, usize)>,
 }
 
 /// The disk as POSIX describes it. Inode 0 is the base directory, which the
@@ -240,8 +238,7 @@ impl Disk {
         self.entries.push(Entry {
             directory: self.paths[to.parent().unwrap()],
             from: from.map(name),
-            name: name(to),
-            inode,
+            to: Some((name(to), inode)),
         });
     }
 
@@ -278,6 +275,15 @@ impl Disk {
                     );
                 }
             }
+            Op::Remove(path) => {
+                let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+                self.entries.push(Entry {
+                    directory: self.paths[path.parent().unwrap()],
+                    from: Some(name),
+                    to: None,
+                });
+                self.paths.retain(|known, _| !known.starts_with(path));
+            }
             Op::Rename(from, to) => {
                 assert_eq!(from.parent(), to.parent(), "a rename across directories");
                 let inode = self.paths[from];
@@ -312,7 +318,9 @@ impl Disk {
             if let Some(from) = &entry.from {
                 names.remove(from.as_str());
             }
-            names.insert(&entry.name, entry.inode);
+            if let Some((name, inode)) = &entry.to {
+                names.insert(name, *inode);
+            }
         }
         let mut tree = Tree::new();
         let mut visit = vec![(0, PathBuf::new())];
@@ -598,7 +606,7 @@ fn flushed_twice(run: &Run, index: usize, directory: &Path) -> bool {
             .iter()
             .any(|(after, _)| (first + 1..=second).contains(after))
             && !run.ops[first..second].iter().any(|op| match op {
-                Op::CreateDir(path) | Op::Create(path) | Op::Rename(_, path) => {
+                Op::CreateDir(path) | Op::Create(path) | Op::Rename(_, path) | Op::Remove(path) => {
                     path.parent() == Some(directory)
                 }
                 _ => false,

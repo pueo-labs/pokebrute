@@ -13,6 +13,7 @@ pub mod checkpoint;
 mod crash_tests;
 pub mod durable;
 pub mod evidence;
+pub mod finds;
 pub mod keep;
 pub mod library;
 pub mod starter_result;
@@ -218,10 +219,77 @@ pub fn branch(parent: &Path, checkpoint_id: &str, root: &Path) -> Result<(PathBu
     Ok((fs::canonicalize(directory)?, copy))
 }
 
+/// What a branch's parent names when it starts from a revision and not from
+/// a checkpoint: a wild hunt's worker plays from power-on.
+const FROM_REVISION: &str = "revision-";
+
+/// A new folder name for a branch, so that it can be on record before the
+/// branch exists.
+pub fn branch_name(game: Game) -> Result<String> {
+    Ok(format!("{}-branch-{}", prefix(game), store::unique_name()?))
+}
+
+/// Create the session `name` beside `parent`, starting from power-on with the
+/// parent's newest save. The parent is only read.
+pub fn branch_revision(parent: &Session, name: &str) -> Result<PathBuf> {
+    let root = parent
+        .directory
+        .parent()
+        .ok_or("The session has no containing directory")?;
+    if !name.starts_with(prefix(parent.game)) || Path::new(name).file_name() != Some(name.as_ref())
+    {
+        return Err("Invalid branch name".into());
+    }
+    let directory = root.join(name);
+    durable::create_dir(&directory)?;
+    write_new(&directory.join("game.gb"), &parent.rom)?;
+    write_new(&directory.join("working.sav"), &parent.save)?;
+    let manifest = Manifest {
+        schema_version: SCHEMA_VERSION,
+        session_id: name.into(),
+        game_id: parent.game.id().into(),
+        rom_sha256: parent.game.rom_sha256().into(),
+        source_save: None,
+        parent: Some(Parent {
+            session_id: parent.manifest.session_id.clone(),
+            checkpoint: format!("{FROM_REVISION}{:020}", parent.revision()),
+            save_sha256: game::sha256(&parent.save),
+        }),
+    };
+    publish_manifest(&directory, &manifest)?;
+    Ok(fs::canonicalize(directory)?)
+}
+
+/// A session's manifest, read without its lock.
+fn read_manifest(directory: &Path) -> Result<Manifest> {
+    let manifest: Manifest = serde_json::from_slice(&game::read_bounded(
+        &directory.join("session.json"),
+        16384,
+        "session manifest",
+    )?)?;
+    if !(1..=SCHEMA_VERSION).contains(&manifest.schema_version) {
+        return Err("Unsupported session schema".into());
+    }
+    Ok(manifest)
+}
+
 /// Remove a branch session directory safely. Refuses to remove anything that is
 /// not a valid branch session manifest (with a parent lineage) to protect primary
 /// sessions and unrelated directories.
 pub fn remove_branch(directory: &Path) -> Result<()> {
+    if finds::held_by(directory)? {
+        return Err(format!(
+            "Refusing to remove branch {}: it holds a find",
+            directory.display()
+        )
+        .into());
+    }
+    remove_settled_branch(directory)
+}
+
+/// `remove_branch` for a branch whose finds were read back from the player's
+/// session. Only `finds` decides that.
+fn remove_settled_branch(directory: &Path) -> Result<()> {
     if !directory.is_dir() {
         return Ok(());
     }
@@ -279,7 +347,7 @@ pub fn remove_branch(directory: &Path) -> Result<()> {
     }
     #[cfg(windows)]
     drop(lock);
-    fs::remove_dir_all(directory)?;
+    durable::remove_session(directory)?;
     #[cfg(not(windows))]
     drop(lock);
     Ok(())
@@ -560,6 +628,48 @@ impl Session {
         self.store.would_publish(save)
     }
 
+    /// Go on from an older revision because the player asked for it, after
+    /// loading a checkpoint taken there. See `store::Store::go_back`.
+    pub fn go_back(&mut self, revision: u64, save: &[u8]) -> Result<()> {
+        self.store.go_back(revision, save)
+    }
+
+    /// Whether play went back and the game has not saved since, so that what
+    /// is played is not the newest revision.
+    pub fn gone_back(&self) -> bool {
+        self.store.gone_back()
+    }
+
+    /// One published revision's save, checked as on open. Revision 0 is the
+    /// starting save.
+    pub fn revision_save(&self, sequence: u64) -> Result<Vec<u8>> {
+        if sequence == 0 {
+            return game::read_bounded(
+                &self.directory.join("working.sav"),
+                self.game.save_bytes(),
+                "starting save",
+            );
+        }
+        Ok(self.store.revision(sequence)?.1)
+    }
+
+    /// The revision that revision `sequence` continued; None for the
+    /// starting save.
+    pub fn revision_parent(&self, sequence: u64) -> Result<Option<u64>> {
+        Ok(self.store.revision(sequence)?.0.parent)
+    }
+
+    /// Export a published revision, the newest or an older one. No revision
+    /// changes.
+    pub fn export_revision(&self, sequence: u64) -> Result<PathBuf> {
+        if sequence == 0 {
+            return Err(
+                "Revision 0 is the save the session started from. Nothing was saved yet".into(),
+            );
+        }
+        self.export_as(&self.revision_save(sequence)?, sequence)
+    }
+
     pub fn persist(&mut self, save: &[u8]) -> Result<u64> {
         self.store.persist(save)
     }
@@ -570,6 +680,10 @@ impl Session {
     /// handling. Schema 1 receipts omitted those fields. This does not write
     /// the file to a cartridge.
     pub fn export(&self, save: &[u8]) -> Result<PathBuf> {
+        self.export_as(save, self.revision())
+    }
+
+    fn export_as(&self, save: &[u8], revision: u64) -> Result<PathBuf> {
         let summary = self.game.inspect_save(save)?;
         // The SRAM this session started from: its imported save, or for a
         // branch the parent checkpoint's. cart-write compares it with the
@@ -591,7 +705,7 @@ impl Session {
             "session_id": self.manifest.session_id,
             "game_id": self.manifest.game_id,
             "rom_sha256": self.manifest.rom_sha256,
-            "revision": self.revision(),
+            "revision": revision,
             "bytes": save.len(),
             "source_sram_sha256": source_sram_sha256,
             "clock": clock_note(&self.directory)?,
@@ -624,7 +738,7 @@ impl Session {
                 engine,
                 frame,
                 label,
-                save_revision: self.revision(),
+                save_revision: self.store.played_revision(),
                 state,
                 save,
                 origin: None,

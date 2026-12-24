@@ -155,6 +155,7 @@ impl Probe {
                 checkpoint: id.to_string(),
                 epoch: self.epoch(),
                 owner: Owner::Agent,
+                instead_of: None,
             })
             .unwrap();
         assert!(reply.header.error.is_none(), "{:?}", reply.header.error);

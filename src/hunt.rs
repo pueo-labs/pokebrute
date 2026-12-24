@@ -84,7 +84,7 @@ pub enum Target {
 }
 
 /// One encounter, with missing fields left empty. An empty field is unknown.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Reading {
     pub species_index: Option<u8>,
     pub dvs: Option<Dvs>,
@@ -681,20 +681,53 @@ pub fn play_passing(
     budget: u64,
     pass_shinies: bool,
 ) -> crate::Result<Played> {
-    play_logged(driver, method, target, budget, pass_shinies, &mut |_, _| {})
+    play_logged(
+        driver,
+        method,
+        target,
+        budget,
+        pass_shinies,
+        &mut |_: u64, _: &Trial| {},
+    )
 }
 
-/// `play_passing`, giving `logged` each trial as it is logged, so a caller
-/// can keep it before the hunt ends. The number with it is the driver's frame
-/// count when the encounter was judged. The same start meets the same
-/// encounters at the same frames, whatever the target and the budget are.
+/// Follows a hunt as it is played.
+pub trait Watch {
+    /// A trial was logged, so a caller can keep it before the hunt ends. The
+    /// number is the driver's frame count when the encounter was judged. The
+    /// same start meets the same encounters at the same frames, whatever the
+    /// target and the budget are.
+    fn logged(&mut self, at: u64, trial: &Trial);
+
+    /// The player stands in the overworld with no battle open, `fresh` when
+    /// that is the first time since the last trial. `memory` is what was read
+    /// there. A stop word ends the hunt here, where no encounter is half read.
+    fn standing(&mut self, _fresh: bool, _memory: &[u8]) -> Option<&'static str> {
+        None
+    }
+
+    /// A wild Pokemon was read, before anything is decided about it. True
+    /// when it is a find that was already kept and decided, so that the hunt
+    /// may run from it whatever it is.
+    fn met(&mut self, _at: u64, _reading: Reading, _level: u8) -> bool {
+        false
+    }
+}
+
+impl<F: FnMut(u64, &Trial)> Watch for F {
+    fn logged(&mut self, at: u64, trial: &Trial) {
+        self(at, trial);
+    }
+}
+
+/// `play_passing`, followed by `watch`.
 pub fn play_logged(
     driver: &mut impl Driver,
     method: Method,
     target: Target,
     budget: u64,
     pass_shinies: bool,
-    logged: &mut dyn FnMut(u64, &Trial),
+    watch: &mut dyn Watch,
 ) -> crate::Result<Played> {
     admit(Game::Crystal, method)?;
     let Some(map) = method.map() else {
@@ -730,10 +763,13 @@ pub fn play_logged(
     let mut odds_repel = None;
     let mut told = 0;
     let mut met_at = 0;
+    let mut fresh = true;
+    let mut decided = false;
     let stop = loop {
         for trial in &log.trials()[told..] {
-            logged(met_at, trial);
+            watch.logged(met_at, trial);
             told += 1;
+            fresh = true;
         }
         if observation.game_id != Game::Crystal.id() {
             break "wrong game";
@@ -767,8 +803,9 @@ pub fn play_logged(
             let reading = reading_of(&battle.opponent);
             if pending.is_none() {
                 met_at = driver.frames();
+                decided = watch.met(met_at, reading, battle.opponent.level);
             }
-            let stray = !pass_shinies && reading.dvs.as_ref().is_some_and(gen2_shiny);
+            let stray = !pass_shinies && !decided && reading.dvs.as_ref().is_some_and(gen2_shiny);
             let refused = if here.is_some() && here != Some(map) {
                 Some("wrong map")
             } else {
@@ -802,7 +839,8 @@ pub fn play_logged(
                     && observation.bug_contest == Some(false)
                     && (!grass || observation.travel.is_some());
                 if !own_table {
-                    if !matches!(target, Target::Species(_))
+                    if !decided
+                        && !matches!(target, Target::Species(_))
                         && judge(target, reading) == Verdict::Keep
                     {
                         log.note(seen.matched(reading.species_index), reading.dvs);
@@ -838,6 +876,7 @@ pub fn play_logged(
                     break "unreadable";
                 }
                 match judge(target, reading) {
+                    Verdict::Keep if decided => pending = Some((reading, seen)),
                     Verdict::Keep => {
                         log.note(seen.matched(reading.species_index), reading.dvs);
                         matched = Some(reading);
@@ -925,6 +964,16 @@ pub fn play_logged(
         }
         if let Some(stop) = method_refusal(method, &observation) {
             break stop;
+        }
+        if observation.scene == Scene::Overworld {
+            for trial in &log.trials()[told..] {
+                watch.logged(met_at, trial);
+                told += 1;
+                fresh = true;
+            }
+            if let Some(stop) = watch.standing(std::mem::take(&mut fresh), driver.sampled()) {
+                break stop;
+            }
         }
         match observation.scene {
             Scene::Overworld if !grass => {
@@ -1145,7 +1194,7 @@ pub fn play_logged(
         }
     };
     for trial in &log.trials()[told..] {
-        logged(met_at, trial);
+        watch.logged(met_at, trial);
     }
     Ok(Played {
         method,
@@ -1746,7 +1795,7 @@ fn perfect(dvs: &Dvs) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::observation::Menu;
 
@@ -1916,7 +1965,7 @@ mod tests {
         }
     }
 
-    fn overworld() -> Observation {
+    pub(crate) fn overworld() -> Observation {
         use std::collections::BTreeMap;
 
         use crate::observation::{Location, Observation, Policy, SCHEMA_VERSION, Scene};
@@ -1966,7 +2015,7 @@ mod tests {
         observation
     }
 
-    fn got_away() -> Observation {
+    pub(crate) fn got_away() -> Observation {
         use crate::observation::Scene;
 
         let mut observation = overworld();
@@ -2005,7 +2054,7 @@ mod tests {
         observation
     }
 
-    fn battle(spread: Dvs, cursor: &str) -> Observation {
+    pub(crate) fn battle(spread: Dvs, cursor: &str) -> Observation {
         use crate::observation::{Battle, BattleKind, Menu, Scene};
 
         let mut observation = overworld();

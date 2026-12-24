@@ -72,6 +72,25 @@ pub(super) fn replace(target: &Path, bytes: &[u8]) -> Result<()> {
     rename(&staged, target)
 }
 
+/// Remove a session directory. Its manifest goes first, durably, so that no
+/// power cut leaves part of a session that still looks like one.
+pub(super) fn remove_session(path: &Path) -> Result<()> {
+    let manifest = path.join("session.json");
+    match fs::remove_file(&manifest) {
+        Ok(()) => {
+            #[cfg(all(test, unix))]
+            record::push(record::Op::Remove(manifest));
+            sync_directory(path)?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    fs::remove_dir_all(path)?;
+    #[cfg(all(test, unix))]
+    record::push(record::Op::Remove(path.into()));
+    sync_parent(path)
+}
+
 /// Rename within one directory and make the new name durable.
 pub fn rename(from: &Path, to: &Path) -> Result<()> {
     fs::rename(from, to)?;
@@ -119,6 +138,8 @@ pub(super) mod record {
         SyncFile(PathBuf),
         SyncDir(PathBuf),
         Rename(PathBuf, PathBuf),
+        /// A file, or a directory with everything in it.
+        Remove(PathBuf),
     }
 
     thread_local! {

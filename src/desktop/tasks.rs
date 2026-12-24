@@ -211,6 +211,7 @@ impl search::SearchDriver for UiDriver<'_> {
             checkpoint: checkpoint.into(),
             epoch: self.epoch,
             owner: Owner::Agent,
+            instead_of: None,
         };
         self.agent_request(command).map(drop)
     }

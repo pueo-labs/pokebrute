@@ -7,12 +7,12 @@
 //! longer each time, so a burst of other work costs a search those seconds
 //! and not its workers.
 
-use super::{AdmissionStep, MemorySample};
-use std::{ops::Range, time::Duration};
+use super::{Admission, AdmissionReport, AdmissionStep, MemorySample};
+use std::{ops::Range, thread, time::Duration};
 
 /// The workers of a search, as admission sees and steers them. They are
 /// numbered in the order they were started.
-pub(super) trait Crew {
+pub(crate) trait Crew {
     fn start(&mut self, workers: usize);
     /// Ask workers to rest after their current attempts, or to go on.
     fn rest(&mut self, workers: Range<usize>, rest: bool);
@@ -38,7 +38,7 @@ pub(super) trait Crew {
 
 /// What became of admission, for the report.
 #[derive(Debug, Default)]
-pub(super) struct Admitted {
+struct Admitted {
     /// Workers kept running.
     pub admitted: usize,
     pub reason: String,
@@ -83,9 +83,36 @@ const MEMORY_EVERY: Duration = Duration::from_secs(1);
 
 const SEARCH_ENDED: &str = "the search ended while admitting";
 
+/// Start the workers of a hunt, all at once or as many as pay, and say what
+/// became of that.
+pub(crate) fn staff(crew: &mut impl Crew, mode: Admission, requested: usize) -> AdmissionReport {
+    let cpu_limit = thread::available_parallelism()
+        .map_or(1, |cpus| cpus.get())
+        .saturating_sub(1)
+        .max(1);
+    let done = match mode {
+        Admission::Fixed => {
+            crew.start(requested);
+            Admitted::fixed(requested)
+        }
+        Admission::Measured => admit(crew, requested, cpu_limit),
+    };
+    let count = |workers| u32::try_from(workers).unwrap_or(u32::MAX);
+    AdmissionReport {
+        mode,
+        requested: count(requested),
+        admitted: count(done.admitted),
+        reason: done.reason,
+        cpu_limit: count(cpu_limit),
+        steps: done.steps,
+        memory_available: done.memory.map(|sample| sample.available),
+        worker_resident: done.memory.map(|sample| sample.worker_resident),
+    }
+}
+
 /// Start one worker, then as many more as pay. Returns when the count is
 /// settled or the search is over; no worker is left resting.
-pub(super) fn admit(crew: &mut impl Crew, requested: usize, cpu_limit: usize) -> Admitted {
+fn admit(crew: &mut impl Crew, requested: usize, cpu_limit: usize) -> Admitted {
     let mut done = Admitted::default();
     crew.start(1);
     // The workers started last, which rest or are kept together.

@@ -26,5 +26,6 @@ pub mod stats;
 mod testkit;
 pub mod tree;
 pub mod walk;
+pub mod wild;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;

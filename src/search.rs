@@ -12,7 +12,7 @@ use crate::{
     game::Dvs,
     ledger::{self, Batch, Journal, Played},
     observation::{Observation, Scene},
-    proof::{Recorder, Taken},
+    proof::{Inputs, Recorder, Taken},
     protocol::Segment,
     routine::{self, A, B, DOWN, Driver, START, UP, WorkerDriver},
     session,
@@ -29,7 +29,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-mod admission;
+pub(crate) mod admission;
 pub mod leafgreen;
 mod roll;
 pub use roll::{Attempt, Candidate, Roll};
@@ -1392,6 +1392,11 @@ pub trait SearchDriver: Driver {
     fn recorded(&self) -> Option<Taken> {
         None
     }
+    /// The inputs from power-on to a checkpoint, from a driver that recorded
+    /// or was told them.
+    fn way_to(&self, _checkpoint: &str) -> Option<Inputs> {
+        None
+    }
     /// The Pokemon that is hunted was read just now. A recorder keeps this
     /// moment for a proof.
     fn note_match(&mut self) {}
@@ -1474,6 +1479,10 @@ impl<D: SearchDriver> SearchDriver for crate::routine::Traced<'_, D> {
 
     fn recorded(&self) -> Option<Taken> {
         self.inner.recorded()
+    }
+
+    fn way_to(&self, checkpoint: &str) -> Option<Inputs> {
+        self.inner.way_to(checkpoint)
     }
 
     fn note_match(&mut self) {
@@ -1794,7 +1803,7 @@ struct Tally<V: Roll> {
 impl Slot {
     /// Between two attempts: wait here for as long as the worker is asked to
     /// rest, unless `ended`.
-    fn take_rest(&self, workers: &AtomicU32, ended: impl Fn() -> bool) {
+    pub fn take_rest(&self, workers: &AtomicU32, ended: impl Fn() -> bool) {
         if !self.rest.load(Ordering::Acquire) {
             return;
         }
@@ -1820,19 +1829,19 @@ struct Start<'a, V: Roll> {
 
 /// One worker's controls within a search.
 #[derive(Debug, Default)]
-struct Slot {
+pub(crate) struct Slot {
     /// Asks the worker to stop taking delays.
-    retire: AtomicBool,
+    pub retire: AtomicBool,
     /// Asks the worker to take no delay for now.
-    rest: AtomicBool,
+    pub rest: AtomicBool,
     /// The worker is doing so.
-    resting: AtomicBool,
+    pub resting: AtomicBool,
     /// Attempts this worker finished.
-    finished: AtomicU32,
+    pub finished: AtomicU32,
     /// The worker ran and found no delay left to take.
-    unneeded: AtomicBool,
+    pub unneeded: AtomicBool,
     /// Operating-system id of the worker process, once it has been spawned.
-    pid: AtomicU32,
+    pub pid: AtomicU32,
 }
 
 /// Run delays from `base` until they run out, the search stops, or the slot
@@ -2179,7 +2188,10 @@ pub struct Parallel<'a, V: Roll = Dvs> {
     pub memory: Option<fn(u32) -> Option<MemorySample>>,
 }
 
-fn read_memory(read: Option<fn(u32) -> Option<MemorySample>>, slot: &Slot) -> Option<MemorySample> {
+pub(crate) fn read_memory(
+    read: Option<fn(u32) -> Option<MemorySample>>,
+    slot: &Slot,
+) -> Option<MemorySample> {
     let pid = slot.pid.load(Ordering::Acquire);
     if pid == 0 {
         return None;
@@ -2314,10 +2326,6 @@ pub fn search_parallel_for<V: Roll>(
     let root = parent
         .parent()
         .ok_or("Parent session has no containing directory")?;
-    let cpu_limit = thread::available_parallelism()
-        .map_or(1, |cpus| cpus.get())
-        .saturating_sub(1)
-        .max(1);
     let slots: Vec<Slot> = (0..workers).map(|_| Slot::default()).collect();
     let (outcomes, admitted) = thread::scope(|scope| {
         let spawn = |index: usize| -> Handle<'_, V> {
@@ -2382,25 +2390,8 @@ pub fn search_parallel_for<V: Roll>(
             memory,
             since: started,
         };
-        use admission::Crew as _;
-        let done = match admission {
-            Admission::Fixed => {
-                team.start(workers);
-                admission::Admitted::fixed(workers)
-            }
-            Admission::Measured => admission::admit(&mut team, workers, cpu_limit),
-        };
+        let admitted = admission::staff(&mut team, admission, workers);
         let handles = team.handles;
-        let admitted = AdmissionReport {
-            mode: admission,
-            requested: u32::try_from(workers).unwrap_or(u32::MAX),
-            admitted: u32::try_from(done.admitted).unwrap_or(u32::MAX),
-            reason: done.reason,
-            cpu_limit: u32::try_from(cpu_limit).unwrap_or(u32::MAX),
-            steps: done.steps,
-            memory_available: done.memory.map(|sample| sample.available),
-            worker_resident: done.memory.map(|sample| sample.worker_resident),
-        };
         let outcomes: Vec<Result<Tally<V>>> = handles
             .into_iter()
             .map(|handle| {
