@@ -124,6 +124,8 @@ than guesses. Details and the review that drove them are in the
 - A worker that loses its controller publishes its last save before it exits,
   and waits up to 60 seconds to do so. "Saved" is reported only after the
   revision is published and read back.
+- A slow disk does not cut a save short: the worker says it is publishing, and
+  then has 60 seconds.
 - Restoring or rewinding to a checkpoint is refused when it would roll back a
   newer save, or discard an in-game save that is not published yet. Branch a
   new session from the checkpoint instead.

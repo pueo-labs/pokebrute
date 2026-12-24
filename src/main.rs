@@ -114,7 +114,11 @@ fn run(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
         "reach" => reach(&options)?,
         "travel" => travel(&options)?,
         #[cfg(feature = "desktop")]
-        "play" => desktop::run(Path::new(option("--session")?), &backend(&options)?)?,
+        "play" => desktop::run(
+            Path::new(option("--session")?),
+            &backend(&options)?,
+            options.get("--checkpoint").map(String::as_str),
+        )?,
         "library" => {
             let root = options
                 .get("--sessions")
@@ -284,10 +288,11 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "play",
-        usage: "Usage: pokebrute play --session DIRECTORY [--backend LIBRARY]\nRun the desktop window with live game view and controller handoff.",
+        usage: "Usage: pokebrute play --session DIRECTORY [options]\nRun the desktop window with live game view and controller handoff.\n  --session DIRECTORY  Session to open. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --checkpoint ID  Start paused at this checkpoint, such as a hunt's match.",
         options: &[
             value("--session"),
             value("--backend"),
+            value("--checkpoint"),
             flag("--help"),
             flag("-h"),
         ],
@@ -328,7 +333,7 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "hunt",
-        usage: "Usage: pokebrute hunt --session DIRECTORY --map NAME [options]\n  --session DIRECTORY  English Crystal 1.1 session. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --map NAME  Observation map, such as ROUTE_29. Required, except odd-egg.\n  --method NAME  grass, fish, headbutt, or odd-egg. Default: grass.\n  --target SPEC  perfect, shiny, perfect-dvs, species:N, or item:N.\n                 perfect is the best shiny, 15/10/10/10; shiny is any;\n                 perfect-dvs is 15/15/15/15. Default: perfect (shiny\n                 for odd-egg).\n  --frames N  Frames after the continue screen. Default: 20000.\n  --catch  On a match, throw balls from the bag, save in the game, and seal.\n  --trace  Write scene, place, battle, and text changes to standard error.\nWalk visible grass on that map and print each trial. A match stops\nbefore any further button. The report names the published save revision\nthe hunt started from. Without --catch this does not save and does not seal.\nWith --catch a match is followed by balls from the Balls pocket. It never\nchooses FIGHT or RUN. A catch is saved in the game, and the keep record\nnames the revision before the encounter, the revision after that save,\nand the four DVs. A Pokemon that breaks out of every ball is not a keep.\nThe save must already be on that map.\nfish casts the rod registered on SELECT at the water the player faces.\nheadbutt answers YES at the tree the player faces. Neither walks, and\neach stops before a button unless the tile in front is water, or a\nheadbutt tree. A headbutt trial names the tree's score and its table.\nThe reach command's old-rod and headbutt stops are where they start.\nodd-egg starts in the Day Care facing the Day-Care Man, where the reach\ncommand's day-care stop ends. Each attempt restores that point, waits its\nown number of frames, talks to him, and reads the egg. An egg that does not\nmatch is never saved. --catch keeps a match: it lets him finish, saves in\nthe game, and seals. Without it a match is reported and not kept.\nThe Odd Egg is 14 in 100 shiny, not one in 8192.",
+        usage: "Usage: pokebrute hunt --session DIRECTORY --map NAME [options]\n  --session DIRECTORY  English Crystal 1.1 session. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --map NAME  Observation map, such as ROUTE_29. Required, except odd-egg.\n  --method NAME  grass, fish, headbutt, or odd-egg. Default: grass.\n  --target SPEC  perfect, shiny, perfect-dvs, species:N, or item:N.\n                 perfect is the best shiny, 15/10/10/10; shiny is any;\n                 perfect-dvs is 15/15/15/15. Default: perfect (shiny\n                 for odd-egg).\n  --frames N  Frames after the continue screen. Default: 20000.\n  --catch  On a match, throw balls from the bag, save in the game, and seal.\n  --checkpoint ID  Start at a hunt's match_checkpoint, to catch it later.\n  --pass-shinies  Also run from a shiny that is not the target. Without\n                  this, any shiny stops the hunt.\n  --trace  Write scene, place, battle, and text changes to standard error.\nWalk visible grass on that map and print each trial. A match stops\nbefore any further button, and its state is kept as a checkpoint.\nThe report names the published save revision the hunt started from.\nWithout --catch this does not save and does not seal.\nWith --catch a match is followed by balls from the Balls pocket. It never\nchooses FIGHT or RUN. A catch is saved in the game, and the keep record\nnames the revision before the encounter, the revision after that save,\nand the four DVs. A Pokemon that breaks out of every ball is not a keep.\nThe save must already be on that map.\nfish casts the rod registered on SELECT at the water the player faces.\nheadbutt answers YES at the tree the player faces. Neither walks, and\neach stops before a button unless the tile in front is water, or a\nheadbutt tree. A headbutt trial names the tree's score and its table.\nThe reach command's old-rod and headbutt stops are where they start.\nodd-egg starts in the Day Care facing the Day-Care Man, where the reach\ncommand's day-care stop ends. Each attempt restores that point, waits its\nown number of frames, talks to him, and reads the egg. An egg that does not\nmatch is never saved. --catch keeps a match: it lets him finish, saves in\nthe game, and seals. Without it a match is reported and not kept.\nThe Odd Egg is 14 in 100 shiny, not one in 8192.",
         options: &[
             value("--session"),
             value("--backend"),
@@ -336,7 +341,9 @@ const COMMANDS: &[CommandSpec] = &[
             value("--method"),
             value("--target"),
             value("--frames"),
+            value("--checkpoint"),
             flag("--catch"),
+            flag("--pass-shinies"),
             flag("--trace"),
             flag("--help"),
             flag("-h"),
@@ -639,6 +646,13 @@ fn cart_write(file: &Path, backup: &Path, options: &BTreeMap<String, String>) ->
         .as_deref()
         .is_some_and(|hash| hash != game::sha256(&current))
         && current != new;
+    if moved_on
+        && !restoring
+        && !options.contains_key("--replace-progress")
+        && game.inspect_save(&current).is_err()
+    {
+        return Err("The cartridge's save does not pass its checks and is not the one this file was made from. An interrupted write leaves it like that. Nothing was written. To put the earlier save back, write cart-before.sav from that write's backup folder; to write this file instead, run again with --replace-progress (what is there now is still backed up first).".into());
+    }
     if moved_on && !restoring && !options.contains_key("--replace-progress") {
         return Err("The cartridge no longer holds the save this file was made from: it has progress since (play on the Game Boy, or another write), and writing would replace it. Nothing was written. Dump the cartridge and hunt from that save, or run again with --replace-progress to replace it anyway (it is still backed up first).".into());
     }
@@ -1386,7 +1400,10 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
             report
         })?
     };
-    client.stop()?;
+    // A worker that did not stop cleanly must not lose the report of what was
+    // found. The client is dropped here, so the session is free again.
+    let stop_error = client.stop().err().map(|error| error.to_string());
+    drop(client);
     // A target that was not met in the budget saves nothing, but the report
     // and the best candidate are still printed: a long hunt is never lost.
     let missed = target.filter(|target| {
@@ -1395,17 +1412,32 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
             .as_ref()
             .is_none_or(|best| !target.met(&best.dvs))
     });
+    // A failed save or export must not lose the report of what was found.
+    let mut export_error = None;
     let export = match (&report.best, save_best, missed) {
-        (Some(best), true, None) => Some(finish_best(
+        (Some(best), true, None) => finish_best(
             &executable,
             backend,
             best.session.as_deref().map_or(directory, Path::new),
             best,
             target,
-        )?),
+        )
+        .map_err(|error| export_error = Some(error.to_string()))
+        .ok(),
         _ => None,
     };
     let mut output = serde_json::json!({ "report": report, "export": export });
+    if let Some(error) = &stop_error {
+        output["stop_error"] = serde_json::json!(error);
+    }
+    if let Some(error) = export_error {
+        output["export_error"] = serde_json::json!(error);
+        println!("{}", serde_json::to_string_pretty(&output)?);
+        return Err(format!(
+            "The search is printed, but its best was not saved and exported: {error}"
+        )
+        .into());
+    }
     if missed.is_some() {
         output["note"] = serde_json::json!(match &report.best {
             Some(best) => format!(
@@ -1416,7 +1448,7 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
                 best.dvs.speed,
                 best.dvs.special,
                 best.delay,
-                directory.display(),
+                shell_word(&directory.to_string_lossy()),
                 report.base_checkpoint,
                 best.delay
             ),
@@ -1434,7 +1466,28 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
         );
     }
     println!("{}", serde_json::to_string_pretty(&output)?);
-    Ok(())
+    match stop_error {
+        Some(error) => Err(format!(
+            "The search is printed, but its worker did not stop cleanly: {error}"
+        )
+        .into()),
+        None => Ok(()),
+    }
+}
+
+/// `text` as one word of a printed command, quoted when it needs to be.
+fn shell_word(text: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+:,@%=".contains(c);
+    if cfg!(windows) {
+        if !text.is_empty() && text.chars().all(|c| plain(c) || c == '\\') {
+            return text.into();
+        }
+        return format!("\"{text}\"");
+    }
+    if !text.is_empty() && text.chars().all(plain) {
+        return text.into();
+    }
+    format!("'{}'", text.replace('\'', r"'\''"))
 }
 
 /// Print a progress line to stderr every five seconds until `done` is set.
@@ -1963,8 +2016,8 @@ struct Hunted {
     save_error: Option<String>,
     /// Why the catch itself did not finish. The match is still reported.
     catch_error: Option<String>,
-    /// Engine checkpoint written at a match that was not caught, so the
-    /// encounter is not lost when the worker stops.
+    /// Engine checkpoint written at the encounter before any further button,
+    /// so it is not lost whatever the catch or the worker does next.
     match_checkpoint: Option<String>,
     /// Why that checkpoint could not be written.
     checkpoint_error: Option<String>,
@@ -1979,10 +2032,22 @@ fn hunt_once(
     target: pokebrute::hunt::Target,
     frames: u64,
     catch: bool,
+    pass_shinies: bool,
+    from: Option<&str>,
 ) -> Result<Hunted> {
     use pokebrute::hunt::{self, CatchEnd};
-    pokebrute::routine::continue_saved_game(driver, 6000)?;
-    let played = hunt::play(driver, method, target, frames)?;
+    match from {
+        // A checkpoint from an earlier hunt opens at its encounter.
+        // An observation compares two frames, and a restore leaves none.
+        Some(checkpoint) => {
+            driver.restore(checkpoint)?;
+            driver.run(&[pokebrute::protocol::Segment { keys: 0, frames: 2 }])?;
+        }
+        None => {
+            pokebrute::routine::continue_saved_game(driver, 6000)?;
+        }
+    }
+    let played = hunt::play_passing(driver, method, target, frames, pass_shinies)?;
     let mut hunted = Hunted {
         played,
         catch: None,
@@ -1992,16 +2057,27 @@ fn hunt_once(
         match_checkpoint: None,
         checkpoint_error: None,
     };
-    let (true, Some(reading)) = (hunted.played.stop == "match", hunted.played.reading) else {
+    let matched = hunted.played.stop == "match";
+    let Some(reading) = hunted.played.reading.filter(|_| {
+        matched || [hunt::OTHER_SHINY, hunt::UNPLAYED_SHINY].contains(&hunted.played.stop)
+    }) else {
         return Ok(hunted);
     };
-    if !catch {
-        // Keep the encounter: without this the match exists only in the
-        // printed report once the worker stops.
-        match driver.checkpoint("hunt-match") {
-            Ok(id) => hunted.match_checkpoint = Some(id),
-            Err(error) => hunted.checkpoint_error = Some(error.to_string()),
+    // Keep the encounter before anything else is pressed: without this it
+    // exists only in the printed report once the worker stops.
+    // A hunt opened from a checkpoint writes one too: it may have gone on
+    // from that encounter to another.
+    match driver.checkpoint("hunt-match") {
+        Ok(id) => hunted.match_checkpoint = Some(id),
+        Err(error) => {
+            // Without it a failed catch would lose the match, so no ball is
+            // thrown.
+            hunted.checkpoint_error = Some(error.to_string());
+            return Ok(hunted);
         }
+    }
+    // The player asked for the target to be caught, not for this shiny.
+    if !catch || !matched {
         return Ok(hunted);
     }
     // A failed catch must not lose the report of what was matched.
@@ -2129,6 +2205,11 @@ fn hunt(options: &BTreeMap<String, String>) -> Result<()> {
     )?;
     let frames = hunt_frames(options.get("--frames").map(String::as_str))?;
     let catch = options.contains_key("--catch");
+    let pass_shinies = options.contains_key("--pass-shinies");
+    let from = options.get("--checkpoint").map(String::as_str);
+    if odd_egg && (pass_shinies || from.is_some()) {
+        return Err("--pass-shinies and --checkpoint are for wild hunts, not odd-egg".into());
+    }
     // Method stores the map for the life of the process, and this command
     // hunts once.
     let map: &'static str = Box::leak(map_name.into_boxed_str());
@@ -2173,9 +2254,25 @@ fn hunt(options: &BTreeMap<String, String>) -> Result<()> {
             hunted
         })
     } else if options.contains_key("--trace") {
-        hunt_once(&mut Traced::new(&mut driver), method, target, frames, catch)
+        hunt_once(
+            &mut Traced::new(&mut driver),
+            method,
+            target,
+            frames,
+            catch,
+            pass_shinies,
+            from,
+        )
     } else {
-        hunt_once(&mut driver, method, target, frames, catch)
+        hunt_once(
+            &mut driver,
+            method,
+            target,
+            frames,
+            catch,
+            pass_shinies,
+            from,
+        )
     };
     // Stop the worker first: that is when the in-game save is published.
     // A failed stop is reported with the match, not raised in its place.
@@ -2193,9 +2290,33 @@ fn hunt(options: &BTreeMap<String, String>) -> Result<()> {
     }
     if let Some(id) = &hunted.match_checkpoint {
         report["match_checkpoint"] = serde_json::json!(id);
-        report["note"] = serde_json::json!(
-            "The match was not caught. match_checkpoint holds the engine state at the encounter in this session; it is not a save and not a sealed keep."
-        );
+        let shiny = hunted.played.stop == hunt::OTHER_SHINY;
+        let session = shell_word(&directory.to_string_lossy());
+        if !hunted.saved {
+            report["open"] = serde_json::json!(format!(
+                "pokebrute play --session {session} --checkpoint {id}"
+            ));
+        }
+        if hunted.played.stop == hunt::UNPLAYED_SHINY {
+            report["note"] = serde_json::json!(
+                "A shiny met this hunt in a kind of battle it does not play. match_checkpoint holds the engine state at the encounter in this session; it is not a save. The line in open lets you play it in the window."
+            );
+        } else if !hunted.saved {
+            report["note"] = serde_json::json!(if shiny {
+                "A shiny that is not the target stopped the hunt. match_checkpoint holds the engine state at the encounter in this session; it is not a save and not a sealed keep. The next line catches it. --pass-shinies hunts on past it."
+            } else {
+                "match_checkpoint holds the engine state at the encounter in this session; it is not a save and not a sealed keep. The next line catches it."
+            });
+            report["next"] = serde_json::json!(format!(
+                "pokebrute hunt --session {session} --method {chosen} --map {map} --target {} --frames {frames}{} --checkpoint {id} --catch",
+                if shiny {
+                    "shiny".to_owned()
+                } else {
+                    target_label(target)
+                },
+                if pass_shinies { " --pass-shinies" } else { "" },
+            ));
+        }
     }
     if let Some(error) = &hunted.checkpoint_error {
         report["checkpoint_error"] = serde_json::json!(error);
@@ -2236,9 +2357,11 @@ fn hunt(options: &BTreeMap<String, String>) -> Result<()> {
         if let Some(error) = &hunted.save_error {
             report["catch"]["save_error"] = serde_json::json!(error);
         }
-        report["note"] = serde_json::json!(
-            "A match was followed by an explicit catch. It is a sealed keep only when sealed is true."
-        );
+        if hunted.saved {
+            report["note"] = serde_json::json!(
+                "A match was followed by an explicit catch. It is a sealed keep only when sealed is true."
+            );
+        }
     }
     let mut failure: Option<String> = None;
     let kept = hunted
@@ -2303,6 +2426,20 @@ fn hunt(options: &BTreeMap<String, String>) -> Result<()> {
             .as_ref()
             .map(|error| format!("The match was found but the catch failed: {error}"))
             .or_else(|| {
+                hunted.catch.filter(|_| !hunted.saved).map(|caught| {
+                    format!(
+                        "The match was not caught ({}). It is kept in match_checkpoint",
+                        caught.end.label()
+                    )
+                })
+            })
+            .or_else(|| {
+                hunted
+                    .checkpoint_error
+                    .as_ref()
+                    .map(|error| format!("The match could not be kept as a checkpoint: {error}"))
+            })
+            .or_else(|| {
                 stopped
                     .as_ref()
                     .err()
@@ -2320,6 +2457,20 @@ fn hunt(options: &BTreeMap<String, String>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_printed_command_survives_a_path_with_spaces_and_quotes() {
+        for path in ["sessions/one", "my sessions/it's $HOME", "a;b", ""] {
+            let printed = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("printf %s {}", shell_word(path)))
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8(printed.stdout).unwrap(), path);
+        }
+        assert_eq!(shell_word("sessions/one"), "sessions/one");
+    }
 
     #[test]
     fn finish_best_rejects_candidate_not_meeting_target() {

@@ -7,9 +7,12 @@ use serde_json::{Value, json};
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
-    sync::mpsc::{Receiver, channel},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc::{Receiver, channel},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -128,16 +131,30 @@ impl Agent {
 }
 
 fn scratch(name: &str) -> PathBuf {
+    // Tests in this file start together, and two of them can read the same
+    // clock value. They then shared a folder that the first to finish removed.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let serial = NEXT.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!(
-        "pokebrute-mcp-{name}-{}-{}",
+        "pokebrute-mcp-{name}-{}-{}-{serial}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos()
     ));
-    fs::create_dir_all(&path).unwrap();
+    fs::create_dir(&path).unwrap();
     path
+}
+
+/// The names in a folder, for a failure message.
+fn files(folder: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
 }
 
 fn text(result: &Value) -> &str {
@@ -239,12 +256,15 @@ fn an_agent_discovers_lists_reads_and_is_refused_over_pipes() {
     // A command tool runs the command of the same name in a child process
     // and returns what it printed. Export refuses a session whose ROM is
     // not the identified build, and exports nothing.
+    // The folder's contents before and after are for the message.
+    let before = files(&session);
     let export = agent.call(8, "export", json!({ "session": session.to_str().unwrap() }));
     assert_eq!(export["isError"], true);
     assert!(
         text(&export).contains("Unsupported ROM"),
-        "{}",
-        text(&export)
+        "{}\nbefore {before:?}\nafter {:?}",
+        text(&export),
+        files(&session)
     );
     assert!(!session.join("exports").exists());
 

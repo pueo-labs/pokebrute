@@ -126,11 +126,13 @@ jobs:
       - name: Install pinned Rust tools
         run: rustup toolchain install --no-self-update
       - name: Cache Cargo registry and targets
+        # The self-hosted runners took 10 minutes to download this cache and 12
+        # to upload it, against about 2 minutes of building and testing, and
+        # reached the job's time limit on main. They build without it.
+        if: runner.environment == 'github-hosted'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          # On a persistent runner cache-bin deletes the shared rustup from ~/.cargo/bin when the job ends.
-          cache-bin: ${{ runner.environment == 'github-hosted' }}
       - name: Identify runner image
         id: image
         if: runner.os != 'Windows'
@@ -155,6 +157,7 @@ jobs:
         run: cmake -P scripts/native-workspace-key.cmake
       - name: Restore native bridge build
         id: native_cache
+        if: runner.environment == 'github-hosted'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: build/native
@@ -168,7 +171,7 @@ jobs:
         run: cmake -E rm -rf build/native
       - name: Retry native bridge restore
         id: native_cache_retry
-        if: steps.native_cache.outputs.cache-hit != 'true'
+        if: runner.environment == 'github-hosted' && steps.native_cache.outputs.cache-hit != 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: build/native
@@ -200,7 +203,7 @@ jobs:
       - name: Check desktop warnings
         run: cargo clippy --locked --all-targets --features desktop -- -D warnings
       - name: Save native bridge build
-        if: success() && steps.native_cache.outputs.cache-hit != 'true' && steps.native_cache_retry.outputs.cache-hit != 'true'
+        if: success() && runner.environment == 'github-hosted' && steps.native_cache.outputs.cache-hit != 'true' && steps.native_cache_retry.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: build/native

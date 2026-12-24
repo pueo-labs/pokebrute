@@ -646,3 +646,23 @@ fn a_red_save_reads_as_red() {
         seen.boxes_unread
     );
 }
+
+#[test]
+#[ignore = "Requires the private Red ROM and built native bridge; see docs/development.md"]
+fn a_red_save_from_before_the_first_pokemon_is_published() {
+    let project = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let scratch = Scratch::new();
+    let rom = project.join(".local/fixtures/red/red.gb");
+    let directory = session::prepare(&rom, None, &scratch.0).unwrap();
+    let executable = Path::new(env!("CARGO_BIN_EXE_pokebrute"));
+    let mut client =
+        Client::spawn_headless(executable, &directory, &native_backend(&project)).unwrap();
+    let mut driver = WorkerDriver::start(&mut client).unwrap();
+    pokebrute::routine::start_new_game(&mut driver, 20_000).unwrap();
+    search::save_in_game(&mut driver).unwrap();
+    client.stop().unwrap();
+    let open = session::Session::open(&directory).unwrap();
+    assert_eq!(open.revision(), 1);
+    let saved = game::Game::Red.inspect_save(&open.save).unwrap();
+    assert!(saved.party.is_empty());
+}

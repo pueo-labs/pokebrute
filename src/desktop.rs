@@ -13,7 +13,7 @@ use pokebrute::{
     control::Owner,
     game::Game,
     observation::Observation,
-    protocol::{Command, Segment},
+    protocol::{Command, Reply, Segment},
     search,
     session::starter_result::StarterResultReceipt,
 };
@@ -417,7 +417,7 @@ pub fn gamepad_names() -> Result<Vec<String>> {
     gamepad::list_names()
 }
 
-pub fn run(session: &Path, backend: &Path) -> Result<()> {
+pub fn run(session: &Path, backend: &Path, checkpoint: Option<&str>) -> Result<()> {
     // The worker and the supervisor keep the path as it was given. Only the
     // library compares it with the folders it lists, so only that gets the
     // canonical form.
@@ -456,8 +456,9 @@ pub fn run(session: &Path, backend: &Path) -> Result<()> {
         let state = Arc::clone(&state);
         let session = session.to_owned();
         let backend = backend.to_owned();
+        let checkpoint = checkpoint.map(str::to_owned);
         thread::spawn(move || {
-            if let Err(error) = supervise(&state, &session, &backend, sink) {
+            if let Err(error) = supervise(&state, &session, &backend, sink, checkpoint.as_deref()) {
                 let mut state = state.lock().unwrap();
                 state.owner = Owner::Paused;
                 state.failed = true;
@@ -1090,11 +1091,72 @@ fn render(app: &App, state: &mut State, game: Game, shown: &mut Shown) {
 /// and location current without decoding every frame.
 const OBSERVE_EVERY: u64 = 30;
 
+/// Load a checkpoint and leave the game paused there. The reply holds the
+/// picture it settled on and what was observed with it.
+fn open_checkpoint(client: &mut Client, checkpoint: &str) -> Result<Reply> {
+    let taken = client.request(Command::Control {
+        owner: Owner::Agent,
+    })?;
+    let restored = client.request(Command::Restore {
+        checkpoint: checkpoint.into(),
+        epoch: taken.header.epoch,
+        owner: Owner::Agent,
+    })?;
+    if let Some(error) = restored.header.error {
+        return Err(format!("The checkpoint was not opened: {error}").into());
+    }
+    // A match is often kept while the battle is still fading in. Its text
+    // waits for a button, so wait without one until the picture stands still.
+    let mut shown: Option<Reply> = None;
+    let mut still = 0;
+    for _ in 0..OPENING_LIMIT {
+        let reply = client.request(Command::Run {
+            segments: vec![Segment { keys: 0, frames: 2 }],
+            epoch: restored.header.epoch,
+            owner: Owner::Agent,
+            video: true,
+            observe: true,
+        })?;
+        if let Some(error) = &reply.header.error {
+            return Err(format!("The checkpoint was not shown: {error}").into());
+        }
+        let same = shown
+            .as_ref()
+            .is_some_and(|before| before.pixels == reply.pixels);
+        still = if same && !is_blank(&reply.pixels) {
+            still + 1
+        } else {
+            0
+        };
+        shown = Some(reply);
+        if still >= OPENING_STILL {
+            break;
+        }
+    }
+    client.request(Command::Control {
+        owner: Owner::Paused,
+    })?;
+    shown.ok_or_else(|| "The checkpoint was not shown".into())
+}
+
+/// Most requests of two frames to wait for a picture: ten seconds of play,
+/// which run in well under one.
+const OPENING_LIMIT: u32 = 300;
+/// Requests in a row with the same picture that count as standing still.
+const OPENING_STILL: u32 = 10;
+
+/// Whether every pixel has the same color.
+fn is_blank(pixels: &[u8]) -> bool {
+    let (pixels, _) = pixels.as_chunks::<4>();
+    pixels.windows(2).all(|pair| pair[0] == pair[1])
+}
+
 fn supervise(
     state: &Arc<Mutex<State>>,
     session: &Path,
     backend: &Path,
     audio: Option<(u32, audio::Sink)>,
+    checkpoint: Option<&str>,
 ) -> Result<()> {
     let program = std::env::current_exe()?;
     let mut client = Client::spawn(&program, session, backend)?;
@@ -1124,6 +1186,23 @@ fn supervise(
         state.recovering = true;
         state.keys = 0;
         state.activity = Activity::idle("Recovered progress needs your review", &recovery);
+        if checkpoint.is_some() {
+            return Err("Review the recovered progress first, then open the checkpoint".into());
+        }
+    }
+    if let Some(checkpoint) = checkpoint {
+        let shown = open_checkpoint(&mut client, checkpoint)?;
+        let observed = pokebrute::routine::WorkerDriver::decode(&shown, rom.as_deref())?;
+        let mut state = state.lock().unwrap();
+        state.note(&observed);
+        state.frame = shown.header.frame;
+        state.pixels = Some(shown.pixels);
+        state.owner = Owner::Paused;
+        state.keys = 0;
+        state.activity = Activity::idle(
+            "Opened at a checkpoint",
+            "The game is paused at the moment that was kept. Play from here, and save in the game to keep what you do.",
+        );
     }
     let mut owner = Owner::Paused;
     let mut epoch = 0;
@@ -1364,6 +1443,12 @@ mod tests {
 
     /// The real Library reading: one at a time, a reading line at once,
     /// and the flag cleared when the thread ends.
+    #[test]
+    fn a_picture_of_one_color_is_blank() {
+        assert!(is_blank(&[0, 0, 0, 255, 0, 0, 0, 255]));
+        assert!(!is_blank(&[0, 0, 0, 255, 8, 0, 0, 255]));
+    }
+
     #[test]
     fn a_library_reading_replaces_what_was_shown_and_clears_its_flag() {
         let state = Arc::new(Mutex::new(State::new()));

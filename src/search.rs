@@ -250,6 +250,11 @@ pub struct Progress {
     pub cancel: AtomicBool,
     /// Set when an attempt meets the target.
     pub target_met: AtomicBool,
+    /// Delays a worker took and did not play, for another worker to take.
+    returned: Mutex<BTreeSet<u32>>,
+    /// Delays returned at any time. One that ends a second worker is a failed
+    /// attempt, so it cannot end them all.
+    ever_returned: Mutex<BTreeSet<u32>>,
     best: Mutex<Option<(u32, Dvs)>>,
     distinct: Mutex<BTreeSet<Dvs>>,
 }
@@ -1152,6 +1157,11 @@ pub trait SearchDriver: Driver {
     fn rewind(&mut self) -> Result<()>;
     fn idle(&mut self, frames: u64) -> Result<()>;
     fn checkpoint(&mut self, label: &str) -> Result<String>;
+    /// False once the worker process is gone. An attempt it was running then
+    /// was not played.
+    fn alive(&mut self) -> bool {
+        true
+    }
 }
 
 impl SearchDriver for WorkerDriver<'_> {
@@ -1178,6 +1188,10 @@ impl SearchDriver for WorkerDriver<'_> {
     fn checkpoint(&mut self, label: &str) -> Result<String> {
         WorkerDriver::checkpoint(self, label)
     }
+
+    fn alive(&mut self) -> bool {
+        self.client.alive()
+    }
 }
 
 impl<D: SearchDriver> SearchDriver for crate::routine::Traced<'_, D> {
@@ -1203,6 +1217,10 @@ impl<D: SearchDriver> SearchDriver for crate::routine::Traced<'_, D> {
 
     fn checkpoint(&mut self, label: &str) -> Result<String> {
         self.inner.checkpoint(label)
+    }
+
+    fn alive(&mut self) -> bool {
+        self.inner.alive()
     }
 }
 
@@ -1339,9 +1357,25 @@ fn run_attempts(
                     progress.target_met.store(true, Ordering::Release);
                 }
             }
+            Err(error)
+                if !driver.alive() && progress.ever_returned.lock().unwrap().insert(delay) =>
+            {
+                // The delay was not played, so it is not a failed attempt.
+                // Another worker takes it, or a later search does.
+                progress.returned.lock().unwrap().insert(delay);
+                tally.failure = Some(format!(
+                    "the worker ended during delay {delay}, which was not played: {error}"
+                ));
+                break;
+            }
             Err(error) => {
                 failures += 1;
                 attempt.failure = Some(error.to_string());
+                if !driver.alive() {
+                    tally.failure = Some(format!(
+                        "delay {delay} ended a second worker and counts as failed: {error}"
+                    ));
+                }
                 progress.unreadable.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -1689,6 +1723,9 @@ pub fn search_parallel(options: &Parallel, progress: &Progress) -> Result<Report
                     }
                 };
                 let delays = std::iter::from_fn(|| {
+                    if let Some(delay) = progress.returned.lock().unwrap().pop_first() {
+                        return Some(delay);
+                    }
                     let delay = next.fetch_add(1, Ordering::Relaxed);
                     (delay < end).then_some(delay)
                 });
@@ -2096,6 +2133,9 @@ mod tests {
         mark: Option<(u32, u32)>,
         frames: u64,
         fail_from: Option<u32>,
+        /// The stand-in process is gone after its first failure.
+        dies: bool,
+        dead: bool,
         restores: u32,
         checkpoints: u32,
     }
@@ -2113,6 +2153,7 @@ mod tests {
             self.frames += u64::from(frames);
             self.dialogue += frames;
             if self.fail_from.is_some_and(|from| self.idle >= from) {
+                self.dead = self.dies;
                 return Err("the stand-in worker stopped".into());
             }
             let ready = self.dialogue >= READY;
@@ -2157,6 +2198,66 @@ mod tests {
             self.checkpoints += 1;
             Ok(format!("checkpoint-{}", self.checkpoints))
         }
+
+        fn alive(&mut self) -> bool {
+            !self.dead
+        }
+    }
+
+    #[test]
+    fn a_delay_a_dead_worker_did_not_play_is_returned() {
+        let mut emulator = Emulator {
+            fail_from: Some(3),
+            dies: true,
+            ..Emulator::default()
+        };
+        let progress = Progress::default();
+        let slot = Slot::default();
+        let tally = run_attempts(&mut emulator, "base", 0..10, None, &progress, &slot, None);
+        let played: Vec<u32> = tally.attempts.iter().map(|attempt| attempt.delay).collect();
+        assert_eq!(played, vec![0, 1, 2]);
+        assert!(
+            tally
+                .attempts
+                .iter()
+                .all(|attempt| attempt.failure.is_none())
+        );
+        assert!(tally.failure.unwrap().contains("not played"));
+        assert_eq!(progress.finished.load(Ordering::Relaxed), 3);
+        assert_eq!(progress.unreadable.load(Ordering::Relaxed), 0);
+        assert_eq!(*progress.returned.lock().unwrap(), BTreeSet::from([3]));
+        assert_eq!(next_batch_delay(0, &tally.attempts), 3);
+    }
+
+    #[test]
+    fn a_delay_that_ends_every_worker_is_tried_twice_and_then_failed() {
+        let progress = Progress::default();
+        let next = AtomicU32::new(0);
+        let mut attempts = Vec::new();
+        for _ in 0..3 {
+            let delays = std::iter::from_fn(|| {
+                let returned = progress.returned.lock().unwrap().pop_first();
+                returned.or_else(|| Some(next.fetch_add(1, Ordering::Relaxed)))
+            });
+            let mut emulator = Emulator {
+                fail_from: Some(3),
+                dies: true,
+                ..Emulator::default()
+            };
+            let slot = Slot::default();
+            attempts.extend(
+                run_attempts(&mut emulator, "base", delays, None, &progress, &slot, None).attempts,
+            );
+        }
+        // The second worker recorded delay 3; the third went on to delay 4.
+        let failed: Vec<u32> = attempts
+            .iter()
+            .filter(|attempt| attempt.failure.is_some())
+            .map(|attempt| attempt.delay)
+            .collect();
+        assert_eq!(failed, vec![3]);
+        assert_eq!(*progress.returned.lock().unwrap(), BTreeSet::from([4]));
+        assert_eq!(next_batch_delay(0, &attempts), 4);
     }
 
     #[test]

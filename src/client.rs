@@ -1,6 +1,6 @@
 use crate::{
     Result,
-    protocol::{Command, Reply, read_reply},
+    protocol::{Command, Reply, read_reply_with},
 };
 use std::{
     io::{BufReader, Write},
@@ -34,6 +34,10 @@ pub struct Client {
     /// When the outstanding request started, and how long it may take.
     pending: Arc<Mutex<Option<(Instant, Duration)>>>,
     running: Arc<AtomicBool>,
+    /// The worker has answered once, so its session is open.
+    opened: bool,
+    /// A request got no reply.
+    broken: bool,
     watchdog: Option<thread::JoinHandle<()>>,
 }
 
@@ -116,6 +120,9 @@ impl Client {
                         .unwrap()
                         .is_some_and(|(start, limit)| start.elapsed() > limit);
                     if expired {
+                        // Without this line an ended worker looks the same as
+                        // one that crashed or was killed from outside.
+                        eprintln!("PokéBrute: a worker did not answer in time and was ended");
                         let _ = child.lock().unwrap().kill();
                         break;
                     }
@@ -130,6 +137,8 @@ impl Client {
             output: Some(output),
             pending,
             running,
+            opened: false,
+            broken: false,
             watchdog: Some(watchdog),
         })
     }
@@ -146,6 +155,9 @@ impl Client {
             Command::Stop | Command::Export | Command::Flush => PUBLISH_LIMIT,
             // Mostly native work, then one publish.
             Command::Checkpoint { .. } => CHECKPOINT_LIMIT,
+            // The first request also waits for the worker to open its
+            // session, which flushes directories and hashes the ROM.
+            _ if !self.opened => PUBLISH_LIMIT,
             _ => REQUEST_LIMIT,
         };
         *self.pending.lock().unwrap() = Some((Instant::now(), limit));
@@ -154,10 +166,27 @@ impl Client {
             serde_json::to_writer(&mut *input, &command)?;
             input.write_all(b"\n")?;
             input.flush()?;
-            read_reply(self.output.as_mut().ok_or("Worker output is closed")?)
+            let pending = &self.pending;
+            read_reply_with(
+                self.output.as_mut().ok_or("Worker output is closed")?,
+                || {
+                    // The emulated frames are done and the game's save is being
+                    // published. A slow disk must not end the worker partway.
+                    *pending.lock().unwrap() = Some((Instant::now(), limit.max(PUBLISH_LIMIT)));
+                },
+            )
         })();
         *self.pending.lock().unwrap() = None;
+        self.opened |= result.is_ok();
+        self.broken |= result.is_err();
         result
+    }
+
+    /// Whether the worker still answers. A request that got no reply settles
+    /// it: the process can take a moment longer to be reaped, or can still
+    /// run with its output closed.
+    pub fn alive(&mut self) -> bool {
+        !self.broken && matches!(self.child.lock().unwrap().try_wait(), Ok(None))
     }
 
     pub fn stop(&mut self) -> Result<()> {
@@ -206,5 +235,42 @@ impl Drop for Client {
         if let Some(watchdog) = self.watchdog.take() {
             let _ = watchdog.join();
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// A stand-in worker, run through `sh` by its shebang line.
+    fn stand_in(name: &str, script: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!("pokebrute-{name}-{}", std::process::id()));
+        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_worker_that_stops_answering_is_not_alive_while_its_process_remains() {
+        let worker = stand_in("silent", "exec >&-\nsleep 1");
+        // Another test's fork can hold the file open for writing a moment.
+        let mut client = (0..50)
+            .find_map(|_| {
+                Client::spawn_probe(&worker, Path::new("none"), false)
+                    .inspect_err(|_| thread::sleep(Duration::from_millis(20)))
+                    .ok()
+            })
+            .unwrap();
+        assert!(client.alive());
+        let control = Command::Control {
+            owner: crate::control::Owner::Agent,
+        };
+        assert!(client.request(control).is_err());
+        let running = client.child.lock().unwrap().try_wait().unwrap().is_none();
+        assert!(running, "the process outlives its closed output");
+        assert!(!client.alive());
+        drop(client);
+        std::fs::remove_file(worker).unwrap();
     }
 }

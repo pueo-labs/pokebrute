@@ -130,6 +130,9 @@ pub struct Trial {
     pub flee_risk: Option<FleeRisk>,
     pub verdict: Verdict,
     pub outcome: Outcome,
+    /// What was met, filled in as the trial is logged. Absence is unread.
+    pub species_index: Option<u8>,
+    pub dvs: Option<Dvs>,
 }
 
 /// How a judged wild battle ended for the hunt. A match is handed back with
@@ -138,6 +141,9 @@ pub struct Trial {
 pub enum Outcome {
     /// The target matched and the controller went back with the battle open.
     Matched,
+    /// It is shiny but not the target. The controller went back with the
+    /// battle open; a shiny is never fled from unless asked.
+    OtherShiny,
     /// RUN was confirmed and the battle ended.
     FledByUs,
     /// The game's text said the wild Pokemon fled, or that Teleport, Roar,
@@ -156,6 +162,7 @@ impl Outcome {
     pub fn label(self) -> &'static str {
         match self {
             Outcome::Matched => "matched",
+            Outcome::OtherShiny => "other_shiny",
             Outcome::FledByUs => "fled_by_us",
             Outcome::FledByPokemon => "fled_by_pokemon",
             Outcome::Fainted => "fainted",
@@ -347,8 +354,9 @@ impl WorkerLog {
     }
 
     /// Record one judged wild battle, including an unreadable one.
-    pub fn note(&mut self, trial: Trial, dvs: Option<Dvs>) {
+    pub fn note(&mut self, mut trial: Trial, dvs: Option<Dvs>) {
         let verdict = trial.verdict;
+        trial.dvs = dvs;
         self.trials.push(trial);
         self.record(verdict, dvs);
     }
@@ -531,6 +539,10 @@ fn trial_value(trial: &Trial, method: Method) -> serde_json::Value {
         "grass_swarm": trial.grass_swarm,
         "rate_music": trial.rate_music,
         "outcome": trial.outcome.label(),
+        "species": trial.species_index.map(methods::species_name),
+        "species_index": trial.species_index,
+        "dvs": trial.dvs,
+        "shiny": trial.dvs.as_ref().map(gen2_shiny),
         "flee_risk": trial.flee_risk.map(|risk| match risk {
             FleeRisk::Sometimes => "sometimes",
             FleeRisk::Often => "often",
@@ -575,7 +587,8 @@ pub struct Played {
     pub log: WorkerLog,
     pub odds: &'static str,
     pub stop: &'static str,
-    /// Set only when `stop` is `match`. A match is not a sealed keep.
+    /// Set when `stop` is `match`, `OTHER_SHINY`, or `UNPLAYED_SHINY`. None
+    /// of them is a sealed keep.
     pub reading: Option<Reading>,
     /// Casts or headbutts made. Zero for grass.
     pub tries: u32,
@@ -649,6 +662,25 @@ pub fn play(
     target: Target,
     budget: u64,
 ) -> crate::Result<Played> {
+    play_passing(driver, method, target, budget, false)
+}
+
+/// The stop word for a shiny that is not the target.
+pub const OTHER_SHINY: &str = "other shiny";
+
+/// The stop word for a shiny in a battle this hunt does not play, such as a
+/// roaming Pokemon. The hunt cannot catch it. The player can.
+pub const UNPLAYED_SHINY: &str = "shiny in another kind of battle";
+
+/// `play`, and with `pass_shinies` the hunt also runs from a shiny that is
+/// not the target. Without it that shiny stops the hunt.
+pub fn play_passing(
+    driver: &mut impl Driver,
+    method: Method,
+    target: Target,
+    budget: u64,
+    pass_shinies: bool,
+) -> crate::Result<Played> {
     admit(Game::Crystal, method)?;
     let Some(map) = method.map() else {
         return Err(
@@ -709,21 +741,35 @@ pub fn play(
                 .location
                 .as_ref()
                 .and_then(|location| location.map.as_deref());
-            if here.is_some() && here != Some(map) {
-                break "wrong map";
+            // Every way out of a battle below asks this first, so that no
+            // refusal can drop a shiny.
+            let reading = reading_of(&battle.opponent);
+            let stray = !pass_shinies && reading.dvs.as_ref().is_some_and(gen2_shiny);
+            let refused = if here.is_some() && here != Some(map) {
+                Some("wrong map")
+            } else {
+                method_refusal(method, &observation)
+            };
+            if let Some(stop) = refused {
+                if stray {
+                    let seen = Seen::from_observation(&observation, method);
+                    log.note(
+                        seen.fled(Outcome::OtherShiny, reading.species_index),
+                        reading.dvs,
+                    );
+                    matched = Some(reading);
+                    break UNPLAYED_SHINY;
+                }
+                break stop;
             }
             idle_tries = 0;
             if awaiting {
                 tries += 1;
                 awaiting = false;
             }
-            if let Some(stop) = method_refusal(method, &observation) {
-                break stop;
-            }
             if pending.is_none() {
                 odds_repel = observation.repel_steps;
                 let seen = Seen::from_observation(&observation, method);
-                let reading = reading_of(&battle.opponent);
                 // An unread battle type or contest timer is not a grass
                 // trial. A DV match is handed back. Anything else stops
                 // without a button, and it is not counted as a non-match.
@@ -739,6 +785,14 @@ pub fn play(
                         matched = Some(reading);
                         break "match";
                     }
+                    if stray {
+                        log.note(
+                            seen.fled(Outcome::OtherShiny, reading.species_index),
+                            reading.dvs,
+                        );
+                        matched = Some(reading);
+                        break OTHER_SHINY;
+                    }
                     log.note(seen.unreadable(reading.species_index), None);
                     break "unreadable";
                 }
@@ -748,6 +802,14 @@ pub fn play(
                 if matches!(target, Target::Species(_))
                     && !species_table_known(method, &observation, here)
                 {
+                    if stray {
+                        log.note(
+                            seen.fled(Outcome::OtherShiny, reading.species_index),
+                            reading.dvs,
+                        );
+                        matched = Some(reading);
+                        break OTHER_SHINY;
+                    }
                     log.note(seen.unreadable(reading.species_index), None);
                     break "unreadable";
                 }
@@ -760,6 +822,14 @@ pub fn play(
                     Verdict::Unreadable => {
                         log.note(seen.unreadable(reading.species_index), None);
                         break "unreadable";
+                    }
+                    Verdict::Flee if stray => {
+                        log.note(
+                            seen.fled(Outcome::OtherShiny, reading.species_index),
+                            reading.dvs,
+                        );
+                        matched = Some(reading);
+                        break OTHER_SHINY;
                     }
                     Verdict::Flee => pending = Some((reading, seen)),
                 }
@@ -1531,6 +1601,8 @@ impl Seen {
             flee_risk: species_index.and_then(flee_risk),
             verdict,
             outcome,
+            species_index,
+            dvs: None,
         }
     }
 }
@@ -2021,6 +2093,71 @@ mod tests {
         assert_eq!(trapped.log.readable(), 0);
         assert_eq!(trapped.log.failures(), 0);
         assert!(trapped.reading.is_none());
+    }
+
+    #[test]
+    fn a_shiny_that_is_not_the_target_stops_the_hunt_unless_passed() {
+        let shiny = dvs(10, 10, 10, 10);
+        let grass = Method::WildGrass { map: "ROUTE_29" };
+        let met = || {
+            script_of([
+                overworld(),
+                battle(shiny, "▶FIGHT  PKMN"),
+                battle(shiny, "▶PACK   RUN"),
+                battle(shiny, " PACK  ▶RUN"),
+                got_away(),
+                other_map(),
+            ])
+        };
+        for target in [Target::PerfectShiny, Target::PerfectDvs, Target::Species(1)] {
+            let mut driver = met();
+            let played = play(&mut driver, grass, target, 10_000).unwrap();
+            assert_eq!(played.stop, OTHER_SHINY, "{target:?}");
+            assert_eq!(played.reading.unwrap().dvs, Some(shiny));
+            // It walked into the battle and pressed nothing after that.
+            assert_eq!(driver.presses, vec![crate::routine::RIGHT]);
+            let trial = &played.log.trials()[0];
+            assert_eq!(trial.verdict, Verdict::Flee);
+            assert_eq!(trial.outcome, Outcome::OtherShiny);
+            assert_eq!(trial.dvs, Some(shiny));
+            assert_eq!(report(&played, None)["trials"][0]["shiny"], true);
+        }
+        let passed = play_passing(&mut met(), grass, Target::PerfectShiny, 10_000, true).unwrap();
+        assert_eq!(passed.stop, "wrong map");
+        assert_eq!(passed.log.trials()[0].outcome, Outcome::FledByUs);
+    }
+
+    #[test]
+    fn no_refusal_drops_a_shiny() {
+        let shiny = dvs(10, 10, 10, 10);
+        let grass = Method::WildGrass { map: "ROUTE_29" };
+        let changed = |change: fn(&mut Observation)| {
+            let mut seen = battle(shiny, "▶FIGHT  PKMN");
+            change(&mut seen);
+            seen
+        };
+        let roaming = changed(|seen| seen.encounter_kind = Some(EncounterKind::Roaming));
+        let contest = changed(|seen| seen.bug_contest = Some(true));
+        let swarm = changed(|seen| seen.grass_swarm = None);
+        let kind = changed(|seen| seen.encounter_kind = None);
+        for (seen, target, stop, passed) in [
+            (&roaming, Target::PerfectShiny, UNPLAYED_SHINY, "roaming"),
+            (&roaming, Target::Shiny, UNPLAYED_SHINY, "roaming"),
+            (&contest, Target::Shiny, UNPLAYED_SHINY, "bug contest"),
+            (&swarm, Target::Species(1), OTHER_SHINY, "unreadable"),
+            (&kind, Target::PerfectShiny, OTHER_SHINY, "unreadable"),
+            (&kind, Target::Shiny, "match", "match"),
+        ] {
+            let mut driver = script_of([overworld(), seen.clone()]);
+            let played = play(&mut driver, grass, target, 10_000).unwrap();
+            assert_eq!(played.stop, stop, "{target:?}");
+            assert_eq!(played.reading.unwrap().dvs, Some(shiny));
+            assert_eq!(played.log.trials()[0].dvs, Some(shiny));
+            assert_eq!(driver.presses, vec![crate::routine::RIGHT]);
+            let mut driver = script_of([overworld(), seen.clone()]);
+            let played = play_passing(&mut driver, grass, target, 10_000, true).unwrap();
+            assert_eq!(played.stop, passed, "{target:?}");
+        }
     }
 
     #[test]
@@ -2523,20 +2660,28 @@ mod tests {
         assert!(driver.presses.is_empty());
         assert!(played.log.trials().is_empty());
 
-        // A wild battle met on water is the water table, whatever its DVs.
-        let mut water = battle(dvs(10, 10, 10, 10), "▶FIGHT  PKMN");
-        water.travel = Some(Travel::Surf);
-        let mut driver = script_of([water]);
-        let played = play(
-            &mut driver,
-            Method::WildGrass { map: "ROUTE_29" },
-            Target::Shiny,
-            10_000,
-        )
-        .unwrap();
-        assert_eq!(played.stop, "surfing");
-        assert!(driver.presses.is_empty());
-        assert!(played.reading.is_none());
+        // A wild battle met on water is the water table, whatever its DVs:
+        // never a match for grass. A shiny there is still kept.
+        for (met, stop) in [
+            (dvs(9, 8, 8, 8), "surfing"),
+            (dvs(10, 10, 10, 10), UNPLAYED_SHINY),
+        ] {
+            let mut water = battle(met, "▶FIGHT  PKMN");
+            water.travel = Some(Travel::Surf);
+            let mut driver = script_of([water]);
+            let played = play(
+                &mut driver,
+                Method::WildGrass { map: "ROUTE_29" },
+                Target::Shiny,
+                10_000,
+            )
+            .unwrap();
+            assert_eq!(played.stop, stop);
+            assert!(driver.presses.is_empty());
+            assert_eq!(played.reading.is_some(), stop == UNPLAYED_SHINY);
+            let kept = |trial: &Trial| trial.verdict == Verdict::Keep;
+            assert!(!played.log.trials().iter().any(kept));
+        }
 
         // An unread player is not a player on foot: wait, then fail.
         let mut unread = overworld();

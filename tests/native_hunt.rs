@@ -63,6 +63,39 @@ fn native_backend(project: &Path) -> PathBuf {
         })
 }
 
+/// Run a `hunt --catch` whose balls may all fail. The report is printed
+/// either way, and the exit code must agree with it.
+fn run_catch(arguments: &[&str]) -> serde_json::Value {
+    let output = Command::new(env!("CARGO_BIN_EXE_pokebrute"))
+        .args(arguments)
+        .output()
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        output.status.success(),
+        report["sealed"] == true,
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if report["sealed"] != true {
+        assert!(report["match_checkpoint"].is_string());
+    }
+    report
+}
+
+fn copy_session(from: &Path, to: &Path) {
+    fs::create_dir(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_session(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
 fn run(arguments: &[&str]) -> serde_json::Value {
     let output = Command::new(env!("CARGO_BIN_EXE_pokebrute"))
         .args(arguments)
@@ -111,6 +144,38 @@ fn a_wild_crystal_keep_is_caught_saved_and_sealed_from_a_blank_cartridge() {
     assert_eq!(before, 1, "the reach save is the first published revision");
 
     let target = format!("species:{PIDGEY}");
+
+    // On a copy of the session, the same match is only reported, and a later
+    // command opens its checkpoint and catches it.
+    let later = directory.with_file_name("later");
+    copy_session(&directory, &later);
+    let hunt_later = |more: &[&str]| {
+        let mut arguments = vec![
+            "hunt",
+            "--session",
+            later.to_str().unwrap(),
+            "--backend",
+            backend,
+            "--map",
+            "ROUTE_29",
+            "--target",
+            target.as_str(),
+            "--frames",
+            "120000",
+        ];
+        arguments.extend(more);
+        run(&arguments)
+    };
+    let met = hunt_later(&[]);
+    assert_eq!(met["stop"], "match");
+    assert_eq!(met["sealed"], false);
+    let id = met["match_checkpoint"].as_str().unwrap();
+    assert!(met["next"].as_str().unwrap().contains(id));
+    let kept = hunt_later(&["--checkpoint", id, "--catch"]);
+    assert_eq!(kept["reading"], met["reading"]);
+    assert_eq!(kept["trials"].as_array().unwrap().len(), 1);
+    assert_eq!(kept["sealed"], true);
+    assert_eq!(kept["fresh_boot_holds_it"], true);
     let hunted = run(&[
         "hunt",
         "--session",
@@ -279,7 +344,7 @@ fn a_blank_cartridge_is_played_to_a_rod_and_fished() {
 
     // A species target, a ball, the in-game save, and the seal.
     let target = format!("species:{MAGIKARP}");
-    let hunted = run(&[
+    let hunted = run_catch(&[
         "hunt",
         "--session",
         session_path,
@@ -406,7 +471,7 @@ fn a_blank_cartridge_is_played_to_headbutt_and_a_tree_is_shaken() {
     // A species target, a ball, the in-game save, and the seal. Hoothoot
     // is at least half of either forest table.
     let target = format!("species:{HOOTHOOT}");
-    let hunted = run(&[
+    let hunted = run_catch(&[
         "hunt",
         "--session",
         session_path,

@@ -257,6 +257,8 @@ fn trial(standing: &Observation, verdict: Verdict, outcome: Outcome) -> Trial {
         flee_risk: None,
         verdict,
         outcome,
+        species_index: None,
+        dvs: None,
     }
 }
 

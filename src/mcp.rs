@@ -399,7 +399,7 @@ pub fn tools() -> Vec<Value> {
         tool(
             "hunt",
             "Hunt wild Pokemon on one Crystal map",
-            "Crystal 1.1 only. On the named map, which the save must already be on, walk visible grass, or with method fish cast the rod registered on SELECT at the water the player faces, or with method headbutt use Headbutt on the tree the player faces, and return the trial log with that method's own odds. fish and headbutt do not walk: each stops before any button unless the tile in front of the player is water, or a headbutt tree. reach with until old-rod ends where a fish hunt starts, and with until headbutt where a headbutt hunt starts. A headbutt trial names tree_score (bad, good, or rare), battles_in_ten, and the table that tree uses, worked out from its tile and the trainer ID. A match stops before any further button and hands the battle back. Without catch nothing is saved and nothing is sealed. With catch, a match is followed by balls from the bag, an in-game save, and a keep record over the two revisions; it never chooses FIGHT or RUN. Those three play the encounter and are not a savestate frame search. Method odd-egg is the starter search's shape instead: map is DAY_CARE, the save must face the Day-Care Man with one to five in the party and the Odd Egg not yet taken, and each attempt restores a checkpoint at that spot, waits its own number of frames, talks to him, and reads the egg, until one matches or frames run out. The report lists every egg in eggs. An egg that does not match is never in the saved game. With catch, a match is followed by the rest of his talk, an in-game save, and a keep record. The Odd Egg is 14 in 100 shiny, never one in 8192.",
+            "Crystal 1.1 only. On the named map, which the save must already be on, walk visible grass, or with method fish cast the rod registered on SELECT at the water the player faces, or with method headbutt use Headbutt on the tree the player faces, and return the trial log with that method's own odds. fish and headbutt do not walk: each stops before any button unless the tile in front of the player is water, or a headbutt tree. reach with until old-rod ends where a fish hunt starts, and with until headbutt where a headbutt hunt starts. A headbutt trial names tree_score (bad, good, or rare), battles_in_ten, and the table that tree uses, worked out from its tile and the trainer ID. A match stops before any further button, keeps the encounter as match_checkpoint, and hands the battle back. A shiny that is not the target stops the hunt the same way with stop other shiny, unless pass_shinies is set. Without catch nothing is saved and nothing is sealed. With catch, a match is followed by balls from the bag, an in-game save, and a keep record over the two revisions; it never chooses FIGHT or RUN. Those three play the encounter and are not a savestate frame search. Method odd-egg is the starter search's shape instead: map is DAY_CARE, the save must face the Day-Care Man with one to five in the party and the Odd Egg not yet taken, and each attempt restores a checkpoint at that spot, waits its own number of frames, talks to him, and reads the egg, until one matches or frames run out. The report lists every egg in eggs. An egg that does not match is never in the saved game. With catch, a match is followed by the rest of his talk, an in-game save, and a keep record. The Odd Egg is 14 in 100 shiny, never one in 8192.",
             false,
             &["session", "map", "frames"],
             |p| {
@@ -431,6 +431,16 @@ pub fn tools() -> Vec<Value> {
                     p,
                     "catch",
                     "On a match, throw balls from the bag, save in the game, and seal. Default: false.",
+                );
+                string(
+                    p,
+                    "checkpoint",
+                    "A match_checkpoint from an earlier hunt in this session, to open that encounter again. Wild methods only.",
+                );
+                boolean(
+                    p,
+                    "pass_shinies",
+                    "Also run from a shiny that is not the target. Default: false, so any shiny stops the hunt.",
                 );
                 integer(p, "max_seconds", SECONDS, 1, MAX_SECONDS);
             },
@@ -707,6 +717,8 @@ fn plan(name: &str, given: &Map<String, Value>) -> std::result::Result<Plan, Str
                 "target",
                 "frames",
                 "catch",
+                "checkpoint",
+                "pass_shinies",
                 "max_seconds",
             ])?;
             push(&["hunt", "--session", arguments.required("session")?]);
@@ -721,6 +733,15 @@ fn plan(name: &str, given: &Map<String, Value>) -> std::result::Result<Plan, Str
             push(&["--frames", &frames]);
             if arguments.flag("catch")? {
                 push(&["--catch"]);
+            }
+            if let Some(id) = arguments.text("checkpoint")? {
+                if !id.starts_with("checkpoint-") {
+                    return Err("checkpoint takes a match_checkpoint from an earlier hunt".into());
+                }
+                push(&["--checkpoint", id]);
+            }
+            if arguments.flag("pass_shinies")? {
+                push(&["--pass-shinies"]);
             }
             (seconds(&arguments)?, None)
         }
@@ -1735,6 +1756,16 @@ mod tests {
             .unwrap(),
             ["hunt", "--session", "s", "--map", "ROUTE_29", "--target", "species:161", "--frames", "9000", "--catch"]
         );
+        assert_eq!(
+            planned(
+                "hunt",
+                json!({ "session": "s", "map": "ROUTE_29", "frames": 9000, "checkpoint": "checkpoint-1-2-0", "pass_shinies": true })
+            )
+            .unwrap()[7..],
+            ["--checkpoint", "checkpoint-1-2-0", "--pass-shinies"]
+        );
+        let not_one = json!({ "session": "s", "map": "M", "frames": 1, "checkpoint": "--catch" });
+        assert!(planned("hunt", not_one).is_err());
         // The catch is its own explicit argument and is off without it.
         assert!(
             !planned("hunt", json!({ "session": "s", "map": "M", "frames": 1 }))

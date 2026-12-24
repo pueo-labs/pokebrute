@@ -110,6 +110,10 @@ impl Store {
         !self.game.same_save_block(save, &self.save)
     }
 
+    pub(super) fn would_publish(&self, save: &[u8]) -> bool {
+        self.recovery.is_some() || !self.game.same_progress(save, &self.save)
+    }
+
     pub(super) fn sequence(&self) -> u64 {
         self.head.as_ref().map_or(0, |revision| revision.sequence)
     }
@@ -135,6 +139,31 @@ impl Store {
         )
     }
 
+    /// Count a revision already on disk under the next number. An earlier
+    /// call renamed it into place and then could not flush the directory, so
+    /// this store never counted it. It holds the player's save: make it
+    /// durable and continue after it. Anything else under that name is not
+    /// touched, and publishing there is refused.
+    fn catch_up(&mut self) -> Result<()> {
+        loop {
+            let path = self.root.join(format!("revision-{:020}", self.next));
+            let Ok((revision, bytes)) =
+                read_revision(&path, &self.session_id, self.game, self.next)
+            else {
+                return Ok(());
+            };
+            let next = self
+                .next
+                .checked_add(1)
+                .ok_or("Save revision limit reached")?;
+            sync_directory(&path)?;
+            sync_directory(&self.root)?;
+            self.save = bytes;
+            self.head = Some(revision);
+            self.next = next;
+        }
+    }
+
     pub(super) fn persist(&mut self, bytes: &[u8]) -> Result<u64> {
         if self.recovery.is_some() {
             return Err("Acknowledge recovered progress before writing a new revision".into());
@@ -146,6 +175,10 @@ impl Store {
             return Ok(self.sequence());
         }
         let summary = self.game.inspect_save(bytes)?;
+        self.catch_up()?;
+        if self.game.same_progress(bytes, &self.save) {
+            return Ok(self.sequence());
+        }
         let next = self
             .next
             .checked_add(1)
@@ -261,6 +294,14 @@ pub(super) fn publish(root: &Path, name: &str, files: &[(&str, &[u8])]) -> Resul
     match fs::symlink_metadata(&target) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
+        // An earlier call can rename and then fail to sync the directory. The
+        // same files under the same name are that publication: finish it.
+        // Anything else there is evidence and is never replaced.
+        Ok(_) if holds(&target, files) => {
+            sync_directory(&target)?;
+            sync_directory(root)?;
+            return Ok(target);
+        }
         Ok(_) => return Err("Save publication target already exists".into()),
     }
     let pending = root.join(format!(".pending-{}", unique_name()?));
@@ -279,6 +320,19 @@ pub(super) fn publish(root: &Path, name: &str, files: &[(&str, &[u8])]) -> Resul
     fs::rename(&pending, &target)?;
     sync_directory(root)?;
     Ok(target)
+}
+
+/// Whether `directory` holds exactly these files with exactly these bytes.
+fn holds(directory: &Path, files: &[(&str, &[u8])]) -> bool {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries.count(),
+        Err(_) => return false,
+    };
+    entries == files.len()
+        && files.iter().all(|(file, bytes)| {
+            game::read_bounded(&directory.join(file), bytes.len(), "published file")
+                .is_ok_and(|found| found == *bytes)
+        })
 }
 
 pub(super) fn sync_directory(path: &Path) -> Result<()> {
@@ -330,6 +384,59 @@ mod tests {
             .iter()
             .fold(0u8, |sum, value| sum.wrapping_add(*value));
         bytes
+    }
+
+    /// A rename followed by a failed directory sync leaves the revision on
+    /// disk and the store behind it. The next save must finish it.
+    #[test]
+    fn a_publication_that_stopped_after_its_rename_is_finished() {
+        let scratch = Scratch::new();
+        let original = baseline();
+        let open = || Store::open(scratch.0.clone(), "test", Game::Yellow, original.clone());
+        let mut changed = original.clone();
+        changed[PROGRESS] = 7;
+        // Another store at the same head stands in for the call that failed.
+        let mut behind = open().unwrap();
+        assert_eq!(open().unwrap().persist(&changed).unwrap(), 1);
+        assert!(behind.would_publish(&changed));
+        assert_eq!(behind.persist(&changed).unwrap(), 1);
+        assert!(!behind.would_publish(&changed));
+        changed[PROGRESS] = 8;
+        assert_eq!(behind.persist(&changed).unwrap(), 2);
+
+        // The player saved something else before the next try, which is the
+        // usual case: the stopped revision is kept and the new one follows.
+        let mut later = open().unwrap();
+        changed[PROGRESS] = 10;
+        assert_eq!(open().unwrap().persist(&changed).unwrap(), 3);
+        changed[PROGRESS] = 11;
+        assert_eq!(later.persist(&changed).unwrap(), 4);
+        assert_eq!(later.revision(3).unwrap().1[PROGRESS], 10);
+        assert_eq!(later.revision(4).unwrap().0.parent, Some(3));
+        assert_eq!(open().unwrap().save()[PROGRESS], 11);
+        assert!(open().unwrap().recovery().is_none());
+
+        // A name that holds something else stops the publication untouched,
+        // and saving works again once it is gone.
+        let odd = scratch.0.join("revision-00000000000000000005");
+        fs::create_dir(&odd).unwrap();
+        fs::write(odd.join("save.sav"), b"not a save").unwrap();
+        changed[PROGRESS] = 12;
+        assert!(later.persist(&changed).is_err());
+        assert_eq!(fs::read(odd.join("save.sav")).unwrap(), b"not a save");
+        fs::remove_dir_all(&odd).unwrap();
+        assert_eq!(later.persist(&changed).unwrap(), 5);
+
+        // Different bytes under the same name are never adopted or replaced.
+        let mut other = original.clone();
+        other[PROGRESS] = 9;
+        let kept = fs::read(scratch.0.join("revision-00000000000000000001/save.sav")).unwrap();
+        let files: [(&str, &[u8]); 1] = [("save.sav", &other)];
+        assert!(publish(&scratch.0, "revision-00000000000000000001", &files).is_err());
+        assert_eq!(
+            fs::read(scratch.0.join("revision-00000000000000000001/save.sav")).unwrap(),
+            kept
+        );
     }
 
     #[test]

@@ -1,5 +1,5 @@
 //! Audio output. The worker resamples game audio to the device rate with
-//! blip_buf; this side only buffers interleaved stereo i16 and plays it.
+//! mGBA's sinc resampler; this side only buffers interleaved stereo i16 and plays it.
 
 use cpal::{
     FromSample, SampleFormat, SizedSample,
