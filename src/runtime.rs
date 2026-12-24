@@ -73,6 +73,11 @@ pub struct Runtime {
 }
 
 impl Runtime {
+    /// The console this handle emulates.
+    pub fn platform(&self) -> Platform {
+        self.platform
+    }
+
     /// Open the bridge. Headless runtimes use mGBA's dummy renderer and cannot
     /// return pixels; emulated state is identical.
     pub fn open(

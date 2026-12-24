@@ -493,7 +493,7 @@ pub fn compare(
         &Snapshot::new(replayed.before.clone())?,
         &Snapshot::new(replayed.found.clone())?,
         proof.found.frame,
-    );
+    )?;
     let party = |observation: Observation| observation.party.unwrap_or_default();
     let there: Vec<(u8, Dvs)> = match proof.found.place {
         Place::Opponent => seen
