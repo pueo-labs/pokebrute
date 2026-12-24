@@ -139,31 +139,27 @@ impl Store {
         )
     }
 
-    /// Move past a revision already on disk under the next number. An earlier
+    /// Count a revision already on disk under the next number. An earlier
     /// call renamed it into place and then could not flush the directory, so
     /// this store never counted it. It holds the player's save: make it
-    /// durable and continue after it. A name that holds anything else is left
-    /// alone as evidence, and the next number is used.
+    /// durable and continue after it. Anything else under that name is not
+    /// touched, and publishing there is refused.
     fn catch_up(&mut self) -> Result<()> {
         loop {
             let path = self.root.join(format!("revision-{:020}", self.next));
-            match fs::symlink_metadata(&path) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                Err(error) => return Err(error.into()),
-                Ok(_) => {}
-            }
+            let Ok((revision, bytes)) =
+                read_revision(&path, &self.session_id, self.game, self.next)
+            else {
+                return Ok(());
+            };
             let next = self
                 .next
                 .checked_add(1)
                 .ok_or("Save revision limit reached")?;
-            if let Ok((revision, bytes)) =
-                read_revision(&path, &self.session_id, self.game, self.next)
-            {
-                sync_directory(&path)?;
-                sync_directory(&self.root)?;
-                self.save = bytes;
-                self.head = Some(revision);
-            }
+            sync_directory(&path)?;
+            sync_directory(&self.root)?;
+            self.save = bytes;
+            self.head = Some(revision);
             self.next = next;
         }
     }
@@ -420,13 +416,16 @@ mod tests {
         assert_eq!(open().unwrap().save()[PROGRESS], 11);
         assert!(open().unwrap().recovery().is_none());
 
-        // A name that holds something else is passed over, not replaced.
+        // A name that holds something else stops the publication untouched,
+        // and saving works again once it is gone.
         let odd = scratch.0.join("revision-00000000000000000005");
         fs::create_dir(&odd).unwrap();
         fs::write(odd.join("save.sav"), b"not a save").unwrap();
         changed[PROGRESS] = 12;
-        assert_eq!(later.persist(&changed).unwrap(), 6);
+        assert!(later.persist(&changed).is_err());
         assert_eq!(fs::read(odd.join("save.sav")).unwrap(), b"not a save");
+        fs::remove_dir_all(&odd).unwrap();
+        assert_eq!(later.persist(&changed).unwrap(), 5);
 
         // Different bytes under the same name are never adopted or replaced.
         let mut other = original.clone();

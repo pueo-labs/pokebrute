@@ -1147,9 +1147,8 @@ const OPENING_STILL: u32 = 10;
 
 /// Whether every pixel has the same color.
 fn is_blank(pixels: &[u8]) -> bool {
-    let mut pixels = pixels.chunks_exact(4);
-    let first = pixels.next();
-    pixels.all(|pixel| Some(pixel) == first)
+    let (pixels, _) = pixels.as_chunks::<4>();
+    pixels.windows(2).all(|pair| pair[0] == pair[1])
 }
 
 fn supervise(
