@@ -223,6 +223,7 @@ fn print(proof: &Proof, result: &str, checks: &[Check], note: Option<&str>) -> R
         "result": result,
         "game": proof.game_id,
         "method": proof.method,
+        "method_checked": false,
         "species_index": proof.found.species_index,
         "dvs": proof.found.dvs,
         "frames": proof.frames,

@@ -133,6 +133,17 @@ fn a_saved_crystal_starter_is_proven_and_a_changed_proof_is_not() {
     };
     fs::write(changed.join("start.sav"), &start).unwrap();
 
+    // The game loads its backup copy when the main one is damaged, so a
+    // starting save that does not read may hold anything.
+    let mut damaged = fs::read(fixture("crystal-shiny/shiny-cyndaquil.sav")).unwrap();
+    damaged[0x2d0d] ^= 1;
+    fs::write(changed.join("start.sav"), &damaged).unwrap();
+    let (code, report) =
+        check(&|proof| proof["start_sha256"] = pokebrute::game::sha256(&damaged).into());
+    assert_eq!(code, 1);
+    assert!(failed(&report).contains(&"starting save is blank or reads"));
+    fs::write(changed.join("start.sav"), &start).unwrap();
+
     // The press that rolls the starter, the last A before it is read, one
     // frame early; the frames still add up. Another press may not matter: a
     // text box dismissed a frame early can end in the same memory and save,

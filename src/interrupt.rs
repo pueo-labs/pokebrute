@@ -1,5 +1,7 @@
 //! Ctrl-C during a long search: the first one asks it to stop and report, a
-//! second one ends the program at once.
+//! second one ends the program at once. One that follows within a second is
+//! taken for the same request: `timeout` signals a program and then its whole
+//! group.
 //!
 //! The library forbids unsafe code, so the signal handler lives in the
 //! binary. On Windows Ctrl-C still ends the program at once; the hunt ledger
@@ -7,13 +9,32 @@
 
 #[cfg(unix)]
 mod signals {
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
     static SEEN: AtomicU32 = AtomicU32::new(0);
+    /// When the first one came, in milliseconds of the monotonic clock.
+    static FIRST: AtomicU64 = AtomicU64::new(0);
+    const SAME_REQUEST_MS: u64 = 1_000;
     const SIGNALS: [libc::c_int; 2] = [libc::SIGINT, libc::SIGTERM];
 
+    fn now_ms() -> u64 {
+        let mut now = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: clock_gettime is async-signal-safe and `now` is valid for
+        // the write.
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+        // Never 0 on a running system by the time a search can start.
+        u64::try_from(now.tv_sec).unwrap_or(0) * 1_000
+            + u64::try_from(now.tv_nsec).unwrap_or(0) / 1_000_000
+    }
+
     extern "C" fn note(_: libc::c_int) {
-        if SEEN.fetch_add(1, Ordering::SeqCst) > 0 {
+        let now = now_ms();
+        if SEEN.fetch_add(1, Ordering::SeqCst) == 0 {
+            FIRST.store(now, Ordering::SeqCst);
+        } else if now.saturating_sub(FIRST.load(Ordering::SeqCst)) > SAME_REQUEST_MS {
             // SAFETY: _exit is async-signal-safe and does not return.
             unsafe { libc::_exit(130) }
         }
@@ -24,6 +45,7 @@ mod signals {
 
     pub fn watch() -> Watch {
         SEEN.store(0, Ordering::SeqCst);
+        FIRST.store(u64::MAX, Ordering::SeqCst);
         Watch(SIGNALS.map(|signal| {
             let mut old = std::mem::MaybeUninit::<libc::sigaction>::uninit();
             // SAFETY: a zeroed sigaction is valid; its handler only touches
@@ -58,8 +80,10 @@ mod signals {
     pub fn leave_to_supervisor() {
         use std::io::IsTerminal;
         if !std::io::stdin().is_terminal() {
-            // SAFETY: SIG_IGN is a valid disposition for SIGINT.
-            unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
+            for signal in SIGNALS {
+                // SAFETY: SIG_IGN is a valid disposition for both signals.
+                unsafe { libc::signal(signal, libc::SIG_IGN) };
+            }
         }
     }
 }
@@ -86,6 +110,6 @@ pub use signals::watch;
 pub use signals::requested;
 
 /// In a worker: a terminal sends Ctrl-C to the supervisor and its workers
-/// alike. The supervisor decides, and a worker ends when its input closes,
+/// alike, and `timeout` does the same with SIGTERM. The supervisor decides, and a worker ends when its input closes,
 /// after keeping the game's save.
 pub use signals::leave_to_supervisor;

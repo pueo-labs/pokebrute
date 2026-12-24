@@ -508,7 +508,20 @@ pub fn compare(
     };
     checks.push(holds("species and DVs", proof, &there));
     // A Pokemon the starting save already carries was not found here. Only
-    // the party is looked at, and a save with no valid party has none.
+    // the party is looked at. The game can still load a save that does not
+    // read here, from its backup copy, so such a save proves nothing.
+    let blank = start == game::blank_save();
+    let start_reads = match game.inspect_save(start) {
+        Ok(_) => "reads".to_owned(),
+        Err(_) if blank => "blank".to_owned(),
+        Err(error) => error.to_string(),
+    };
+    checks.push(Check {
+        name: "starting save is blank or reads",
+        ok: matches!(start_reads.as_str(), "reads" | "blank"),
+        expected: "reads or blank".into(),
+        got: start_reads,
+    });
     let carried = saved_party(game, start);
     checks.push(Check {
         name: "not in the starting party",
@@ -719,7 +732,11 @@ mod tests {
         other[0] = 7;
         assert_eq!(
             failures(&proof, &other),
-            ["memory at the find", "memory at the end"]
+            [
+                "memory at the find",
+                "starting save is blank or reads",
+                "memory at the end"
+            ]
         );
         assert!(failures(&proof, &pikachu_save()).contains(&"not in the starting party"));
     }

@@ -1402,7 +1402,17 @@ struct Cursor {
 }
 
 impl Cursor {
-    fn seek(&mut self, driver: &mut impl SearchDriver, delay: u32) -> Result<()> {
+    /// Longest wait between two looks at `stopped`: under a second of play.
+    const CHUNK: u32 = 3_600;
+
+    /// Reach `delay`. False when `stopped` became true on the way: the worker
+    /// is then somewhere before it, and the delay was not played.
+    fn seek(
+        &mut self,
+        driver: &mut impl SearchDriver,
+        delay: u32,
+        stopped: impl Fn() -> bool,
+    ) -> Result<bool> {
         let from = match self.at {
             Some(at) if at <= delay => {
                 driver.rewind()?;
@@ -1415,11 +1425,21 @@ impl Cursor {
             }
         };
         if self.at != Some(delay) {
-            driver.idle(u64::from(delay - from))?;
+            let mut left = delay - from;
+            while left > 0 {
+                if stopped() {
+                    // The game has left the mark, so it cannot be reused.
+                    self.at = None;
+                    return Ok(false);
+                }
+                let frames = left.min(Self::CHUNK);
+                driver.idle(u64::from(frames))?;
+                left -= frames;
+            }
             driver.mark()?;
             self.at = Some(delay);
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -1444,6 +1464,8 @@ struct Slot {
     retire: AtomicBool,
     /// Attempts this worker finished.
     finished: AtomicU32,
+    /// The worker ran and found no delay left to take.
+    unneeded: AtomicBool,
     /// Operating-system id of the worker process, once it has been spawned.
     pid: AtomicU32,
 }
@@ -1492,10 +1514,18 @@ fn run_attempts(
             dvs: None,
             failure: None,
         };
-        let result = cursor.seek(driver, delay).and_then(|()| match first {
-            B => receive(driver, &mut seen),
-            _ => obtain(driver, &mut plan),
-        });
+        let stopped = || progress.stopped() || slot.retire.load(Ordering::Acquire);
+        let result = match cursor.seek(driver, delay, stopped) {
+            Ok(false) => {
+                progress.returned.lock().unwrap().insert(delay);
+                break;
+            }
+            Ok(true) => match first {
+                B => receive(driver, &mut seen),
+                _ => obtain(driver, &mut plan),
+            },
+            Err(error) => Err(error),
+        };
         match result {
             Ok(dvs) => {
                 failures = 0;
@@ -1557,7 +1587,11 @@ fn run_attempts(
                 progress.unreadable.fetch_add(1, Ordering::Relaxed);
             }
         }
-        played.note(delay, attempt.dvs);
+        // Only an attempt that reached its starter is on record as played. A
+        // later search tries a failed one again instead of passing it over.
+        if attempt.dvs.is_some() {
+            played.note(delay, attempt.dvs);
+        }
         tally.attempts.push(attempt);
         slot.finished.fetch_add(1, Ordering::Relaxed);
         progress.finished.fetch_add(1, Ordering::Relaxed);
@@ -1978,6 +2012,9 @@ pub fn search_parallel(options: &Parallel, progress: &Progress) -> Result<Report
                     Some(&session),
                 );
                 progress.workers.fetch_sub(1, Ordering::Relaxed);
+                if tally.failure.is_none() && tally.attempts.is_empty() {
+                    slot.unneeded.store(true, Ordering::Release);
+                }
                 if let Err(error) = client.stop()
                     && tally.failure.is_none()
                 {
@@ -2012,7 +2049,11 @@ pub fn search_parallel(options: &Parallel, progress: &Progress) -> Result<Report
                     let lost = |handles: &[Handle<'_>]| {
                         newest
                             .clone()
-                            .filter(|&index| handles[index].is_finished() && !started(index))
+                            .filter(|&index| {
+                                handles[index].is_finished()
+                                    && !started(index)
+                                    && !slots[index].unneeded.load(Ordering::Acquire)
+                            })
                             .count()
                     };
                     if !wait_until(running, || over(&handles) || lost(&handles) > 0) {
@@ -3505,5 +3546,124 @@ mod tests {
             all.insert(d);
         }
         assert_eq!(next_untried_delay(0, &all), MAX_ATTEMPTS);
+    }
+
+    /// A stand-in worker whose starter's DVs are the frames it waited. While
+    /// `broken`, it answers with an error from the fourth frame on.
+    #[derive(Default)]
+    struct Counter {
+        frames: u64,
+        at: u32,
+        mark: u32,
+        broken: bool,
+    }
+
+    impl Driver for Counter {
+        fn run(&mut self, segments: &[Segment]) -> Result<Observation> {
+            self.frames += segments.iter().map(|s| u64::from(s.frames)).sum::<u64>();
+            let packed = u16::try_from(self.at)?.to_be_bytes();
+            let mon = crate::testkit::mon(PIKACHU, packed, 20);
+            let mut seen = crate::testkit::overworld(vec![mon], 0);
+            seen.party.as_mut().unwrap()[0].level = 5;
+            Ok(seen)
+        }
+
+        fn frames(&self) -> u64 {
+            self.frames
+        }
+    }
+
+    impl SearchDriver for Counter {
+        fn game(&self) -> crate::game::Game {
+            crate::game::Game::Yellow
+        }
+
+        fn restore(&mut self, _: &str) -> Result<()> {
+            self.at = 0;
+            Ok(())
+        }
+
+        fn mark(&mut self) -> Result<()> {
+            self.mark = self.at;
+            Ok(())
+        }
+
+        fn rewind(&mut self) -> Result<()> {
+            self.at = self.mark;
+            Ok(())
+        }
+
+        fn idle(&mut self, frames: u64) -> Result<()> {
+            if self.broken && self.at >= 4 {
+                return Err("Native state could not be kept".into());
+            }
+            self.at += u32::try_from(frames)?;
+            Ok(())
+        }
+
+        fn checkpoint(&mut self, _: &str) -> Result<String> {
+            Ok("candidate".into())
+        }
+    }
+
+    #[test]
+    fn a_delay_that_was_not_played_is_tried_again_by_the_next_search() {
+        let scratch = crate::testkit::Scratch::new("search-unplayed");
+        let key = ledger::Key {
+            schema_version: ledger::SCHEMA_VERSION,
+            schedule_version: ledger::SCHEDULE_VERSION,
+            rom_sha256: "rom".into(),
+            engine: "engine".into(),
+            bridge_abi: 1,
+            bridge_sha256: "bridge".into(),
+            start_sha256: "start".into(),
+            state_sha256: None,
+            method: "starter".into(),
+        };
+        let run = |broken| {
+            let ledger = ledger::Ledger::open(&scratch.0, &key).unwrap();
+            let mut progress = Progress {
+                skip: ledger.played(),
+                ..Progress::default()
+            };
+            progress.journal = Some(Journal::new(ledger));
+            let delays = (0..10).filter(|&delay| !progress.skip.contains(delay));
+            let mut driver = Counter {
+                broken,
+                ..Counter::default()
+            };
+            let report = search_with(&mut driver, "base", delays, None, &progress).unwrap();
+            let played: Vec<u32> = report
+                .attempts
+                .iter()
+                .filter(|attempt| attempt.dvs.is_some())
+                .map(|attempt| attempt.delay)
+                .collect();
+            let done = progress.journal.as_ref().unwrap().finish("budget", None);
+            (played, done.cumulative.attempts)
+        };
+        let (first, attempts) = run(true);
+        assert_eq!(attempts as usize, first.len());
+        let (second, attempts) = run(false);
+        assert_eq!(attempts, 10);
+        let mut all = [first, second].concat();
+        all.sort_unstable();
+        assert_eq!(all, (0..10).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_long_wait_ends_soon_after_the_search_is_stopped() {
+        let mut driver = Counter::default();
+        let mut cursor = Cursor {
+            base: "base".into(),
+            at: None,
+        };
+        let looks = std::cell::Cell::new(0);
+        let stopped = || looks.replace(looks.get() + 1) == 2;
+        assert!(!cursor.seek(&mut driver, 1_000_000, stopped).unwrap());
+        assert_eq!(driver.at, 2 * Cursor::CHUNK);
+        // The next seek starts from the base again, not from halfway.
+        assert!(cursor.seek(&mut driver, 5, || false).unwrap());
+        assert_eq!(driver.at, 5);
     }
 }

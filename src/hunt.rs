@@ -765,6 +765,9 @@ pub fn play_logged(
             // Every way out of a battle below asks this first, so that no
             // refusal can drop a shiny.
             let reading = reading_of(&battle.opponent);
+            if pending.is_none() {
+                met_at = driver.frames();
+            }
             let stray = !pass_shinies && reading.dvs.as_ref().is_some_and(gen2_shiny);
             let refused = if here.is_some() && here != Some(map) {
                 Some("wrong map")
@@ -789,7 +792,6 @@ pub fn play_logged(
                 awaiting = false;
             }
             if pending.is_none() {
-                met_at = driver.frames();
                 odds_repel = observation.repel_steps;
                 let seen = Seen::from_observation(&observation, method);
                 // An unread battle type or contest timer is not a grass
@@ -815,7 +817,7 @@ pub fn play_logged(
                         matched = Some(reading);
                         break OTHER_SHINY;
                     }
-                    log.note(seen.unreadable(reading.species_index), None);
+                    log.note(seen.unreadable(reading.species_index), reading.dvs);
                     break "unreadable";
                 }
                 // The species table is the map, the time column, and whether
@@ -832,7 +834,7 @@ pub fn play_logged(
                         matched = Some(reading);
                         break OTHER_SHINY;
                     }
-                    log.note(seen.unreadable(reading.species_index), None);
+                    log.note(seen.unreadable(reading.species_index), reading.dvs);
                     break "unreadable";
                 }
                 match judge(target, reading) {
@@ -842,7 +844,7 @@ pub fn play_logged(
                         break "match";
                     }
                     Verdict::Unreadable => {
-                        log.note(seen.unreadable(reading.species_index), None);
+                        log.note(seen.unreadable(reading.species_index), reading.dvs);
                         break "unreadable";
                     }
                     Verdict::Flee if stray => {
@@ -3618,5 +3620,80 @@ mod tests {
         let played = play(&mut script, HEADBUTTING, Target::Shiny, 10_000).unwrap();
         assert_eq!(played.stop, "wrong map");
         assert!(script.presses.is_empty());
+    }
+
+    /// Play each script from the same start into one ledger, and return where
+    /// each run stopped and what it added.
+    fn logged_runs(
+        name: &str,
+        runs: Vec<(Vec<Observation>, Target)>,
+    ) -> Vec<(&'static str, crate::ledger::Summary)> {
+        let scratch = crate::testkit::Scratch::new(name);
+        let key = crate::ledger::Key {
+            schema_version: crate::ledger::SCHEMA_VERSION,
+            schedule_version: crate::ledger::SCHEDULE_VERSION,
+            rom_sha256: "rom".into(),
+            engine: "engine".into(),
+            bridge_abi: 1,
+            bridge_sha256: "bridge".into(),
+            start_sha256: "start".into(),
+            state_sha256: None,
+            method: "grass".into(),
+        };
+        let grass = Method::WildGrass { map: "ROUTE_29" };
+        runs.into_iter()
+            .map(|(frames, target)| {
+                let mut ledger = crate::ledger::Ledger::open(&scratch.0, &key).unwrap();
+                let mut script = script_of(frames);
+                let mut note = |at, trial: &Trial| ledger.trial(at, trial.into());
+                let played =
+                    play_logged(&mut script, grass, target, 10_000, false, &mut note).unwrap();
+                (played.stop, ledger.finish(played.stop, None))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_shiny_the_hunt_does_not_play_is_logged_as_its_own_encounter() {
+        let mut shiny = battle(dvs(10, 10, 10, 10), "\u{25b6}FIGHT  PKMN");
+        shiny.encounter_kind = Some(EncounterKind::Roaming);
+        let first = dvs(1, 1, 1, 1);
+        let frames = vec![
+            overworld(),
+            battle(first, "\u{25b6}FIGHT  PKMN"),
+            battle(first, "\u{25b6}PACK   RUN"),
+            battle(first, " PACK  \u{25b6}RUN"),
+            got_away(),
+            outside_map(),
+            overworld(),
+            shiny,
+        ];
+        let runs = logged_runs("logged-shiny", vec![(frames, Target::PerfectShiny)]);
+        let (_, done) = &runs[0];
+        assert_eq!((done.new, done.repeated, done.conflicts), (2, 0, 0));
+        assert_eq!(done.cumulative.shinies, 1);
+    }
+
+    #[test]
+    fn another_target_from_the_same_start_reads_the_same_encounters() {
+        // A species target needs the encounter table; a shiny one does not.
+        let mut met = battle(dvs(1, 1, 1, 1), "\u{25b6}FIGHT  PKMN");
+        met.grass_swarm = None;
+        let short = vec![overworld(), met.clone()];
+        let mut long = short.clone();
+        long.extend([
+            battle(dvs(1, 1, 1, 1), "\u{25b6}PACK   RUN"),
+            battle(dvs(1, 1, 1, 1), " PACK  \u{25b6}RUN"),
+            got_away(),
+            other_map(),
+        ]);
+        let runs = logged_runs(
+            "logged-targets",
+            vec![(short, Target::Species(1)), (long, Target::PerfectShiny)],
+        );
+        assert_eq!(runs[0].0, "unreadable");
+        let (_, done) = &runs[1];
+        assert_eq!((done.new, done.repeated, done.conflicts), (0, 1, 0));
+        assert_eq!(done.cumulative.completed, 1);
     }
 }

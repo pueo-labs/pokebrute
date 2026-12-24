@@ -491,14 +491,20 @@ impl Ledger {
     /// Add one encounter and write it if the last write is a second old.
     pub fn trial(&mut self, at: u64, trial: Trial) {
         match self.trials.get(&at) {
-            Some(known) => {
+            // Read now where it was not before is worth keeping. Read before
+            // and not now changes nothing.
+            Some(known) if known.dvs.is_some() || trial.dvs.is_none() => {
                 self.repeated += 1;
-                if *known != trial {
+                if trial.dvs.is_some() && *known != trial {
                     self.conflicts += 1;
                 }
             }
-            None => {
-                self.new += 1;
+            known => {
+                if known.is_some() {
+                    self.repeated += 1;
+                } else {
+                    self.new += 1;
+                }
                 self.trials.insert(at, trial);
                 let mut text = String::new();
                 if trial.dvs.is_some() {
