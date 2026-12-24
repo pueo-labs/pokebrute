@@ -1,9 +1,9 @@
 cmake_minimum_required(VERSION 3.24)
 project(pokebrute_runtime LANGUAGES C CXX)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
-# mGBA 0.10.5 declares an older minimum; this keeps CMake 4 compatible.
+# mGBA 0.11.0 declares an older minimum; this keeps CMake 4 compatible.
 set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
-set(MGBA_PIN "26b7884bc25a5933960f3cdcd98bac1ae14d42e2")
+set(MGBA_PIN "d93e4449b8b2ed334e70bd1eb629d3a4484851cb")
 set(MGBA_SOURCE_DIR "" CACHE PATH "Existing checkout of the pinned mGBA commit")
 find_package(Git REQUIRED)
 
@@ -99,7 +99,7 @@ endif()
 execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${MGBA_SOURCE_DIR}" rev-parse HEAD
     OUTPUT_VARIABLE MGBA_REVISION OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
 if(NOT MGBA_REVISION STREQUAL "${MGBA_PIN}")
-    message(FATAL_ERROR "mGBA checkout must match the pinned 0.10.5 commit")
+    message(FATAL_ERROR "mGBA checkout must match the pinned 0.11.0 commit")
 endif()
 execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${MGBA_SOURCE_DIR}" status --porcelain --untracked-files=all
     OUTPUT_VARIABLE MGBA_CHANGES OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
@@ -115,6 +115,14 @@ add_subdirectory("${MGBA_SOURCE_DIR}" mgba EXCLUDE_FROM_ALL)
 add_library(pokebrute_runtime SHARED bridge.c)
 target_link_libraries(pokebrute_runtime PRIVATE mgba)
 target_compile_definitions(pokebrute_runtime PRIVATE BUILD_STATIC)
+# mGBA's public structs change shape with its build options (struct mCore has
+# optional members). Compile the bridge with exactly the library's definitions,
+# so a field is never read at the wrong offset.
+get_target_property(MGBA_DEFINITIONS mgba COMPILE_DEFINITIONS)
+if(NOT MGBA_DEFINITIONS)
+    message(FATAL_ERROR "mGBA's compile definitions are not available to the bridge")
+endif()
+target_compile_definitions(pokebrute_runtime PRIVATE ${MGBA_DEFINITIONS})
 set_target_properties(pokebrute_runtime PROPERTIES C_STANDARD 11)
 # Checkpoints record the exact verified engine revision they came from.
 target_compile_definitions(pokebrute_runtime PRIVATE PB_ENGINE_REVISION="${MGBA_REVISION}")

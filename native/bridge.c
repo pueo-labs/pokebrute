@@ -1,6 +1,7 @@
 #include <mgba/core/core.h>
-#include <mgba/core/blip_buf.h>
 #include <mgba/core/log.h>
+#include <mgba-util/audio-buffer.h>
+#include <mgba-util/audio-resampler.h>
 #include <mgba-util/vfs.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -25,9 +26,10 @@
 #define PB_MAX_FRAMES 7200
 #define PB_WRAM_BYTES 0x2000
 #define PB_HRAM_BYTES 0x7f
-#define PB_BLIP_CAPACITY 8192
 /* Stereo frames held between reads: about 1.4 s at 48 kHz. */
 #define PB_AUDIO_FRAMES 65536
+/* Resampler output taken per pass; larger than one frame at 192 kHz. */
+#define PB_RESAMPLED_FRAMES 8192
 
 /* pb_create flag: no video buffer, so mGBA selects its dummy renderer. The
  * emulated LCD registers, VRAM, and OAM are unaffected; pixels are not drawn. */
@@ -37,9 +39,12 @@ struct pb_runtime {
     struct mCore* core;
     int headless;
     int audio_enabled;
+    /* Resamples the core's native-rate output (131072 Hz) to the host rate. */
+    struct mAudioResampler resampler;
+    struct mAudioBuffer resampled;
     size_t audio_frames;
     int16_t audio[PB_AUDIO_FRAMES * 2];
-    color_t pixels[PB_WIDTH * PB_HEIGHT];
+    mColor pixels[PB_WIDTH * PB_HEIGHT];
 };
 
 /* stdout belongs exclusively to the framed worker protocol. */
@@ -49,10 +54,12 @@ static void quiet_log(struct mLogger* logger, int category, enum mLogLevel level
 }
 static struct mLogger logger = { .log = quiet_log };
 
-PB_API unsigned pb_abi_version(void) { return 4; }
+PB_API unsigned pb_abi_version(void) { return 5; }
 
 PB_API void pb_destroy(struct pb_runtime* runtime) {
     if (!runtime) return;
+    mAudioResamplerDeinit(&runtime->resampler);
+    mAudioBufferDeinit(&runtime->resampled);
     if (runtime->core) {
         mCoreConfigDeinit(&runtime->core->config);
         runtime->core->deinit(runtime->core);
@@ -61,32 +68,31 @@ PB_API void pb_destroy(struct pb_runtime* runtime) {
 }
 
 static void drain_audio(struct pb_runtime* runtime) {
-    blip_clear(runtime->core->getAudioChannel(runtime->core, 0));
-    blip_clear(runtime->core->getAudioChannel(runtime->core, 1));
+    mAudioBufferClear(runtime->core->getAudioBuffer(runtime->core));
+    mAudioBufferClear(&runtime->resampled);
+    runtime->resampler.timestamp = 0;
     runtime->audio_frames = 0;
 }
 
-/* blip_buf stops accepting samples once PB_BLIP_CAPACITY are pending, so move
- * them into the runtime buffer after every frame. On overflow the oldest
- * audio is discarded so playback stays current. */
+/* The core's buffer drops samples once full, so resample into the runtime
+ * buffer after every frame. On overflow the oldest audio is discarded so
+ * playback stays current. */
 static void collect_audio(struct pb_runtime* runtime) {
-    struct blip_t* left = runtime->core->getAudioChannel(runtime->core, 0);
-    struct blip_t* right = runtime->core->getAudioChannel(runtime->core, 1);
-    int available = blip_samples_avail(left);
-    if (available > blip_samples_avail(right)) available = blip_samples_avail(right);
-    if (available <= 0) return;
-    size_t count = (size_t)available;
-    if (count > PB_AUDIO_FRAMES) count = PB_AUDIO_FRAMES;
-    if (runtime->audio_frames + count > PB_AUDIO_FRAMES) {
-        size_t discard = runtime->audio_frames + count - PB_AUDIO_FRAMES;
-        memmove(runtime->audio, runtime->audio + discard * 2,
-                (runtime->audio_frames - discard) * 2 * sizeof(int16_t));
-        runtime->audio_frames -= discard;
+    for (;;) {
+        mAudioResamplerProcess(&runtime->resampler);
+        size_t count = mAudioBufferAvailable(&runtime->resampled);
+        if (count == 0) return;
+        if (runtime->audio_frames + count > PB_AUDIO_FRAMES) {
+            size_t discard = runtime->audio_frames + count - PB_AUDIO_FRAMES;
+            memmove(runtime->audio, runtime->audio + discard * 2,
+                    (runtime->audio_frames - discard) * 2 * sizeof(int16_t));
+            runtime->audio_frames -= discard;
+        }
+        size_t read = mAudioBufferRead(&runtime->resampled,
+                                       runtime->audio + runtime->audio_frames * 2, count);
+        if (read == 0) return;
+        runtime->audio_frames += read;
     }
-    int16_t* target = runtime->audio + runtime->audio_frames * 2;
-    blip_read_samples(left, target, (int)count, 1);
-    blip_read_samples(right, target + 1, (int)count, 1);
-    runtime->audio_frames += count;
 }
 
 PB_API struct pb_runtime* pb_create(const unsigned char* rom, size_t rom_size,
@@ -101,6 +107,8 @@ PB_API struct pb_runtime* pb_create(const unsigned char* rom, size_t rom_size,
     runtime->core = mCoreCreate(mPLATFORM_GB);
     if (!runtime->core) { free(runtime); return NULL; }
     if (!runtime->core->init(runtime->core)) { free(runtime->core); free(runtime); return NULL; }
+    mAudioBufferInit(&runtime->resampled, PB_RESAMPLED_FRAMES, 2);
+    mAudioResamplerInit(&runtime->resampler, mINTERPOLATOR_SINC);
     mCoreInitConfig(runtime->core, NULL);
     mCoreConfigSetDefaultIntValue(&runtime->core->config, "logLevel", 0);
     /* Full-scale output; without a config file mGBA's master volume maps to 0. */
@@ -133,8 +141,8 @@ PB_API struct pb_runtime* pb_create(const unsigned char* rom, size_t rom_size,
     runtime->core->rtc.value = PB_RTC_EPOCH_MS;
     runtime->core->reset(runtime->core);
     unsigned width, height;
-    runtime->core->desiredVideoDimensions(runtime->core, &width, &height);
-    if (width != PB_WIDTH || height != PB_HEIGHT || sizeof(color_t) != 4 ||
+    runtime->core->currentVideoSize(runtime->core, &width, &height);
+    if (width != PB_WIDTH || height != PB_HEIGHT || sizeof(mColor) != 4 ||
         runtime->core->stateSize(runtime->core) != PB_STATE_SIZE) {
         pb_destroy(runtime); return NULL;
     }
@@ -156,7 +164,7 @@ PB_API int pb_run(struct pb_runtime* runtime, const unsigned char* keys, unsigne
     runtime->core->setKeys(runtime->core, 0);
     if (rgba) {
         for (size_t pixel = 0; pixel < PB_WIDTH * PB_HEIGHT; ++pixel) {
-            color_t color = runtime->pixels[pixel];
+            mColor color = runtime->pixels[pixel];
             rgba[pixel * 4] = color & 255;
             rgba[pixel * 4 + 1] = (color >> 8) & 255;
             rgba[pixel * 4 + 2] = (color >> 16) & 255;
@@ -166,18 +174,16 @@ PB_API int pb_run(struct pb_runtime* runtime, const unsigned char* keys, unsigne
     return 1;
 }
 
-/* 0 disables audio capture; otherwise blip resamples directly to this rate. */
+/* 0 disables audio capture; otherwise the core's output is resampled to this rate. */
 PB_API int pb_audio_configure(struct pb_runtime* runtime, unsigned rate) {
     if (!runtime || (rate != 0 && (rate < 8000 || rate > 192000))) return 0;
+    if (rate) {
+        mAudioResamplerSetSource(&runtime->resampler, runtime->core->getAudioBuffer(runtime->core),
+                                 runtime->core->audioSampleRate(runtime->core), true);
+        mAudioResamplerSetDestination(&runtime->resampler, &runtime->resampled, rate);
+    }
     drain_audio(runtime);
     runtime->audio_enabled = rate != 0;
-    if (rate) {
-        runtime->core->setAudioBufferSize(runtime->core, PB_BLIP_CAPACITY);
-        for (int channel = 0; channel < 2; ++channel) {
-            blip_set_rates(runtime->core->getAudioChannel(runtime->core, channel),
-                           runtime->core->frequency(runtime->core), rate);
-        }
-    }
     return 1;
 }
 
@@ -266,4 +272,4 @@ PB_API int pb_state_load(struct pb_runtime* runtime, const unsigned char* state,
 }
 
 /* Engine identity recorded with every checkpoint. */
-PB_API const char* pb_engine(void) { return "mgba-0.10.5+" PB_ENGINE_REVISION; }
+PB_API const char* pb_engine(void) { return "mgba-0.11.0+" PB_ENGINE_REVISION; }

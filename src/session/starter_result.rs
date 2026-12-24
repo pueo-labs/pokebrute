@@ -71,6 +71,28 @@ impl StarterResultReceipt {
             kept: false,
         }
     }
+
+    /// The checkpoint in this session that the attempt is replayed from. The
+    /// search copy's manifest names it; it is trusted only when the copy was
+    /// branched from the session at `session`.
+    pub fn base_checkpoint(&self, session: &Path) -> Result<String> {
+        let copy = self
+            .branch_session
+            .as_deref()
+            .ok_or("this result has no search copy to replay from")?;
+        let read = |directory: &Path| -> Result<super::Manifest> {
+            Ok(serde_json::from_slice(&game::read_bounded(
+                &directory.join("session.json"),
+                16384,
+                "session manifest",
+            )?)?)
+        };
+        let own = read(session)?;
+        match read(Path::new(copy))?.parent {
+            Some(parent) if parent.session_id == own.session_id => Ok(parent.checkpoint),
+            _ => Err("the search copy was not branched from this session".into()),
+        }
+    }
 }
 
 pub fn save(directory: &Path, receipt: &StarterResultReceipt) -> Result<PathBuf> {
@@ -92,6 +114,8 @@ pub fn save(directory: &Path, receipt: &StarterResultReceipt) -> Result<PathBuf>
     file.write_all(&bytes)?;
     file.sync_all()?;
     fs::rename(&temp, &target)?;
+    // Without this a power cut can undo the rename on some filesystems.
+    super::store::sync_directory(directory)?;
     Ok(target)
 }
 

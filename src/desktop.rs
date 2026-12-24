@@ -1,6 +1,7 @@
 mod audio;
 mod gamepad;
 mod library;
+mod notify;
 mod tasks;
 mod theme;
 mod view;
@@ -55,12 +56,13 @@ impl Activity {
     }
 }
 
-/// The player's answer to a search result.
+/// The player's answer to a search result. `Later` deletes nothing: the
+/// result stays recorded and can be reviewed from Hand over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Choice {
     Keep,
     More,
-    Discard,
+    Later,
 }
 
 /// What the player chose in the starter search form.
@@ -134,6 +136,13 @@ struct State {
     /// The running search's counters, while its workers run.
     hunt: Option<HuntView>,
     choice: Option<Choice>,
+    /// A search result waits for an answer. Nothing is being played, so game
+    /// keys and pads do nothing until the player chooses.
+    choosing: bool,
+    /// The result shown is an earlier one, opened from Hand over.
+    reviewing: bool,
+    /// Keep the recorded result (tagged with the intent generation).
+    keep_requested: Option<u64>,
     events: VecDeque<(Instant, String)>,
     /// None until the game shows a party.
     team: Option<Vec<Member>>,
@@ -190,6 +199,9 @@ impl State {
             activity: Activity::idle("You're playing", PLAYING),
             hunt: None,
             choice: None,
+            choosing: false,
+            reviewing: false,
+            keep_requested: None,
             events: VecDeque::new(),
             team: None,
             player: None,
@@ -537,6 +549,28 @@ fn read_library(state: &Arc<Mutex<State>>, session: &Path) -> Option<thread::Joi
     }))
 }
 
+/// A press on one of the result's buttons. A running search reads `choice`.
+/// An earlier result, opened from Hand over with no search running, is
+/// answered here.
+fn answer(state: &mut State, choice: Choice) {
+    if state.choosing {
+        state.choice = Some(choice);
+        return;
+    }
+    if !state.reviewing || state.task_running {
+        return;
+    }
+    state.reviewing = false;
+    match choice {
+        Choice::Keep => state.keep_requested = Some(state.intent_generation),
+        Choice::More => state.panel = Some("search-setup"),
+        Choice::Later => {
+            state.panel = Some("play");
+            state.activity = Activity::idle("You're playing", PLAYING);
+        }
+    }
+}
+
 fn connect(app: &App, state: &Arc<Mutex<State>>, game: Game, session: &Path) {
     let shared = |f: fn(&mut State)| {
         let state = Arc::clone(state);
@@ -567,9 +601,9 @@ fn connect(app: &App, state: &Arc<Mutex<State>>, game: Game, session: &Path) {
             state.owner = Owner::Manual;
         }
     }));
-    app.on_keep_result(shared(|state| state.choice = Some(Choice::Keep)));
-    app.on_search_more(shared(|state| state.choice = Some(Choice::More)));
-    app.on_discard_result(shared(|state| state.choice = Some(Choice::Discard)));
+    app.on_keep_result(shared(|state| answer(state, Choice::Keep)));
+    app.on_search_more(shared(|state| answer(state, Choice::More)));
+    app.on_later_result(shared(|state| answer(state, Choice::Later)));
     app.on_force_close(shared(|state| {
         state.force_close = true;
         state.closed = true;
@@ -594,6 +628,9 @@ fn connect(app: &App, state: &Arc<Mutex<State>>, game: Game, session: &Path) {
         let state = Arc::clone(state);
         app.on_key_input(move |keys, down| {
             let mut state = state.lock().unwrap();
+            if state.choosing {
+                return;
+            }
             state.input_seen = true;
             if down {
                 state.bump_intent();
@@ -647,6 +684,7 @@ fn connect(app: &App, state: &Arc<Mutex<State>>, game: Game, session: &Path) {
                 2 => {
                     if let Some(saved) = state.saved_starter.clone() {
                         state.panel = Some("result");
+                        state.reviewing = true;
                         let name = match game {
                             Game::Yellow => "Pikachu",
                             Game::Crystal | Game::Blue | Game::Red => "Starter",
@@ -667,7 +705,7 @@ fn connect(app: &App, state: &Arc<Mutex<State>>, game: Game, session: &Path) {
                             facts: vec![
                                 "Candidate from earlier search preserved in this session.".into(),
                                 "Keep it replays this attempt and saves it in your game.".into(),
-                                "Discard leaves your game just before the starter.".into(),
+                                "Not now leaves it recorded here.".into(),
                             ],
                             primary: "Keep it in my game".into(),
                             ..Activity::default()
@@ -1058,7 +1096,8 @@ fn supervise(
     backend: &Path,
     audio: Option<(u32, audio::Sink)>,
 ) -> Result<()> {
-    let mut client = Client::spawn(&std::env::current_exe()?, session, backend)?;
+    let program = std::env::current_exe()?;
+    let mut client = Client::spawn(&program, session, backend)?;
     // The session ROM is immutable and verified when the worker opens it;
     // routines need it for the Crystal map view.
     let rom = pokebrute::game::read_bounded(
@@ -1070,7 +1109,9 @@ fn supervise(
     let mut pads = gamepad::Pads::new();
     // Audio is captured only at normal speed; 0 disables it in the worker.
     let mut audio_rate = 0;
-    if let Ok(Some(receipt)) = pokebrute::session::starter_result::load(session) {
+    if let Ok(Some(receipt)) = pokebrute::session::starter_result::load(session)
+        && !receipt.kept
+    {
         state.lock().unwrap().saved_starter = Some(receipt);
     }
     let initial = client.request(Command::Control {
@@ -1157,8 +1198,27 @@ fn supervise(
                     session,
                     backend,
                     rom: rom.as_deref(),
+                    program: &program,
                 },
                 request,
+            )?;
+            continue;
+        }
+        let keep = state.lock().unwrap().keep_requested.take();
+        if let Some(generation) = keep {
+            (owner, epoch) = tasks::keep_recorded(
+                &mut client,
+                state,
+                &mut pads,
+                audio.as_ref(),
+                audio_rate,
+                &tasks::SessionFiles {
+                    session,
+                    backend,
+                    rom: rom.as_deref(),
+                    program: &program,
+                },
+                generation,
             )?;
             continue;
         }
@@ -1559,7 +1619,7 @@ mod tests {
                         facts: vec![
                             "Shiny because Defense, Speed, and Special are 10 and Attack is 2, 3, 6, 7, 10, 11, 14, or 15.".into(),
                             "Keep it replays this attempt and saves it in your game.".into(),
-                            "Discard leaves your game just before the starter; the candidate stays in its search copy.".into(),
+                            "Not now leaves your game just before the starter. This result stays recorded; open it from Hand over.".into(),
                         ],
                         ..Activity::default()
                     };

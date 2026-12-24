@@ -9,7 +9,7 @@ use std::{
 };
 
 pub use pokebrute::protocol::FRAME_BYTES as PIXELS;
-pub const ABI_VERSION: u32 = 4;
+pub const ABI_VERSION: u32 = 5;
 
 /// ABI and engine string from a bridge library, without loading a ROM.
 pub struct BridgeInfo {
@@ -78,7 +78,7 @@ impl Runtime {
         // SAFETY: This developer-selected path must be the trusted bridge built from
         // native/CMakeLists.txt. ROMs never select executable libraries.
         let library = unsafe { Library::new(path)? };
-        // SAFETY: Each signature below matches native/bridge.c for ABI version 4,
+        // SAFETY: Each signature below matches native/bridge.c for ABI version 5,
         // which is verified first. Copied function pointers stay valid because
         // the Library is stored in the returned Runtime and dropped after the handle.
         let runtime = unsafe {

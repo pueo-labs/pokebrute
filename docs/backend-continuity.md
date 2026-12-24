@@ -1,7 +1,7 @@
 # Backend continuity
 
-Updated: 2026-09-24. The integrated and selected production engine is mGBA
-0.10.5, still the latest stable release (no 0.11 has been published). Alternatives
+Updated: 2026-12-23. The integrated and selected production engine is mGBA
+0.11.0, the latest stable release, adopted the day it was published. Alternatives
 below are research candidates, not interchangeable or tested backends.
 
 The native worker boundary keeps engine-specific calls out of the controller,
@@ -12,7 +12,7 @@ running session or load one engine's checkpoint into another.
 
 | Option | Current evidence | Admission work |
 | --- | --- | --- |
-| [mGBA](https://github.com/mgba-emu/mgba/releases/tag/0.10.5) | Selected. Pinned GB bridge (ABI 4) <!-- current:abi --> runs Yellow with deterministic checkpoints, memory reads, and audio on Windows; upstream also has GBA support | Remaining platform/save gates; current build disables GBA. Master's unreleased 0.11 changes GBC WRAM/HRAM init and the audio API, so an upgrade needs replay and RNG regression evidence |
+| [mGBA](https://github.com/mgba-emu/mgba/releases/tag/0.11.0) | Selected. Pinned GB bridge (ABI 5) <!-- current:abi --> runs Yellow with deterministic checkpoints, memory reads, and audio on Windows; upstream also has GBA support | Remaining platform/save gates; current build disables GBA. The upgrade from 0.10.5 passed the replay checks in [development](development.md#engine-upgrade-to-mgba-0110) |
 | [SameBoy](https://github.com/LIJI32/SameBoy) v1.0.3 | First second-backend candidate: independent portable C GB/GBC core, `make lib`, `GB_run_frame`, battery saves and BESS states to buffers, selectable RTC mode; Expat license except iOS/HexFiend | Worker ABI implementation, check whether startup state is seeded (`Core/random.c`), deterministic replay, Yellow/Crystal round trips, notices, platform measurements |
 | [gambatte-core](https://github.com/pokemon-speedrunning/gambatte-core) / [GSE](https://github.com/CasualPokePlayer/GSE) | Speedrun-community reference for Pokemon RNG and console-verified timing; GPL-2.0 | External cross-check of RNG/timing results only; not bundled or linked |
 | [Gen1Recomp](gen1recomp.md) | Deferred native recreation; not cartridge RNG | See its revisit conditions |

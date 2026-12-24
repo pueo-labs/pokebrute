@@ -9,7 +9,7 @@ use std::{fs, path::Path};
 
 /// Schema 2 adds `origin`; schema 1 receipts remain readable.
 pub const SCHEMA_VERSION: u32 = 2;
-/// Raw mGBA 0.10.5 GB core state size.
+/// Raw mGBA GB core state size.
 pub const STATE_BYTES: usize = 0x11800;
 /// mGBA GB state header: magic 0x00400000 plus serialization version 3.
 pub const STATE_MAGIC: u32 = 0x0040_0003;
