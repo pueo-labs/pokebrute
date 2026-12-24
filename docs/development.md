@@ -308,6 +308,18 @@ On 2026-12-23 on the Linux laptop, 60,000 Crystal attempts per run, runs interle
 
 In the slowest of these admission stopped with "a worker failed during startup"; the cause was not recorded, and eight later runs of 30,000 attempts had no such failure. A worker that started and found no delay left was also counted as failed then. It no longer is.
 
+On 2026-12-24 the rule that retired a group for good was compared with the one that lets it rest, on the same laptop with other work on it. The runs alternated, 60,000 Crystal attempts with up to 12 workers and 16,000 LeafGreen attempts with up to 8. "Burst" is 16 busy processes for 9 s, started while the second worker joined. Seconds for the whole search:
+
+| Search | Retired (before) | Rests (now) |
+| --- | --- | --- |
+| Crystal, no burst, 8 pairs | 37 to 86, median 46; kept 1 worker once and 2 once | 37 to 69, median 43; kept 4 or 8 |
+| Crystal, burst, 5 pairs | 95, 92, 170, 285, 154; kept 1 each time | 36, 35, 60, 128, 173; kept 8, and 4 in the last |
+| LeafGreen, burst, 3 pairs | 77, 138, 82; kept 1, 1, 4 | 39, 81, 72; kept 8 |
+| LeafGreen, burst that missed the first measurement, 4 pairs | 33, 58, 148, 159; kept 8 | 37, 62, 152, 175; kept 8 |
+| LeafGreen, no burst, 3 pairs | 32, 51, 60; kept 8 | 39, 50, 53; kept 8 |
+
+In the four Crystal pairs without a burst where the machine was quiet and both kept 4 workers, the old rule took 38.9 s on average and the new one 41.6 s: the extra comparison costs a few seconds once. In the last Crystal burst pair the machine was 8% busy before the old run and 95% before the new one, which also lost a worker to the 5 s limit; waits were sent 3,600 frames at a time then. All Crystal burst pairs but the 285 s one, and most LeafGreen pairs, ran on earlier versions of the new rule, which also woke Game Boy workers on a timer. That cost a Crystal search on a full machine more than it gained, so it was dropped.
+
 On 2026-09-24 a measured Crystal search, still adding one worker at a time (8,000 attempts, up to 16 requested, CPU limit 15 on the 16-thread laptop) admitted workers at 5.7, 11.0, 15.0, 20.4, 23.1, 26.2, 28.9, 31.1, and 33.2 attempts per second for 1 to 9 workers. A tenth added 0.3 and was retired (it would rest now), leaving 9. Afterwards, sustained throughput fell to about 27.6 attempts per second (25.6 overall including the ramp), probably from the laptop's sustained power limits. Admission does not measure again once the requested count or a budget is reached; only a group that rests is measured again. All 8,000 attempts completed with no worker failures.
 
 A headless worker used about 13 MB on the Windows laptop on 2026-09-24. That figure is a past measurement, not a limit; admission uses the resident size it reads for the newest worker. Delays are handed out as workers finish, so retiring a worker skips none. In LeafGreen, where a worker takes a whole game, the rest of the game of a worker that ends goes to another one, once for each game, so that a game that cannot be played ends two workers at most. Unit tests cover admission on a stand-in machine with a clock of its own (a quiet machine, bursts, a machine that is full, memory that runs short during a rest, workers that fail), resting, retirement after repeated failures without consuming delays, cursor restarts, and best-candidate ranking with a scripted stand-in emulator. The native parallel test runs measured admission with up to three Yellow workers and checks that every delay is attempted once with the serial DVs.
