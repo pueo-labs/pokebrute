@@ -1405,6 +1405,7 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
                     search::route_to_kanto_starter(&mut driver, kanto_starter)?
                 }
             };
+            search::approach_roll(&mut driver)?;
             driver.checkpoint(search::BASE_LABEL)?
         }
     };

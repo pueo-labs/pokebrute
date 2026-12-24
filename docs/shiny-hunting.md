@@ -8,8 +8,8 @@ A player soft-resets for a shiny starter. They save before the choice, take the 
 
 PokeBrute does the same, played by the real game in an emulator:
 
-1. Load the player's own save at Elm's prompt, read from their cartridge with `pokebrute cart-dump`.
-2. Attempt `n` waits `n` frames, then presses through the dialogue like a player would, and reads the starter's DVs from game memory. Two samples must agree.
+1. Load the player's own save at Elm's prompt, read from their cartridge with `pokebrute cart-dump`. Play on through the dialogue to the last button press before the game rolls the starter, and keep that moment.
+2. Attempt `n` waits `n` frames there, then presses through the rest like a player would, and reads the starter's DVs from game memory. Two samples must agree.
 3. Many workers run at once, each taking the next delay. Each attempt is still one complete, ordinary play of the game; nothing in memory is written.
 4. When an attempt meets the target, that attempt is replayed and saved through the in-game Start menu, the save is exported, and the export is checked after a fresh boot.
 5. `pokebrute cart-write` puts the save back on the cartridge, after a backup, and reads it back to confirm.
@@ -52,7 +52,7 @@ Every export was replayed from a fresh boot: the strongest Totodile's save reope
 
 A soft reset by hand, from reset through the title screen, Elm's dialogue and the stats screen, takes a player roughly 30 to 60 seconds (the owner's estimate, not a measurement). At 53 attempts per second, PokeBrute covers what a player would do in 1,600 to 3,200 seconds every second: about 26 to 53 minutes of resetting in each second of hunting. An average shiny, 8,192 attempts, is 68 to 137 hours of resetting by hand, and about 2.6 minutes here.
 
-Each attempt is cheaper than a player's because a worker does not reboot the game. It keeps the pre-starter state in memory and waits only the extra frames to its next delay, so an attempt costs about 414 emulated frames (6.9 seconds of game time) instead of a full reset. See [attempt cost](development.md#attempt-cost) for how that is done without changing any outcome.
+Each attempt is cheaper than a player's because a worker does not reboot the game. It keeps the pre-starter state in memory and waits only the extra frames to its next delay, so an attempt in the hunts above cost about 414 emulated frames (6.9 seconds of game time) instead of a full reset. Since 2026-12-23 the kept moment is the last press before the roll, and an attempt costs 5 to 16 frames: about 1,100 to 1,500 Crystal attempts per second on the Linux laptop. The hunts on this page were made before that. See [attempt cost](development.md#attempt-cost) for how that is done without changing any outcome.
 
 ### Yellow, for the Time Capsule
 

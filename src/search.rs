@@ -1135,11 +1135,139 @@ fn obtain(driver: &mut impl Driver, plan: &mut Option<u32>) -> Result<Dvs> {
     }
 }
 
+/// The checkpoint `approach_roll` keeps where the route stopped.
+const PROMPT_LABEL: &str = "starter prompt";
+
+/// Waits tried at one point of the dialogue to see whether waiting there
+/// still changes the starter.
+const ROLL_WAITS: u32 = 8;
+
+/// From the prompt or Poke Ball the route stops at, play the dialogue up to
+/// the last button press before the game rolls the starter, and stop there
+/// with an empty party. A search from this point waits, presses, and reads,
+/// instead of replaying the whole dialogue for every attempt.
+///
+/// The point is found by playing, not from a table: it is the latest press
+/// before which different waits still give different starters. Returns the
+/// button presses played.
+pub fn approach_roll(driver: &mut impl SearchDriver) -> Result<u32> {
+    let prompt = driver.checkpoint(PROMPT_LABEL)?;
+    let mut plan = None;
+    obtain(driver, &mut plan)?;
+    let seen_after = plan.ok_or("The starter dialogue was not measured")?;
+    // The starter is seen up to a few presses after it was rolled.
+    for presses in (1..=seen_after).rev().take(8) {
+        driver.restore(&prompt)?;
+        play_dialogue(driver, presses)?;
+        driver.mark()?;
+        let mut outcomes = BTreeSet::new();
+        for wait in 1..=ROLL_WAITS {
+            driver.rewind()?;
+            driver.idle(u64::from(wait))?;
+            outcomes.insert(receive(driver, &mut None)?);
+        }
+        // Once the starter is rolled, every wait gives the same one.
+        if outcomes.len() >= ROLL_WAITS as usize / 2 {
+            driver.restore(&prompt)?;
+            let observation = play_dialogue(driver, presses)?;
+            require_empty_party(&observation)?;
+            return Ok(presses);
+        }
+    }
+    Err("No point in the starter dialogue was found where waiting changes the starter".into())
+}
+
+/// Play the first `presses` buttons of an attempt: A, then B.
+fn play_dialogue(driver: &mut impl Driver, presses: u32) -> Result<Observation> {
+    let mut left = presses;
+    let mut first = true;
+    loop {
+        let count = left.min(BULK_PRESSES);
+        let mut segments = Vec::new();
+        for _ in 0..count {
+            segments.extend(press(if first { A } else { B }));
+            first = false;
+        }
+        left -= count;
+        let observation = driver.run(&segments)?;
+        if left == 0 {
+            return Ok(observation);
+        }
+    }
+}
+
 /// One attempt: restore `base`, wait `delay` frames, and obtain the starter.
 pub fn search_one(driver: &mut impl SearchDriver, base: &str, delay: u32) -> Result<Dvs> {
+    let first = first_button(driver, base)?;
     driver.restore(base)?;
     driver.idle(u64::from(delay))?;
-    obtain(driver, &mut None)
+    match first {
+        B => receive(driver, &mut None),
+        _ => obtain(driver, &mut None),
+    }
+}
+
+/// The keys of the text-advancing schedule `frame` to `frame + count`: B held
+/// for 4 frames of every 16, the same as repeated `press(B)`.
+fn text_schedule(mut frame: u32, count: u32) -> Vec<Segment> {
+    let end = frame + count;
+    let mut segments = Vec::new();
+    while frame < end {
+        let into = frame % 16;
+        let (keys, left) = if into < 4 {
+            (B, 4 - into)
+        } else {
+            (0, 16 - into)
+        };
+        let frames = left.min(end - frame);
+        segments.push(Segment {
+            keys,
+            frames: u16::try_from(frames).unwrap_or(16),
+        });
+        frame += frames;
+    }
+    segments
+}
+
+/// An attempt from the point `approach_roll` found: advance the text and stop
+/// as soon as the starter is in the party. `seen` is how many frames that
+/// took before; a new worker looks every 2 frames to learn it. Where it looks
+/// never changes the inputs, so it cannot change the outcome.
+fn receive(driver: &mut impl Driver, seen: &mut Option<u32>) -> Result<Dvs> {
+    let limit = u32::try_from(ATTEMPT_BUDGET)?;
+    let mut played = 0;
+    let mut next = seen.unwrap_or(2);
+    while played < limit {
+        let observation = driver.run(&text_schedule(played, next))?;
+        played += next;
+        if let Some(dvs) = received_starter(&observation) {
+            *seen = Some(played);
+            return Ok(dvs);
+        }
+        if observation
+            .party
+            .as_ref()
+            .is_some_and(|party| party.len() > 1)
+        {
+            return Err("Unexpected party contents".into());
+        }
+        next = 2;
+    }
+    Err("The starter was not obtained within the attempt budget".into())
+}
+
+/// The button an attempt from `base` starts with. `approach_roll` leaves only
+/// text to advance, where A could accept the nickname offer. A base at the
+/// prompt, or in front of the Poke Ball, still needs the decision, and B
+/// there never gives a starter. The scene does not tell the two apart in
+/// Gen 1, so B is played once to see.
+fn first_button(driver: &mut impl SearchDriver, base: &str) -> Result<u8> {
+    driver.restore(base)?;
+    match receive(driver, &mut None) {
+        Ok(_) => Ok(B),
+        Err(error) if !driver.alive() => Err(error),
+        Err(_) => Ok(A),
+    }
 }
 
 /// The longest delay a search tries, which bounds a hunt that never meets
@@ -1304,7 +1432,14 @@ fn run_attempts(
         base: base.to_owned(),
         at: None,
     };
-    let mut plan = None;
+    let (mut plan, mut seen) = (None, None);
+    let first = match first_button(driver, base) {
+        Ok(first) => first,
+        Err(error) => {
+            tally.failure = Some(format!("Could not read the starting point: {error}"));
+            return tally;
+        }
+    };
     let mut failures = 0;
     while !progress.stopped() && !slot.retire.load(Ordering::Acquire) {
         let Some(delay) = delays.next() else {
@@ -1316,9 +1451,10 @@ fn run_attempts(
             dvs: None,
             failure: None,
         };
-        let result = cursor
-            .seek(driver, delay)
-            .and_then(|()| obtain(driver, &mut plan));
+        let result = cursor.seek(driver, delay).and_then(|()| match first {
+            B => receive(driver, &mut seen),
+            _ => obtain(driver, &mut plan),
+        });
         match result {
             Ok(dvs) => {
                 failures = 0;
@@ -2083,6 +2219,25 @@ mod tests {
     }
 
     #[test]
+    fn the_text_schedule_is_the_same_however_it_is_split() {
+        let keys = |segments: &[Segment]| -> Vec<u8> {
+            segments
+                .iter()
+                .flat_map(|s| std::iter::repeat_n(s.keys, usize::from(s.frames)))
+                .collect()
+        };
+        let presses: Vec<Segment> = (0..4).flat_map(|_| press(B)).collect();
+        assert_eq!(keys(&text_schedule(0, 64)), keys(&presses));
+        for step in 1..20 {
+            let split: Vec<u8> = (0..64)
+                .step_by(step as usize)
+                .flat_map(|from| keys(&text_schedule(from, step.min(64 - from))))
+                .collect();
+            assert_eq!(split, keys(&presses), "step {step}");
+        }
+    }
+
+    #[test]
     fn press_plans_change_only_observation_points() {
         // Yellow's dialogue takes over 100 presses, more than one request holds.
         let ready = 16 * 114 + 5;
@@ -2204,6 +2359,120 @@ mod tests {
         }
     }
 
+    /// A stand-in dialogue: A decides, the tenth press rolls the starter from
+    /// the frame it lands on, and the party shows it 18 frames later. A after
+    /// the decision and the roll opens a keyboard that never closes.
+    #[derive(Default, Clone)]
+    struct Talk {
+        now: u32,
+        presses: u32,
+        rolled: Option<(u32, Dvs)>,
+        stuck: bool,
+    }
+
+    #[derive(Default)]
+    struct Talker {
+        talk: Talk,
+        frames: u64,
+        mark: Talk,
+        checkpoints: Vec<Talk>,
+    }
+
+    impl Driver for Talker {
+        fn run(&mut self, segments: &[Segment]) -> Result<Observation> {
+            for segment in segments {
+                let talk = &mut self.talk;
+                if segment.keys != 0 {
+                    if talk.rolled.is_some() {
+                        talk.stuck |= segment.keys == A;
+                    } else if talk.presses > 0 || segment.keys == A {
+                        talk.presses += 1;
+                        if talk.presses == 10 {
+                            let bytes = (talk.now * 40_503).to_le_bytes();
+                            talk.rolled = Some((talk.now, Dvs::from_packed([bytes[0], bytes[1]])));
+                        }
+                    }
+                }
+                talk.now += u32::from(segment.frames);
+                self.frames += u64::from(segment.frames);
+            }
+            let shown = self
+                .talk
+                .rolled
+                .filter(|(at, _)| self.talk.now >= at + 18 && !self.talk.stuck);
+            Ok(observed(self.frames, shown.map(|(_, dvs)| dvs)))
+        }
+
+        fn frames(&self) -> u64 {
+            self.frames
+        }
+    }
+
+    impl SearchDriver for Talker {
+        fn game(&self) -> crate::game::Game {
+            crate::game::Game::Yellow
+        }
+
+        fn restore(&mut self, checkpoint: &str) -> Result<()> {
+            self.talk = self.checkpoints[checkpoint.parse::<usize>()?].clone();
+            Ok(())
+        }
+
+        fn mark(&mut self) -> Result<()> {
+            self.mark = self.talk.clone();
+            Ok(())
+        }
+
+        fn rewind(&mut self) -> Result<()> {
+            self.talk = self.mark.clone();
+            Ok(())
+        }
+
+        fn idle(&mut self, frames: u64) -> Result<()> {
+            self.talk.now += u32::try_from(frames)?;
+            self.frames += frames;
+            Ok(())
+        }
+
+        fn checkpoint(&mut self, _: &str) -> Result<String> {
+            self.checkpoints.push(self.talk.clone());
+            Ok((self.checkpoints.len() - 1).to_string())
+        }
+    }
+
+    #[test]
+    fn the_search_starts_at_the_last_press_before_the_roll() {
+        let mut talker = Talker::default();
+        let prompt = talker.checkpoint("prompt").unwrap();
+        assert_eq!(approach_roll(&mut talker).unwrap(), 9);
+        assert!(talker.talk.rolled.is_none());
+        let base = talker.checkpoint(BASE_LABEL).unwrap();
+        // Nine presses in, only text is left. At the prompt, A decides.
+        assert_eq!(first_button(&mut talker, &base).unwrap(), B);
+        assert_eq!(first_button(&mut talker, &prompt).unwrap(), A);
+
+        let report = search_delays(&mut talker, &base, &[0, 1, 2, 3, 40], None).unwrap();
+        assert_eq!(report.completed, 5);
+        assert_eq!(report.distinct_outcomes, 5);
+        // The same delay gives the same starter when it is replayed alone.
+        for attempt in &report.attempts {
+            let again = search_one(&mut talker, &base, attempt.delay).unwrap();
+            assert_eq!(Some(again), attempt.dvs);
+        }
+        // An old base at the prompt still works.
+        search_one(&mut talker, &prompt, 5).unwrap();
+    }
+
+    #[test]
+    fn a_dialogue_waiting_cannot_change_is_refused() {
+        let mut emulator = Scripted {
+            table: vec![PERFECT],
+            ..Scripted::default()
+        };
+        let error = approach_roll(&mut emulator).unwrap_err().to_string();
+        assert!(error.contains("waiting changes the starter"), "{error}");
+    }
+
     #[test]
     fn a_delay_a_dead_worker_did_not_play_is_returned() {
         let mut emulator = Emulator {
@@ -2265,16 +2534,18 @@ mod tests {
         let mut emulator = Emulator::default();
         let delays = [0, 1, 2, 7, 3, 3];
         let report = search_delays(&mut emulator, "base", &delays, None).unwrap();
-        // Going back from 7 to 3 restores the base; the first attempt does too.
-        assert_eq!(emulator.restores, 2);
+        // Finding the first button restores the base, then the first attempt
+        // does, and so does going back from 7 to 3.
+        assert_eq!(emulator.restores, 3);
         for attempt in &report.attempts {
             assert_eq!(attempt.dvs, Some(outcome(attempt.delay)), "{attempt:?}");
         }
         let expected: u64 =
-            delays.iter().map(|&delay| u64::from(delay)).max().unwrap() + 3 + u64::from(READY) * 6;
+            delays.iter().map(|&delay| u64::from(delay)).max().unwrap() + 3 + u64::from(READY) * 7;
         // Idle frames: 0 to 7 once, then 3 again after the restore; dialogue
-        // stops within one press of the starter.
-        assert!(report.frames <= expected + 16 * 6, "{}", report.frames);
+        // stops within one press of the starter, and is played once more to
+        // find the first button.
+        assert!(report.frames <= expected + 16 * 7, "{}", report.frames);
         assert_eq!(report.completed, 6);
         assert_eq!(report.stop_reason, "attempt budget exhausted");
     }

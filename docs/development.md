@@ -226,6 +226,25 @@ A headless worker used about 13 MB on the Windows laptop on 2026-09-24. That fig
 
 ### Attempt cost
 
+A game rolls the starter's DVs a few frames after one particular button press, near the end of the dialogue. Everything before that press is the same in every attempt, so a search plays it once. `approach_roll` in `src/search.rs` finds the press on the running game: it plays the dialogue once to count the presses, then steps back from the end and tries eight waits at each point. The first point where at least four of the eight give different starters, with the party still empty, is where the `before starter` checkpoint is made. No address or timing is assumed, and a dialogue where waiting changes nothing is refused. From there an attempt waits its delay, presses B through the last text, and stops within 2 frames of the starter appearing. A checkpoint made at the prompt by an earlier version still works: the search tests whether B alone gives a starter, and presses A first if it does not.
+
+A delay now counts frames from that later point, so delay 100 is a different starter than it was before this change. A result receipt names its own base checkpoint, so earlier finds still open.
+
+Measured on 2026-12-23 on the Linux laptop (16 logical CPUs), Crystal, release build, `--admission fixed`, before and after interleaved, with other work on the machine (load 20 to 25). Counts are attempts per second:
+
+| Workers | From the prompt | From the last press | Frames per attempt |
+| --- | --- | --- | --- |
+| 1 | 7.6 | 390 | 403, now 5 |
+| 4 | 26.6 | 1,041 | 405, now 8 |
+| 8 | 41.9 | 1,531 | 409, now 12 |
+| 12 | 59.4 | 1,542 | 413, now 16 |
+
+With one worker Blue went from 11.8 to 182 attempts per second and Yellow from 2.1 to 218. In both games an attempt is now about 21 frames, because the party shows the starter about 18 frames after the roll. Frames per attempt grow with the workers because each one still waits through the delays the others take; that is now most of the cost past 8 workers. Handing out runs of 16 neighbors was tried and does not change it: every worker crosses the whole range either way.
+
+The same dice are rolled. In one hunt 71,373 Crystal attempts gave 43,575 distinct starters, where fair dice give about 43,480. Changing where an attempt stops looking left all 6,000 compared starters (2,000 per game) the same. Whole hunts on that machine, from a prepared session to a saved and exported starter with the default `perfect` target: Crystal 15/10/8/10/10 shiny (Attack, Defense, HP, Speed, Special) in 65 s after 71,373 attempts, Blue 15 in everything in 27 s after 17,575, and Yellow 15 in everything in 7.5 s after a lucky 125.
+
+The rest of this section describes the earlier design, which searched from the prompt. The mark and the learned observation point still work this way.
+
 Each worker keeps a transient mark: the pre-starter state advanced to its latest delay, held in worker memory through the `Mark` and `Rewind` commands (protocol 5). A mark is not a checkpoint. It is never written to disk, and it ends with the worker. The next attempt rewinds to the mark and idles only the gap to its own delay; a smaller delay starts again from the base checkpoint. With the shared delay counter, the gap is about the worker count.
 
 After the decision press, the dialogue runs in bulk up to one press before the point where earlier attempts first saw the starter, then one observed press per request. The first attempt observes every press to learn that point. Observation points never change the inputs, so they cannot change an outcome; a unit test with a scripted driver checks that planned and learning runs send identical per-frame input.
@@ -250,17 +269,17 @@ Crystal scaling with these changes (960 attempts per run, 953 distinct outcomes,
 
 Scaling is nearly linear to 4 workers. Past 12, each added worker contributes about a fifth of an average worker's share. Short runs include each worker's startup.
 
-All 3,200 delays gave the same DVs before and after. The replaced design restored delay-ladder checkpoints published every 1,000 frames, so attempts idled 500 frames on average and overshot the starter by up to 16 presses. Restoring a checkpoint costs about 0.7 ms, and a 16-frame press request about 6 ms, nearly all emulation. The starter appears about 400 frames after YES in Crystal and 1,840 frames after the Poke Ball in Yellow, which is now the floor for an attempt.
+All 3,200 delays gave the same DVs before and after. The replaced design restored delay-ladder checkpoints published every 1,000 frames, so attempts idled 500 frames on average and overshot the starter by up to 16 presses. Restoring a checkpoint costs about 0.7 ms, and a 16-frame press request about 6 ms, nearly all emulation. The starter appears about 400 frames after YES in Crystal and 1,840 frames after the Poke Ball in Yellow, which was the floor for an attempt until the search moved to the last press.
 
 ### Crystal starter search and shiny hunt
 
-`starter-search` also accepts Crystal 1.1 sessions. A new game leaves the bedroom, lets Mom finish on the ground floor, and walks out to Elm's lab. A save already in New Bark Town or the lab continues from there. The introduction plays, then the route steps below the chosen Poke Ball (`--starter cyndaquil|totodile|chikorita`, default Cyndaquil) and stops at the "take this Pokemon?" YES/NO prompt with an empty party. That point is the `before starter` checkpoint. The route uses the shared routines and the ROM-backed Crystal map view.
+`starter-search` also accepts Crystal 1.1 sessions. A new game leaves the bedroom, lets Mom finish on the ground floor, and walks out to Elm's lab. A save already in New Bark Town or the lab continues from there. The introduction plays, then the route steps below the chosen Poke Ball (`--starter cyndaquil|totodile|chikorita`, default Cyndaquil) and stops at the "take this Pokemon?" YES/NO prompt with an empty party. The search then moves up to the last press before the roll (see [attempt cost](#attempt-cost)), still with an empty party, and makes the `before starter` checkpoint there. The route uses the shared routines and the ROM-backed Crystal map view.
 
 On 2026-12-17 a release build ran `starter-search --attempts 1 --admission fixed` on a blank-SRAM English Crystal 1.1 session. The attempt recorded a level 5 Cyndaquil with Attack 9, Defense 3, Speed 4, and Special 11. The pre-starter engine checkpoint does not contain those DVs. The attempt checkpoint's saved state does, with species 155. `--save best` was not used, and the cartridge SRAM still has no save check values. A scripted driver checks the stairs, Mom, the front door, and the step into the lab. That driver is not the commercial-ROM run. This result is the gift starter, not a wild encounter.
 
 `reach` continues past that prompt. With an empty party it takes the chosen starter (default Cyndaquil), lets Elm finish, accepts the aide's Potion, leaves the lab, and walks west out of New Bark Town. On Route 29 it steps along land and stops when grass is in the map view, then saves through the start menu. A scripted check covers that choice: grass in view stops the walk, and otherwise the next step is left onto land, or up or down onto land when the west tile is blocked. That check is not the commercial-ROM run. On 2026-12-17 a release build ran `reach --starter cyndaquil` on that same blank-SRAM session. It saved on Route 29 at (57, 8) with grass visible. The published revision passes Crystal's check values and main checksum and holds one level 5 Cyndaquil, Attack 9, Defense 3, Speed 4, Special 11, not shiny. The session's new-game `working.sav` stayed blank; the save is that revision. This is a saved position beside grass, not a wild encounter and not the two-revision seal.
 
-Attempts in both games press A once for the decision (the Poke Ball in Yellow, YES in Crystal) and advance all later text with B. B declines the nickname prompt; mashing A had opened the naming screen and named the hunted starter "AAAAAAAAAA". A and B close text on the same frame, and a replay with B reproduced the hunted DVs exactly.
+The search presses A once for the decision (the Poke Ball in Yellow, YES in Crystal) and advances all later text with B. B declines the nickname prompt; mashing A had opened the naming screen and named the hunted starter "AAAAAAAAAA". A and B close text on the same frame, and a replay with B reproduced the hunted DVs exactly.
 
 `pokebrute hunt-stats --report FILE` analyzes a saved starter-search report: speed, every shiny, luck against the 1 in 8,192 and 1 in 65,536 odds, a chi-square per DV, repeated combinations against fair dice, and neighboring-delay repeats. [How PokeBrute hunts a shiny](shiny-hunting.md) explains the method and the odds, with measured hunts.
 
