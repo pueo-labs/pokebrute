@@ -96,6 +96,15 @@ fn every_starter_is_kept_continued_and_proven() {
         let scratch = Scratch::new(&name);
         let session = scratch.session(None);
         let path = session.to_str().unwrap();
+        // Refused before anything is played.
+        for (target, reason) in [
+            ("perfect", "1 in 716 million"),
+            ("adamant,total:186", "never gives"),
+        ] {
+            let (code, _, errors) = run(&["starter-search", "--session", path, "--target", target]);
+            assert_eq!(code, 1);
+            assert!(errors.contains(reason), "{errors}");
+        }
         let (code, output, errors) = run(&[
             "starter-search",
             "--session",
@@ -283,7 +292,7 @@ fn workers_play_games_of_their_own_and_a_found_wait_replays() {
 #[cfg(unix)]
 #[test]
 #[ignore = "Requires the private LeafGreen ROM and built native bridge; see docs/development.md"]
-fn an_interrupted_search_keeps_its_best_and_goes_on_later() {
+fn an_interrupted_search_keeps_its_best_and_the_printed_command_saves_it() {
     use std::process::Stdio;
     let scratch = Scratch::new("interrupted");
     let session = scratch.session(None);
@@ -291,6 +300,8 @@ fn an_interrupted_search_keeps_its_best_and_goes_on_later() {
         "starter-search",
         "--session",
         session.to_str().unwrap(),
+        "--starter",
+        "squirtle",
         "--target",
         "shiny,total:186",
         "--workers",
@@ -334,20 +345,16 @@ fn an_interrupted_search_keeps_its_best_and_goes_on_later() {
         .join(best["checkpoint"].as_str().unwrap());
     assert!(kept.join("state.bin").is_file());
 
-    // The command the note names saves that best, from the first session.
-    let (code, again, errors) = run(&[
-        "starter-search",
-        "--session",
-        session.to_str().unwrap(),
-        "--checkpoint",
-        report["base_checkpoint"].as_str().unwrap(),
-        "--delay",
-        &best["delay"].to_string(),
-        "--target",
-        "best",
-        "--save",
-        "best",
-    ]);
+    // The command the note prints saves that best, from the first session.
+    let note = printed["note"].as_str().unwrap();
+    let command = note.split_once("pokebrute ").unwrap().1;
+    let command = command.split_once(". ").unwrap().0;
+    let command: Vec<&str> = command
+        .split(' ')
+        .map(|word| word.trim_matches(['\'', '"']))
+        .collect();
+    assert!(command.contains(&session.to_str().unwrap()), "{note}");
+    let (code, again, errors) = run(&command);
     assert_eq!(code, 0, "{errors}");
     assert_eq!(again["report"]["best"]["starter"], best["starter"]);
     assert_eq!(again["report"]["ledger"]["repeated"], 1);

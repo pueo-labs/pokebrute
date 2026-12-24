@@ -260,7 +260,7 @@ Start here:
 {play}
 
 Search:
-  starter-search  Search starter DVs across parallel worker sessions
+  starter-search  Search starter DVs or IVs across parallel worker sessions
   hunt-stats      Speed, luck, and DV fairness of a starter-search report
   hunt-charts     Charts and a table comparing starter-search reports
   hunt            Walk Crystal grass on one map and print the trial log
@@ -420,7 +420,7 @@ this engine, which says nothing about the proof.",
     },
     CommandSpec {
         name: "starter-search",
-        usage: "Usage: pokebrute starter-search --session DIRECTORY [options]\n  --session DIRECTORY  Session to search. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --attempts N  Attempts to run. Default: until the target is met, through\n                5000000 delays; 64 with --target best. Not with --delay.\n  --target SPEC  perfect, shiny, best, ATK,DEF,SPD,SPC (0-15 each), or\n                 shiny:ATK,DEF,SPD,SPC (at least these DVs and shiny).\n                 perfect is the game's best: Crystal 15/10/10/10 shiny,\n                 Red, Blue, and Yellow 15/15/15/15. best keeps the best in\n                 the budget. Default: perfect.\n  --starter NAME  Crystal: chikorita, cyndaquil, or totodile (default\n                  cyndaquil). Red, Blue: charmander, squirtle, bulbasaur\n                  (default charmander).\n  --checkpoint ID  Checkpoint to replay. Default: walk to the starter first.\n  --from-delay N  First delay to try. Default: the first one no earlier\n                  run from the same start has played.\n  --fresh  Play from delay 0 again. Attempts already in the ledger are\n           counted as repeated.\n  --delay N  Replay one delay. Requires --checkpoint. Default: none.\n  --workers N  Parallel workers, 1 to 64. Default: 1.\n  --admission MODE  measured or fixed. Default: measured.\n  --save VALUE  Only best writes the starter into the game. Default: off.\nSearch starter DVs across parallel worker sessions.\nEvery attempt is kept in the session's ledger directory, so running the\nsame command again goes on where it stopped, after Ctrl-C or a crash too.\nThe first Ctrl-C stops the search and prints its report.",
+        usage: "Usage: pokebrute starter-search --session DIRECTORY [options]\n  --session DIRECTORY  Session to search. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --attempts N  Attempts to run. Default: until the target is met, through\n                5000000 delays; 64 with --target best. Not with --delay.\n  --target SPEC  perfect, shiny, best, ATK,DEF,SPD,SPC (0-15 each), or\n                 shiny:ATK,DEF,SPD,SPC (at least these DVs and shiny).\n                 perfect is the game's best: Crystal 15/10/10/10 shiny,\n                 Red, Blue, and Yellow 15/15/15/15. best keeps the best in\n                 the budget. Default: perfect.\n                 LeafGreen: shiny, a nature, total:N (the least the six\n                 IVs add up to), several of them with commas\n                 (shiny,timid), or best. Default: shiny.\n  --starter NAME  Crystal: chikorita, cyndaquil, or totodile (default\n                  cyndaquil). Red, Blue, LeafGreen: charmander, squirtle,\n                  bulbasaur (default charmander).\n  --checkpoint ID  Checkpoint to replay. Default: walk to the starter first.\n  --from-delay N  First delay to try. Default: the first one no earlier\n                  run from the same start has played.\n  --fresh  Play from delay 0 again. Attempts already in the ledger are\n           counted as repeated.\n  --delay N  Replay one delay. Requires --checkpoint. Default: none.\n  --workers N  Parallel workers, 1 to 64. Default: 1.\n  --admission MODE  measured or fixed. Default: measured.\n  --save VALUE  Only best writes the starter into the game. Default: off.\nSearch starter DVs, or LeafGreen's IVs, nature, and shininess, across\nparallel worker sessions. LeafGreen needs a new game, and --save best also\ncontinues the save from power-on to check it.\nEvery attempt is kept in the session's ledger directory, so running the\nsame command again goes on where it stopped, after Ctrl-C or a crash too.\nThe first Ctrl-C stops the search and prints its report.",
         options: &[
             value("--session"),
             value("--backend"),
@@ -1432,6 +1432,9 @@ struct Setup<V: pokebrute::search::Roll> {
     /// The same in the ledger's key, which also has to say how a delay's
     /// number is played.
     ledger_method: String,
+    /// What a command that plays one delay again must also be given, when the
+    /// checkpoint comes before the choice of starter.
+    replay: String,
     /// Printed with a report that met its target.
     note: Option<&'static str>,
 }
@@ -1469,6 +1472,7 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
             target,
             ledger_method: format!("{method}/{} delays a game", gen3::Starter::GAME_DELAYS),
             method,
+            replay: format!(" --starter {}", starter.name().to_lowercase()),
             note: None,
         };
         return search_starters(options, setup, |driver| {
@@ -1509,6 +1513,7 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
         target,
         method: "starter".into(),
         ledger_method: "starter".into(),
+        replay: String::new(),
         note: time_capsule.then_some(
             "Red, Blue, and Yellow show no shinies. These DVs are shiny once the Pokemon is traded to Gold, Silver, or Crystal through the Time Capsule, which keeps DVs as they are.",
         ),
@@ -1549,6 +1554,7 @@ fn search_starters<V: pokebrute::search::Roll>(
         target,
         method,
         ledger_method,
+        replay,
         note,
     } = setup;
     let get = |key: &str| options.get(key).map(String::as_str);
@@ -1827,7 +1833,7 @@ fn search_starters<V: pokebrute::search::Roll>(
         let best = total.and_then(|total| total.best);
         output["note"] = serde_json::json!(match best {
             Some(best) => format!(
-                "The target was not met in {attempts} attempts ({all} different ones from this start in all), so nothing was saved. The best was {} at delay {}. To keep it: pokebrute starter-search --session {} --checkpoint {} --delay {} --target best --save best. To go on after the delays already played, run the same command again.",
+                "The target was not met in {attempts} attempts ({all} different ones from this start in all), so nothing was saved. The best was {} at delay {}. To keep it: pokebrute starter-search --session {} --checkpoint {} --delay {}{replay} --target best --save best. To go on after the delays already played, run the same command again.",
                 best.dvs.describe(),
                 best.delay,
                 shell_word(&directory.to_string_lossy()),
@@ -3279,5 +3285,14 @@ mod tests {
         assert_eq!(until.get("--until").map(String::as_str), Some("poke-balls"));
         assert!(until.contains_key("--trace"));
         assert!(command_help("reach").contains("poke-balls"));
+    }
+
+    #[test]
+    fn a_leafgreen_report_is_refused_by_the_dv_statistics() {
+        let path = std::env::temp_dir().join(format!("pokebrute-gen3-{}.json", std::process::id()));
+        std::fs::write(&path, r#"{"report":{"game_id":"leafgreen-en-1.0"}}"#).unwrap();
+        let error = read_report(&path).unwrap_err().to_string();
+        std::fs::remove_file(&path).unwrap();
+        assert!(error.contains("cover Game Boy reports only"), "{error}");
     }
 }

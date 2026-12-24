@@ -292,7 +292,8 @@ pub struct Cumulative<V: Roll = Dvs> {
     pub shinies: u32,
     pub strongest_shinies: u32,
     /// How many of those attempts, in delay order, it took to meet the first
-    /// shiny, counting it.
+    /// shiny, counting it. None in LeafGreen, whose search plays several new
+    /// games side by side, so that delay order is not the order of play.
     pub first_shiny: Option<u32>,
     pub first_strongest: Option<u32>,
     /// The same for the first attempt that met this run's target.
@@ -727,15 +728,18 @@ impl<V: Roll> Cumulative<V> {
         self.attempts += 1;
         let Some(dvs) = dvs else { return };
         self.completed += 1;
+        // Workers play several new games side by side, so there the order of
+        // the delays says nothing about how many attempts came first.
+        let nth = (V::GAME_DELAYS == u32::MAX).then_some(self.attempts);
         if target.is_some_and(|target| dvs.met(&target)) {
-            self.first_met.get_or_insert(self.attempts);
+            self.first_met = self.first_met.or(nth);
         }
         if dvs.is_shiny() {
             self.shinies += 1;
-            self.first_shiny.get_or_insert(self.attempts);
+            self.first_shiny = self.first_shiny.or(nth);
             if dvs.is_strongest_shiny() {
                 self.strongest_shinies += 1;
-                self.first_strongest.get_or_insert(self.attempts);
+                self.first_strongest = self.first_strongest.or(nth);
             }
         }
     }

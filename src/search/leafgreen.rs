@@ -785,7 +785,7 @@ mod tests {
         let total = done.cumulative;
         assert_eq!((total.attempts, total.completed), (5, 4));
         assert_eq!(total.distinct_outcomes, 2);
-        assert_eq!((total.shinies, total.first_met), (3, Some(1)));
+        assert_eq!((total.shinies, total.first_met), (3, None));
         let value = serde_json::to_value(total).unwrap();
         assert_eq!(value["best"]["starter"]["personality"], mine.personality);
         assert!(value["best"].get("dvs").is_none());

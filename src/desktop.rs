@@ -380,7 +380,13 @@ fn tasks(
             false,
         ),
     };
-    let starter = if game.gen3() {
+    let starter = if game == Game::LeafGreen {
+        (
+            "Not in this window yet. The command pokebrute starter-search does it from a new game."
+                .to_owned(),
+            false,
+        )
+    } else if game.gen3() {
         (format!("Not written for {} yet.", game.name()), false)
     } else if has_team {
         (
