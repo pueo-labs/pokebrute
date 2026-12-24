@@ -42,6 +42,10 @@ pub struct RevisionView {
     /// yet, so the session then has no `dex`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gen3_party: Option<Vec<game::gen3::Gen3Member>>,
+    /// The other slot of a Gen 3 save is damaged, so this may be an older
+    /// save than the last one the game wrote.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub damaged_slot: bool,
     /// Why this revision was not read. Its contents are then not counted.
     pub problem: Option<String>,
 }
@@ -56,6 +60,7 @@ impl RevisionView {
             location: None,
             party: Vec::new(),
             gen3_party: None,
+            damaged_slot: false,
             problem: None,
         }
     }
@@ -63,6 +68,7 @@ impl RevisionView {
     /// Read what `save` holds, as far as this game's saves are read.
     fn holds_save(&mut self, game: Game, save: &[u8]) {
         let read = if game.gen3() {
+            self.damaged_slot = game::gen3::damaged_slot(game, save);
             game.inspect_save(save)
                 .map(|summary| self.gen3_party = summary.gen3_party)
         } else {

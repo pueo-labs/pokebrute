@@ -64,6 +64,8 @@ struct pb_runtime {
     /* Resamples the core's native-rate output to the host rate. */
     struct mAudioResampler resampler;
     struct mAudioBuffer resampled;
+    /* The core rate the resampler was last given. */
+    unsigned audio_source;
     size_t audio_frames;
     int16_t audio[PB_AUDIO_FRAMES * 2];
     mColor pixels[PB_MAX_PIXELS];
@@ -100,6 +102,14 @@ static void drain_audio(struct pb_runtime* runtime) {
  * buffer after every frame. On overflow the oldest audio is discarded so
  * playback stays current. */
 static void collect_audio(struct pb_runtime* runtime) {
+    /* A Game Boy Advance game sets its own output rate while it starts, and a
+     * restored state brings the rate it was saved with. */
+    unsigned source = runtime->core->audioSampleRate(runtime->core);
+    if (source != runtime->audio_source) {
+        mAudioResamplerSetSource(&runtime->resampler, runtime->core->getAudioBuffer(runtime->core),
+                                 source, true);
+        runtime->audio_source = source;
+    }
     for (;;) {
         mAudioResamplerProcess(&runtime->resampler);
         size_t count = mAudioBufferAvailable(&runtime->resampled);
@@ -213,8 +223,9 @@ PB_API int pb_run(struct pb_runtime* runtime, const unsigned char* keys, unsigne
 PB_API int pb_audio_configure(struct pb_runtime* runtime, unsigned rate) {
     if (!runtime || (rate != 0 && (rate < 8000 || rate > 192000))) return 0;
     if (rate) {
+        runtime->audio_source = runtime->core->audioSampleRate(runtime->core);
         mAudioResamplerSetSource(&runtime->resampler, runtime->core->getAudioBuffer(runtime->core),
-                                 runtime->core->audioSampleRate(runtime->core), true);
+                                 runtime->audio_source, true);
         mAudioResamplerSetDestination(&runtime->resampler, &runtime->resampled, rate);
     }
     drain_audio(runtime);
@@ -311,8 +322,13 @@ PB_API int pb_state_load(struct pb_runtime* runtime, const unsigned char* state,
              pb_state_save(runtime, previous_state, length) &&
              pb_save(runtime, previous_save, save_length);
     if (ok) {
-        ok = runtime->core->loadState(runtime->core, state) &&
-             runtime->core->savedataRestore(runtime->core, save, save_length, true);
+        /* The save must also read back: a state can name another save chip,
+         * after which neither saving nor restoring would work. */
+        unsigned char* loaded_save = malloc(save_length);
+        ok = loaded_save && runtime->core->loadState(runtime->core, state) &&
+             runtime->core->savedataRestore(runtime->core, save, save_length, true) &&
+             pb_save(runtime, loaded_save, save_length);
+        free(loaded_save);
         if (!ok) {
             runtime->core->loadState(runtime->core, previous_state);
             runtime->core->savedataRestore(runtime->core, previous_save, save_length, true);

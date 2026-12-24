@@ -378,6 +378,11 @@ impl<R: CoreRuntime> Worker<R> {
                     if !exporting && self.session.game.inspect_save(&bytes).is_err() {
                         return Ok(());
                     }
+                    if exporting
+                        && game::gen3::half_written(self.session.game, &self.session.save, &bytes)
+                    {
+                        return Err("The game is still saving, or was stopped while it saved. Nothing was exported; save in the game and export again".into());
+                    }
                     self.session.persist(&bytes)?;
                     if exporting {
                         out.export =

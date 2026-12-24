@@ -441,7 +441,13 @@ fn entry(session: &SessionView, now: SystemTime) -> Entry {
     let (kind, note) = if let Some(problem) = &session.problem {
         (Kind::Broken, format!("Cannot be opened: {problem}"))
     } else if session.recovery.is_empty() {
-        (Kind::Ready, String::new())
+        let damaged = holds.is_some_and(|revision| revision.damaged_slot);
+        let note = if damaged {
+            super::library::DAMAGED_SLOT
+        } else {
+            ""
+        };
+        (Kind::Ready, note.to_owned())
     } else {
         let reasons: Vec<String> = session
             .recovery
@@ -531,8 +537,10 @@ fn check(rom_path: &Path, save_path: Option<&Path>) -> Result<Checked> {
                         game.name()
                     )
                 })?;
+            let damaged =
+                game::cartridge_sram(&bytes).is_ok_and(|save| game::gen3::damaged_slot(game, save));
             format!(
-                "Save: {}. {}.",
+                "Save: {}. {}.{}",
                 if who.is_empty() {
                     "read".to_owned()
                 } else {
@@ -542,6 +550,11 @@ fn check(rom_path: &Path, save_path: Option<&Path>) -> Result<Checked> {
                     "No Pokémon in the party".to_owned()
                 } else {
                     team.join(", ")
+                },
+                if damaged {
+                    format!(" {}", super::library::DAMAGED_SLOT)
+                } else {
+                    String::new()
                 }
             )
         }
@@ -559,8 +572,12 @@ fn check(rom_path: &Path, save_path: Option<&Path>) -> Result<Checked> {
 /// gives it back, so the reason appears on this screen instead of in a
 /// window that stops as it starts.
 fn can_open(directory: &Path) -> Result<()> {
+    open_here(directory).map(|_| ())
+}
+
+fn open_here(directory: &Path) -> Result<Session> {
     match Session::open(directory) {
-        Ok(_) => Ok(()),
+        Ok(session) => Ok(session),
         Err(error) if error.to_string().contains("already owned") => Err(
             "This game is open in another window or a search is using it. Close that first.".into(),
         ),
@@ -571,7 +588,7 @@ fn can_open(directory: &Path) -> Result<()> {
 /// Accept the recovery the player was shown. If the session now holds
 /// anything else, accept nothing, so that no entry is accepted unseen.
 fn accept(directory: &Path, shown: &[String]) -> Result<u64> {
-    let mut session = Session::open(directory)?;
+    let mut session = open_here(directory)?;
     let found: std::collections::BTreeSet<&str> = session
         .recovery_entries()
         .iter()
@@ -584,13 +601,24 @@ fn accept(directory: &Path, shown: &[String]) -> Result<u64> {
     Ok(session.revision())
 }
 
-/// Why this cartridge cannot become a session, before the minutes a full
-/// read takes.
+/// Why this cartridge cannot become a session, before the time a full read
+/// takes. The reader names the platform and the sizes at once; which game it
+/// is shows only in the whole ROM.
 fn cartridge_refusal(cartridge: &Cartridge) -> Result<()> {
-    match cartridge.platform {
-        "gb" | "gba" => Ok(()),
-        other => Err(format!("The reader reports a cartridge it calls {other}, which is not a Game Boy or Game Boy Advance game.").into()),
+    match (
+        cartridge.platform,
+        cartridge.rom_size >> 20,
+        cartridge.save_size,
+    ) {
+        ("gb", 1 | 2, 0x8000) | ("gba", 16, 0x2_0000) => return Ok(()),
+        _ => {}
     }
+    Err(format!(
+        "No supported game has this cartridge's sizes: the reader reports {} KiB of game and {} KiB of save. If it should be supported, clean its contacts and put it in again.",
+        cartridge.rom_size / 1024,
+        cartridge.save_size / 1024
+    )
+    .into())
 }
 
 fn read_cartridge(root: &Path) -> Result<(PathBuf, PathBuf)> {
@@ -904,6 +932,7 @@ mod tests {
                 place: Place::Party,
             }],
             gen3_party: None,
+            damaged_slot: false,
             problem: None,
         }
     }
@@ -1114,11 +1143,20 @@ mod tests {
             save_chip: None,
         };
         assert!(cartridge_refusal(&cartridge).is_ok());
-        cartridge.platform = "gb";
-        assert!(cartridge_refusal(&cartridge).is_ok());
-        cartridge.platform = "unknown";
+        // Another save chip, then Game Boy sizes.
+        cartridge.save_size = 1 << 13;
         let refused = cartridge_refusal(&cartridge).unwrap_err().to_string();
-        assert!(refused.contains("calls unknown"), "{refused}");
+        assert!(refused.contains("16384 KiB of game and 8 KiB"), "{refused}");
+        for (rom_size, save_size, supported) in [
+            (1 << 20, 1 << 15, true),
+            (1 << 21, 1 << 15, true),
+            (1 << 19, 1 << 13, false),
+            (1 << 24, 1 << 17, false),
+        ] {
+            cartridge.platform = "gb";
+            (cartridge.rom_size, cartridge.save_size) = (rom_size, save_size);
+            assert_eq!(cartridge_refusal(&cartridge).is_ok(), supported);
+        }
     }
 
     #[test]

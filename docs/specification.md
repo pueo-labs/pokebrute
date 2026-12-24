@@ -68,7 +68,7 @@ The start screen lists games under the same rules, except that the default sessi
 
 - Open checks the session by taking its writer lock and releasing it, and shows a refusal there instead of opening a window that stops.
 - Add a game must identify the files and show what the build supports, with the reason for what it does not, before anything is created. It copies files and never changes them.
-- Read the cartridge must only read, must refuse a cartridge no adapter could play before the long read, and must show what was found before a session is made from it.
+- Read the cartridge must only read, must refuse before the long read a cartridge whose platform and sizes no supported game has, must refuse any other unsupported game after it, and must show what was found before a session is made from it.
 - Accepting a recovery must first name what was passed over and where the game would continue. It must accept exactly the entries shown, or nothing when the session has changed since. It writes only the record of that acceptance, never a save.
 
 ### AGENT-01 Local agent surface

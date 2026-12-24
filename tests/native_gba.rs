@@ -307,3 +307,85 @@ fn a_new_gba_game_starts_from_blank_flash_and_publishes_nothing() {
         assert_eq!(session.save, session.game.blank_save());
     }
 }
+
+/// Export every few frames while the game saves. Each export is refused or
+/// is a whole save, and only the finished save becomes a revision.
+#[test]
+#[ignore = "Requires the private LeafGreen and Emerald fixtures and built native bridge; see docs/development.md"]
+fn an_export_during_a_save_never_holds_half_of_it() {
+    let project = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    for (game, name, menu) in [
+        (Game::LeafGreen, "leafgreen", 4),
+        (Game::Emerald, "emerald", 5),
+    ] {
+        let fixtures = project.join(".local/fixtures").join(name);
+        let scratch = Scratch::new(&format!("{name}-half"));
+        let rom = fixtures.join(format!("{name}.gba"));
+        let save = fixtures.join("progress.sav");
+        let directory = session::prepare(&rom, Some(&save), &scratch.0).unwrap();
+        let mut play = Play::start(&directory, true);
+        play.continue_the_save();
+        play.press(START, 1);
+        for _ in 0..menu {
+            play.press(DOWN, 1);
+        }
+        let (mut refused, mut whole) = (0, 0);
+        for _ in 0..3 {
+            play.run(A, 8, false, false);
+            for _ in 0..60 {
+                let header = play.run(0, 8, false, false).header;
+                assert!(header.revision <= 1);
+                let header = play.client.request(Command::Export).unwrap().header;
+                match header.export {
+                    Some(path) => {
+                        whole += 1;
+                        let bytes = fs::read(path).unwrap();
+                        assert!(!gen3::damaged_slot(game, &bytes));
+                    }
+                    None => {
+                        refused += 1;
+                        assert!(header.save_error.unwrap().contains("still saving"));
+                        // A refusal pauses the game; take it back.
+                        let owner = Owner::Agent;
+                        let back = play.client.request(Command::Control { owner }).unwrap();
+                        play.epoch = back.header.epoch;
+                    }
+                }
+            }
+        }
+        println!("{name}: {refused} exports refused, {whole} whole");
+        assert!(refused > 5 && whole > 5);
+        play.client.stop().unwrap();
+        drop(play);
+        let session = Session::open(&directory).unwrap();
+        assert_eq!(session.revision(), 1);
+        assert_ne!(session.save, fs::read(&save).unwrap()[..session.save.len()]);
+    }
+}
+
+/// These games change their sound output rate while they start, after the
+/// window has asked for audio.
+#[test]
+#[ignore = "Requires the private LeafGreen and Emerald ROMs and built native bridge; see docs/development.md"]
+fn sound_keeps_the_pace_of_the_game() {
+    let project = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    for name in ["leafgreen", "emerald"] {
+        let rom = project.join(format!(".local/fixtures/{name}/{name}.gba"));
+        let scratch = Scratch::new(&format!("{name}-sound"));
+        let directory = session::prepare(&rom, None, &scratch.0).unwrap();
+        let mut play = Play::start(&directory, false);
+        let audio = Command::Audio { rate: 48_000 };
+        let configured = play.client.request(audio).unwrap();
+        assert_eq!(configured.header.error, None);
+        for _ in 0..10 {
+            play.run(0, 60, false, false);
+        }
+        let frames: usize = (0..10)
+            .map(|_| play.run(0, 60, false, false).header.audio_frames)
+            .sum();
+        let expected = 48_000.0 * 600.0 / 59.7275;
+        println!("{name}: {frames} samples for {expected:.0}");
+        assert!((frames as f64 - expected).abs() < expected * 0.01);
+        play.client.stop().unwrap();
+    }
+}

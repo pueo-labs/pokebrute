@@ -1,7 +1,7 @@
 use super::durable::{self, sync_directory, write_new};
 use crate::{
     Result,
-    game::{self, Game},
+    game::{self, Game, gen3},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -220,6 +220,10 @@ impl Store {
         // untouched SRAM and changes only in the game's scratch memory, which
         // Gen 1 rewrites whenever a battle decompresses Pokemon pictures.
         if self.game.same_progress(bytes, &self.save) {
+            return Ok(self.sequence());
+        }
+        // Half a save holds nothing new. The finished one is published.
+        if gen3::half_written(self.game, &self.save, bytes) {
             return Ok(self.sequence());
         }
         let summary = self.game.inspect_save(bytes)?;

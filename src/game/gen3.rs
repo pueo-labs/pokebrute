@@ -248,6 +248,52 @@ fn active(save: &[u8], layout: &Layout) -> Result<Slot> {
     Ok(newest)
 }
 
+fn other_slot(first: &Slot) -> usize {
+    match first.1[0] / SECTOR < SECTORS_PER_SLOT {
+        true => SECTORS_PER_SLOT,
+        false => 0,
+    }
+}
+
+/// Whether the slot the game does not load was written and is damaged. It may
+/// have held the newer save: the game then says that the save file is
+/// corrupted and goes on from the older one.
+pub fn damaged_slot(game: Game, save: &[u8]) -> bool {
+    let Some(layout) = layout(game).filter(|_| save.len() == game.save_bytes()) else {
+        return false;
+    };
+    active(save, &layout).is_ok_and(|loaded| {
+        let first = other_slot(&loaded);
+        let written = (first..first + SECTORS_PER_SLOT)
+            .any(|index| u32_at(&save[index * SECTOR..], 0xff8) == SIGNATURE);
+        written && slot(save, first, &layout).is_none()
+    })
+}
+
+/// Whether `now` is `before` with a save under way or cut short: the game
+/// would load the same slot, and the other one changed and is not complete.
+/// It holds no progress that `before` does not.
+pub fn half_written(game: Game, before: &[u8], now: &[u8]) -> bool {
+    let Some(layout) = layout(game) else {
+        return false;
+    };
+    if before.len() != game.save_bytes() || now.len() != before.len() {
+        return false;
+    }
+    let (Ok(old), Ok(new)) = (active(before, &layout), active(now, &layout)) else {
+        return false;
+    };
+    let bytes = |save: &'_ [u8], first: usize| {
+        save[first * SECTOR..(first + SECTORS_PER_SLOT) * SECTOR].to_vec()
+    };
+    let other = other_slot(&new);
+    let same = SECTORS_PER_SLOT - other;
+    old == new
+        && bytes(before, same) == bytes(now, same)
+        && bytes(before, other) != bytes(now, other)
+        && slot(now, other, &layout).is_none()
+}
+
 /// Checks every section of the save the game would load, and its party.
 /// Boxes are covered by their sections' checksums and are not decoded.
 pub fn inspect_save(game: Game, save: &[u8]) -> Result<SaveSummary> {
@@ -521,5 +567,39 @@ pub(crate) mod tests {
             "sha256": "", "party": [], "gen3_party": [], "validation_scope": ""
         });
         assert!(serde_json::from_value::<SaveSummary>(both).is_err());
+    }
+
+    #[test]
+    fn half_a_save_is_neither_progress_nor_silent() {
+        for game in [Game::LeafGreen, Game::Emerald] {
+            let team = [record(4, 1, 2, 3)];
+            let mut before = vec![0xff; game.save_bytes()];
+            write_slot(game, &mut before, 7, &team);
+            assert!(!damaged_slot(game, &before), "an empty slot is not damage");
+            write_slot(game, &mut before, 8, &team);
+            let mut after = before.clone();
+            write_slot(game, &mut after, 9, &[record(5, 1, 2, 3)]);
+            assert!(!half_written(game, &before, &before));
+            assert!(!half_written(game, &before, &after));
+            // The game writes the slot sector by sector, from the one that
+            // now holds section 0 around to the one before it.
+            let mut now = before.clone();
+            for id in 0..SECTORS_PER_SLOT {
+                let place = (SECTORS_PER_SLOT + (id + 9) % SECTORS_PER_SLOT) * SECTOR;
+                now[place..place + 0x800].copy_from_slice(&after[place..place + 0x800]);
+                assert!(half_written(game, &before, &now), "within sector {id}");
+                assert!(damaged_slot(game, &now), "within sector {id}");
+                assert_eq!(species(game, &now), [4]);
+                now[place..place + SECTOR].copy_from_slice(&after[place..place + SECTOR]);
+                let done = id + 1 == SECTORS_PER_SLOT;
+                assert_eq!(
+                    half_written(game, &before, &now),
+                    !done,
+                    "after sector {id}"
+                );
+            }
+            assert_eq!(species(game, &now), [5]);
+            assert!(!damaged_slot(game, &now));
+        }
     }
 }

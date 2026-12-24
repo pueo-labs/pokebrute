@@ -1236,9 +1236,19 @@ fn supervise(
     }
     if let Some(checkpoint) = checkpoint {
         let shown = open_checkpoint(&mut client, checkpoint)?;
-        let observed = pokebrute::routine::WorkerDriver::decode(&shown, rom.as_deref())?;
+        // A game whose memory is not read still opens at its checkpoint.
+        let gen3 = state.lock().unwrap().game.is_some_and(Game::gen3);
+        let observed = match gen3 {
+            true => None,
+            false => Some(pokebrute::routine::WorkerDriver::decode(
+                &shown,
+                rom.as_deref(),
+            )?),
+        };
         let mut state = state.lock().unwrap();
-        state.note(&observed);
+        if let Some(observed) = &observed {
+            state.note(observed);
+        }
         state.frame = shown.header.frame;
         state.pixels = Some(shown.pixels);
         state.owner = Owner::Paused;

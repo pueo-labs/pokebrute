@@ -206,7 +206,7 @@ fn row(
                 count => format!(" {count} {kind} revisions could not be read."),
             };
             format!(
-                "{}. Saved revision {}, {}.{}{}",
+                "{}. Saved revision {}, {}.{}{}{}",
                 if team.is_empty() {
                     "No Pokémon in the party".to_owned()
                 } else {
@@ -216,11 +216,19 @@ fn row(
                 age(revision.written_unix, now),
                 note(unread(true), "newer"),
                 note(unread(false), "older"),
+                if revision.damaged_slot {
+                    format!(" {DAMAGED_SLOT}")
+                } else {
+                    String::new()
+                },
             )
         }
     };
     (title, detail)
 }
+
+/// Said wherever a Gen 3 save with a damaged slot is shown.
+pub const DAMAGED_SLOT: &str = "One of this save's two slots is damaged. The game goes on from the other one, which may be older.";
 
 /// A Gen 3 party in a few words. Species names are not listed yet.
 pub fn gen3_line(party: &[pokebrute::game::gen3::Gen3Member]) -> String {
@@ -347,6 +355,7 @@ mod tests {
             location: Some("ROUTE_29".into()),
             party,
             gen3_party: None,
+            damaged_slot: false,
             problem: None,
         }
     }

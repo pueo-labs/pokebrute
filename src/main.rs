@@ -79,13 +79,14 @@ fn run(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
                 game::MAX_IMPORTED_SAVE,
                 "save",
             )?;
-            let summary = game.inspect_save(game::cartridge_sram(&save)?)?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(
-                    &serde_json::json!({ "game": game.id(), "save": summary })
-                )?
-            );
+            let save = game::cartridge_sram(&save)?;
+            let mut output =
+                serde_json::json!({ "game": game.id(), "save": game.inspect_save(save)? });
+            if game.gen3() {
+                output["other_slot_damaged"] =
+                    serde_json::json!(game::gen3::damaged_slot(game, save));
+            }
+            println!("{}", serde_json::to_string_pretty(&output)?);
         }
         "prepare" => println!(
             "{}",
