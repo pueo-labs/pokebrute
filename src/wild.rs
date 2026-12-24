@@ -907,10 +907,21 @@ fn keep(
     branch: &Path,
 ) -> Result<Kept> {
     let plan: &Plan = hunt.plan;
+    let place = Branch {
+        folder: branch,
+        plan,
+        worker,
+    };
     let id = match &held.checkpoint {
         Some(id) => id.clone(),
         None => {
-            let id = driver.checkpoint(&label(&held.played)?)?;
+            // A worker that died right after it may have written one. A second
+            // one would be listed as another find.
+            let label = label(&held.played)?;
+            let id = match hunts::checkpointed(&place, &label) {
+                Some(id) => id,
+                None => driver.checkpoint(&label)?,
+            };
             held.checkpoint.insert(id).clone()
         }
     };
@@ -933,12 +944,7 @@ fn keep(
         });
     let _turn = lock(&shared.writing);
     finds::record(branch, &find, way.as_ref())?;
-    let branch = Branch {
-        folder: branch,
-        plan,
-        worker,
-    };
-    hunts::import(&hunt.session.directory, &branch, &id)
+    hunts::import(&hunt.session.directory, &place, &id)
 }
 
 #[cfg(test)]
@@ -1010,6 +1016,8 @@ mod tests {
         checkpoint: Option<Hook>,
         /// Workers whose process dies at the first checkpoint.
         dies: Vec<AtomicBool>,
+        /// They die right after it is written, and nobody hears of it.
+        written: bool,
         /// A new process does not end up in the memory the first one had.
         differs: bool,
     }
@@ -1108,14 +1116,23 @@ mod tests {
             }
             let dies = self.stage.dies.get(self.worker);
             self.dead |= dies.is_some_and(|dies| dies.swap(false, Ordering::SeqCst));
-            if self.dead {
+            if self.dead && !self.stage.written {
                 return Err("the worker is gone".into());
             }
             let platform = game::Platform::GameBoy;
             let mut state = vec![7; platform.state_bytes()];
             state[..4].copy_from_slice(&platform.state_magic().to_le_bytes());
-            self.session
-                .checkpoint("engine", self.frames, label, &state, &self.session.save)
+            let id = self.session.checkpoint(
+                "engine",
+                self.frames,
+                label,
+                &state,
+                &self.session.save,
+            )?;
+            if self.dead {
+                return Err("the worker is gone".into());
+            }
+            Ok(id)
         }
         fn alive(&mut self) -> bool {
             !self.dead
@@ -1440,6 +1457,21 @@ mod tests {
         hunts::finished(bench.parent(), &plan, &[]).unwrap();
         let recovered = hunts::recover(bench.session.as_ref().unwrap()).unwrap();
         assert!(recovered.hunts.is_empty());
+    }
+
+    /// A worker that dies between its checkpoint and the word of it. Played
+    /// again, that is one find and not two.
+    #[test]
+    fn a_checkpoint_of_a_worker_that_died_is_not_made_twice() {
+        let mut script = streams([vec![[1, 1], [2, 2], BEST]]);
+        script.dies = vec![AtomicBool::new(true)];
+        script.written = true;
+        let bench = Bench::new("wild-twice");
+        let (report, _) = bench.run(script, &[0]);
+        assert_eq!(report.finds.len(), 1);
+        assert!(report.lost.is_empty() && report.branches.is_empty());
+        assert_eq!(finds::list(bench.parent()).unwrap().len(), 1);
+        assert_eq!(bench.folders(), 1);
     }
 
     /// A worker that dies after its find was read: a new one plays the same

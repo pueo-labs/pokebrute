@@ -78,6 +78,10 @@ exists only on the server.
   Show the user the list and ask. To catch one, call `hunt` with what its
   `catch` line says. To set one aside, pass its checkpoint as `set_aside`:
   nothing is deleted. Never do either without the user's word.
+  `unfinished_hunts` names hunts that were cut short: tell the user, and
+  offer the `again` command. `branches_left` names folders
+  that may hold a find and stop the next hunt; read its `what_to_do` to the
+  user and never delete one. A find with `trouble` may be damaged: say so.
 - `grind` (Red, Blue, Yellow): battles on Route 1 until the lead reaches
   `target_level`, healing on the way.
 - `travel` (Red, Blue, Yellow): walks between Route 1, Viridian City, and its Pokemon
@@ -88,8 +92,9 @@ exists only on the server.
   it gives that starter again. `another: true` looks for one more. In the result, `ledger.new` is what
   this call added and `ledger.cumulative.attempts` is every distinct
   attempt so far: quote that one for luck, and never add calls together.
-  A `hunt` in grass, water, or a tree replays the same trials from the same
-  save, and `ledger.repeated` counts them; ask for more `frames` to go on.
+  A `hunt` in grass, water, or a tree plays new trials when it is called
+  again from the same save. Set `wait` only when an `again` or `play_again`
+  line has it: that meets an earlier encounter again.
 - `proof` in a `hunt` or `starter_search` result names a folder with
   every input from power-on. It shows that those inputs on that ROM and
   engine from that save give that Pokemon, and nothing about who played,

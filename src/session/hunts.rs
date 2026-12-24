@@ -394,6 +394,22 @@ impl Branch<'_> {
     }
 }
 
+/// The checkpoint a worker of this branch made of its find before its process
+/// died. A worker stops at its first find, so the label is enough to know it.
+pub fn checkpointed(branch: &Branch, label: &str) -> Option<String> {
+    let made = finds::ids(&branch.folder.join("checkpoints")).ok()?;
+    made.into_iter().find(|id| {
+        finds::receipt(branch.folder, id).is_ok_and(|receipt| receipt.label == label)
+            && checkpoint::load_verified(
+                &branch.folder.join("checkpoints"),
+                id,
+                branch.id(),
+                &branch.plan.rom_sha256,
+            )
+            .is_ok()
+    })
+}
+
 /// Copy the find at `id` in a worker's branch into the player's session and
 /// read it back there. Done before, or half done, it is finished.
 pub fn import(parent: &Path, branch: &Branch, id: &str) -> Result<Kept> {

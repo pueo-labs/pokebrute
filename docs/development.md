@@ -51,8 +51,8 @@ pokebrute smoke --session DIRECTORY [--backend LIBRARY]
 pokebrute starter-search --session DIRECTORY [--backend LIBRARY] [--attempts N] [--target perfect|shiny|best|ATK,DEF,SPD,SPC|shiny:ATK,DEF,SPD,SPC|LeafGreen: shiny,NATURE,total:N] [--starter cyndaquil|totodile|chikorita|charmander|squirtle|bulbasaur] [--checkpoint ID [--delay N]] [--from-delay N | --another | --fresh] [--workers N [--admission measured|fixed]] [--save best]
 pokebrute grind --session DIRECTORY [--backend LIBRARY] --target-level N [--heal-below PERCENT] [--heal-at auto|home|center] [--wild fight|flee|catch] [--max-battles N] [--save]
 pokebrute travel --session DIRECTORY [--backend LIBRARY] --to viridian-city|center|route-1 [--wild fight|flee|catch] [--save] [--trace]
-pokebrute hunt --session DIRECTORY [--map NAME] [--backend LIBRARY] [--method grass|fish|headbutt|odd-egg] [--target perfect|shiny|perfect-dvs|species:N|item:N] [--frames N] [--catch [--ask-if-several]] [--checkpoint ID [--instead-of N]] [--workers N [--admission measured|fixed]] [--pass-shinies] [--fresh] [--trace]
-pokebrute hunt --session DIRECTORY --finds | --set-aside ID
+pokebrute hunt --session DIRECTORY [--map NAME] [--backend LIBRARY] [--method grass|fish|headbutt|odd-egg] [--target perfect|shiny|perfect-dvs|species:N|item:N] [--frames N] [--catch [--ask-if-several]] [--checkpoint ID [--instead-of N]] [--wait N] [--workers N [--admission measured|fixed]] [--pass-shinies] [--fresh] [--trace]
+pokebrute hunt --session DIRECTORY --finds | --set-aside ID|hunt-ID
 pokebrute reach --session DIRECTORY [--backend LIBRARY] [--starter cyndaquil|totodile|chikorita] [--until grass|poke-balls|old-rod|headbutt|day-care] [--trace]
 pokebrute play [--session DIRECTORY | --sessions DIRECTORY] [--backend LIBRARY]
 pokebrute export --session DIRECTORY
@@ -507,10 +507,10 @@ This is one species target on one map with one worker. It is not a shiny: no shi
 
 `hunt --workers N` plays grass, fishing, and headbutt hunts in up to N copies of the newest save at once (`src/wild.rs`, `src/wild_hunt.rs`). The default is one worker. The Odd Egg is not included.
 
-- **Different trials.** The engine is deterministic, so worker K waits K frames, from 0, before its first step and otherwise plays as a single worker does. The waits, the save, and the budget are published in `hunts/hunt-ID/plan.json` before a worker starts. They are never changed by what is met. The same command from the same save plays the same trials again; more `--frames` goes past them.
+- **Different trials.** The engine is deterministic, so worker K waits K frames, from 0, before its first step and otherwise plays as a single worker does. The waits, the save, and the budget are published in `hunts/hunt-ID/plan.json` before a worker starts. They are never changed by what is met. The same command again plays new trials: the waits go on after the highest one any plan for this save names, before anything is played, with one worker as with several. `--wait N` starts at N instead, which plays an earlier hunt's encounters again; `play_again` and `again` in the reports use it. Trials that the ledger already has are not in `trials.distinct`, and a hunt that met only those says so.
 - **Repeats.** Each trial counts once. When a trial starts, work RAM and high RAM are hashed without the game clock, the hardware clock, and the frame counter; a worker that arrives at a hash seen before stops before it plays the trial. A worker whose last three encounters equal three in a row of another worker also stops, and those three are taken out of the count. It is not started again. The divider register is not in the memory the bridge reads (ABI 6), so an unseen hash alone does not show that two trials differ. The report says so.
 - **Shared parts.** Workers are admitted by the starter search's own rule (throughput, CPU, and memory), now `search::admit`. The ledger has one file per wait. The first Ctrl-C or SIGTERM lets open encounters finish and prints the report; a worker that dies does not stop the others.
-- **Finds.** What is kept, when, and how a killed hunt is picked up is in [save safety](save-safety.md#finds-of-a-hunt). `src/session/finds.rs` holds it, and it applies to hunts with one worker and to the Odd Egg too. `finds` in the report is ranked and has the exact command to catch each one.
+- **Finds.** What is kept, when, and how a killed hunt is picked up is in [save safety](save-safety.md#finds-of-a-hunt). `src/session/hunts.rs` holds the plans and the branches, `src/session/finds.rs` the finds and their states, and it applies to hunts with one worker and to the Odd Egg too. `finds` in the report is ranked and has the exact command to catch each one.
 - **Choosing.** With `--catch` the best find is caught in the player's session: the target before another shiny, then a shiny, then the DV total, then the lower worker. The others are set aside and named. `--ask-if-several` catches none when there is more than one. A shiny that is not the target is never caught by itself. If the catch fails, no other is tried.
 - **What changed for one worker.** A hunt used to start again after a match that was not caught. It now refuses until the match is caught or set aside. A find that was decided is passed when a later hunt from the same save meets it again. Match checkpoints from before this have no state; they are listed once and stop nothing.
 - `Command::Restore` has an optional `instead_of` (protocol 7). The native ABI is still 6.
@@ -532,8 +532,8 @@ With the starter search's window of 20 attempts, the first try at that hunt stop
 
 What is tested where:
 
-- On the real ROM (`tests/native_finds.rs`, Linux): two finds at once, the choice of either and the exports of both; a hunt after a catch whose save holds both; a hunt killed at 24 points and a catch killed at 22; a killed worker; SIGTERM; a catch without balls; a full disk, on a small file system in memory. The full disk needs user namespaces.
-- On scripts and models: the two repeat rules with their known-bad inputs, a shiny against better DVs, a find whose copy fails, a find whose worker died, and every state a power cut can leave.
+- On the real ROM (`tests/native_finds.rs`, Linux): two finds at once, the choice of either and the exports of both; a hunt after a catch whose save holds both; a hunt killed at 24 points and a catch killed at 22; a killed worker; workers that outlive their hunt, stopped while they write a checkpoint; SIGTERM; a catch without balls; the same command again, and an old wait on purpose; a damaged checkpoint met again; one worker that cannot write its find; a full disk, on a small file system in memory. The full disk needs user namespaces.
+- On scripts and models: the two repeat rules with their known-bad inputs, a shiny against better DVs, a find whose copy fails, a find whose worker died, a session that was copied or moved, equal finds and one catch, damaged records and stray files, and every state a power cut can leave.
 - By hand on the real ROM, four workers each: fishing on Route 32 (31 distinct trials, then four finds at once, one of them caught and saved) and headbutt in Ilex Forest (25 distinct trials, then one find caught and saved). No permanent test covers these two.
 - Not tested: any of it on Windows or macOS, where it only passes the lints.
 
@@ -814,7 +814,8 @@ Reproduce counts with `cargo tree --target x86_64-pc-windows-msvc --features des
 - `src/game/battle_tables.rs`: Crystal moves, species types, and the type chart, generated from pret.
 - `src/hunt.rs`: the hunt decision, the Crystal grass step machine, the fishing and headbutt tries, and the explicit catch.
 - `src/wild.rs` and `src/wild_hunt.rs`: wild hunts with several workers, what counts as one trial, and how a find gets from a worker into the player's session; the command's rules for undecided finds.
-- `src/session/finds.rs`: hunt plans, finds and their states, and the recovery of what a killed hunt left.
+- `src/session/finds.rs`: finds and their states, and which published save settles which find.
+- `src/session/hunts.rs`: hunt plans, bringing home what a branch holds, removing the branch, and the recovery of what a killed hunt left.
 - `src/egg.rs`: the road to the Day Care and the Odd Egg hunt.
 - `src/game/methods.rs` and `src/game/method_tables.rs`: Crystal fish groups, headbutt tree sets, and the Odd Egg table, generated from pret.
 - `src/session/keep.rs`: keep record schema 1 and the check that a later save holds the kept Pokemon.
