@@ -212,7 +212,17 @@ fn one_of_two_finds_is_chosen_and_the_choice_can_be_changed() {
     // The next hunt starts from the save that holds it, and adds to it.
     let more = ["--map", "ROUTE_29", "--target", "species:161"];
     let more = [&more[..], &["--frames", "120000", "--catch"]].concat();
-    let next = well("hunt", &session, &more);
+    let next = loop {
+        // Few balls are left, and they may miss. The save still has them, so
+        // the next Sentret can be tried once this one is set aside.
+        let (next, ended_well, said) = run("hunt", &session, &more);
+        if ended_well {
+            break next;
+        }
+        assert_eq!(next["catch"]["end"], "no balls", "{said}");
+        let id = next["match_checkpoint"].as_str().unwrap();
+        well("hunt", &session, &["--set-aside", id]);
+    };
     assert_eq!(
         (&next["save_revision"], &next["sealed"]),
         (&2.into(), &true.into())

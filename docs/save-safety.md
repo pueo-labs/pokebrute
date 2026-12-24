@@ -95,7 +95,9 @@ the session. Catching it (`hunt --checkpoint ID --catch`) or setting it aside
 can still be caught. A catch counts once a published revision that holds the
 Pokemon was read back. It also sets aside the other finds of the same hunt,
 because they continue the same save and one save cannot hold two of them. After
-a failed catch or save everything stays undecided. The next hunt starts from the
+a failed catch or save everything stays undecided. When a run ends between
+the published save and the record of it, the next one reads the revisions and
+records the catch; the other finds then stay undecided. The next hunt starts from the
 revision with the caught Pokemon, so finds of later hunts add up in one save.
 
 **Going back.** A find from before the newest save can be caught instead of what

@@ -532,8 +532,10 @@ pub fn caught(session: &Path, checkpoint: &str, revision: u64) -> Result<Vec<Fin
 pub fn reconcile(session: &Path) -> Result<Vec<Entry>> {
     let mut entries = list(session)?;
     for entry in &mut entries {
-        // Without the save it started from nothing shows that it was caught.
-        if entry.state == State::Undecided
+        // A find that was set aside can be caught later too, and that run may
+        // have ended between the save and this record. Without the save it
+        // started from nothing shows that it was caught.
+        if !matches!(entry.state, State::Caught { .. })
             && let Ok(held) = held_in(session, &entry.find)
             && let Some(&revision) = held.first()
         {
@@ -1001,9 +1003,16 @@ mod tests {
         let (a, b) = (found(&session, "one", A, 0), found(&session, "one", B, 1));
         session.persist(&crystal_save(&[STARTER, A])).unwrap();
         reconcile(&session.directory).unwrap();
-        let states = states(&session);
-        assert_eq!(states[&a.checkpoint], State::Caught { revision: 1 });
-        assert_eq!(states[&b.checkpoint], State::Undecided);
+        let now = states(&session);
+        assert_eq!(now[&a.checkpoint], State::Caught { revision: 1 });
+        assert_eq!(now[&b.checkpoint], State::Undecided);
+        // The same when it was set aside before it was caught.
+        set_aside(&session.directory, &b.checkpoint).unwrap();
+        session.persist(&crystal_save(&[STARTER, B])).unwrap();
+        reconcile(&session.directory).unwrap();
+        let now = states(&session);
+        assert_eq!(now[&a.checkpoint], State::Caught { revision: 1 });
+        assert_eq!(now[&b.checkpoint], State::Caught { revision: 2 });
     }
 
     #[test]
