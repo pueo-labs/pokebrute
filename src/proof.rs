@@ -184,6 +184,11 @@ impl<'a, D: SearchDriver> Recorder<'a, D> {
         &self.now
     }
 
+    /// The driver under the recording, for requests that play no frame.
+    pub fn inner(&mut self) -> &mut D {
+        self.inner
+    }
+
     /// The moment `note_match` was called, if it was.
     pub fn matched(&self) -> Option<&Taken> {
         self.matched.as_ref()

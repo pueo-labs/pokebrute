@@ -19,6 +19,7 @@ use crate::{
     hunt::{self, Method, Outcome, Played, Reading, Target, Trial, Verdict, WorkerLog},
     observation::{Observation, Scene},
     protocol::Segment,
+    road::{self, Stage, Trip, Went, arrive, hopped},
     rod::{at, key},
     routine::Driver,
     search::SearchDriver,
@@ -136,14 +137,34 @@ pub fn reach_day_care(
     driver: &mut impl Driver,
     starter: crate::search::CrystalStarter,
 ) -> Result<Observation> {
+    reach_day_care_with(driver, starter, &mut Trip::default()).map(road::arrived)
+}
+
+/// `reach_day_care` with settings, a memory, and a stop after each hop. A
+/// trip that has a memory goes on with the part it was on, so one that was
+/// stopped in Ilex Forest before Headbutt still learns it.
+pub fn reach_day_care_with<D: Driver>(
+    driver: &mut D,
+    starter: crate::search::CrystalStarter,
+    trip: &mut Trip<'_, D>,
+) -> Result<Went> {
     let maps = Maps::new()?;
     let first = driver.run(&[Segment { keys: 0, frames: 2 }])?;
     if first.game_id != Game::Crystal.id() {
         return Err("The road to the Day Care is English Crystal 1.1 only".into());
     }
-    let mut observation = crate::routine::continue_saved_game(driver, 8000)?;
-    if !maps.knows(walk::map_key(&observation)) {
-        observation = crate::tree::reach_ilex_forest_with_headbutt(driver, starter)?;
+    let mut observation = first;
+    if trip.memory.stage == Stage::Start {
+        observation = crate::routine::continue_saved_game(driver, 8000)?;
+        if maps.knows(walk::map_key(&observation)) {
+            trip.memory.stage = Stage::DayCare;
+        }
+    }
+    if trip.memory.stage < Stage::DayCare {
+        observation = arrive!(crate::tree::reach_ilex_forest_with_headbutt_with(
+            driver, starter, trip
+        )?);
+        hopped!(trip, driver, observation);
     }
     for _ in 0..40 {
         if observation.scene != Scene::Overworld || observation.location.is_none() {
@@ -153,7 +174,7 @@ pub fn reach_day_care(
             return Err(format!("No place on the road: {}", describe(&observation)).into());
         };
         if here == maps.day_care {
-            return face_the_man(driver, here);
+            return face_the_man(driver, here).map(Went::Arrived);
         }
         if !maps.knows(Some(here)) {
             return Err(format!(
@@ -163,6 +184,7 @@ pub fn reach_day_care(
             .into());
         }
         observation = hop(driver, &maps, here)?;
+        hopped!(trip, driver, observation);
     }
     Err(format!("The road did not finish: {}", describe(&observation)).into())
 }

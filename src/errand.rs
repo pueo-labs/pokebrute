@@ -13,6 +13,7 @@ use crate::{
     game::Game,
     observation::{BattleKind, Observation, Scene},
     protocol::Segment,
+    road::{self, Stage, Trip, Went, arrive, hopped},
     routine::{self, A, B, DOWN, Driver, LEFT, RIGHT, START, UP},
     walk::{self, Goal, MapKey},
 };
@@ -428,6 +429,13 @@ fn hand_over_the_egg(driver: &mut impl Driver) -> Result<Observation> {
 /// egg, so a blackout, which sends the player home healed, is simply walked
 /// out of. Ends in Elm's lab, by the door, with the balls in the bag.
 pub fn fetch_poke_balls(driver: &mut impl Driver) -> Result<Observation> {
+    fetch_poke_balls_with(driver, &mut Trip::default()).map(road::arrived)
+}
+
+/// `fetch_poke_balls` with a stop after each hop. A trip that was stopped on
+/// the errand may already have the balls, which is then the end of it.
+pub fn fetch_poke_balls_with<D: Driver>(driver: &mut D, trip: &mut Trip<'_, D>) -> Result<Went> {
+    let resumed = trip.memory.stage == Stage::Errand;
     let mut observation = clear(driver, SCENE_BUDGET)?;
     if observation.game_id != Game::Crystal.id() {
         return Err("The Poke Ball errand is English Crystal 1.1 only".into());
@@ -441,13 +449,19 @@ pub fn fetch_poke_balls(driver: &mut impl Driver) -> Result<Observation> {
     }
     match poke_balls(&observation) {
         Some(0) => {}
+        Some(_) if resumed => {}
         Some(_) => return Err("The bag already holds Poke Balls".into()),
         None => return Err("The bag was not read, so the errand did not start".into()),
     }
-    for _ in 0..HOP_LIMIT {
+    trip.memory.stage = Stage::Errand;
+    loop {
         if poke_balls(&observation).is_some_and(|count| count > 0) {
-            return Ok(observation);
+            return Ok(Went::Arrived(observation));
         }
+        if trip.memory.errand_hops >= HOP_LIMIT {
+            return Err(format!("The errand did not finish: {}", describe(&observation)).into());
+        }
+        trip.memory.errand_hops += 1;
         let Some(here) = walk::map_key(&observation) else {
             return Err(format!("No place on the errand: {}", describe(&observation)).into());
         };
@@ -459,8 +473,27 @@ pub fn fetch_poke_balls(driver: &mut impl Driver) -> Result<Observation> {
         if observation.scene != Scene::Overworld || observation.bag.is_none() {
             observation = clear(driver, SCENE_BUDGET)?;
         }
+        hopped!(trip, driver, observation);
     }
-    Err(format!("The errand did not finish: {}", describe(&observation)).into())
+}
+
+/// The Mystery Egg has not reached Elm, so the story goes no further than
+/// the errand. False when the flag was not read.
+pub(crate) fn unfinished(observation: &Observation) -> bool {
+    observation
+        .story
+        .is_some_and(|story| !story.gave_mystery_egg)
+}
+
+/// The player is in the middle of the errand, on a map past Route 29.
+pub(crate) fn underway(observation: &Observation) -> bool {
+    unfinished(observation)
+        && observation
+            .party
+            .as_ref()
+            .is_some_and(|party| !party.is_empty())
+        && walk::map_key(observation)
+            .is_some_and(|here| [CHERRYGROVE_CITY, ROUTE_30, MR_POKEMONS_HOUSE].contains(&here))
 }
 
 /// The catching tutorial is offered at (53, 8) and (53, 9) on Route 29 once
@@ -476,16 +509,48 @@ pub fn reach_route_29_with_poke_balls(
     driver: &mut impl Driver,
     starter: crate::search::CrystalStarter,
 ) -> Result<Observation> {
-    let mut observation = crate::search::reach_route_29(driver, starter)?;
-    match poke_balls(&observation) {
-        Some(0) => {
-            observation = fetch_poke_balls(driver)?;
-            observation = crate::search::exit_elms_lab(driver, observation)?;
-            observation = crate::search::exit_new_bark_west(driver, observation)?;
+    reach_route_29_with_poke_balls_with(driver, starter, &mut Trip::default()).map(road::arrived)
+}
+
+/// `reach_route_29_with_poke_balls` with a stop after each hop. A game that
+/// is already in the middle of the errand goes on with it from there.
+pub fn reach_route_29_with_poke_balls_with<D: Driver>(
+    driver: &mut D,
+    starter: crate::search::CrystalStarter,
+    trip: &mut Trip<'_, D>,
+) -> Result<Went> {
+    trip.memory.not_past(Stage::BackToRoute29, "poke-balls")?;
+    let mut standing = None;
+    if trip.memory.stage == Stage::Start {
+        let current = routine::continue_saved_game(driver, 8000)?;
+        if underway(&current) {
+            trip.memory.stage = Stage::Errand;
+        } else {
+            let observation = arrive!(crate::search::reach_route_29_from(
+                driver, current, starter, trip
+            )?);
+            trip.memory.stage = match poke_balls(&observation) {
+                Some(0) => Stage::Errand,
+                Some(_) => Stage::BackToRoute29,
+                None => return Err("The bag was not read on Route 29".into()),
+            };
+            hopped!(trip, driver, observation);
+            standing = Some(observation);
         }
-        Some(_) => {}
-        None => return Err("The bag was not read on Route 29".into()),
     }
+    if trip.memory.stage == Stage::Errand {
+        standing = Some(arrive!(fetch_poke_balls_with(driver, trip)?));
+        trip.memory.stage = Stage::BackToRoute29;
+    }
+    let mut observation = match standing {
+        Some(observation) => observation,
+        None => clear(driver, SCENE_BUDGET)?,
+    };
+    // Both leave a player who is already past them where they are.
+    observation = crate::search::exit_elms_lab(driver, observation)?;
+    hopped!(trip, driver, observation);
+    observation = crate::search::exit_new_bark_west(driver, observation)?;
+    hopped!(trip, driver, observation);
     expect(&observation, ROUTE_29, "Route 29 with Poke Balls")?;
     observation = leg(
         driver,
@@ -494,9 +559,13 @@ pub fn reach_route_29_with_poke_balls(
         &[],
     )?;
     expect(&observation, ROUTE_29, "Route 29 at the tutorial tile")?;
+    hopped!(trip, driver, observation);
     observation = crate::search::walk_route_29_to_grass(driver, observation)?;
     match poke_balls(&observation) {
-        Some(count) if count > 0 => Ok(observation),
+        Some(count) if count > 0 => {
+            trip.memory.stage = Stage::Rod;
+            Ok(Went::Arrived(observation))
+        }
         _ => Err("Route 29 was reached without Poke Balls in the bag".into()),
     }
 }

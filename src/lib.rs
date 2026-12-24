@@ -17,6 +17,7 @@ pub mod observation;
 pub mod probe;
 pub mod proof;
 pub mod protocol;
+pub mod road;
 pub mod rod;
 pub mod routine;
 pub mod search;
