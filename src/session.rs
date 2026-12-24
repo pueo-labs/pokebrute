@@ -243,7 +243,7 @@ pub fn branch_revision(parent: &Session, name: &str) -> Result<PathBuf> {
     let directory = root.join(name);
     durable::create_dir(&directory)?;
     write_new(&directory.join("game.gb"), &parent.rom)?;
-    write_new(&directory.join("working.sav"), &parent.save)?;
+    write_new(&directory.join("working.sav"), parent.newest_save())?;
     let manifest = Manifest {
         schema_version: SCHEMA_VERSION,
         session_id: name.into(),
@@ -253,7 +253,7 @@ pub fn branch_revision(parent: &Session, name: &str) -> Result<PathBuf> {
         parent: Some(Parent {
             session_id: parent.manifest.session_id.clone(),
             checkpoint: format!("{FROM_REVISION}{:020}", parent.revision()),
-            save_sha256: game::sha256(&parent.save),
+            save_sha256: game::sha256(parent.newest_save()),
         }),
     };
     publish_manifest(&directory, &manifest)?;
@@ -628,6 +628,12 @@ impl Session {
         self.store.would_publish(save)
     }
 
+    /// The save of the newest revision, or the starting one. `save` is what
+    /// the session was opened with.
+    pub fn newest_save(&self) -> &[u8] {
+        self.store.save()
+    }
+
     /// Go on from an older revision because the player asked for it, after
     /// loading a checkpoint taken there. See `store::Store::go_back`.
     pub fn go_back(&mut self, revision: u64, save: &[u8]) -> Result<()> {
@@ -886,12 +892,12 @@ impl Session {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A Crystal save that passes the save checks, with this party. Each
     /// member is a species and its two packed DV bytes.
-    pub(super) fn crystal_save(party: &[(u8, [u8; 2])]) -> Vec<u8> {
+    pub(crate) fn crystal_save(party: &[(u8, [u8; 2])]) -> Vec<u8> {
         let at = |address: usize| 0x2000 + address - 0xa000;
         let mut save = vec![0u8; game::SAVE_SIZE];
         save[at(0xa008)] = 99;

@@ -426,12 +426,15 @@ pub struct Report {
     pub branches: Vec<(PathBuf, String)>,
     pub distinct: u32,
     pub repeated: u32,
+    /// The odds a worker played at.
+    pub odds: Option<&'static str>,
     pub admission: AdmissionReport,
     pub elapsed: Duration,
 }
 
 /// What came of one worker, before its branch is settled.
 struct Outcome {
+    odds: Option<&'static str>,
     seat: Seat,
     lost: Option<Lost>,
 }
@@ -573,6 +576,7 @@ pub fn run<S: Stage>(stage: &S, hunt: &Hunt, progress: &Progress) -> Result<Repo
         branches: Vec::new(),
         distinct: 0,
         repeated: 0,
+        odds: None,
         admission,
         elapsed: started.elapsed(),
     };
@@ -581,6 +585,7 @@ pub fn run<S: Stage>(stage: &S, hunt: &Hunt, progress: &Progress) -> Result<Repo
     for (worker, outcome) in outcomes.into_iter().enumerate() {
         match outcome {
             Ok(outcome) => {
+                report.odds = report.odds.or(outcome.odds);
                 report.seats.push(outcome.seat);
                 report.lost.extend(outcome.lost);
             }
@@ -736,6 +741,7 @@ fn play_seat<S: Stage>(
         }
         (None, _) => None,
     };
+    let odds = result.as_ref().ok().map(|played| played.odds);
     let mut seat = match result {
         Ok(played) => {
             slot.unneeded.store(true, Ordering::Release);
@@ -760,7 +766,7 @@ fn play_seat<S: Stage>(
         .ledger
         .as_mut()
         .map(|ledger| ledger.finish(&seat.stop, None));
-    Outcome { seat, lost }
+    Outcome { odds, seat, lost }
 }
 
 /// Wait before the next try, or say that there is none: the player asked to
@@ -858,10 +864,555 @@ fn keep(
         .as_ref()
         .and_then(|taken| taken.log.whole(None))
         .map(|inputs| Way {
-            start: hunt.session.save.clone(),
+            start: hunt.session.newest_save().to_vec(),
             inputs,
         });
     let _turn = lock(&shared.writing);
     finds::record(branch, &find, way.as_ref())?;
     finds::import(&hunt.session.directory, branch, &id, Some((plan, worker)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        hunt::tests::{battle, got_away, overworld},
+        observation::Observation,
+        routine::Driver,
+        session::{
+            finds::{Asked, Engine, State},
+            tests::crystal_save,
+        },
+        testkit::Scratch,
+    };
+    use std::fs;
+
+    const STARTER: (u8, [u8; 2]) = (155, [0x93, 0x4b]);
+    const BEST: [u8; 2] = [0xfa, 0xaa];
+    const SHINY: [u8; 2] = [0xaa, 0xaa];
+
+    fn dvs(packed: [u8; 2]) -> Dvs {
+        Dvs::from_packed(packed)
+    }
+
+    /// Ordinary encounters, a different run for each `from`.
+    fn ordinary(from: u8, count: u8) -> Vec<[u8; 2]> {
+        (0..count).map(|index| [from, index]).collect()
+    }
+
+    /// Where a scripted game is. Only key presses and frames move it, so the
+    /// same inputs lead to the same place however they are cut into runs.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Place {
+        Grass,
+        /// The cursor on FIGHT, on PACK, and on RUN.
+        Battle(u8),
+        /// Frames left of the text after a RUN.
+        Away(u8),
+    }
+
+    /// Plays scripted encounters in a real session on disk. No emulator.
+    struct Fake<'a> {
+        stage: &'a Script,
+        worker: usize,
+        session: Session,
+        place: Place,
+        trial: usize,
+        held: u8,
+        frames: u64,
+        memory: Vec<u8>,
+        dead: bool,
+    }
+
+    type Hook = Box<dyn Fn(usize, usize) + Sync + Send>;
+
+    #[derive(Default)]
+    struct Script {
+        parent: PathBuf,
+        plan: Option<Plan>,
+        streams: Vec<Vec<[u8; 2]>>,
+        /// Give each worker's memory a mark of its own, as a register that
+        /// cannot be read would.
+        marked: bool,
+        /// Called with the worker and its trial when a battle starts.
+        met: Option<Hook>,
+        /// Called with the worker before a checkpoint is written.
+        checkpoint: Option<Hook>,
+        /// Workers whose process dies at the first checkpoint.
+        dies: Vec<AtomicBool>,
+    }
+
+    impl Fake<'_> {
+        fn frame(&mut self, keys: u8) {
+            self.frames += 1;
+            let pressed = keys != 0 && keys != self.held;
+            self.held = keys;
+            self.place = match self.place {
+                Place::Grass if pressed && self.trial < self.stage.streams[self.worker].len() => {
+                    if let Some(met) = &self.stage.met {
+                        met(self.worker, self.trial);
+                    }
+                    Place::Battle(0)
+                }
+                Place::Battle(2) if pressed => Place::Away(9),
+                Place::Battle(cursor) if pressed => Place::Battle(cursor + 1),
+                Place::Away(0) => {
+                    self.trial += 1;
+                    Place::Grass
+                }
+                Place::Away(left) => Place::Away(left - 1),
+                place => place,
+            };
+        }
+
+        fn sample(&mut self) {
+            let rest = self.stage.streams[self.worker].get(self.trial..);
+            let mark = self.stage.marked.then_some(self.worker);
+            self.memory = format!("{mark:?} {:?} {rest:?}", self.place).into_bytes();
+        }
+
+        fn observe(&self) -> Observation {
+            let met = || dvs(self.stage.streams[self.worker][self.trial]);
+            match self.place {
+                Place::Grass => overworld(),
+                Place::Battle(0) => battle(met(), "\u{25b6}FIGHT  PKMN"),
+                Place::Battle(1) => battle(met(), "\u{25b6}PACK   RUN"),
+                Place::Battle(_) => battle(met(), " PACK  \u{25b6}RUN"),
+                Place::Away(_) => got_away(),
+            }
+        }
+    }
+
+    impl Driver for Fake<'_> {
+        fn run(&mut self, segments: &[Segment]) -> Result<Observation> {
+            self.play(segments)?;
+            Ok(self.observe())
+        }
+
+        fn frames(&self) -> u64 {
+            self.frames
+        }
+
+        fn sampled(&self) -> &[u8] {
+            &self.memory
+        }
+    }
+
+    impl SearchDriver for Fake<'_> {
+        fn game(&self) -> game::Game {
+            game::Game::Crystal
+        }
+        fn restore(&mut self, _: &str) -> Result<()> {
+            Err("not in this script".into())
+        }
+        fn mark(&mut self) -> Result<()> {
+            Err("not in this script".into())
+        }
+        fn rewind(&mut self) -> Result<()> {
+            Err("not in this script".into())
+        }
+        fn idle(&mut self, _: u64) -> Result<()> {
+            Err("not in this script".into())
+        }
+        fn play(&mut self, segments: &[Segment]) -> Result<()> {
+            if self.dead {
+                return Err("the worker is gone".into());
+            }
+            for segment in segments {
+                for _ in 0..segment.frames {
+                    self.frame(segment.keys);
+                }
+            }
+            self.sample();
+            Ok(())
+        }
+        fn checkpoint(&mut self, label: &str) -> Result<String> {
+            if let Some(checkpoint) = &self.stage.checkpoint {
+                checkpoint(self.worker, self.trial);
+            }
+            let dies = self.stage.dies.get(self.worker);
+            self.dead |= dies.is_some_and(|dies| dies.swap(false, Ordering::SeqCst));
+            if self.dead {
+                return Err("the worker is gone".into());
+            }
+            let platform = game::Platform::GameBoy;
+            let mut state = vec![7; platform.state_bytes()];
+            state[..4].copy_from_slice(&platform.state_magic().to_le_bytes());
+            self.session
+                .checkpoint("engine", self.frames, label, &state, &self.session.save)
+        }
+        fn alive(&mut self) -> bool {
+            !self.dead
+        }
+        fn memory(&self) -> &[u8] {
+            &self.memory
+        }
+    }
+
+    impl Stage for Script {
+        type Driver<'a> = Fake<'a>;
+
+        fn with<T>(
+            &self,
+            branch: &Path,
+            _: &AtomicU32,
+            mut play: impl FnMut(&mut Fake<'_>) -> T,
+        ) -> Result<T> {
+            let plan = self.plan.as_ref().unwrap();
+            // Rule 1: the plan is on disk before a worker exists.
+            assert_eq!(&finds::load_plan(&self.parent, &plan.id).unwrap(), plan);
+            let name = branch.file_name().unwrap().to_str().unwrap();
+            let worker = plan.seats.iter().position(|seat| seat.branch == name);
+            let mut fake = Fake {
+                stage: self,
+                worker: worker.unwrap(),
+                session: Session::open(branch)?,
+                place: Place::Grass,
+                trial: 0,
+                held: 0,
+                frames: 0,
+                memory: Vec::new(),
+                dead: false,
+            };
+            Ok(play(&mut fake))
+        }
+    }
+
+    struct Bench {
+        scratch: Scratch,
+        session: Option<Session>,
+        progress: Progress,
+        interrupt: AtomicBool,
+        decided: Vec<Find>,
+    }
+
+    impl Bench {
+        fn new(name: &str) -> Self {
+            let scratch = Scratch::new(name);
+            let (rom, save) = (scratch.0.join("rom.gb"), scratch.0.join("import.sav"));
+            fs::write(&rom, game::tests::SYNTHETIC_CRYSTAL).unwrap();
+            fs::write(&save, crystal_save(&[STARTER])).unwrap();
+            let directory =
+                session::prepare(&rom, Some(&save), &scratch.0.join("sessions")).unwrap();
+            Self {
+                session: Some(Session::open(&directory).unwrap()),
+                scratch,
+                progress: Progress::default(),
+                interrupt: AtomicBool::new(false),
+                decided: Vec::new(),
+            }
+        }
+
+        fn parent(&self) -> &Path {
+            &self.session.as_ref().unwrap().directory
+        }
+
+        fn folders(&self) -> usize {
+            fs::read_dir(self.scratch.0.join("sessions"))
+                .unwrap()
+                .count()
+        }
+
+        fn run(&self, mut script: Script, waits: &[u32]) -> (Report, Plan) {
+            let session = self.session.as_ref().unwrap();
+            let engine = Engine {
+                name: "engine",
+                abi: 1,
+                sha256: "bridge",
+            };
+            let asked = Asked {
+                method: "grass",
+                map: "ROUTE_29",
+                target: "perfect",
+                pass_shinies: false,
+                frames: 40_000,
+            };
+            let plan = Plan::new(session, &engine, &asked, waits)
+                .unwrap()
+                .publish(session)
+                .unwrap();
+            script.parent = session.directory.clone();
+            script.plan = Some((*plan).clone());
+            let hunt = Hunt {
+                session,
+                plan: &plan,
+                method: Method::WildGrass { map: "ROUTE_29" },
+                target: Target::PerfectShiny,
+                admission: Admission::Fixed,
+                memory: None,
+                decided: &self.decided,
+                ledger: &|_| None,
+                interrupted: &|| self.interrupt.load(Ordering::SeqCst),
+                patience: Duration::from_millis(1),
+            };
+            let report = run(&script, &hunt, &self.progress).unwrap();
+            (report, (*plan).clone())
+        }
+    }
+
+    fn streams(streams: impl Into<Vec<Vec<[u8; 2]>>>) -> Script {
+        Script {
+            streams: streams.into(),
+            ..Script::default()
+        }
+    }
+
+    #[test]
+    fn the_same_start_is_a_repeat_whatever_its_clocks_say() {
+        let mut memory = vec![0u8; 0x2000 + 0x7f];
+        let mut trials = Trials::default();
+        assert_eq!(trials.start(0, &memory), None);
+        // Game time, the hardware clock, and the frame counter.
+        for clock in [0x14c3, 0x14c8, 0x200d, 0x2018, 0x201b] {
+            memory[clock] = 9;
+        }
+        assert_eq!(trials.start(1, &memory), Some(0));
+        // The random bytes are not clocks.
+        for random in [0x2061, 0x2062] {
+            let mut other = memory.clone();
+            other[random] = 1;
+            assert_eq!(trials.start(1, &other), None);
+        }
+        // Two starts that were not read are not the same start.
+        assert_eq!(trials.start(2, &[]), None);
+        assert_eq!(trials.start(3, &[]), None);
+    }
+
+    #[test]
+    fn a_stream_shifted_by_five_is_a_repeat_at_its_third_trial() {
+        let first = ordinary(1, 20);
+        let mut trials = Trials::default();
+        for &met in &first {
+            assert_eq!(trials.met(0, Some(16), Some(dvs(met))), None);
+        }
+        let copied: Vec<_> = first[5..]
+            .iter()
+            .map(|&met| trials.met(1, Some(16), Some(dvs(met))))
+            .take_while(Option::is_none)
+            .collect();
+        assert_eq!(copied.len(), 2);
+        assert_eq!((trials.distinct(), trials.repeated()), (20, 3));
+    }
+
+    #[test]
+    fn two_equal_encounters_or_an_unread_one_between_are_not_a_repeat() {
+        let mut trials = Trials::default();
+        let mut meet = |worker, met: Option<u8>| {
+            trials.met(worker, met.map(|_| 16), met.map(|met| dvs([met, met])))
+        };
+        for met in [1, 2, 3, 4] {
+            assert_eq!(meet(0, Some(met)), None);
+        }
+        for met in [Some(1), Some(2), None, Some(3), Some(4), Some(1)] {
+            assert_eq!(meet(1, met), None);
+        }
+        assert_eq!((trials.distinct(), trials.repeated()), (10, 0));
+    }
+
+    #[test]
+    fn two_workers_with_the_same_wait_are_caught_at_the_first_trial() {
+        let bench = Bench::new("wild-same-wait");
+        let same = ordinary(1, 8);
+        let (report, _) = bench.run(streams([same.clone(), same]), &[4, 4]);
+        let mut trials: Vec<_> = report.seats.iter().map(|seat| seat.trials).collect();
+        trials.sort_unstable();
+        // One played them all and the other none of them.
+        assert_eq!(trials, [0, 8]);
+        assert_eq!((report.distinct, report.repeated), (8, 0));
+        let stopped = report.seats.iter().find(|seat| seat.trials == 0).unwrap();
+        assert_eq!(stopped.stop, REPEAT);
+        assert_eq!(stopped.repeats_worker, Some(1 - stopped.worker));
+    }
+
+    #[test]
+    fn a_repeat_the_memory_does_not_show_is_caught_by_the_third_trial() {
+        let bench = Bench::new("wild-same-stream");
+        let same = ordinary(1, 8);
+        let mut script = streams([same.clone(), same]);
+        script.marked = true;
+        let (report, _) = bench.run(script, &[0, 1]);
+        let stopped: Vec<_> = report
+            .seats
+            .iter()
+            .filter(|seat| seat.stop == REPEAT)
+            .collect();
+        assert_eq!(stopped.len(), 1);
+        assert_eq!(stopped[0].trials, 3);
+        assert_eq!((report.distinct, report.repeated), (8, 3));
+    }
+
+    #[test]
+    fn a_worker_that_runs_into_another_ones_trials_stops() {
+        let bench = Bench::new("wild-shifted");
+        let first = ordinary(1, 20);
+        let mut script = streams([first.clone(), first[5..].to_vec()]);
+        script.marked = true;
+        let (report, _) = bench.run(script, &[0, 1]);
+        let stopped = report.seats.iter().filter(|seat| seat.stop == REPEAT);
+        assert_eq!(stopped.count(), 1);
+        // Every encounter is counted once, whoever met it first.
+        assert_eq!((report.distinct, report.repeated), (20, 3));
+    }
+
+    /// Rule 3: finds of the same moment are all kept, and ranked.
+    #[test]
+    fn finds_at_the_same_moment_are_all_kept_best_first() {
+        let bench = Bench::new("wild-two");
+        let mut script = streams([vec![[1, 1], SHINY], vec![[2, 2], BEST], vec![[3, 3], BEST]]);
+        // Otherwise the third is a repeat of the second.
+        script.marked = true;
+        let together = std::sync::Barrier::new(3);
+        script.checkpoint = Some(Box::new(move |_, _| {
+            together.wait();
+        }));
+        let (report, plan) = bench.run(script, &[0, 1, 2]);
+        let found: Vec<_> = report
+            .finds
+            .iter()
+            .map(|find| (find.worker, find.kind, find.target_met()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (1, Kind::Match, true),
+                (2, Kind::Match, true),
+                (0, Kind::OtherShiny, false)
+            ]
+        );
+        assert!(report.lost.is_empty() && report.branches.is_empty());
+        // Read back from the player's session, and no folder is left.
+        let listed = finds::list(bench.parent()).unwrap();
+        assert_eq!(listed.len(), 3);
+        assert_eq!(bench.folders(), 1);
+        for (entry, find) in listed.iter().zip(&report.finds) {
+            assert_eq!((&entry.find, entry.state), (find, State::Undecided));
+            assert_eq!(entry.trouble, None);
+            assert_eq!((&find.hunt, find.base_revision), (&plan.id, 0));
+            assert_eq!((find.level, find.wait), (Some(5), find.worker));
+            let way = session::evidence::load_route(bench.parent(), &find.checkpoint).unwrap();
+            assert_eq!(way.start, bench.session.as_ref().unwrap().save);
+            assert!(way.inputs.frames() >= find.frame);
+        }
+    }
+
+    /// Rule 2: while a find is not in the player's session, nobody is told to
+    /// stop. The write is tried again, and once it holds they stop.
+    #[test]
+    fn others_play_on_until_a_find_is_kept() {
+        let bench = Bench::new("wild-blocked");
+        let blocked = bench.parent().join("finds");
+        fs::write(&blocked, b"in the way").unwrap();
+        let mut script = streams([vec![BEST], ordinary(1, 200)]);
+        script.met = Some(Box::new(move |worker, trial| {
+            if (worker, trial) == (1, 20) {
+                fs::remove_file(&blocked).unwrap();
+            }
+            // It is on disk before anybody is told, however slow the disk is.
+            while trial == 21
+                && !fs::read_dir(&blocked).is_ok_and(|mut found| found.next().is_some())
+            {
+                thread::sleep(Duration::from_millis(1));
+            }
+            if trial > 21 {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }));
+        let (report, _) = bench.run(script, &[0, 1]);
+        assert_eq!(report.finds.len(), 1);
+        assert_eq!(report.seats[0].stop, "match");
+        assert_eq!(report.seats[1].stop, FOUND_ELSEWHERE);
+        assert!((20..200).contains(&report.seats[1].trials));
+        assert_eq!(bench.folders(), 1);
+    }
+
+    /// Rule 4 and a disk that stays full: the branch stays, the report names
+    /// it, and the next look brings the find home.
+    #[test]
+    fn a_find_that_cannot_be_copied_stays_in_its_branch() {
+        let bench = Bench::new("wild-stays");
+        let blocked = bench.parent().join("finds");
+        fs::write(&blocked, b"in the way").unwrap();
+        let (report, plan) = bench.run(streams([vec![[1, 1], BEST]]), &[0]);
+        assert!(report.finds.is_empty());
+        assert_eq!(report.lost.len(), 1);
+        assert_eq!(report.lost[0].dvs, Some(dvs(BEST)));
+        assert_eq!(report.branches.len(), 1);
+        assert!(report.branches[0].0.ends_with(&plan.seats[0].branch));
+        // Nobody else removes it either.
+        assert!(session::remove_branch(&report.branches[0].0).is_err());
+
+        let recovered = finds::recover(bench.parent()).unwrap();
+        assert_eq!(recovered.branches.len(), 1);
+        fs::remove_file(blocked).unwrap();
+        let recovered = finds::recover(bench.parent()).unwrap();
+        assert!(recovered.branches.is_empty());
+        assert_eq!(recovered.hunts, [plan]);
+        assert_eq!(recovered.finds[0].find().dvs, dvs(BEST));
+        assert_eq!(
+            (finds::list(bench.parent()).unwrap().len(), bench.folders()),
+            (1, 1)
+        );
+        assert!(finds::recover(bench.parent()).unwrap().hunts.is_empty());
+    }
+
+    /// A worker that dies after its find was read: a new one plays the same
+    /// inputs to the same place.
+    #[test]
+    fn a_find_whose_worker_died_is_played_again() {
+        let bench = Bench::new("wild-died");
+        let mut script = streams([vec![[1, 1], [2, 2], BEST]]);
+        script.dies = vec![AtomicBool::new(true)];
+        let (report, _) = bench.run(script, &[7]);
+        assert!(report.lost.is_empty() && report.branches.is_empty());
+        assert_eq!(report.finds.len(), 1);
+        assert_eq!((report.finds[0].dvs, report.finds[0].wait), (dvs(BEST), 7));
+    }
+
+    /// Ctrl-C stops every worker, and not one that has just met something.
+    #[test]
+    fn an_interrupt_waits_for_the_encounter_that_is_open() {
+        let bench = Bench::new("wild-interrupt");
+        let bench = &bench;
+        let flag = std::sync::Arc::new(AtomicBool::new(false));
+        let raise = flag.clone();
+        let mut script = streams([vec![[1, 1], BEST], ordinary(2, 200)]);
+        script.met = Some(Box::new(move |worker, trial| {
+            if worker == 0 && trial == 1 {
+                raise.store(true, Ordering::SeqCst);
+            }
+        }));
+        // The bench's own flag follows the script's.
+        let (report, _) = std::thread::scope(|scope| {
+            let done = std::sync::Arc::new(AtomicBool::new(false));
+            let over = done.clone();
+            scope.spawn(move || {
+                while !over.load(Ordering::SeqCst) {
+                    if flag.load(Ordering::SeqCst) {
+                        bench.interrupt.store(true, Ordering::SeqCst);
+                    }
+                    std::thread::yield_now();
+                }
+            });
+            let run = bench.run(script, &[0, 1]);
+            done.store(true, Ordering::SeqCst);
+            run
+        });
+        assert_eq!(report.finds.len(), 1);
+        assert!([INTERRUPTED, FOUND_ELSEWHERE].contains(&report.seats[1].stop.as_str()));
+        assert_eq!(finds::list(bench.parent()).unwrap().len(), 1);
+    }
+
+    /// A find the player set aside does not stop the same hunt again.
+    #[test]
+    fn a_decided_find_is_passed_when_it_is_met_again() {
+        let mut bench = Bench::new("wild-decided");
+        let stream = vec![[1, 1], BEST, [2, 2], SHINY];
+        let (report, _) = bench.run(streams([stream.clone()]), &[0]);
+        let first = &report.finds[0];
+        finds::set_aside(bench.parent(), &first.checkpoint).unwrap();
+        bench.decided = vec![first.clone()];
+        let (report, _) = bench.run(streams([stream]), &[0]);
+        assert_eq!(report.finds[0].dvs, dvs(SHINY));
+        assert_eq!(report.seats[0].trials, 4);
+    }
 }

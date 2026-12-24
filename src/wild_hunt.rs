@@ -133,7 +133,7 @@ impl Standing {
         let find = &entry.find;
         let mut described = json!({
             "checkpoint": find.checkpoint,
-            "state": entry.state,
+            "state": Value::Null,
             "found": name(find),
             "species": species_name(find.species_index),
             "species_index": find.species_index,
@@ -152,7 +152,8 @@ impl Standing {
             "base_revision": find.base_revision,
             "catch": self.catch_command(find),
         });
-        if !matches!(entry.state, State::Caught { .. }) {
+        tell(&mut described, entry.state);
+        if entry.state == State::Undecided {
             described["set_aside"] = json!(format!(
                 "pokebrute hunt --session {} --set-aside {}",
                 shell_word(&self.session),
@@ -314,6 +315,18 @@ impl Standing {
     }
 }
 
+/// The state by its name, and the revision a caught find is in.
+fn tell(described: &mut Value, state: State) {
+    described["state"] = json!(match state {
+        State::Undecided => "undecided",
+        State::Caught { .. } => "caught",
+        State::SetAside => "set_aside",
+    });
+    if let State::Caught { revision } = state {
+        described["caught_in_revision"] = json!(revision);
+    }
+}
+
 /// The target under which a hunt keeps this find.
 fn catch_target(find: &Find) -> &str {
     if find.kind == Kind::OtherShiny {
@@ -396,10 +409,8 @@ pub fn settle(
         let others = finds::caught(&open.directory, checkpoint, revision)?;
         drop(open);
         let standing = look(directory, true)?;
-        report["find"] = json!({
-            "checkpoint": checkpoint,
-            "state": State::Caught { revision },
-        });
+        report["find"] = json!({ "checkpoint": checkpoint });
+        tell(&mut report["find"], State::Caught { revision });
         if !others.is_empty() {
             let set_aside: BTreeSet<_> = others.iter().map(|find| &find.checkpoint).collect();
             report["others_set_aside"] = standing.describe_all(
@@ -523,6 +534,19 @@ pub fn many(
     // The worker that catches needs the session.
     drop(session);
     let after = look(many.directory, true)?;
+    let conflicts: u32 = hunted
+        .seats
+        .iter()
+        .filter_map(|seat| Some(seat.ledger.as_ref()?.conflicts))
+        .sum();
+    let mut seats = serde_json::to_value(&hunted.seats)?;
+    for seat in seats.as_array_mut().into_iter().flatten() {
+        if let Some(ledger) = seat["ledger"].as_object_mut() {
+            // Neither resumes anything here: a wild hunt walks from power-on.
+            ledger.remove("next_delay");
+            ledger.remove("cumulative");
+        }
+    }
     let ours = |entry: &&Entry| entry.find.hunt == plan.id;
     let mut report = json!({
         "hunt": plan.id,
@@ -539,7 +563,7 @@ pub fn many(
             hunt::OTHER_SHINY
         },
         "before_revision": base_revision,
-        "odds": hunt::odds(many.method, None),
+        "odds": hunted.odds,
         "trials": {
             "distinct": hunted.distinct,
             "repeated": hunted.repeated,
@@ -547,11 +571,16 @@ pub fn many(
             "elapsed_ms": u64::try_from(hunted.elapsed.as_millis())?,
             "note": "A trial counts once whichever worker played it. Repeats are recognized by the memory a trial starts from and by three equal encounters in a row. The console's divider register also feeds the game's random numbers and cannot be read here, so the first of these alone does not show that two trials differ.",
         },
-        "workers": hunted.seats,
+        "workers": seats,
         "admission": hunted.admission,
         "finds": after.describe_all(after.entries.iter().filter(ours)),
     });
     standing.note(&mut report);
+    if conflicts > 0 {
+        report["warning"] = json!(
+            "A repeated trial came out differently, so this engine did not replay exactly here. The ledgers' counts cannot be trusted."
+        );
+    }
     let mut failures = Vec::new();
     if !hunted.lost.is_empty() {
         report["not_kept"] = serde_json::to_value(&hunted.lost)?;
@@ -597,7 +626,7 @@ pub fn many(
                 let again = again(many, &best.find);
                 match crate::hunt_report(&again) {
                     Ok((caught, failure)) => {
-                        if caught["find"]["state"]["state"] == json!("caught") {
+                        if caught["find"]["state"] == json!("caught") {
                             report["note"] = json!(if several {
                                 "The best find was caught and saved. The others were not caught: they are set aside in catch.others_set_aside, each with the command that goes back for it instead."
                             } else {

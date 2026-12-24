@@ -13,8 +13,10 @@
 //! that ignores flushes, damage to data already flushed, or Windows.
 
 use super::{
-    Session, branch,
+    Session, branch, branch_revision,
     durable::record::{self, Op},
+    evidence::Way,
+    finds::{self, Asked, Engine, Find, Kind, Plan, State},
     keep, prepare,
     starter_result::{self, StarterCandidateParams, StarterResultReceipt},
     store,
@@ -58,6 +60,14 @@ enum Ack {
     Export(PathBuf, Vec<u8>),
     Keep(PathBuf, keep::KeepRecord),
     Starter(PathBuf, StarterResultReceipt),
+    /// A hunt's plan in the player's session, before a worker starts.
+    Plan(PathBuf, Box<Plan>),
+    /// An encounter whose checkpoint is on disk, in a worker's branch or in
+    /// the player's session. The path is the player's session.
+    Met(PathBuf, u8, Dvs),
+    /// Its record was read back from the player's session.
+    Found(PathBuf, Box<Find>),
+    State(PathBuf, String, State),
 }
 
 /// A recorded run: the operations, and what was acknowledged after how many.
@@ -180,6 +190,113 @@ fn everything(scratch: &Scratch) -> Run {
     run.ack(Ack::Checkpoint(run.relative(&child), copy));
     let mut branched = run.open(&child);
     run.persist(&mut branched, &crystal_save(&[STARTER, WILD, WILD]));
+    run.finish()
+}
+
+/// A hunt with two workers that both find something: everything it writes,
+/// through its real code, up to the player's decision.
+fn a_hunt(scratch: &Scratch) -> Run {
+    let mut run = Recorder::new(scratch);
+    let parent = run.prepare(scratch);
+    let home = run.relative(&parent);
+    run.ack(Ack::Session(home.clone()));
+    let mut session = run.open(&parent);
+    run.persist(&mut session, &crystal_save(&[STARTER, (19, [0x11, 0x22])]));
+
+    let engine = Engine {
+        name: ENGINE,
+        abi: 1,
+        sha256: "bridge",
+    };
+    let asked = Asked {
+        method: "grass",
+        map: "ROUTE_29",
+        target: "perfect",
+        pass_shinies: false,
+        frames: 1000,
+    };
+    let plan = Plan::new(&session, &engine, &asked, &[0, 1]).unwrap();
+    let plan = plan.publish(&session).unwrap();
+    run.ack(Ack::Plan(home.clone(), Box::new((*plan).clone())));
+
+    let mut state = vec![7; Platform::GameBoy.state_bytes()];
+    state[..4].copy_from_slice(&Platform::GameBoy.state_magic().to_le_bytes());
+    let mut kept = Vec::new();
+    for (worker, met) in [(0, WILD), (1, (19, [0xaa, 0xaa]))] {
+        let branch = branch_revision(&session, &plan.seats[worker].branch).unwrap();
+        let worker_session = run.open(&branch);
+        let dvs = Dvs::from_packed(met.1);
+        let id = worker_session
+            .checkpoint(
+                ENGINE,
+                99,
+                &finds::label(met.0, &dvs),
+                &state,
+                &session.save,
+            )
+            .unwrap();
+        run.ack(Ack::Met(home.clone(), met.0, dvs));
+        // The second worker's run ends here, before its record.
+        if worker == 0 {
+            let find = Find {
+                schema_version: finds::SCHEMA,
+                session_id: plan.seats[0].branch.clone(),
+                game_id: plan.game_id.clone(),
+                rom_sha256: plan.rom_sha256.clone(),
+                checkpoint: id.clone(),
+                delay: None,
+                hunt: plan.id.clone(),
+                worker: 0,
+                wait: 0,
+                base_revision: plan.base_revision,
+                base_save_sha256: plan.base_save_sha256.clone(),
+                frame: 90,
+                kind: Kind::Match,
+                method: plan.method.clone(),
+                map: plan.map.clone(),
+                target: plan.target.clone(),
+                frames: plan.frames,
+                species_index: met.0,
+                level: Some(3),
+                shiny: false,
+                dvs,
+                held_item: None,
+                memory_sha256: None,
+                origin: None,
+            };
+            let way = Way {
+                start: session.newest_save().to_vec(),
+                inputs: crate::proof::Inputs::decode("0:90 1:9").unwrap(),
+            };
+            finds::record(&branch, &find, Some(&way)).unwrap();
+            let home_copy = finds::import(&parent, &branch, &id, Some((&plan, 0))).unwrap();
+            run.ack(Ack::Found(home.clone(), Box::new(home_copy.find().clone())));
+        }
+        drop(worker_session);
+        let settled = finds::settle(&parent, &branch, Some((&plan, worker))).unwrap();
+        assert!(!branch.exists() && settled.len() == 1);
+        run.ack(Ack::Found(
+            home.clone(),
+            Box::new(settled[0].find().clone()),
+        ));
+        kept.push(settled[0].find().checkpoint.clone());
+    }
+    finds::set_aside(&parent, &kept[1]).unwrap();
+    run.ack(Ack::State(home.clone(), kept[1].clone(), State::SetAside));
+
+    // The first is caught, and the other one is caught after going back.
+    let base = session.newest_save().to_vec();
+    let caught = |session: &mut Session, run: &mut Recorder, which: usize, met| {
+        let save = crystal_save(&[STARTER, (19, [0x11, 0x22]), met]);
+        run.persist(session, &save);
+        let revision = session.revision();
+        finds::caught(&parent, &kept[which], revision).unwrap();
+        let state = State::Caught { revision };
+        run.ack(Ack::State(home.clone(), kept[which].clone(), state));
+    };
+    caught(&mut session, &mut run, 0, WILD);
+    session.go_back(1, &base).unwrap();
+    caught(&mut session, &mut run, 1, (19, [0xaa, 0xaa]));
     run.finish()
 }
 
@@ -410,6 +527,32 @@ fn published(directory: &Path) -> Vec<String> {
 /// Judge one state with the code that opens it for a player. `acks` is what
 /// had been acknowledged, and `all` what the whole run goes on to write.
 fn judge(root: &Path, acks: &[(usize, Ack)], all: &[(usize, Ack)]) -> Result<(), String> {
+    // The next hunt first brings home what an earlier one left, as the
+    // command does. After that every find that was ever on disk is listed.
+    let homes: BTreeSet<&PathBuf> = acks
+        .iter()
+        .filter_map(|(_, ack)| match ack {
+            Ack::Plan(home, _) => Some(home),
+            _ => None,
+        })
+        .collect();
+    for home in homes {
+        let home = root.join(home);
+        let open = Session::open(&home).map_err(|error| error.to_string())?;
+        let recovered = finds::recover(&home).map_err(|error| format!("recovery: {error}"))?;
+        if !recovered.branches.is_empty() || !recovered.unreadable.is_empty() {
+            return Err("a worker's branch is not settled".into());
+        }
+        finds::reconcile(&home).map_err(|error| format!("the finds: {error}"))?;
+        drop(open);
+    }
+    let find = |home: &PathBuf, wanted: &dyn Fn(&Find) -> bool| {
+        finds::list(&root.join(home))
+            .map_err(|error| format!("the finds do not list: {error}"))?
+            .into_iter()
+            .find(|entry| wanted(&entry.find) && entry.trouble.is_none())
+            .ok_or_else(|| "a find is lost".to_owned())
+    };
     let mut sessions = BTreeMap::new();
     // Every session that can be seen opens. One without a manifest was
     // never acknowledged, and is not a session.
@@ -447,6 +590,30 @@ fn judge(root: &Path, acks: &[(usize, Ack)], all: &[(usize, Ack)]) -> Result<(),
                 session(path)?
                     .load_checkpoint(id, ENGINE)
                     .map_err(|error| format!("an acknowledged checkpoint: {error}"))?;
+            }
+            Ack::Plan(path, plan) => {
+                let kept = finds::load_plan(&root.join(path), &plan.id);
+                if kept.ok().as_ref() != Some(plan) {
+                    return Err("a hunt's plan is lost".into());
+                }
+            }
+            Ack::Met(path, species, dvs) => {
+                find(path, &|find| {
+                    find.species_index == *species && find.dvs == *dvs
+                })?;
+            }
+            Ack::Found(path, record) => {
+                find(path, &|find| find == &**record)?;
+            }
+            Ack::State(path, id, state) => {
+                let kept = find(path, &|find| &find.checkpoint == id)?;
+                // It, or a later decision about the same find.
+                let later = all[index..].iter().any(|(_, ack)| {
+                    matches!(ack, Ack::State(_, other, later) if other == id && *later == kept.state)
+                });
+                if !later && kept.state != *state {
+                    return Err("a find's state is lost".into());
+                }
             }
             Ack::Export(path, bytes) => {
                 if fs::read(root.join(path)).ok().as_ref() != Some(bytes) {
@@ -657,6 +824,74 @@ fn a_power_cut_at_any_point_keeps_every_acknowledged_artifact() {
     assert!(verdict.lost.is_empty(), "{verdict:#?}");
     // Every state the model allows was judged, and there were many.
     assert!(!verdict.sampled && verdict.states > 100, "{verdict:#?}");
+}
+
+/// The same for a hunt with workers: its plan, two finds, their copies, the
+/// removal of the branches, and the decisions.
+#[test]
+fn a_power_cut_at_any_point_of_a_hunt_keeps_every_find() {
+    let scratch = Scratch::new();
+    let run = a_hunt(&scratch);
+    let mut disk = Disk::new(&run.base);
+    for op in &run.ops {
+        disk.apply(op);
+    }
+    let all = (0..disk.entries.len()).collect();
+    assert_eq!(disk.tree(&all, Rc::clone), read_tree(&run.base));
+
+    let verdict = replay(&scratch, &run);
+    assert!(verdict.lost.is_empty(), "{verdict:#?}");
+    assert!(!verdict.sampled && verdict.states > 100, "{verdict:#?}");
+}
+
+/// Its control. Each kind of file it writes loses something when its flush
+/// is left out, and so does a branch that is removed before its copy holds.
+#[test]
+fn leaving_out_a_flush_of_a_hunt_loses_something() {
+    let scratch = Scratch::new();
+    let run = a_hunt(&scratch);
+    let within = |path: &Path, folder: &str| {
+        path.strip_prefix(&run.base)
+            .is_ok_and(|path| path.components().any(|part| part.as_os_str() == folder))
+    };
+    for folder in ["hunts", "finds", "checkpoints"] {
+        for files in [true, false] {
+            let dropped = |op: &Op| match op {
+                Op::SyncFile(path) => files && within(path, folder),
+                Op::SyncDir(path) => !files && within(path, folder),
+                _ => false,
+            };
+            let missing = without(&run, |_, op| dropped(op));
+            // Up to there it is the run the test above judges.
+            let from = run.ops.iter().position(dropped).unwrap();
+            let lost = !search(&scratch, &missing, from, true).lost.is_empty();
+            assert!(lost, "{folder}, files: {files}");
+        }
+    }
+    // The branch goes first and the copy after it.
+    let removal = run
+        .ops
+        .iter()
+        .position(|op| matches!(op, Op::Remove(path) if path.ends_with("session.json")))
+        .unwrap();
+    let mut early = Run {
+        base: run.base.clone(),
+        ops: run.ops.clone(),
+        acks: run.acks.clone(),
+        opens: Vec::new(),
+    };
+    let met = run
+        .acks
+        .iter()
+        .find(|(_, ack)| matches!(ack, Ack::Met(..)))
+        .unwrap()
+        .0;
+    let removed: Vec<Op> = early.ops.drain(removal..removal + 3).collect();
+    early.ops.splice(met..met, removed);
+    // Nothing writes to the branch after this.
+    early.ops.truncate(met + 3);
+    early.acks.retain(|(after, _)| *after <= met);
+    assert!(!search(&scratch, &early, met, true).lost.is_empty());
 }
 
 /// The control: the same judge finds the loss when a flush is left out, so

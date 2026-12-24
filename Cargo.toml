@@ -34,3 +34,7 @@ unsafe_op_in_unsafe_fn = "deny"
 
 [lints.clippy]
 undocumented_unsafe_blocks = "deny"
+
+# Tests hash every save and engine state they read, thousands of times.
+[profile.dev.package.sha2]
+opt-level = 3

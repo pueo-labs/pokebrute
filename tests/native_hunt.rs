@@ -639,6 +639,29 @@ fn a_blank_cartridge_is_played_to_the_day_care_and_an_odd_egg_is_kept() {
     let head = session::Session::open(&directory).unwrap().revision();
     assert_eq!(head, 1);
 
+    // It is a find all the same: its delay from the point in front of him.
+    // No other egg is hunted before it is decided. On a copy it is caught.
+    let id = passed["undecided"][0]["checkpoint"].as_str().unwrap();
+    let later = directory.with_file_name("later");
+    copy_session(&directory, &later);
+    let refused = Command::new(env!("CARGO_BIN_EXE_pokebrute"))
+        .args(["hunt", "--session", session_path, "--backend", backend])
+        .args(["--method", "odd-egg", "--frames", "400000", "--catch"])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    let mut again = vec!["hunt", "--session", later.to_str().unwrap()];
+    again.extend(["--backend", backend, "--method", "odd-egg"]);
+    again.extend(["--checkpoint", id, "--catch"]);
+    let caught = run(&again);
+    assert_eq!(caught["sealed"], true);
+    assert_eq!(caught["find"]["state"], "caught");
+    assert_eq!(caught["reading"], passed["reading"]);
+    assert_eq!(verify(&caught, &rom, backend)["saved"], true);
+    // Here it is set aside, and the next hunt looks for another one.
+    let aside = run(&["hunt", "--session", session_path, "--set-aside", id]);
+    assert_eq!(aside["set_aside"]["state"], "set_aside");
+
     // A shiny egg, the rest of the talk, the in-game save, and the seal.
     let hunted = run(&[
         "hunt",

@@ -633,7 +633,7 @@ impl Plan {
             bridge_abi: engine.abi,
             bridge_sha256: engine.sha256.into(),
             base_revision: session.revision(),
-            base_save_sha256: game::sha256(&session.save),
+            base_save_sha256: game::sha256(session.newest_save()),
             method: asked.method.into(),
             map: asked.map.into(),
             target: asked.target.into(),
@@ -821,6 +821,13 @@ pub fn recover(session: &Path) -> Result<Recovered> {
     let session = fs::canonicalize(session)?;
     let root = session.parent().ok_or("The session has no folder")?;
     let mut recovered = Recovered::default();
+    // A copied folder has the same id and the same plans. The branches belong
+    // to the session that still goes by its name.
+    let id = read_manifest(&session)?.session_id;
+    let owner = root.join(&id);
+    if owner != session && read_manifest(&owner).is_ok_and(|other| other.session_id == id) {
+        return Ok(recovered);
+    }
     let mut left: Vec<(PathBuf, Option<(usize, usize)>)> = Vec::new();
     let mut plans = Vec::new();
     for id in names(&session.join(HUNTS))? {
@@ -858,4 +865,235 @@ pub fn recover(session: &Path) -> Result<Recovered> {
         }
     }
     Ok(recovered)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{session::tests::crystal_save, testkit::Scratch};
+
+    const STARTER: (u8, [u8; 2]) = (155, [0x93, 0x4b]);
+    const A: (u8, [u8; 2]) = (16, [0xff, 0xfe]);
+    const B: (u8, [u8; 2]) = (19, [0xaa, 0xaa]);
+
+    fn session(name: &str) -> (Scratch, Session) {
+        let scratch = Scratch::new(name);
+        let (rom, save) = (scratch.0.join("rom.gb"), scratch.0.join("import.sav"));
+        fs::write(&rom, game::tests::SYNTHETIC_CRYSTAL).unwrap();
+        fs::write(&save, crystal_save(&[STARTER])).unwrap();
+        let directory =
+            super::super::prepare(&rom, Some(&save), &scratch.0.join("sessions")).unwrap();
+        let session = Session::open(&directory).unwrap();
+        (scratch, session)
+    }
+
+    fn state() -> Vec<u8> {
+        let platform = game::Platform::GameBoy;
+        let mut state = vec![7; platform.state_bytes()];
+        state[..4].copy_from_slice(&platform.state_magic().to_le_bytes());
+        state
+    }
+
+    /// A find of the hunt `hunt` at the session's newest save.
+    fn found(session: &Session, hunt: &str, met: (u8, [u8; 2]), worker: u32) -> Find {
+        let dvs = Dvs::from_packed(met.1);
+        let id = session
+            .checkpoint("engine", 50, &label(met.0, &dvs), &state(), &session.save)
+            .unwrap();
+        let receipt = receipt(&session.directory, &id).unwrap();
+        let find = Find {
+            hunt: hunt.into(),
+            worker,
+            kind: Kind::Match,
+            ..Find::from_receipt(&receipt, "crystal-en-1.1").unwrap()
+        };
+        record(&session.directory, &find, None).unwrap();
+        find
+    }
+
+    fn states(session: &Session) -> BTreeMap<String, State> {
+        let entries = list(&session.directory).unwrap();
+        entries
+            .into_iter()
+            .map(|entry| (entry.find.checkpoint, entry.state))
+            .collect()
+    }
+
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn the_rank_is_target_then_shiny_then_dvs_then_worker() {
+        let (_scratch, session) = session("finds-rank");
+        // A shiny has lower DVs than an ordinary Pokemon can.
+        let ordinary = found(&session, "h", A, 0);
+        let shiny = found(&session, "h", B, 3);
+        let same = found(&session, "h", B, 1);
+        let mut other = found(&session, "h", B, 0);
+        other.kind = Kind::OtherShiny;
+        let mut finds = [&other, &ordinary, &shiny, &same];
+        finds.sort_by_key(|find| find.rank());
+        assert_eq!(finds, [&same, &shiny, &ordinary, &other]);
+    }
+
+    #[test]
+    fn catching_one_sets_the_others_of_its_hunt_aside() {
+        let (_scratch, mut session) = session("finds-settle");
+        let (a, b) = (found(&session, "one", A, 0), found(&session, "one", B, 1));
+        let elsewhere = found(&session, "two", B, 0);
+        // Not caught before a published revision holds it.
+        assert!(caught(&session.directory, &a.checkpoint, 1).is_err());
+        session
+            .persist(&crystal_save(&[STARTER, (21, [1, 1])]))
+            .unwrap();
+        assert!(caught(&session.directory, &a.checkpoint, 1).is_err());
+        assert!(
+            states(&session)
+                .values()
+                .all(|state| *state == State::Undecided)
+        );
+
+        session.persist(&crystal_save(&[STARTER, A])).unwrap();
+        let others = caught(&session.directory, &a.checkpoint, 2).unwrap();
+        assert_eq!(others, [b.clone()]);
+        let states = states(&session);
+        assert_eq!(states[&a.checkpoint], State::Caught { revision: 2 });
+        assert_eq!(states[&b.checkpoint], State::SetAside);
+        assert_eq!(states[&elsewhere.checkpoint], State::Undecided);
+        assert!(set_aside(&session.directory, &a.checkpoint).is_err());
+    }
+
+    /// The run ended between A's save and its report.
+    #[test]
+    fn a_catch_nobody_reported_is_noticed_and_the_other_find_stays_open() {
+        let (_scratch, mut session) = session("finds-reconcile");
+        let (a, b) = (found(&session, "one", A, 0), found(&session, "one", B, 1));
+        session.persist(&crystal_save(&[STARTER, A])).unwrap();
+        reconcile(&session.directory).unwrap();
+        let states = states(&session);
+        assert_eq!(states[&a.checkpoint], State::Caught { revision: 1 });
+        assert_eq!(states[&b.checkpoint], State::Undecided);
+    }
+
+    #[test]
+    fn a_state_that_is_missing_or_damaged_is_undecided() {
+        let (_scratch, session) = session("finds-state");
+        let find = found(&session, "one", A, 0);
+        let path = session.directory.join("finds").join(&find.checkpoint);
+        set_aside(&session.directory, &find.checkpoint).unwrap();
+        assert_eq!(states(&session)[&find.checkpoint], State::SetAside);
+        for damage in [Some(&b"{"[..]), Some(b""), None] {
+            match damage {
+                Some(bytes) => fs::write(path.join("state.json"), bytes).unwrap(),
+                None => fs::remove_file(path.join("state.json")).unwrap(),
+            }
+            assert_eq!(states(&session)[&find.checkpoint], State::Undecided);
+        }
+        // Setting it aside deleted nothing.
+        assert!(session.load_checkpoint(&find.checkpoint, "engine").is_ok());
+        // Its record is gone and its checkpoint still says what it is.
+        fs::remove_dir_all(&path).unwrap();
+        let entries = list(&session.directory).unwrap();
+        assert_eq!(entries[0].find.dvs, find.dvs);
+        assert_eq!(entries[0].state, State::Undecided);
+        set_aside(&session.directory, &find.checkpoint).unwrap();
+        assert_eq!(states(&session)[&find.checkpoint], State::SetAside);
+    }
+
+    #[test]
+    fn older_match_checkpoints_are_named_once_and_are_no_finds() {
+        let (_scratch, session) = session("finds-older");
+        let old = |label| {
+            session
+                .checkpoint("engine", 50, label, &state(), &session.save)
+                .unwrap()
+        };
+        let first = old(LABEL);
+        old("before odd egg");
+        assert!(list(&session.directory).unwrap().is_empty());
+        assert_eq!(
+            older_matches(&session.directory, true).unwrap(),
+            [first.clone()]
+        );
+        assert!(older_matches(&session.directory, true).unwrap().is_empty());
+        let second = old(LABEL);
+        assert_eq!(older_matches(&session.directory, true).unwrap(), [second]);
+        assert_eq!(older_matches(&session.directory, false).unwrap().len(), 2);
+    }
+
+    /// Going back for B after A was saved: a new revision with B and not A,
+    /// and the one with A as it was.
+    #[test]
+    fn going_back_publishes_the_other_find_beside_the_first() {
+        let (_scratch, mut session) = session("finds-back");
+        let base = crystal_save(&[STARTER, (21, [1, 1])]);
+        session.persist(&base).unwrap();
+        let with_a = crystal_save(&[STARTER, (21, [1, 1]), A]);
+        let with_b = crystal_save(&[STARTER, (21, [1, 1]), B]);
+        session.persist(&with_a).unwrap();
+
+        assert!(session.moved_past(&base, 1));
+        session.go_back(1, &base).unwrap();
+        // A catch that fails saves nothing, and A stays the newest save.
+        assert!(!session.would_publish(&base));
+        assert_eq!(session.persist(&base).unwrap(), 2);
+        assert_eq!(session.revision_save(2).unwrap(), with_a);
+        // A checkpoint made here belongs to the older save.
+        let id = session
+            .checkpoint("engine", 50, "here", &state(), &base)
+            .unwrap();
+        assert_eq!(receipt(&session.directory, &id).unwrap().save_revision, 1);
+
+        assert_eq!(session.persist(&with_b).unwrap(), 3);
+        assert!(!session.gone_back());
+        assert_eq!(session.revision_parent(3).unwrap(), Some(1));
+        assert_eq!(session.revision_parent(2).unwrap(), Some(1));
+        // Both read back after a fresh open, and both can be exported.
+        let directory = session.directory.clone();
+        drop(session);
+        let session = Session::open(&directory).unwrap();
+        assert_eq!((session.revision(), &session.save), (3, &with_b));
+        for (revision, save) in [(2, &with_a), (3, &with_b)] {
+            let path = session.export_revision(revision).unwrap();
+            assert_eq!(&fs::read(&path).unwrap(), save);
+            let receipt: serde_json::Value =
+                serde_json::from_slice(&fs::read(path.with_file_name("receipt.json")).unwrap())
+                    .unwrap();
+            assert_eq!(receipt["revision"], revision);
+        }
+        assert!(session.export_revision(4).is_err());
+        assert!(session.export_revision(0).is_err());
+    }
+
+    /// A copy of a session's folder does not take the finds of the original.
+    #[test]
+    fn only_the_session_that_was_hunted_in_settles_its_branches() {
+        let (scratch, session) = session("finds-copy");
+        let branch = super::super::branch_revision(&session, "crystal-branch-left").unwrap();
+        let dvs = Dvs::from_packed(A.1);
+        Session::open(&branch)
+            .unwrap()
+            .checkpoint("engine", 9, &label(A.0, &dvs), &state(), &session.save)
+            .unwrap();
+        let copy = scratch.0.join("sessions/copy");
+        fs::create_dir(&copy).unwrap();
+        for file in ["session.json", "game.gb", "working.sav"] {
+            fs::copy(session.directory.join(file), copy.join(file)).unwrap();
+        }
+        assert!(recover(&copy).unwrap().finds.is_empty());
+        assert!(branch.exists());
+        assert_eq!(recover(&session.directory).unwrap().finds.len(), 1);
+        assert!(!branch.exists());
+        // Under another name, with the original gone, it is the session.
+        assert!(recover(&copy).unwrap().finds.is_empty());
+    }
+
+    #[test]
+    fn going_back_needs_the_save_the_checkpoint_names() {
+        let (_scratch, mut session) = session("finds-back-wrong");
+        session.persist(&crystal_save(&[STARTER, A])).unwrap();
+        session.persist(&crystal_save(&[STARTER, A, B])).unwrap();
+        assert!(session.go_back(1, &crystal_save(&[STARTER, B])).is_err());
+        assert!(session.go_back(3, &crystal_save(&[STARTER])).is_err());
+        assert!(!session.gone_back());
+    }
 }
