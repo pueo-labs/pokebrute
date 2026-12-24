@@ -308,34 +308,45 @@ fn workers_play_games_of_their_own_and_a_found_wait_replays() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 #[ignore = "Requires the private LeafGreen ROM and built native bridge; see docs/development.md"]
 fn a_starter_saved_but_not_exported_is_exported_by_the_printed_command() {
     let scratch = Scratch::new("unexported");
     let session = scratch.session(None);
-    // A file where the exports go makes the export fail, and nothing else.
+    // Nothing can be written where the exports go.
+    use std::os::unix::fs::PermissionsExt;
     let exports = session.join("exports");
-    let _ = fs::remove_dir(&exports);
-    fs::write(&exports, "").unwrap();
+    let allow = |mode| fs::set_permissions(&exports, fs::Permissions::from_mode(mode)).unwrap();
+    fs::create_dir_all(&exports).unwrap();
+    allow(0o500);
     let (code, output, errors) = run(&[
         "starter-search",
         "--session",
         session.to_str().unwrap(),
+        "--target",
+        "best",
         "--attempts",
         "2",
         "--save",
         "best",
     ]);
+    allow(0o700);
     assert_eq!(code, 1);
-    assert!(output["export"].is_null() && output["export_error"].is_string());
+    assert!(
+        output["export"].is_null() && output["export_error"].is_string(),
+        "{errors}"
+    );
     assert!(output["report"]["best"].is_object());
     assert!(!errors.contains("was not saved"), "{errors}");
     let note = output["note"].as_str().unwrap();
     let (_, command) = note.split_once("pokebrute ").unwrap();
     assert!(command.starts_with("export "), "{note}");
-    fs::remove_file(&exports).unwrap();
-    let (code, _, errors) = run(&command.split(' ').collect::<Vec<_>>());
-    assert_eq!(code, 0, "{errors}");
+    let exported = Command::new(PROGRAM)
+        .args(command.split(' '))
+        .output()
+        .unwrap();
+    assert!(exported.status.success(), "{exported:?}");
     assert_eq!(fs::read_dir(&exports).unwrap().count(), 1);
 }
 
