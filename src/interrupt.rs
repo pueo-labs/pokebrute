@@ -92,6 +92,11 @@ mod signals {
 mod signals {
     pub struct Watch;
 
+    /// Nothing was taken over. This keeps one meaning for ending a watch.
+    impl Drop for Watch {
+        fn drop(&mut self) {}
+    }
+
     pub fn watch() -> Watch {
         Watch
     }
