@@ -539,6 +539,23 @@ mod tests {
     }
 
     #[test]
+    fn workers_are_tried_again_though_nothing_seemed_to_change() {
+        // Room for more appears, and the first worker is as fast as before.
+        for catches_up in [false, true] {
+            let speed = |at: f64, workers: usize| {
+                let most = if at < 60.0 { 1 } else { 16 };
+                270.0 * workers.min(most) as f64
+            };
+            let mut machine = Machine::new(speed, 1e9);
+            machine.catches_up = catches_up;
+            let done = admit(&mut machine, 8, 15);
+            assert_eq!(done.admitted, 8, "{}", done.reason);
+            let clock = machine.clock.as_secs_f64();
+            assert!((60.0..120.0).contains(&clock), "{clock}");
+        }
+    }
+
+    #[test]
     fn workers_that_catch_up_wake_on_a_full_machine_only_when_other_work_ends() {
         // The machine is shared: its speed swings by a third every minute.
         let speed = |at: f64, workers: usize| {
