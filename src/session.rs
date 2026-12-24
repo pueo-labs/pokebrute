@@ -5,15 +5,20 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
-    io::Write,
     path::{Path, PathBuf},
 };
 
 pub mod checkpoint;
+#[cfg(all(test, unix))]
+mod crash_tests;
+pub mod durable;
 pub mod keep;
 pub mod library;
 pub mod starter_result;
 mod store;
+
+pub use durable::write_new;
+pub use store::Skipped;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -80,11 +85,16 @@ fn prefix(game: Game) -> &'static str {
     }
 }
 
-pub fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    Ok(())
+/// Publish a new session's manifest, which is what makes it a session. It
+/// comes last, whole, and only once every file it speaks for is durable;
+/// then the session's own name is made durable.
+fn publish_manifest(directory: &Path, manifest: &Manifest) -> Result<()> {
+    durable::sync_directory(directory)?;
+    durable::replace(
+        &directory.join("session.json"),
+        &serde_json::to_vec_pretty(manifest)?,
+    )?;
+    durable::sync_parent(directory)
 }
 
 /// Create an isolated session. Without a save, the game starts from blank SRAM.
@@ -102,12 +112,12 @@ pub fn prepare(rom_path: &Path, save_path: Option<&Path>, root: &Path) -> Result
         }
         None => (None, game::blank_save(), None),
     };
-    fs::create_dir_all(root)?;
+    durable::create_dir_all(root)?;
     // Time, process id, and a per-process counter: two prepares in one
     // process within the same clock tick still get distinct sessions.
     let id = format!("{}-{}", prefix(game), store::unique_name()?);
     let directory = root.join(&id);
-    fs::create_dir(&directory)?;
+    durable::create_dir(&directory)?;
     write_new(&directory.join("game.gb"), &rom)?;
     if let Some(source) = &source {
         write_new(&directory.join("source.sav"), source)?;
@@ -121,11 +131,8 @@ pub fn prepare(rom_path: &Path, save_path: Option<&Path>, root: &Path) -> Result
         source_save: summary,
         parent: None,
     };
-    // Publish the manifest last. An interrupted import is not a usable session.
-    write_new(
-        &directory.join("session.json"),
-        &serde_json::to_vec_pretty(&manifest)?,
-    )?;
+    // An interrupted import is not a usable session.
+    publish_manifest(&directory, &manifest)?;
     Ok(fs::canonicalize(directory)?)
 }
 
@@ -155,10 +162,10 @@ pub fn branch(parent: &Path, checkpoint_id: &str, root: &Path) -> Result<(PathBu
     )?;
     // The starting SRAM is exactly the checkpoint's; it may hold partial game
     // writes that are not a valid save. Its hash is recorded as lineage.
-    fs::create_dir_all(root)?;
+    durable::create_dir_all(root)?;
     let id = format!("{}-branch-{}", prefix(game), store::unique_name()?);
     let directory = root.join(&id);
-    fs::create_dir(&directory)?;
+    durable::create_dir(&directory)?;
     write_new(&directory.join("game.gb"), &rom)?;
     write_new(&directory.join("working.sav"), &source.save)?;
     let copy = checkpoint::create(
@@ -190,11 +197,8 @@ pub fn branch(parent: &Path, checkpoint_id: &str, root: &Path) -> Result<(PathBu
             save_sha256: source.receipt.save_sha256,
         }),
     };
-    // Publish the manifest last. An interrupted branch is not a usable session.
-    write_new(
-        &directory.join("session.json"),
-        &serde_json::to_vec_pretty(&manifest)?,
-    )?;
+    // An interrupted branch is not a usable session.
+    publish_manifest(&directory, &manifest)?;
     Ok((fs::canonicalize(directory)?, copy))
 }
 
@@ -332,6 +336,31 @@ fn directory_size(path: &Path) -> u64 {
     size
 }
 
+const ACKNOWLEDGED: &str = "recovery-acknowledged.json";
+
+/// Entries in `revisions/` whose recovery the player has accepted.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Acknowledged {
+    schema_version: u32,
+    session_id: String,
+    entries: Vec<String>,
+}
+
+/// What this session has acknowledged. A record that is missing, unreadable,
+/// or another session's acknowledges nothing, so the notice is shown again.
+fn acknowledged(directory: &Path, session_id: &str) -> Acknowledged {
+    game::read_bounded(&directory.join(ACKNOWLEDGED), 1 << 20, "acknowledgment")
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Acknowledged>(&bytes).ok())
+        .filter(|record| record.schema_version == 1 && record.session_id == session_id)
+        .unwrap_or_else(|| Acknowledged {
+            schema_version: 1,
+            session_id: session_id.into(),
+            entries: Vec::new(),
+        })
+}
+
 pub struct Session {
     pub directory: PathBuf,
     pub manifest: Manifest,
@@ -426,12 +455,23 @@ impl Session {
                 }
             }
         }
-        let store = store::Store::open(
+        let mut store = store::Store::open(
             directory.join("revisions"),
             &manifest.session_id,
             game,
             save,
         )?;
+        store.set_acknowledged(&acknowledged(&directory, &manifest.session_id).entries);
+        // `prepare` may have been killed before it made the session's own name
+        // durable. A sessions folder that cannot be opened for reading cannot
+        // be flushed, and that must not keep a save from being opened.
+        if let Err(error) = durable::sync_parent(&directory)
+            && error
+                .downcast_ref::<std::io::Error>()
+                .is_none_or(|error| error.kind() != std::io::ErrorKind::PermissionDenied)
+        {
+            return Err(error);
+        }
         let save = store.save().to_vec();
         Ok(Self {
             directory,
@@ -465,8 +505,36 @@ impl Session {
         self.store.recovery()
     }
 
+    /// Accept the recovered revision while this session stays open.
     pub fn acknowledge_recovery(&mut self) {
         self.store.acknowledge_recovery();
+    }
+
+    /// The entries behind the recovery notice.
+    pub fn recovery_entries(&self) -> &[Skipped] {
+        self.store.skipped()
+    }
+
+    /// Accept the recovered revision and remember it, so that these entries
+    /// raise no notice on a later open. They are not touched, and an entry
+    /// that is not among them still raises one.
+    pub fn acknowledge_recovery_on_disk(&mut self) -> Result<()> {
+        if self.store.skipped().is_empty() {
+            return Ok(());
+        }
+        let mut record = acknowledged(&self.directory, &self.manifest.session_id);
+        record.entries.extend(
+            self.store
+                .skipped()
+                .iter()
+                .map(|skipped| skipped.entry.clone()),
+        );
+        durable::replace(
+            &self.directory.join(ACKNOWLEDGED),
+            &serde_json::to_vec_pretty(&record)?,
+        )?;
+        self.store.set_acknowledged(&record.entries);
+        Ok(())
     }
 
     /// Whether `persist` would write files for `save` or refuse it. This is
@@ -692,7 +760,7 @@ mod tests {
 
     /// A Crystal save that passes the save checks, with this party. Each
     /// member is a species and its two packed DV bytes.
-    fn crystal_save(party: &[(u8, [u8; 2])]) -> Vec<u8> {
+    pub(super) fn crystal_save(party: &[(u8, [u8; 2])]) -> Vec<u8> {
         let at = |address: usize| 0x2000 + address - 0xa000;
         let mut save = vec![0u8; game::SAVE_SIZE];
         save[at(0xa008)] = 99;
@@ -743,7 +811,7 @@ mod tests {
         session
     }
 
-    fn claim(species_index: u8, packed: [u8; 2], before_revision: u64) -> keep::Claim {
+    pub(super) fn claim(species_index: u8, packed: [u8; 2], before_revision: u64) -> keep::Claim {
         keep::Claim {
             method: "grass".into(),
             target: "species:16".into(),

@@ -29,8 +29,9 @@ fn main() {
     }
     match command.as_str() {
         "inspect" | "prepare" | "worker" | "smoke" | "starter-search" | "grind" | "hunt"
-        | "reach" | "travel" | "doctor" | "library" | "export" | "mcp" | "hunt-stats"
-        | "hunt-charts" | "cart-info" | "cart-dump" | "cart-verify" | "cart-write" => {}
+        | "reach" | "travel" | "doctor" | "library" | "export" | "recover" | "mcp"
+        | "hunt-stats" | "hunt-charts" | "cart-info" | "cart-dump" | "cart-verify"
+        | "cart-write" => {}
         #[cfg(feature = "desktop")]
         "play" => {}
         #[cfg(not(feature = "desktop"))]
@@ -136,7 +137,7 @@ fn run(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
             // newest one written. That is not exported as if it were.
             if let Some(recovery) = session.recovery() {
                 return Err(format!(
-                    "The newest saved revision could not be read, so nothing is exported: {recovery}. Open the session in the window and acknowledge the recovery first."
+                    "The newest saved revision could not be read, so nothing is exported: {recovery}. Run `pokebrute recover --session DIRECTORY` to see what was found and accept it."
                 )
                 .into());
             }
@@ -157,6 +158,36 @@ fn run(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
                 serde_json::to_string_pretty(&serde_json::json!({
                     "export": path.display().to_string(),
                     "receipt": receipt,
+                }))?
+            );
+        }
+        "recover" => {
+            let acknowledge = options.contains_key("--acknowledge");
+            let mut session = session::Session::open(Path::new(option("--session")?))?;
+            let notice = session.recovery().map(str::to_owned);
+            let found = session.recovery_entries().to_vec();
+            if acknowledge {
+                session.acknowledge_recovery_on_disk()?;
+            }
+            let next = match (&notice, acknowledge) {
+                (None, _) => "Nothing to acknowledge. The newest save opened normally.",
+                (Some(_), true) => {
+                    "Acknowledged. The session opens at this revision, and every entry listed is still on disk."
+                }
+                (Some(_), false) => {
+                    "Nothing was changed. To continue from this revision, run again with --acknowledge."
+                }
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "session": session.directory.display().to_string(),
+                    "revision": session.revision(),
+                    "save": session.game.inspect_save(&session.save).ok(),
+                    "recovery": notice,
+                    "entries": found,
+                    "acknowledged": notice.is_some() && acknowledge,
+                    "next": next,
                 }))?
             );
         }
@@ -204,6 +235,7 @@ Tools:
   library         List sessions and what each holds, as JSON (reads only)
   inspect         Read ROM and save files, emitting JSON summary
   export          Write the newest saved revision as a labeled save file
+  recover         Show what an interrupted save left, and accept the recovery
   smoke           Exercise basic title, menu, and save cycles in a worker
 
 Cartridge reader (GB Operator):
@@ -269,6 +301,16 @@ const COMMANDS: &[CommandSpec] = &[
         name: "export",
         usage: "Usage: pokebrute export --session DIRECTORY\n  --session DIRECTORY  Session to export. Required.\nWrite the newest saved revision as exports/NAME/save.sav with a receipt\nthat names the game, its 32768 bytes, and the clock handling, and print\nboth as JSON. Earlier exports are kept. Refused while a window or a\nworker owns the session, when no revision has been saved yet, and\nwhen the newest revision could not be read and an older one was\nrecovered. This does not write a cartridge.",
         options: &[value("--session"), flag("--help"), flag("-h")],
+    },
+    CommandSpec {
+        name: "recover",
+        usage: "Usage: pokebrute recover --session DIRECTORY [--acknowledge]\n  --session DIRECTORY  Session to look at. Required.\n  --acknowledge  Accept the recovered revision and remember that for the\n                 entries listed. Default: off, only report.\nAfter a power cut or a full disk, a session can hold an unfinished save\nor a revision that does not read back. It then opens at the newest valid\nrevision and waits for you to accept that. This prints that revision and\nthe entries behind the notice, as JSON. Nothing is deleted or moved, and\nanything found later needs its own acknowledgment. Refused while a window\nor a worker owns the session.",
+        options: &[
+            value("--session"),
+            flag("--acknowledge"),
+            flag("--help"),
+            flag("-h"),
+        ],
     },
     CommandSpec {
         name: "mcp",
@@ -762,14 +804,9 @@ fn cart_write(file: &Path, backup: &Path, options: &BTreeMap<String, String>) ->
         .into());
     }
     // The backup must survive a crash or power loss during the write.
-    let parent = backup
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
     let durable = (|| -> Result<()> {
-        for directory in [backup, parent] {
-            std::fs::File::open(directory)?.sync_all()?;
-        }
+        session::durable::sync_directory(backup)?;
+        session::durable::sync_parent(backup)?;
         // The backup on disk, not the copy in memory, is what a restore uses.
         let on_disk = std::fs::read(backup.join("cart-before.sav"))?;
         if on_disk.get(..current.len()) != Some(current.as_slice()) {
@@ -957,7 +994,7 @@ fn publish_dump(out: &Path, files: &[(&str, &[u8])]) -> Result<()> {
     let written = files
         .iter()
         .try_for_each(|(file, bytes)| session::write_new(&staging.join(file), bytes))
-        .and_then(|()| Ok(std::fs::File::open(&staging)?.sync_all()?));
+        .and_then(|()| session::durable::sync_directory(&staging));
     if let Err(error) = written {
         let _ = std::fs::remove_dir_all(&staging);
         return Err(error);
@@ -970,9 +1007,7 @@ fn publish_dump(out: &Path, files: &[(&str, &[u8])]) -> Result<()> {
         )
         .into());
     }
-    std::fs::rename(&staging, out)?;
-    std::fs::File::open(parent)?.sync_all()?;
-    Ok(())
+    session::durable::rename(&staging, out)
 }
 
 /// The GBA half of `cart-dump`: header, save chip from the ROM, the save

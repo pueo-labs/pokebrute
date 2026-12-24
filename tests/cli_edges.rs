@@ -291,6 +291,7 @@ fn short_help_matches_long_help_and_names_defaults() {
         "grind",
         "library",
         "export",
+        "recover",
         "mcp",
         "inspect",
         "smoke",
@@ -346,6 +347,32 @@ fn short_help_matches_long_help_and_names_defaults() {
     for line in grind_text.lines() {
         assert!(line.len() <= 80, "line exceeds 80 columns: {line}");
     }
+}
+
+#[test]
+fn recover_reports_by_default_and_refuses_an_ordinary_directory() {
+    let help = bin().args(["recover", "-h"]).output().unwrap();
+    assert!(help.status.success(), "{}", text(&help.stderr));
+    let help = text(&help.stdout);
+    for phrase in ["--acknowledge", "Default: off", "Nothing is deleted"] {
+        assert!(help.contains(phrase), "missing {phrase}\n{help}");
+    }
+    for line in help.lines() {
+        assert!(line.len() <= 80, "line exceeds 80 columns: {line}");
+    }
+    let directory = scratch();
+    for extra in [&[][..], &["--acknowledge"]] {
+        let output = bin()
+            .args(["recover", "--session", directory.to_str().unwrap()])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(text(&output.stderr).contains("not a PokeBrute session directory"));
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
+    }
+    fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]
