@@ -113,7 +113,7 @@ impl Wish {
             && !["Modest", "Timid", "Calm", "Docile"].contains(&nature)
         {
             return Err(format!(
-                "LeafGreen never gives a {nature} starter with six IVs of 31. It makes the nature and the IVs together, and six of 31 only come with Modest, Timid, Calm, or Docile."
+                "LeafGreen never gives a starter with six IVs of 31 and the nature {nature}. It makes the nature and the IVs together, and six of 31 only come with Modest, Timid, Calm, or Docile."
             )
             .into());
         }
@@ -640,4 +640,278 @@ fn continue_saved_game(driver: &mut impl SearchDriver) -> Result<()> {
         },
     )?;
     settle(driver)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        game::{gen3::tests::record, leafgreen::tests::Memory},
+        ledger::{self, Ledger},
+        observation::Observation,
+        routine::Driver,
+        testkit::Scratch,
+    };
+
+    const TRAINER: u32 = 0x0754_40b0;
+
+    fn starter(personality: u32, ivs: u32) -> Starter {
+        Starter::read(&record(4, personality, TRAINER, ivs))
+            .unwrap()
+            .0
+    }
+
+    /// A personality with this nature that is shiny for `TRAINER`, or is not.
+    fn personality(nature: usize, shiny: bool) -> u32 {
+        (0x1234_0000..)
+            .find(|&found| found as usize % 25 == nature && gen3::shiny(found, TRAINER) == shiny)
+            .unwrap()
+    }
+
+    #[test]
+    fn a_target_is_read_met_and_ranked() {
+        let wish = Wish::parse("shiny, Timid,total:120").unwrap();
+        assert_eq!((wish.shiny, wish.iv_total), (true, 120));
+        let timid = 10;
+        let high = 0x3fff_ffff;
+        assert!(starter(personality(timid, true), high).met(&wish));
+        assert!(!starter(personality(timid, true), 0).met(&wish));
+        assert!(!starter(personality(timid, false), high).met(&wish));
+        assert!(!starter(personality(11, true), high).met(&wish));
+        // A shiny that misses is kept before any starter that is not one.
+        let rank = |starter: Starter, wish| Roll::rank(&starter, wish);
+        let near = starter(personality(11, true), 0);
+        let plain = starter(personality(timid, false), high);
+        assert!(rank(near, Some(wish)) > rank(plain, Some(wish)));
+        // With no target only the IVs count.
+        assert!(rank(near, None) < rank(plain, None));
+
+        let value = serde_json::to_value(wish).unwrap();
+        assert_eq!(value["nature"], "Timid");
+        assert_eq!(serde_json::from_value::<Wish>(value).unwrap(), wish);
+    }
+
+    #[test]
+    fn a_target_the_game_cannot_give_is_refused_with_the_reason() {
+        for (text, reason) in [
+            ("total:187", "186 at most"),
+            ("adamant,total:186", "and the nature Adamant"),
+            ("shiny,shiny", "twice"),
+            ("timid,modest", "twice"),
+            ("total:1,total:2", "twice"),
+            ("perfect", "not a LeafGreen target"),
+            ("15,10,10,10", "not a LeafGreen target"),
+            ("", "not a LeafGreen target"),
+            ("total:x", "invalid digit"),
+        ] {
+            let error = Wish::parse(text).unwrap_err().to_string();
+            assert!(error.contains(reason), "{text}: {error}");
+        }
+        for text in [
+            "modest,total:186",
+            "total:186",
+            "adamant,total:185",
+            "shiny",
+        ] {
+            Wish::parse(text).unwrap();
+        }
+    }
+
+    /// The claim in `Wish::possible`, counted. The generator is written out
+    /// here only: no search uses it.
+    #[test]
+    #[ignore = "Counts all 4,294,967,296 random number states; seconds in a release build"]
+    fn six_perfect_ivs_have_four_natures() {
+        let next = |state: u32| state.wrapping_mul(1_103_515_245).wrapping_add(24_691);
+        let mut natures = Vec::new();
+        for state in 0..=u32::MAX {
+            let low = next(state);
+            let high = next(low);
+            let first = next(high);
+            if first >> 16 & 0x7fff == 0x7fff && next(first) >> 16 & 0x7fff == 0x7fff {
+                let personality = high & 0xffff_0000 | low >> 16;
+                natures.push(NATURES[personality as usize % 25]);
+            }
+        }
+        natures.sort_unstable();
+        assert_eq!(
+            natures,
+            ["Calm", "Docile", "Modest", "Modest", "Modest", "Timid"]
+        );
+    }
+
+    fn key() -> ledger::Key {
+        ledger::Key {
+            schema_version: ledger::SCHEMA_VERSION,
+            schedule_version: ledger::SCHEDULE_VERSION,
+            rom_sha256: "rom".into(),
+            engine: "engine".into(),
+            bridge_abi: 6,
+            bridge_sha256: "bridge".into(),
+            start_sha256: "start".into(),
+            state_sha256: Some("state".into()),
+            method: "starter/charmander".into(),
+        }
+    }
+
+    #[test]
+    fn a_ledger_line_names_the_trainer_and_is_read_back_whole() {
+        let scratch = Scratch::new("leafgreen-ledger");
+        let mine = starter(personality(3, true), 0x1234_5678 & 0x3fff_ffff);
+        // The same roll for another trainer is another starter.
+        let theirs = Starter {
+            trainer_id: 9,
+            ..mine
+        };
+        let game = Starter::GAME_DELAYS;
+        let mut ledger = Ledger::<Starter>::open(&scratch.0, &key()).unwrap();
+        ledger.add(vec![(0, Some(mine)), (1, None), (2, Some(mine))]);
+        ledger.add(vec![(game - 1, Some(mine)), (game, Some(theirs))]);
+        ledger.finish("budget", None);
+
+        let mut again = Ledger::<Starter>::open(&scratch.0, &key()).unwrap();
+        assert_eq!(
+            again.trainers(),
+            [(mine.trainer(), 0), (theirs.trainer(), 1)].into()
+        );
+        // Another trainer at a delay already played is a conflict.
+        again.add(vec![(0, Some(theirs)), (2, Some(mine))]);
+        let wish = Wish::parse("shiny").unwrap();
+        let done = again.finish("budget", Some(wish));
+        assert_eq!(
+            (done.damaged_lines, done.repeated, done.conflicts),
+            (0, 2, 1)
+        );
+        let total = done.cumulative;
+        assert_eq!((total.attempts, total.completed), (5, 4));
+        assert_eq!(total.distinct_outcomes, 2);
+        assert_eq!((total.shinies, total.first_met), (3, Some(1)));
+        let value = serde_json::to_value(total).unwrap();
+        assert_eq!(value["best"]["starter"]["personality"], mine.personality);
+        assert!(value["best"].get("dvs").is_none());
+    }
+
+    #[test]
+    fn a_damaged_ledger_line_is_not_read() {
+        let good = Starter::write_run(&[(0, Some(starter(77, 5)))]);
+        assert_eq!(Starter::read_run(&good).unwrap(), [Some(starter(77, 5))]);
+        let changed: [fn(&mut Run); 6] = [
+            |run| run.species = None,
+            |run| run.trainer = None,
+            |run| run.starters = None,
+            |run| run.starters.as_mut().unwrap().push('0'),
+            |run| run.starters = Some("0000004dffffffff".into()),
+            |run| run.dvs = Some("0000".into()),
+        ];
+        for change in changed {
+            let mut run = good.clone();
+            change(&mut run);
+            assert_eq!(Starter::read_run(&run), None, "{run:?}");
+            assert_eq!(Dvs::read_run(&run), None, "{run:?}");
+        }
+    }
+
+    /// Gives a party record some frames after B is first held.
+    struct Console {
+        memory: Memory,
+        frames: u64,
+        given: Option<([u8; 100], u64)>,
+        held: Vec<u8>,
+    }
+
+    impl Console {
+        fn new(given: Option<([u8; 100], u64)>) -> Self {
+            Self {
+                memory: Memory::blank(),
+                frames: 0,
+                given,
+                held: Vec::new(),
+            }
+        }
+    }
+
+    impl Driver for Console {
+        fn run(&mut self, _: &[Segment]) -> Result<Observation> {
+            Err("LeafGreen has no observation".into())
+        }
+
+        fn frames(&self) -> u64 {
+            self.frames
+        }
+    }
+
+    impl SearchDriver for Console {
+        fn game(&self) -> Game {
+            Game::LeafGreen
+        }
+
+        fn restore(&mut self, _: &str) -> Result<()> {
+            Ok(())
+        }
+
+        fn mark(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        fn rewind(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        fn idle(&mut self, frames: u64) -> Result<()> {
+            self.frames += frames;
+            Ok(())
+        }
+
+        fn checkpoint(&mut self, _: &str) -> Result<String> {
+            Ok(String::new())
+        }
+
+        fn play(&mut self, segments: &[Segment]) -> Result<()> {
+            for segment in segments {
+                self.held.push(segment.keys);
+                self.frames += u64::from(segment.frames);
+            }
+            if let Some((record, _)) = self.given.filter(|&(_, at)| self.frames >= at) {
+                self.memory.give(&record);
+            }
+            Ok(())
+        }
+
+        fn memory(&self) -> &[u8] {
+            &self.memory.0
+        }
+    }
+
+    #[test]
+    fn an_attempt_reads_the_chosen_starter_and_presses_only_b() {
+        let given = record(4, 99, TRAINER, 7);
+        let mut console = Console::new(Some((given, 5)));
+        let mut plan = Seen::default();
+        let choice = KantoStarter::Charmander;
+        let found = Starter::attempt(&mut console, choice, &mut plan).unwrap();
+        assert_eq!(found, starter(99, 7));
+        // It looks every two frames, and next time goes straight there.
+        assert_eq!(plan.0, Some(6));
+        assert!(console.held.iter().all(|&keys| keys == B || keys == 0));
+
+        let mut console = Console::new(Some((given, 0)));
+        let error = Starter::attempt(&mut console, KantoStarter::Squirtle, &mut plan);
+        assert!(error.unwrap_err().to_string().contains("not Squirtle"));
+        // A starter that never comes ends the attempt.
+        let mut console = Console::new(None);
+        assert!(Starter::attempt(&mut console, choice, &mut plan).is_err());
+    }
+
+    #[test]
+    fn a_step_that_does_not_happen_fails_with_what_was_seen() {
+        let mut console = Console::new(None);
+        let error = route_to_naming(&mut console).unwrap_err().to_string();
+        assert!(error.contains("naming screen did not open"), "{error}");
+        assert!(error.contains("callback"), "{error}");
+        assert!((12_000..12_100).contains(&console.frames));
+        assert!(save_in_game(&mut Console::new(None)).is_err());
+        let kept = starter(1, 1);
+        assert!(kept.save(&mut Console::new(None)).is_err());
+        assert!(kept.continued(&mut Console::new(None)).is_err());
+    }
 }

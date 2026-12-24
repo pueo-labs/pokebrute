@@ -3004,6 +3004,127 @@ mod tests {
         assert_eq!(report.stop_reason, "attempt budget exhausted");
     }
 
+    /// A stand-in game whose new games last ten delays. Game 2 has the
+    /// trainer of game 0, so it is the same game over again.
+    #[derive(
+        Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+    )]
+    struct Toy(Dvs);
+
+    impl From<Toy> for crate::proof::Values {
+        fn from(toy: Toy) -> Self {
+            toy.0.into()
+        }
+    }
+
+    impl Roll for Toy {
+        const FIELD: &'static str = "dvs";
+        const GAME_DELAYS: u32 = 10;
+        type Target = Target;
+        type Choice = ();
+        type Plan = ();
+        type Rank = (u32, u8);
+
+        fn met(&self, target: &Target) -> bool {
+            target.met(&self.0)
+        }
+        fn rank(&self, _: Option<Target>) -> Self::Rank {
+            score(&self.0)
+        }
+        fn is_shiny(&self) -> bool {
+            false
+        }
+        fn is_strongest_shiny(&self) -> bool {
+            false
+        }
+        fn describe(&self) -> String {
+            String::new()
+        }
+        fn write_run(outcomes: &[(u32, Option<Self>)]) -> ledger::Run {
+            ledger::Run::of_dvs(outcomes.iter().map(|(_, toy)| toy.map(|toy| toy.0)))
+        }
+        fn read_run(run: &ledger::Run) -> Option<Vec<Option<Self>>> {
+            Some(run.dvs()?.into_iter().map(|dvs| dvs.map(Toy)).collect())
+        }
+        fn plan(_: &mut impl SearchDriver, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn enter(
+            driver: &mut impl SearchDriver,
+            (): (),
+            base: &str,
+            game: u32,
+        ) -> Result<Option<u32>> {
+            driver.restore(base)?;
+            driver.idle(u64::from(game * 100))?;
+            Ok(Some(if game == 2 { 0 } else { game }))
+        }
+        fn attempt(driver: &mut impl SearchDriver, (): (), (): &mut ()) -> Result<Self> {
+            obtain(driver, &mut None).map(Toy)
+        }
+        fn save(&self, _: &mut impl SearchDriver) -> Result<()> {
+            Ok(())
+        }
+        fn saved_in(&self, _: crate::game::Game, _: &[u8]) -> Result<Option<u8>> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn a_search_of_several_new_games_passes_over_one_that_repeats() {
+        let progress = Progress::<Toy>::default();
+        let mut emulator = Emulator::default();
+        let report = search_from(&mut emulator, "base", (), 5, 20, None, &progress).unwrap();
+        let delays: Vec<u32> = report.attempts.iter().map(|a| a.delay).collect();
+        // Game 2 costs no attempt, so all twenty are played elsewhere.
+        assert_eq!(delays, (5..20).chain(30..35).collect::<Vec<_>>());
+        assert_eq!(progress.repeated_games(), 1);
+        for attempt in &report.attempts {
+            let (game, wait) = (attempt.delay / 10, attempt.delay % 10);
+            assert_eq!(attempt.dvs, Some(Toy(outcome(game * 100 + wait))));
+        }
+        // One restore for each of the four games entered.
+        assert_eq!(emulator.restores, 4);
+        // A delay replayed alone is the same attempt.
+        let once = std::iter::once(33);
+        let again = Progress::<Toy>::default();
+        let one = search_these(&mut emulator, "base", (), once, None, &again).unwrap();
+        assert_eq!(one.attempts[0], report.attempts[18]);
+    }
+
+    #[test]
+    fn workers_that_take_whole_games_never_share_a_delay() {
+        let progress = &Progress::<Toy> {
+            trainers: Mutex::new([(1, 1)].into()),
+            ..Progress::default()
+        };
+        let share = &Share::new(progress, 0, 300);
+        let taken: Vec<Vec<u32>> = thread::scope(|scope| {
+            let workers: Vec<_> = (0..8)
+                .map(|_| scope.spawn(move || share.delays().collect::<Vec<u32>>()))
+                .collect();
+            workers.into_iter().map(|w| w.join().unwrap()).collect()
+        });
+        assert!(share.over());
+        let games: Vec<BTreeSet<u32>> = taken
+            .iter()
+            .map(|delays| delays.iter().map(|delay| delay / 10).collect())
+            .collect();
+        for (index, own) in games.iter().enumerate() {
+            assert!(
+                games[index + 1..]
+                    .iter()
+                    .all(|other| own.is_disjoint(other))
+            );
+        }
+        let mut all = taken.concat();
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), 300);
+        // Another trainer's claim on a game already held is a repeat.
+        assert!(progress.claim(1, 1) && !progress.claim(1, 4) && progress.claim(9, 9));
+    }
+
     #[test]
     fn a_failing_worker_stops_without_using_up_the_search() {
         let mut emulator = Emulator {
