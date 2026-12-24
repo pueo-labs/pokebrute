@@ -301,7 +301,15 @@ const SEARCH_STARTERS: [&str; 6] = [
 const WILD: [&str; 3] = ["fight", "flee", "catch"];
 /// The played hunt methods.
 const HUNT_METHODS: [&str; 4] = ["grass", "fish", "headbutt", "odd-egg"];
-const REACH_STOPS: [&str; 5] = ["grass", "poke-balls", "old-rod", "headbutt", "day-care"];
+const REACH_STOPS: [&str; crate::game::CRYSTAL_STOPS.len()] = {
+    let mut names = [""; crate::game::CRYSTAL_STOPS.len()];
+    let mut index = 0;
+    while index < names.len() {
+        names[index] = crate::game::CRYSTAL_STOPS[index].0;
+        index += 1;
+    }
+    names
+};
 
 fn tool(
     name: &str,
