@@ -203,16 +203,16 @@ A checkpoint still opens only in the exact engine build that made it, so a check
 
 ### Nothing found is lost
 
-An audit on 2026-12-23 reproduced these losses on the commercial ROMs, or found them by reading the code. Each is fixed. All have a regression test except the last two, and the slow-disk case is tested at the protocol and was replayed by hand:
+An audit on 2026-12-23 reproduced these losses on the commercial ROMs, or found them by reading the code. Each is fixed, and so are the gaps an independent review then found in the first fixes. All have a regression test except these: the two starter-search report errors, the interrupted cartridge write, and opening a session on a slow disk. The slow automatic save is tested at the protocol and was replayed by hand:
 
 - A Red, Blue, or Yellow save made before the first Pokemon was not published, and nothing said so. An empty party is now a valid save, as in Crystal.
-- `hunt --catch` that ran out of balls, or could not start, lost the match and exited with status 0. Every match is now kept as a checkpoint before a ball is thrown, a match that is not sealed exits with an error, and `--checkpoint ID` opens the encounter again. The report's `next` field holds the whole command.
-- The default target, `perfect`, ran from every shiny below Attack 15. Any shiny now stops the hunt with `other shiny` and is kept as a checkpoint. It is not caught, because the catch was asked for the target. `--pass-shinies` runs from it. This covers the hunt; the scripted roads and the grind do not check for a shiny yet.
+- `hunt --catch` that ran out of balls, or could not start, lost the match and exited with status 0. Every match is now kept as a checkpoint before a ball is thrown, a match that is not sealed exits with an error, and `--checkpoint ID` opens the encounter again. The report's `next` field holds the whole command. A hunt opened from a checkpoint keeps each new match as its own checkpoint.
+- The default target, `perfect`, ran from every shiny below Attack 15. Any shiny now stops the hunt with `other shiny` and is kept as a checkpoint. It is not caught, because the catch was asked for the target. `--pass-shinies` runs from it. A shiny is also kept when the hunt would have stopped for another reason: a roaming Pokemon, a contest, a battle type or swarm that was not read. The report's `open` field starts the window at the encounter with `play --checkpoint ID`. An opponent whose DVs were not read is not kept. This covers the hunt; the scripted roads and the grind do not check for a shiny yet.
 - Each trial names the species, the DVs, and whether it was shiny.
-- An automatic save on a disk that took 1.8 s to flush was cut off by the five-second watchdog. The worker now says that it is publishing first (protocol 6), and that same replay publishes its save.
-- A revision whose directory flush failed after its rename stopped every later save in that session. The next save now finishes it, and still refuses to touch a revision with different contents.
-- A worker that died used up delays it had not played. Another worker now takes them.
-- A starter search whose final save or export failed printed no report. It is now printed with `export_error`.
+- An automatic save on a disk that took 1.8 s to flush was cut off by the five-second watchdog. The worker now says that it is publishing first (protocol 6), and that same replay publishes its save. The first request to a worker also gets the longer limit, because the session is opened then.
+- A revision whose directory flush failed after its rename stopped every later save in that session. The next save now flushes that revision, counts it, and follows it with its own. A name that holds anything else is left untouched and passed over.
+- A worker that died used up delays it had not played. Another worker now takes them. A delay that ends a second worker is recorded as failed, so one bad delay cannot end the search.
+- A starter search whose final save or export failed printed no report. It is now printed with `export_error`, and with `stop_error` when its worker did not stop cleanly.
 - After an interrupted cartridge write, the next one said the cartridge had progress since. It now names the interrupted write and the backup to restore.
 
 ### Worker admission

@@ -139,6 +139,35 @@ impl Store {
         )
     }
 
+    /// Move past a revision already on disk under the next number. An earlier
+    /// call renamed it into place and then could not flush the directory, so
+    /// this store never counted it. It holds the player's save: make it
+    /// durable and continue after it. A name that holds anything else is left
+    /// alone as evidence, and the next number is used.
+    fn catch_up(&mut self) -> Result<()> {
+        loop {
+            let path = self.root.join(format!("revision-{:020}", self.next));
+            match fs::symlink_metadata(&path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(error.into()),
+                Ok(_) => {}
+            }
+            let next = self
+                .next
+                .checked_add(1)
+                .ok_or("Save revision limit reached")?;
+            if let Ok((revision, bytes)) =
+                read_revision(&path, &self.session_id, self.game, self.next)
+            {
+                sync_directory(&path)?;
+                sync_directory(&self.root)?;
+                self.save = bytes;
+                self.head = Some(revision);
+            }
+            self.next = next;
+        }
+    }
+
     pub(super) fn persist(&mut self, bytes: &[u8]) -> Result<u64> {
         if self.recovery.is_some() {
             return Err("Acknowledge recovered progress before writing a new revision".into());
@@ -150,6 +179,10 @@ impl Store {
             return Ok(self.sequence());
         }
         let summary = self.game.inspect_save(bytes)?;
+        self.catch_up()?;
+        if self.game.same_progress(bytes, &self.save) {
+            return Ok(self.sequence());
+        }
         let next = self
             .next
             .checked_add(1)
@@ -374,6 +407,26 @@ mod tests {
         assert!(!behind.would_publish(&changed));
         changed[PROGRESS] = 8;
         assert_eq!(behind.persist(&changed).unwrap(), 2);
+
+        // The player saved something else before the next try, which is the
+        // usual case: the stopped revision is kept and the new one follows.
+        let mut later = open().unwrap();
+        changed[PROGRESS] = 10;
+        assert_eq!(open().unwrap().persist(&changed).unwrap(), 3);
+        changed[PROGRESS] = 11;
+        assert_eq!(later.persist(&changed).unwrap(), 4);
+        assert_eq!(later.revision(3).unwrap().1[PROGRESS], 10);
+        assert_eq!(later.revision(4).unwrap().0.parent, Some(3));
+        assert_eq!(open().unwrap().save()[PROGRESS], 11);
+        assert!(open().unwrap().recovery().is_none());
+
+        // A name that holds something else is passed over, not replaced.
+        let odd = scratch.0.join("revision-00000000000000000005");
+        fs::create_dir(&odd).unwrap();
+        fs::write(odd.join("save.sav"), b"not a save").unwrap();
+        changed[PROGRESS] = 12;
+        assert_eq!(later.persist(&changed).unwrap(), 6);
+        assert_eq!(fs::read(odd.join("save.sav")).unwrap(), b"not a save");
 
         // Different bytes under the same name are never adopted or replaced.
         let mut other = original.clone();

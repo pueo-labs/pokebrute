@@ -252,6 +252,9 @@ pub struct Progress {
     pub target_met: AtomicBool,
     /// Delays a worker took and did not play, for another worker to take.
     returned: Mutex<BTreeSet<u32>>,
+    /// Delays returned at any time. One that ends a second worker is a failed
+    /// attempt, so it cannot end them all.
+    ever_returned: Mutex<BTreeSet<u32>>,
     best: Mutex<Option<(u32, Dvs)>>,
     distinct: Mutex<BTreeSet<Dvs>>,
 }
@@ -1354,7 +1357,9 @@ fn run_attempts(
                     progress.target_met.store(true, Ordering::Release);
                 }
             }
-            Err(error) if !driver.alive() => {
+            Err(error)
+                if !driver.alive() && progress.ever_returned.lock().unwrap().insert(delay) =>
+            {
                 // The delay was not played, so it is not a failed attempt.
                 // Another worker takes it, or a later search does.
                 progress.returned.lock().unwrap().insert(delay);
@@ -1366,6 +1371,11 @@ fn run_attempts(
             Err(error) => {
                 failures += 1;
                 attempt.failure = Some(error.to_string());
+                if !driver.alive() {
+                    tally.failure = Some(format!(
+                        "delay {delay} ended a second worker and counts as failed: {error}"
+                    ));
+                }
                 progress.unreadable.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -2217,6 +2227,37 @@ mod tests {
         assert_eq!(progress.unreadable.load(Ordering::Relaxed), 0);
         assert_eq!(*progress.returned.lock().unwrap(), BTreeSet::from([3]));
         assert_eq!(next_batch_delay(0, &tally.attempts), 3);
+    }
+
+    #[test]
+    fn a_delay_that_ends_every_worker_is_tried_twice_and_then_failed() {
+        let progress = Progress::default();
+        let next = AtomicU32::new(0);
+        let mut attempts = Vec::new();
+        for _ in 0..3 {
+            let delays = std::iter::from_fn(|| {
+                let returned = progress.returned.lock().unwrap().pop_first();
+                returned.or_else(|| Some(next.fetch_add(1, Ordering::Relaxed)))
+            });
+            let mut emulator = Emulator {
+                fail_from: Some(3),
+                dies: true,
+                ..Emulator::default()
+            };
+            let slot = Slot::default();
+            attempts.extend(
+                run_attempts(&mut emulator, "base", delays, None, &progress, &slot, None).attempts,
+            );
+        }
+        // The second worker recorded delay 3; the third went on to delay 4.
+        let failed: Vec<u32> = attempts
+            .iter()
+            .filter(|attempt| attempt.failure.is_some())
+            .map(|attempt| attempt.delay)
+            .collect();
+        assert_eq!(failed, vec![3]);
+        assert_eq!(*progress.returned.lock().unwrap(), BTreeSet::from([4]));
+        assert_eq!(next_batch_delay(0, &attempts), 4);
     }
 
     #[test]
