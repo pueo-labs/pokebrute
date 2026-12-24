@@ -1694,16 +1694,47 @@ pub struct Parallel<'a> {
 enum Decision {
     Admit,
     Hold(String),
-    /// The newest worker added too little in one window; measure the same
+    /// The newest workers added too little in one window; measure the same
     /// count once more before deciding, since one window can be noisy.
     Confirm,
-    /// The newest worker added too little in two windows; retire it and hold.
+    /// The newest workers added too little in two windows; retire them and
+    /// hold.
     Retire(String),
 }
 
-/// Decide from measured throughput whether to admit another worker. A new
+/// How much of an average worker's throughput each new worker must add. Each
+/// worker waits through the delays the others take, so the later ones of a
+/// group always add less than the first, and a group is asked for less.
+fn worthwhile(added: u32) -> f64 {
+    if added == 1 { 0.5 } else { 0.2 }
+}
+
+/// Workers to start next: as many as are running, so that a search on a free
+/// host reaches full speed in a few windows. It is never more than the
+/// request, the CPU budget, or what the memory reading has room for beside
+/// the foreground's reserve, and always at least one.
+fn group(
+    running: usize,
+    requested: usize,
+    cpu_limit: usize,
+    memory: Option<MemorySample>,
+) -> usize {
+    let room = memory
+        .filter(|sample| sample.worker_resident > 0)
+        .map_or(usize::MAX, |sample| {
+            usize::try_from(sample.available / sample.worker_resident)
+                .unwrap_or(usize::MAX)
+                .saturating_sub(1)
+        });
+    running
+        .min(requested.min(cpu_limit).saturating_sub(running))
+        .min(room)
+        .max(1)
+}
+
+/// Decide from measured throughput whether to admit more workers. A new
 /// worker must add at least half of the average worker's throughput before
-/// it joined. One short window is measured again at the same count, and the
+/// it joined, and workers admitted together a fifth each. One short window is measured again at the same count, and the
 /// two windows are averaged; a worker is retired only when that average is
 /// still short, which means the host is saturated.
 fn decide(
@@ -1737,7 +1768,8 @@ fn decide(
     if let Some(previous) = before {
         let (baseline, _) = mean_at(previous.workers);
         let share = baseline / f64::from(previous.workers);
-        if measured - baseline < share / 2.0 {
+        let added = f64::from(current.workers - previous.workers);
+        if measured - baseline < share * added * worthwhile(current.workers - previous.workers) {
             if !confirming {
                 return Decision::Confirm;
             }
@@ -1777,7 +1809,7 @@ fn memory_limit(sample: MemorySample) -> Option<String> {
 
 /// Admission measures throughput over at least this long and 20 attempts per
 /// worker, and at most `MAX_WINDOW`.
-const MIN_WINDOW: Duration = Duration::from_secs(3);
+const MIN_WINDOW: Duration = Duration::from_secs(1);
 
 fn read_memory(read: Option<fn(u32) -> Option<MemorySample>>, slot: &Slot) -> Option<MemorySample> {
     let pid = slot.pid.load(Ordering::Acquire);
@@ -1901,16 +1933,23 @@ pub fn search_parallel(options: &Parallel, progress: &Progress) -> Result<Report
             }
             Admission::Measured => {
                 handles.push(spawn(0));
+                // The workers admitted last, measured and retired together.
+                let mut newest = 0..1;
                 loop {
-                    let newest = handles.len() - 1;
-                    // Measure once the newest worker has finished its first
+                    // Measure once each new worker has finished its first
                     // attempt, which includes its startup and plan learning.
-                    let running = || slots[newest].finished.load(Ordering::Relaxed) >= 1;
-                    if !wait_until(running, || over(&handles) || handles[newest].is_finished()) {
-                        if handles[newest].is_finished()
-                            && slots[newest].finished.load(Ordering::Relaxed) == 0
-                        {
-                            failed_startup += 1;
+                    let started = |index: usize| slots[index].finished.load(Ordering::Relaxed) >= 1;
+                    let running = || newest.clone().all(started);
+                    let lost = |handles: &[Handle<'_>]| {
+                        newest
+                            .clone()
+                            .filter(|&index| handles[index].is_finished() && !started(index))
+                            .count()
+                    };
+                    if !wait_until(running, || over(&handles) || lost(&handles) > 0) {
+                        let failed = lost(&handles);
+                        if failed > 0 {
+                            failed_startup += failed;
                             break "a worker failed during startup while admitting".to_owned();
                         }
                         break "the search ended while admitting".to_owned();
@@ -1931,17 +1970,23 @@ pub fn search_parallel(options: &Parallel, progress: &Progress) -> Result<Report
                         workers: u32::try_from(handles.len()).unwrap_or(u32::MAX),
                         attempts_per_second: f64::from(done) / from.elapsed().as_secs_f64(),
                     });
-                    let sample = read_memory(memory, &slots[newest]);
+                    let sample = read_memory(memory, &slots[newest.end - 1]);
                     if let Some(sample) = sample {
                         memory_available = Some(sample.available);
                         worker_resident = Some(sample.worker_resident);
                     }
                     match decide(&steps, workers, cpu_limit, sample) {
-                        Decision::Admit => handles.push(spawn(handles.len())),
+                        Decision::Admit => {
+                            let from = handles.len();
+                            newest = from..from + group(from, workers, cpu_limit, sample);
+                            handles.extend(newest.clone().map(spawn));
+                        }
                         Decision::Confirm => {}
                         Decision::Hold(reason) => break reason,
                         Decision::Retire(reason) => {
-                            slots[newest].retire.store(true, Ordering::Release);
+                            for slot in &slots[newest.clone()] {
+                                slot.retire.store(true, Ordering::Release);
+                            }
                             break reason;
                         }
                     }
@@ -2600,6 +2645,53 @@ mod tests {
         );
         assert!(tally.attempts.is_empty());
         assert_eq!(next.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn admission_doubles_within_every_budget() {
+        let memory = |available, worker_resident| {
+            Some(MemorySample {
+                available,
+                worker_resident,
+            })
+        };
+        let mut running = 1;
+        let mut counts = vec![running];
+        while running < 12 {
+            running += group(running, 12, 15, None);
+            counts.push(running);
+        }
+        assert_eq!(counts, vec![1, 2, 4, 8, 12]);
+        assert_eq!(group(8, 16, 15, None), 7);
+        // Room for five more, with one kept for the foreground.
+        assert_eq!(group(8, 16, 15, memory(600, 100)), 5);
+        // `decide` holds before this point; a single worker is the floor.
+        assert_eq!(group(8, 16, 15, memory(100, 100)), 1);
+        assert_eq!(group(4, 16, 15, memory(1 << 40, 0)), 4);
+
+        let step = |workers, attempts_per_second| AdmissionStep {
+            workers,
+            attempts_per_second,
+        };
+        // Measured on Crystal: 1,041 a second with 4, 1,531 with 8.
+        assert_eq!(
+            decide(&[step(4, 1041.0), step(8, 1531.0)], 16, 15, None),
+            Decision::Admit
+        );
+        // Seven more that add nothing are all retired, after a second look.
+        assert_eq!(
+            decide(&[step(8, 1531.0), step(15, 1542.0)], 16, 15, None),
+            Decision::Confirm
+        );
+        assert!(matches!(
+            decide(
+                &[step(8, 1531.0), step(15, 1542.0), step(15, 1560.0)],
+                16,
+                15,
+                None
+            ),
+            Decision::Retire(_)
+        ));
     }
 
     #[test]
