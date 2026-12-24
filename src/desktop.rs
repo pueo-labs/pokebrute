@@ -459,6 +459,8 @@ fn select_renderer() -> Result<()> {
         .backend_name("winit".into())
         .renderer_name("software".into())
         .select()?;
+    // Linux desktops identify a window by this ID. Without it the ID is empty.
+    slint::set_xdg_app_id("pokebrute")?;
     Ok(())
 }
 
