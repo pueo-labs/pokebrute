@@ -38,13 +38,13 @@ The attempt count to the first shiny follows a geometric distribution, so luck m
 
 Crystal 1.1 from the owner's cartridge, the pre-starter save read with `cart-dump`, on a Linux laptop (Ryzen 7 7840U, 16 threads) with 12 workers (`--admission fixed`), 2026-12-23.
 
-| Starter | Target | Attempts | Time | Per second | Found at | Chance by then | DVs |
+| Starter | Target | Attempts | Time | Per second | Found at delay | Chance by then | DVs |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | Cyndaquil | shiny | 9,750 | 184 s | 53.0 | 9,740 | 0.70 | 2/10/10/10 |
 | Chikorita | shiny | 3,545 | 46 s | 77.7 | 3,530 | 0.35 | 10/10/10/10 |
 | Totodile | `shiny:15,10,10,10` | 16,659 | 228 s | 73.0 | 16,647 | 0.22 | 15/10/10/10 |
 
-The Totodile hunt passed two ordinary shinies on the way, Attack 3 at attempt 6,096 and Attack 10 at 9,557, and kept going until the strongest one. Its chance-by-then is for the strongest shiny, whose odds are 1 in 65,536, so it was a lucky hunt: about one in 4.5 finds it that soon. Over the three hunts' 29,954 attempts the game rolled 5 shinies, against 3.7 expected. Attempts include the few in flight when the target was met. The rate depends on the host's load and power state: the Chikorita run had the machine to itself.
+The Totodile hunt passed two ordinary shinies on the way, Attack 3 at attempt 6,096 and Attack 10 at 9,557, and kept going until the strongest one. Its chance-by-then is for the strongest shiny, whose odds are 1 in 65,536, so it was a lucky hunt: about one in 4.5 finds it that soon. Over the three hunts' 29,954 attempts the game rolled 5 shinies, against 3.7 expected. Attempts include the few in flight when the target was met. Delays count from 0, so the [hunt analysis](hunt-analysis.md), which counts attempts from 1, lists each find one higher. The rate depends on the host's load and power state: the Chikorita run had the machine to itself.
 
 Every export was replayed from a fresh boot: the strongest Totodile's save reopened identically and decoded as a level 5 shiny Totodile with DVs 15/10/10/10. The Cyndaquil save was written to the cartridge with `cart-write`. `cart-verify` found 0 differing bytes, and a new `cart-dump` decoded the shiny Cyndaquil in the party.
 

@@ -3,7 +3,7 @@
 These files contain earlier Crystal automation experiments. They are retained for reference and are not supported entry points for the planned PokéBrute application.
 
 - `crystal_brute_purist.py` explores a cartridge-save workflow. Its file-copy commands and placeholder paths do not implement direct GB Operator hardware control.
-- The numbered/copy Python files and ZIP archive preserve earlier script variants.
+- The numbered/copy Python files preserve earlier script variants.
 - `crystel_brute_purist_readme.txt` points to the current save-transfer documentation.
 - `bench mark idea.txt` records the revised benchmark criteria without unmeasured throughput claims.
 

@@ -1,6 +1,6 @@
 # Architecture proposal
 
-Updated: 2026-09-24. Status: target architecture with an implemented Rust worker, session, checkpoint, observation, and routine layer for Yellow. The [development guide](development.md) describes the implemented C ABI, worker protocol, and evidence; remaining interfaces below are proposals.
+Updated: 2026-12-23. Status: target architecture with an implemented Rust worker, session, checkpoint, observation, and routine layer for Red, Blue, Yellow, and Crystal 1.1. The [development guide](development.md) describes the implemented C ABI, worker protocol, and evidence; remaining interfaces below are proposals.
 
 The design supports a live co-player, starter selection, and shiny hunting through the same session engine. The user owns the controller; automation operates within an objective and can be interrupted. Yellow is the first game, running on the selected mGBA original-ROM runtime. Gen1Recomp is a deferred optional presentation track. The [product design](../DESIGN.md) defines the experience and the [specification](specification.md) defines required behavior.
 
@@ -64,7 +64,7 @@ Use a layered reader:
 
 The adapter decides which data is available. Memory reads still need correct addresses, bank selection, decoding, and game-state preconditions. A model producing syntactically valid JSON can still describe the wrong scene.
 
-Observation schema 4 is implemented for Yellow (`src/observation.rs`, decoded in `src/game/observe.rs`). <!-- current:observation_schema --> An abbreviated example of its shape:
+Observation schema 4 is implemented for Yellow, for Red and Blue through the Yellow reader, and for Crystal (`src/observation.rs`, decoded in `src/game/observe.rs` and `src/game/observe_crystal.rs`). <!-- current:observation_schema --> An abbreviated example of its shape:
 
 ```json
 {
@@ -135,7 +135,7 @@ The decision call must have finite deadlines (measure a local model's latency on
 
 Exactly one owner may issue inputs to a session: the user or the agent. Taking over cancels the current routine, releases held buttons, invalidates pending decisions, and admits manual input without waiting for inference or network completion. Measure latency against the agreed control budget. Handing back creates a fresh observation and checks whether the prior objective still makes sense.
 
-Initial routines are implemented for Yellow (new-game setup, dialogue, settling after warps, tile walking, continuing a saved game, and saving through the start menu); see [development](development.md#yellow-starter-search). Extend them to pathfinding over a decoded collision map, healing, and battle actions. Each routine has preconditions, a maximum frame/action budget, observable completion, and a recovery outcome. Replace fixed sleep sequences with state checks. Pause instead of endlessly repeating failed navigation.
+Initial routines are implemented for Yellow (new-game setup, dialogue, settling after warps, tile walking, continuing a saved game, and saving through the start menu); see [development](development.md#yellow-starter-search). Pathfinding over a decoded collision map (`src/walk.rs`), healing, and battle actions (`src/grind.rs`, `src/hunt.rs`) followed. Each routine has preconditions, a maximum frame/action budget, observable completion, and a recovery outcome. Replace fixed sleep sequences with state checks. Pause instead of endlessly repeating failed navigation.
 
 Keep local controls responsive during model inference. Show actual observed outcomes in the event timeline. Any generated narration must be based on that timeline and must not claim to expose a model's internal reasoning.
 
@@ -161,7 +161,7 @@ Keep three distinct artifacts:
 
 Write new exports to a temporary file, validate them, then publish atomically where the filesystem supports it. Maintain a manifest with hashes, game/build identity, parent, and intended destination. Handle RTC metadata explicitly. Playback can append RTC data, which its documentation says can affect compatibility with other emulators. [RTC behavior](https://www.epilogue.co/support/playing-games/real-time-clock)
 
-The implemented Yellow store uses complete staged directories for both revisions and exports. See [save preservation](save-safety.md) for exact publication, recovery, and shutdown behavior. `src/session.rs` and its store module are the canonical persistence path. Protected encounter checkpoints and discovery guards remain required before hunting can be enabled.
+The implemented store uses complete staged directories for both revisions and exports. See [save preservation](save-safety.md) for exact publication, recovery, and shutdown behavior. `src/session.rs` and its store module are the canonical persistence path. Starter and encounter hunts are enabled and save a match through the game's menu, with a sealed keep for a caught wild match; a durable discovery guard is still open (see [save preservation](save-safety.md)).
 
 Workers must have independent paths and writer locks even if they start from the same backup. Diversify attempts through gameplay/input timing and audit repeated sequences. Global scheduling includes CPU load, available memory, rendering cost, and local model capacity. Protect the foreground session's responsiveness.
 

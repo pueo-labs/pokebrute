@@ -438,7 +438,7 @@ pub fn tools() -> Vec<Value> {
         tool(
             "grind",
             "Raise the Yellow party lead",
-            "Yellow and Blue. The local scripted co-player battles on Route 1 until the lead reaches the target level, healing with Mom or at the Viridian Pokemon Center. The controller comes back, with the game left as it is, when the lead faints, a move that does not fit is offered, the battle budget is hit, or a catch cannot be made.",
+            "Red, Blue, and Yellow. The local scripted co-player battles on Route 1 until the lead reaches the target level, healing with Mom or at the Viridian Pokemon Center. The controller comes back, with the game left as it is, when the lead faints, a move that does not fit is offered, the battle budget is hit, or a catch cannot be made.",
             false,
             &["session", "target_level", "max_battles"],
             |p| {
@@ -477,7 +477,7 @@ pub fn tools() -> Vec<Value> {
         tool(
             "travel",
             "Walk one segment of Yellow",
-            "Yellow and Blue. Walk between Route 1, Viridian City, and its Pokemon Center. center heals there and stops at the door. The controller comes back when the lead faints or a move is offered.",
+            "Red, Blue, and Yellow. Walk between Route 1, Viridian City, and its Pokemon Center. center heals there and stops at the door. The controller comes back when the lead faints or a move is offered.",
             false,
             &["session", "to", "max_seconds"],
             |p| {
@@ -1424,9 +1424,16 @@ mod tests {
         (server, sink)
     }
 
+    /// Every complete reply line so far. A background call writes its line
+    /// in several pieces, so the last line can still be partway written; it
+    /// is read once its newline arrives, as a client on a pipe reads it.
     fn replies(sink: &Sink) -> Vec<Value> {
         let bytes = sink.0.lock().unwrap().clone();
-        String::from_utf8(bytes)
+        let complete = bytes
+            .iter()
+            .rposition(|&byte| byte == b'\n')
+            .map_or(0, |end| end + 1);
+        String::from_utf8(bytes[..complete].to_vec())
             .unwrap()
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())

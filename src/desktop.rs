@@ -353,7 +353,7 @@ fn tasks(
             ("Needs a Pokémon first.".to_owned(), false)
         }
         (Game::Crystal, _) => (
-            "Co-play routes are written for Yellow and Blue so far.".to_owned(),
+            "Co-play routes are written for Red, Blue, and Yellow so far.".to_owned(),
             false,
         ),
     };

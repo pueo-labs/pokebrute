@@ -1,6 +1,6 @@
 # Save preservation and recovery
 
-Updated: 2026-12-16. This describes the implemented SRAM store and the
+Updated: 2026-12-23. This describes the implemented SRAM store and the
 remaining protection work. A cartridge save records the last in-game save;
 it does not preserve the current battle or every frame of unsaved play.
 
@@ -14,7 +14,7 @@ it does not preserve the current battle or every frame of unsaved play.
 | `revisions/revision-N/` | Published revision: `save.sav` plus `receipt.json`; N is a zero-padded 20-digit sequence |
 | `revisions/.pending-*/` | Unfinished publication, never selected for play or automatically deleted |
 | `keeps/keep-N/` | Sealed keep: `keep.json` names the save before an encounter, the published revision N after the in-game save, and the four DVs. Published once and never rewritten |
-| `exports/GAME-ID/` | Separate cartridge SRAM and receipt, named for the game (`yellow` or `crystal`); use its `save.sav` for the intended transfer workflow |
+| `exports/GAME-UNIQUE/` | Separate cartridge SRAM and receipt, named for the game (`red`, `blue`, `yellow`, or `crystal`) and a unique suffix; use its `save.sav` for the intended transfer workflow |
 | `checkpoints/checkpoint-ID/` | Immutable runtime checkpoint: raw engine `state.bin`, the SRAM captured with it, and a receipt binding session, ROM, engine build, model, frame, and hashes (schema 2 adds the origin of a branched copy). Never exported as a cartridge save |
 
 A branch session (`GAME-branch-ID`, session schema 3) starts from another
@@ -105,9 +105,47 @@ Before autonomous hunting, implement and test:
 4. Independently verifiable backup/restore and power-loss tests on every advertised
    filesystem/platform. Multiple local revisions do not replace external backups.
 5. A kept discovery records the revision before the encounter, the revision after
-   the in-game save, and the observed DVs. The application does not write a
-   cartridge. An export receipt names the byte length and whether a clock footer
+   the in-game save, and the observed DVs. A cartridge is written only by
+   `cart-write` (below). An export receipt names the byte length and whether a clock footer
    was left on the source backup.
 
-Yellow has no native shiny presentation. No shiny detector or automated hunt is
-enabled; this SRAM foundation is not completed discovery protection.
+Gen 1 has no shiny presentation; Red, Blue, and Yellow hunts target DVs that
+are shiny once traded to Gen 2. Starter hunts and Crystal encounter hunts are
+enabled: a match is saved in the game through its own menu, and a caught wild
+match is sealed as a keep over two revisions. That is not yet the durable
+discovery guard in item 2.
+
+## Never losing a save
+
+Every write path backs up, checks, writes, and reads back, and refuses rather
+than guesses. Details and the review that drove them are in the
+[development guide](development.md#never-losing-a-save). In short:
+
+- A worker that loses its controller publishes its last save before it exits,
+  and waits up to 60 seconds to do so. "Saved" is reported only after the
+  revision is published and read back.
+- Restoring or rewinding to a checkpoint is refused when it would roll back a
+  newer save, or discard an in-game save that is not published yet. Branch a
+  new session from the checkpoint instead.
+- A search copy is removed only after the kept save is confirmed to hold the
+  kept Pokemon, and never while it holds revisions, exports, or keeps, or while
+  a worker still has it open.
+
+## Cartridges
+
+`pokebrute cart-dump` reads a cartridge's save twice and requires the two reads
+to agree, and reads the ROM until every packet agrees twice. `cart-write`
+replaces a Game Boy save only after these steps:
+
+1. The ROM is a supported build and the file is a valid save for it.
+2. The cartridge still holds the save the file was made from, or
+   `--replace-progress` is given.
+3. A run without `--confirm` writes nothing and prints a plan and a code
+   derived from both saves, the ROM, and the cartridge.
+4. With the code, the current cartridge save (and its clock) is written to a
+   new backup directory, synced, and read back from disk.
+5. The save is written, read back twice, and must equal the file.
+
+Restore with `cart-write --save BACKUP/cart-before.sav`. The clock, the ROM,
+and the reader's settings are never written. See the
+[cartridge reader guide](development.md#gb-operator-cartridge-reader).
