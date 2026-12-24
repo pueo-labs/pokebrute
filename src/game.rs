@@ -121,6 +121,11 @@ impl Game {
 
     /// Identify a ROM by its exact SHA-256.
     pub fn identify(rom: &[u8]) -> Result<Game> {
+        // Unit tests of the session store need a ROM and may not hold one.
+        #[cfg(test)]
+        if rom == tests::SYNTHETIC_CRYSTAL {
+            return Ok(Game::Crystal);
+        }
         let hash = sha256(rom);
         Game::ALL
             .into_iter()
@@ -727,8 +732,12 @@ pub fn make_valid_yellow_save() -> Vec<u8> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Stands in for a Crystal ROM in unit tests of the session store. Not
+    /// game data, and not accepted outside this crate's unit tests.
+    pub(crate) const SYNTHETIC_CRYSTAL: &[u8] = b"synthetic stand-in, not a ROM";
 
     #[test]
     fn synthetic_valid_yellow_save_passes_inspection() {

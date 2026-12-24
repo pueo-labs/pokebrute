@@ -277,6 +277,18 @@ pub fn hunt_odd_egg(
     target: Target,
     budget: u64,
 ) -> Result<EggHunt> {
+    hunt_odd_egg_over(driver, target, budget, 0..MAX_ATTEMPTS, &mut |_, _| {})
+}
+
+/// `hunt_odd_egg` over exactly these delays, in this order. `tried` gets each
+/// delay as it is played, with the egg if one was read.
+pub fn hunt_odd_egg_over(
+    driver: &mut impl SearchDriver,
+    target: Target,
+    budget: u64,
+    delays: impl Iterator<Item = u32>,
+    tried: &mut dyn FnMut(u32, Option<&Seen>),
+) -> Result<EggHunt> {
     hunt::admit(Game::Crystal, Method::OddEgg)?;
     hunt::admit_target(Method::OddEgg, target)?;
     if budget == 0 {
@@ -309,7 +321,7 @@ pub fn hunt_odd_egg(
     let mut reading = None;
     let mut failures = 0;
     let mut made = 0;
-    for delay in 0..MAX_ATTEMPTS {
+    for delay in delays {
         if driver.frames() >= limit {
             break;
         }
@@ -321,6 +333,7 @@ pub fn hunt_odd_egg(
                 failures = 0;
                 egg.delay = delay;
                 seen.push(egg);
+                tried(delay, Some(&egg));
                 let read = Reading {
                     species_index: Some(egg.species_index),
                     dvs: Some(egg.dvs),
@@ -341,6 +354,9 @@ pub fn hunt_odd_egg(
             }
             Err(error) => {
                 failures += 1;
+                if driver.alive() {
+                    tried(delay, None);
+                }
                 log.note(
                     trial(&standing, Verdict::Unreadable, Outcome::Unreadable),
                     None,

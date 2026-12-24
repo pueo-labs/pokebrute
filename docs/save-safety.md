@@ -13,9 +13,13 @@ it does not preserve the current battle or every frame of unsaved play.
 | `writer.lock` | OS exclusive lock held for the session owner's lifetime |
 | `revisions/revision-N/` | Published revision: `save.sav` plus `receipt.json`; N is a zero-padded 20-digit sequence |
 | `revisions/.pending-*/` | Unfinished publication, never selected for play or automatically deleted |
+| `recovery-acknowledged.json` | Entries in `revisions/` whose recovery was accepted with `pokebrute recover --acknowledge`. The entries themselves stay |
 | `keeps/keep-N/` | Sealed keep: `keep.json` names the save before an encounter, the published revision N after the in-game save, and the four DVs. Published once and never rewritten |
 | `exports/GAME-UNIQUE/` | Separate cartridge SRAM and receipt, named for the game (`red`, `blue`, `yellow`, or `crystal`) and a unique suffix; use its `save.sav` for the intended transfer workflow |
 | `checkpoints/checkpoint-ID/` | Immutable runtime checkpoint: raw engine `state.bin`, the SRAM captured with it, and a receipt binding session, ROM, engine build, model, frame, and hashes (schema 2 adds the origin of a branched copy). Never exported as a cartridge save |
+| `ledger/KEY.jsonl` | What hunts from one start have played: delays or frames with the DVs met. Append-only, and not a save: losing it costs only replays (see [the hunt ledger](development.md#the-hunt-ledger)) |
+| `proofs/proof-ID/` | Immutable proof of a find: every input from power-on and the starting save, which can hold the player's name (see [proofs of a find](development.md#proofs-of-a-find)). A branch that holds one is not removed |
+| `routes/CHECKPOINT/` | How a checkpoint was reached from power-on: the starting save and the inputs, so that a find made from it later can be proven |
 
 A branch session (`GAME-branch-ID`, session schema 3) starts from another
 session's checkpoint. Its manifest records the parent session, checkpoint, and
@@ -41,7 +45,8 @@ leaves the original files unchanged. Old standalone exports remain intact.
 
 All writers use the session store. New revisions are staged in the same parent
 directory, written with exclusive creation, flushed, and read back. The complete
-directory is renamed into place only after both files match their inputs. Prior
+directory is renamed into place only after both files match their inputs, and the
+directory holding the new name is flushed before the save is reported. Prior
 published directories are never rewritten. Unchanged saves create no new revision.
 There is no automatic pruning or retention cap; disk exhaustion pauses progress
 and requires intervention rather than deleting older copies.
@@ -66,16 +71,43 @@ valid revision, or the validated starting save if none remain valid.
 If newer revisions are invalid or unfinished publications exist, start paused
 with a recovery message. `Resume recovered save` acknowledges the rollback before
 enabling play. Damaged files stay available for inspection; future sequence
-numbers skip them. Unfinished evidence can require acknowledgment on subsequent
-opens. Never delete it merely to dismiss the warning. Copy the complete session
-before attempting manual repair, and keep independent backups outside this store.
+numbers skip them. The window's acknowledgment lasts for that opening, so the same
+evidence asks again next time. Without the window, `pokebrute recover --session DIR`
+prints the recovered revision and the entries behind the notice, and changes
+nothing. With `--acknowledge` it records those entries as accepted, and they raise
+no further notice; a new one still does. Never delete evidence merely to dismiss
+the warning. Copy the complete session before attempting manual repair, and keep
+independent backups outside this store.
 
 The native helper is process-isolated, not sandboxed. Writer locks coordinate
 PokéBrute processes; they do not defend against another program tampering with
 the same files. File flushes and rename recovery have been exercised on Windows.
-Unix directory flushes are implemented; host evidence is tracked separately.
-Sudden power loss, hardware failure, filesystem faults, and malicious modification
-are not covered by a guarantee of recovery.
+Hardware failure, filesystem faults, and malicious modification are not covered by
+a guarantee of recovery. Power loss is covered only as far as the next section says.
+
+## Power loss
+
+On Linux and macOS, every write the session store reports as done has had its file
+contents and each new directory entry flushed first: sessions, branches, revisions,
+checkpoints, exports, keeps, and starter receipts. A test in the ordinary suite
+(`src/session/crash_tests.rs`) records those writes and rebuilds each disk state that
+POSIX allows after a power cut between any two of them. In all of them:
+
+- everything acknowledged is present and correct;
+- anything not yet acknowledged is absent, marked unfinished, or valid;
+- every visible session opens, and can save again once any notice is accepted.
+
+Removing a needed flush makes the test fail.
+
+This is a model, not a pulled plug. It does not prove anything about:
+
+- bugs in a real filesystem or kernel, or mount options that weaken flushes;
+- drives and enclosures that report a flush they did not make;
+- torn writes in general. Contents not yet flushed are tried whole, empty, as zeros,
+  and cut in half, and data already flushed is assumed to stay intact;
+- Windows, where file contents are flushed but directories are not.
+
+Keep independent backups.
 
 ## Evidence and next gates
 
@@ -103,7 +135,8 @@ Before autonomous hunting, implement and test:
 3. Acquisition, in-game saving, export/reload verification, and an explicit
    distinction between a protected opportunity and an owned shiny.
 4. Independently verifiable backup/restore and power-loss tests on every advertised
-   filesystem/platform. Multiple local revisions do not replace external backups.
+   filesystem/platform. The model above covers the store's own write order; no real
+   filesystem has been cut off. Multiple local revisions do not replace external backups.
 5. A kept discovery records the revision before the encounter, the revision after
    the in-game save, and the observed DVs. A cartridge is written only by
    `cart-write` (below). An export receipt names the byte length and whether a clock footer

@@ -1,4 +1,4 @@
-use super::write_new;
+use super::durable::{self, sync_directory, write_new};
 use crate::{
     Result,
     game::{self, Game},
@@ -23,6 +23,16 @@ pub struct Revision {
     pub save_sha256: String,
 }
 
+/// One entry in the revision store that open passed over.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Skipped {
+    /// Its name under `revisions/`.
+    pub entry: String,
+    pub reason: String,
+}
+
+const UNFINISHED: &str = "unfinished publication";
+
 /// The owning Session must hold its writer lock for this store's entire lifetime.
 pub(super) struct Store {
     root: PathBuf,
@@ -31,6 +41,7 @@ pub(super) struct Store {
     head: Option<Revision>,
     next: u64,
     save: Vec<u8>,
+    skipped: Vec<Skipped>,
     recovery: Option<String>,
 }
 
@@ -44,15 +55,25 @@ impl Store {
         // Session::open validates the baseline for its kind: an import matches its
         // summary, a new game is blank SRAM, and a branch matches its lineage hash.
         // Only checksum-valid saves are ever published as revisions.
-        fs::create_dir_all(&root)?;
+        if !root.is_dir() {
+            durable::create_dir(&root)?;
+        }
+        // A process killed between a rename and its flush leaves an entry that
+        // is here to read but not yet durable. Play continues from what is read
+        // here, so it is made durable first, along with the store's own name.
+        sync_directory(&root)?;
+        durable::sync_parent(&root)?;
         let mut entries = BTreeMap::new();
-        let mut interrupted = 0;
+        let mut skipped = Vec::new();
         for entry in fs::read_dir(&root)? {
             let entry = entry?;
             let name = entry.file_name();
             let name = name.to_str().ok_or("Non-UTF8 entry in revision store")?;
             if name.starts_with(".pending-") {
-                interrupted += 1;
+                skipped.push(Skipped {
+                    entry: name.into(),
+                    reason: UNFINISHED.into(),
+                });
                 continue;
             }
             let sequence: u64 = name
@@ -74,9 +95,9 @@ impl Store {
             head: None,
             next,
             save: baseline,
+            skipped,
             recovery: None,
         };
-        let mut rejected = 0;
         for (sequence, path) in entries.iter().rev() {
             match read_revision(path, session_id, game, *sequence) {
                 Ok((revision, bytes)) => {
@@ -84,16 +105,43 @@ impl Store {
                     store.save = bytes;
                     break;
                 }
-                Err(_) => rejected += 1,
+                Err(error) => store.skipped.push(Skipped {
+                    entry: format!("revision-{sequence:020}"),
+                    reason: error.to_string(),
+                }),
             }
         }
-        if rejected > 0 || interrupted > 0 {
-            store.recovery = Some(format!(
-                "Recovered revision {}: {rejected} newer invalid and {interrupted} unfinished publications remain untouched. Review before resuming.",
-                store.sequence()
-            ));
-        }
+        store.notice();
         Ok(store)
+    }
+
+    /// Set the recovery notice from the entries still to be acknowledged.
+    fn notice(&mut self) {
+        let interrupted = self
+            .skipped
+            .iter()
+            .filter(|skipped| skipped.reason == UNFINISHED)
+            .count();
+        let rejected = self.skipped.len() - interrupted;
+        self.recovery = (!self.skipped.is_empty()).then(|| {
+            format!(
+                "Recovered revision {}: {rejected} newer invalid and {interrupted} unfinished publications remain untouched. Review before resuming.",
+                self.sequence()
+            )
+        });
+    }
+
+    /// Entries open passed over that nobody has acknowledged on disk.
+    pub(super) fn skipped(&self) -> &[Skipped] {
+        &self.skipped
+    }
+
+    /// Drop entries acknowledged earlier from the notice. Any other entry
+    /// still raises it.
+    pub(super) fn set_acknowledged(&mut self, entries: &[String]) {
+        self.skipped
+            .retain(|skipped| !entries.contains(&skipped.entry));
+        self.notice();
     }
 
     pub(super) fn save(&self) -> &[u8] {
@@ -289,7 +337,7 @@ pub(super) fn unique_name() -> Result<String> {
 /// complete directory. Never mutate committed directories or clean up evidence.
 /// Returns the published directory.
 pub(super) fn publish(root: &Path, name: &str, files: &[(&str, &[u8])]) -> Result<PathBuf> {
-    fs::create_dir_all(root)?;
+    durable::create_dir_all(root)?;
     let target = root.join(name);
     match fs::symlink_metadata(&target) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -305,7 +353,7 @@ pub(super) fn publish(root: &Path, name: &str, files: &[(&str, &[u8])]) -> Resul
         Ok(_) => return Err("Save publication target already exists".into()),
     }
     let pending = root.join(format!(".pending-{}", unique_name()?));
-    fs::create_dir(&pending)?;
+    durable::create_dir(&pending)?;
     for (file, bytes) in files {
         write_new(&pending.join(file), bytes)?;
     }
@@ -317,8 +365,7 @@ pub(super) fn publish(root: &Path, name: &str, files: &[(&str, &[u8])]) -> Resul
     sync_directory(&pending)?;
     // The session lock excludes cooperating writers; committed target directories
     // are nonempty, so rename cannot replace a previously published result.
-    fs::rename(&pending, &target)?;
-    sync_directory(root)?;
+    durable::rename(&pending, &target)?;
     Ok(target)
 }
 
@@ -333,16 +380,6 @@ fn holds(directory: &Path, files: &[(&str, &[u8])]) -> bool {
             game::read_bounded(&directory.join(file), bytes.len(), "published file")
                 .is_ok_and(|found| found == *bytes)
         })
-}
-
-pub(super) fn sync_directory(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    fs::File::open(path)?.sync_all()?;
-    // Rust has no portable Windows directory-flush primitive. File contents are
-    // flushed above; sudden power-loss durability still needs platform evidence.
-    #[cfg(not(unix))]
-    let _ = path;
-    Ok(())
 }
 
 #[cfg(test)]

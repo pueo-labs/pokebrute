@@ -1,0 +1,148 @@
+//! The file operations every durable write goes through.
+//!
+//! Flushing a file makes its contents durable, not its name: a new entry, or
+//! a rename, survives a power cut for certain only after the directory that
+//! holds it is flushed too. `sync_parent` is that step, and each function
+//! here that publishes a name ends with it. Functions that only stage say so.
+//!
+//! Test builds also record each operation, after it succeeds, so that
+//! `crash_tests` can rebuild the disk states a power cut could leave.
+
+use crate::Result;
+use std::{
+    fs::{self, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
+};
+
+/// Create a file that must not exist and flush its contents. The name is not
+/// durable until its directory is flushed: finish with `sync_directory`.
+pub fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    #[cfg(all(test, unix))]
+    record::push(record::Op::Create(path.into()));
+    file.write_all(bytes)?;
+    #[cfg(all(test, unix))]
+    record::push(record::Op::Data(path.into(), bytes.into()));
+    file.sync_all()?;
+    #[cfg(all(test, unix))]
+    record::push(record::Op::SyncFile(path.into()));
+    Ok(())
+}
+
+/// Create a directory that must not exist. Its name is not durable until its
+/// parent is flushed: finish with `sync_parent` or `rename`.
+pub(super) fn create_dir(path: &Path) -> std::io::Result<()> {
+    fs::create_dir(path)?;
+    #[cfg(all(test, unix))]
+    record::push(record::Op::CreateDir(path.into()));
+    Ok(())
+}
+
+/// Create a directory and any missing parents, each one durable on return.
+/// A directory that is already there costs no flush.
+pub(super) fn create_dir_all(path: &Path) -> Result<()> {
+    if path.is_dir() {
+        return Ok(());
+    }
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        create_dir_all(parent)?;
+    }
+    match create_dir(path) {
+        // Another process made it first, and may not have flushed it yet.
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => {}
+        made => made?,
+    }
+    sync_parent(path)
+}
+
+/// Write a whole file beside `target`, then rename it into place: after a
+/// power cut `target` is absent or the earlier file, or it is this one.
+pub(super) fn replace(target: &Path, bytes: &[u8]) -> Result<()> {
+    let name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("A published file needs a name")?;
+    // Created new, so a link planted at the name is never followed.
+    let staged = target.with_file_name(format!(".pending-{name}-{}", super::store::unique_name()?));
+    write_new(&staged, bytes)?;
+    rename(&staged, target)
+}
+
+/// Rename within one directory and make the new name durable.
+pub fn rename(from: &Path, to: &Path) -> Result<()> {
+    fs::rename(from, to)?;
+    #[cfg(all(test, unix))]
+    record::push(record::Op::Rename(from.into(), to.into()));
+    sync_parent(to)
+}
+
+/// Make the entry at `path` durable by flushing the directory that holds it.
+pub fn sync_parent(path: &Path) -> Result<()> {
+    sync_directory(&parent(path))
+}
+
+fn parent(path: &Path) -> PathBuf {
+    match path.parent() {
+        Some(parent) if parent.as_os_str().is_empty() => PathBuf::from("."),
+        Some(parent) => parent.into(),
+        None => path.into(),
+    }
+}
+
+/// Make every entry in a directory durable.
+pub fn sync_directory(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    fs::File::open(path)?.sync_all()?;
+    // Rust has no portable Windows directory-flush primitive. File contents are
+    // flushed above; sudden power-loss durability still needs platform evidence.
+    #[cfg(not(unix))]
+    let _ = path;
+    #[cfg(all(test, unix))]
+    record::push(record::Op::SyncDir(path.into()));
+    Ok(())
+}
+
+/// The operations this thread performed, in order. Test builds only.
+#[cfg(all(test, unix))]
+pub(super) mod record {
+    use std::{cell::RefCell, path::PathBuf, rc::Rc};
+
+    #[derive(Clone, Debug)]
+    pub enum Op {
+        CreateDir(PathBuf),
+        Create(PathBuf),
+        Data(PathBuf, Rc<[u8]>),
+        SyncFile(PathBuf),
+        SyncDir(PathBuf),
+        Rename(PathBuf, PathBuf),
+    }
+
+    thread_local! {
+        static LOG: RefCell<Option<Vec<Op>>> = const { RefCell::new(None) };
+    }
+
+    pub fn push(op: Op) {
+        LOG.with_borrow_mut(|log| {
+            if let Some(log) = log {
+                log.push(op);
+            }
+        });
+    }
+
+    pub fn start() {
+        LOG.set(Some(Vec::new()));
+    }
+
+    /// How many operations are recorded so far.
+    pub fn len() -> usize {
+        LOG.with_borrow(|log| log.as_ref().map_or(0, Vec::len))
+    }
+
+    pub fn stop() -> Vec<Op> {
+        LOG.take().unwrap_or_default()
+    }
+}

@@ -75,7 +75,18 @@ exists only on the server.
 - `travel` (Red, Blue, Yellow): walks between Route 1, Viridian City, and its Pokemon
   Center.
 - `starter_search`: tries starter timings in isolated copies. The user's
-  save changes only with `keep_best: true`. Ask first.
+  save changes only with `keep_best: true`. Ask first. Calling it again
+  goes on where the last call stopped. In the result, `ledger.new` is what
+  this call added and `ledger.cumulative.attempts` is every distinct
+  attempt so far: quote that one for luck, and never add calls together.
+  A `hunt` in grass, water, or a tree replays the same trials from the same
+  save, and `ledger.repeated` counts them; ask for more `frames` to go on.
+- `proof` in a `hunt` or `starter_search` result names a folder with
+  every input from power-on. It shows that those inputs on that ROM and
+  engine from that save give that Pokemon, and nothing about who played,
+  how many tries it took, or whether it is legitimate. Do not call it
+  verified until the user has run the printed `pokebrute verify` command.
+  Its `start.sav` can hold the player's name: say so before it is shared.
 - `export`: writes the newest saved revision as `save.sav` with a receipt.
 
 Every played tool needs an explicit budget (`frames`, `max_battles`,

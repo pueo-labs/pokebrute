@@ -5,11 +5,7 @@ use crate::{
     game::{self, Dvs, Game},
 };
 use serde::{Deserialize, Serialize};
-use std::{
-    fs,
-    io::Write,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 pub const SCHEMA_VERSION: u32 = 1;
 
@@ -96,26 +92,9 @@ impl StarterResultReceipt {
 }
 
 pub fn save(directory: &Path, receipt: &StarterResultReceipt) -> Result<PathBuf> {
-    fs::create_dir_all(directory)?;
+    super::durable::create_dir_all(directory)?;
     let target = directory.join("starter-result.json");
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_nanos());
-    let temp = directory.join(format!(
-        ".pending-starter-result-{}-{nanos}",
-        std::process::id()
-    ));
-    let bytes = serde_json::to_vec_pretty(receipt)?;
-    // Created new, so a link planted at the name is never followed.
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp)?;
-    file.write_all(&bytes)?;
-    file.sync_all()?;
-    fs::rename(&temp, &target)?;
-    // Without this a power cut can undo the rename on some filesystems.
-    super::store::sync_directory(directory)?;
+    super::durable::replace(&target, &serde_json::to_vec_pretty(receipt)?)?;
     Ok(target)
 }
 
@@ -147,6 +126,7 @@ pub fn load(directory: &Path) -> Result<Option<StarterResultReceipt>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn starter_result_receipt_round_trips() {

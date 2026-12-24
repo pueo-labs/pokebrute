@@ -96,6 +96,11 @@ pub fn summarize(label: &str, report: &Report) -> HuntSummary {
             .map(|(index, _)| index + 1)
             .min()
     });
+    // In a resumed run the find took the attempts of the earlier runs too.
+    let found_at = report
+        .ledger
+        .as_ref()
+        .map_or(found_at, |ledger| ledger.cumulative.first_met);
     let chance_by_then = match (target_odds, found_at) {
         (Some(p), Some(found)) if p > 0.0 => Some(1.0 - (1.0 - p).powf(f64::from(found))),
         _ => None,

@@ -44,6 +44,8 @@ Nine hunts spread across the range, as fair dice should. The two resumed hunts w
 
 A worker does not reboot the game. It keeps the moment before the choice in memory and waits only the extra frames for each new delay, so an attempt costs a fraction of a second. All hunts used 12 workers on the same laptop. Yellow ran at 16.5 attempts a second against about 70 for Blue and Crystal, and the two resumed runs, far out in delays, were slower than the hunts from delay 0; neither difference has been measured to a cause yet.
 
+These hunts were made before 2026-12-23. Searches now start at the last press before the game rolls the starter and run about 25 times as many attempts per second; see [attempt cost](development.md#attempt-cost).
+
 ## Are the dice fair?
 
 ![Repeated DVs against fair dice](charts/repeats.svg)

@@ -55,6 +55,8 @@ pub struct UiDriver<'a> {
     pub rom: Option<&'a [u8]>,
     /// The sentence shown while the routine runs; the lead's summary follows.
     pub activity: &'static str,
+    /// Play as fast as the worker allows instead of at the chosen speed.
+    pub rush: bool,
 }
 
 impl UiDriver<'_> {
@@ -124,7 +126,12 @@ impl pokebrute::routine::Driver for UiDriver<'_> {
                 usize::from(segment.frames),
             ));
         }
-        let speed = self.state.lock().unwrap().speed.max(1) as usize;
+        let speed = if self.rush {
+            // Still short enough that a key press stops it at once.
+            120
+        } else {
+            self.state.lock().unwrap().speed.max(1) as usize
+        };
         let mut chunks: Vec<&[u8]> = keys.chunks(speed).collect();
         // The observed final request needs at least two frames.
         if chunks.len() >= 2 && chunks[chunks.len() - 1].len() < 2 {
@@ -182,7 +189,9 @@ impl pokebrute::routine::Driver for UiDriver<'_> {
             }
             observation = current.or(observation);
             let period = Duration::from_nanos(16_742_706 * chunk.len() as u64 / speed as u64);
-            thread::sleep(period.saturating_sub(started.elapsed()));
+            if !self.rush {
+                thread::sleep(period.saturating_sub(started.elapsed()));
+            }
         }
         observation.ok_or_else(|| "Empty schedule".into())
     }
@@ -404,6 +413,7 @@ pub fn co_play(
         game,
         rom,
         activity: "Grinding on Route 1",
+        rush: false,
     };
     let result = (|| -> Result<pokebrute::grind::Report> {
         let mut start = pokebrute::routine::settle(&mut driver, 2000)?;
@@ -580,6 +590,7 @@ pub fn hunt(
         game,
         rom: files.rom,
         activity: "Walking to the starter",
+        rush: false,
     };
     let result = run_hunt(&mut driver, files, request);
     let epoch = driver.epoch;
@@ -744,6 +755,7 @@ pub fn keep_recorded(
         game,
         rom: files.rom,
         activity: "Receiving the starter",
+        rush: false,
     };
     let result = (|| -> Result<(String, String)> {
         let receipt = starter_result::load(files.session)?
@@ -790,6 +802,11 @@ fn run_hunt(
         Game::Crystal => search::route_to_crystal_starter(driver, request.starter)?,
         Game::Red | Game::Blue => search::route_to_kanto_starter(driver, request.kanto)?,
     };
+    // Finding the point to search from plays the dialogue a few times.
+    driver.rush = true;
+    let approached = search::approach_roll(driver);
+    driver.rush = false;
+    approached?;
     let base = driver.checkpoint(search::BASE_LABEL)?;
     let state = driver.state;
     let mut first_delay = 0;
@@ -1050,6 +1067,7 @@ mod tests {
             game: Game::Yellow,
             rom: None,
             activity: "Testing",
+            rush: false,
         }
     }
 
