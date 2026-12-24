@@ -620,7 +620,7 @@ fn red_bulbasaur_search_saves_and_survives_a_fresh_boot() {
 }
 
 #[test]
-#[ignore = "Requires the private Red fixtures under .local/fixtures/blue"]
+#[ignore = "Requires the private Red fixtures under .local/fixtures/red"]
 fn a_red_save_reads_as_red() {
     let project = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let rom = fs::read(project.join(".local/fixtures/red/red.gb")).unwrap();

@@ -181,12 +181,12 @@ impl Game {
                 ),
                 cannot(
                     "co-play",
-                    "Co-play routes are written for Yellow and Blue so far.",
+                    "Co-play routes are written for Red, Blue, and Yellow so far.",
                 ),
                 can("starter search", "The starter's DVs in Elm's lab."),
                 can(
                     "shiny hunt",
-                    "The starter in Elm's lab, and wild grass on Route 29.",
+                    "The starter, the Odd Egg, and wild grass, fishing, and headbutt encounters.",
                 ),
                 can("export", "A 32,768-byte cartridge save with a receipt."),
             ],

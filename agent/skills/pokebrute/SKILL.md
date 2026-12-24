@@ -1,6 +1,6 @@
 ---
 name: pokebrute
-description: Drive PokeBrute, a local co-player for the user's own Pokemon Yellow or Crystal 1.1 ROM. Use when the user asks to check a PokeBrute install, list sessions or what a save holds, walk to a route, hunt wild Pokemon, grind a level, search starter DVs, or export a save file for a cartridge.
+description: Drive PokeBrute, a local co-player for the user's own Pokemon Red, Blue, Yellow, or Crystal 1.1 ROM (English). Use when the user asks to check a PokeBrute install, list sessions or what a save holds, walk to a route, hunt wild Pokemon, grind a level, search starter DVs, or export a save file for a cartridge.
 ---
 
 # PokeBrute
@@ -33,8 +33,9 @@ exists only on the server.
    (and a save path, if they have one) to create one. Ask the user for the
    paths. Never guess a ROM path and never download a ROM.
 3. Read `capabilities` on the session. It says what this build supports
-   and why not. Crystal has hunting and shiny Pokemon. Yellow has co-play
-   on Route 1 and no shiny Pokemon.
+   and why not. Crystal has encounter hunts and shiny Pokemon. Red, Blue,
+   and Yellow have co-play on Route 1 and no shiny Pokemon in the game; their
+   shiny targets are DVs that become shiny once traded to Gen 2.
 4. Run one bounded step, read the whole result, then decide the next one.
 5. `export` when the user wants the save file.
 
@@ -69,9 +70,9 @@ exists only on the server.
   (for the Odd Egg, by the rest of the Day-Care Man's talk), an
   in-game save, and a keep record. Ask the user before setting `catch`:
   it spends their Poke Balls and saves their game.
-- `grind` (Yellow): battles on Route 1 until the lead reaches
+- `grind` (Red, Blue, Yellow): battles on Route 1 until the lead reaches
   `target_level`, healing on the way.
-- `travel` (Yellow): walks between Route 1, Viridian City, and its Pokemon
+- `travel` (Red, Blue, Yellow): walks between Route 1, Viridian City, and its Pokemon
   Center.
 - `starter_search`: tries starter timings in isolated copies. The user's
   save changes only with `keep_best: true`. Ask first.
@@ -129,7 +130,9 @@ the user what happened.
 - No savestate frame search. A hunt plays real encounters from a saved
   game.
 - No cartridge upload. `export` writes a file. The user carries it to
-  their own dumper software, after backing up the cartridge's save there.
+  the cartridge themselves: with `pokebrute cart-write` on their own
+  command line, which backs up first, or with their dumper's software.
+  Never run `cart-write` or any `cart-` command for them.
 - No claim that a kept Pokemon is legitimate or tournament legal. A keep
   record says what was preserved and from which saves. Say only that.
 - No button stream. If a step you want has no command, say so. Do not

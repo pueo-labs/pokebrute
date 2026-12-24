@@ -1,89 +1,106 @@
 # PokéBrute
 
-PokéBrute is a planned Pokémon co-player for your own game and save. Hand over the controller to make progress, search for a better starter, or hunt a shiny. Watch the game live and take control whenever you want.
+**Find the perfect starter or a shiny, in your own game, through play alone.** Pull the save off your cartridge, let PokéBrute play thousands of attempts for you in an emulator, and put the result back on your cartridge to keep playing.
 
-**Status: version 0.4.0 is a source-only development preview.** <!-- current:version --> The Linux build and the synthetic suite, including `pokebrute doctor` and a generated test ROM, passed on Omarchy 4.0.4 (Arch Linux, Ryzen 7 7840U) in October 2026. Headless gameplay on Linux was verified on 2026-12-23: the private native fixture suite (17 tests, Crystal and Yellow) passed on Omarchy (Ryzen 7 7840U) with cartridge dumps read by `cart-dump`. The desktop window on Linux has not been inspected. Windows gameplay evidence is recorded in the [development guide](docs/development.md). Build it from that guide; there are no binary packages. It includes a native game view with audio, isolated emulator workers, keyboard and gamepad controls, 1x/2x/4x speed, pause/resume, save inspection, checked SRAM export, deterministic runtime checkpoints, and memory-assisted game-state observation. A headless Yellow starter search runs through ordinary gameplay: it finds Pikachu candidates by exact DVs, keeps the best one, saves it in the game, and exports a verified save. A local scripted co-player (no model or network) can grind the party lead to a target level on Route 1, walk into Viridian City, heal with Mom or at the Viridian Pokemon Center, and save the result. It states whether it will fight, flee, or catch wild Pokemon, and it gives the controller back when the lead faints or a move is offered. Crystal 1.1 sessions, save validation (including Gen 2 shininess), deterministic checkpoints, memory-assisted observation, and navigation also work. A parallel Crystal shiny starter hunt found a shiny Cyndaquil, saved it in the game, and verified it after a fresh boot. The desktop window now runs the starter search too: the co-player walks to the starter, background copies search, and you keep, extend, or discard the result, which is saved in your game only if you keep it. A scripted Crystal grass walker chooses flee or hold from an observation and records the time of day and the Repel counter. A Crystal wild hunt now runs end to end on the commercial ROM: from a blank cartridge the co-player fetches the game's first Poke Balls, catches a matched Route 29 Pokemon, saves in the game, and seals a keep record that names the save before the encounter, the save after, and the four DVs. That record says what was preserved. It does not say the Pokemon is legitimate. The co-player can also play a blank Crystal cartridge through the first badge to the Old Rod, on through the second badge to Headbutt in Ilex Forest, and on to the Day Care on Route 34. A fishing hunt, a headbutt hunt, and an Odd Egg hunt have each been played and sealed on the commercial ROM from those stops. The Odd Egg is 14 in 100 shiny and is hunted like the starter, from a checkpoint in front of the Day-Care Man. Other stationary gifts and breeding are still ahead. The same session is the shiny-hunting platform, the co-player, and a read-only collection. A further game needs its own adapter. The pinned runtime can host Game Boy, Game Boy Color, and Game Boy Advance; the queue is in the [roadmap](ROADMAP.md#played-hunts-and-proof-recorded-2026-12-16). Broader co-play and a supported application release are still ahead. The historical Crystal scripts have known problems documented in the [prototype review](docs/legacy-review.md).
+![The PokéBrute desktop window playing Pokémon Crystal, with a shiny Cyndaquil in the team panel](docs/images/desktop-crystal.png)
 
-See the [development guide](docs/development.md) to build and run the current integration. `pokebrute library` and the Library screen list what each session's saved revisions hold, read only. An agent can use the same bounded commands through `pokebrute mcp`, a local server over standard input and output, with the skill and plugin in `agent/`; it has no tool that edits a save. Valid in-game saves are preserved as immutable revisions and reopened automatically; recovery from damaged newer revisions requires acknowledgment. [Save protection](docs/save-safety.md) describes the limits: checkpoint lineage, shiny discovery protection, complete progress round trips, and model integration remain unfinished.
+> **Status: version 0.4.0 is a source-only development preview.** <!-- current:version --> There are no binary packages yet; build it from the [development guide](docs/development.md). Windows and Linux have gameplay evidence; macOS is built and tested in CI only. See [what works today](#what-works-today) and the [roadmap](ROADMAP.md).
 
 ## Earned by play, never edited
 
-PokéBrute does what a patient player does, thousands of times faster: save, try, check, and repeat until the game gives what you want. It never writes a Pokémon, its stats, or any other value into a save, and it does not manipulate the random number generator. Every Pokémon it keeps is one the game itself produced in ordinary play, saved through the game's own menu. It is the same thing you could do by hand, only quicker. This applies to every game it supports. A target the game cannot produce through play is reported as not found, never filled in. See [how a shiny hunt works](docs/shiny-hunting.md) and the [analysis of every hunt so far](docs/hunt-analysis.md), with charts.
+PokéBrute does what a patient player does, thousands of times faster: save, try, check, and repeat until the game gives you what you want. It never writes a Pokémon, its stats, or any other value into a save, and it does not manipulate the random number generator. Every Pokémon it keeps is one the game produced in ordinary play and saved through the game's own menu. A target the game cannot produce is reported as not found, never filled in. This applies to every game it supports. See [how a shiny hunt works](docs/shiny-hunting.md).
 
-Your cartridge's data is protected the same way: every write is backed up first, checked before and after, and refused when anything looks wrong.
+Your saves get the same care. Every write is backed up first, checked before and after, and refused when anything looks wrong. See [save protection](docs/save-safety.md).
 
-## Three ways to play
+## What works today
 
-| Mode | Your objective | Intended behavior |
+| | What it does | Games |
 | --- | --- | --- |
-| Play together | Train a team, finish a route, or work toward the next badge | Play the actual game, show progress, and let you take over without waiting for a model response. Begin with bounded grinding tasks before expanding story coverage. |
-| Find a starter | Meet stat requirements or keep the best candidate within an attempt budget | Generate candidates through gameplay, evaluate the game's actual rules, and preserve promising results. |
-| Shiny hunt | Find a specified encounter, starter, or hatched Pokémon | Run a verified hunt, recognize the result, protect a discovery, and save after obtaining it. |
+| **Starter hunt** | Replays the moment you receive your starter until it has perfect stats or is shiny, then saves it in the game. It defaults to the best the game can give and runs as many parallel workers as your computer can handle. You can also ask for any shiny or for minimum stats. | Red, Blue, Yellow, Crystal |
+| **Wild hunt** | Walks grass, fishes, headbutts trees, or collects the Odd Egg until it finds the target, then catches the Pokémon and saves. | Crystal |
+| **Co-player** | Plays for you: levels your lead Pokémon on Route 1, walks to Viridian and heals, or plays a new Crystal game through two badges to the Day Care. It gives the controller back whenever you want it. | Red, Blue, Yellow, Crystal |
+| **Cartridge reader** | Dumps a cartridge's game, save, and clock through an Epilogue GB Operator. It writes a hunted save back only after a backup, and confirms it byte for byte. | Game Boy and Color (read and write), Game Boy Advance (read) |
+| **Desktop window** | Shows the live game with sound, keyboard and gamepad controls, 1x to 4x speed, and a team panel. It can run a starter search in the background while you keep playing. | Yellow and Crystal (Red and Blue not yet inspected) |
+| **Agent tools** | `pokebrute mcp` gives a local AI agent the same bounded commands. None of them edits a save. | All of the above |
 
-All three planned modes share game sessions, controller handoff, save backups, and a live view. Shiny hunting targets a configurable 1-16 simultaneous sessions, with higher counts available when tested resource budgets permit them. The main view follows a selected session. The current interface runs one session; the parallel hunt scheduler is a later milestone.
+Supported builds are English Red, Blue, and Yellow, and Crystal 1.1, identified by exact ROM hash. Other builds are refused. Details and evidence for each feature are in the [development guide](docs/development.md#what-works-now).
 
-Starter optimization includes Red, Blue, and Yellow. They use hidden DVs for Attack, Defense, Speed, and Special, with HP derived from those values. Better candidates can have greater stat potential even when their low-level summary screens look identical. See [game-rule findings](docs/research.md#shiny-and-starter-correctness).
+## Hunts so far
 
-## How it will work
+Every hunt below ran on one laptop, from the owner's own cartridges. Each perfect target has 1 in 65,536 odds and would take weeks of soft resets by hand.
 
-1. Import a game and a working copy of its save.
-2. Choose an objective and its stopping conditions.
-3. Watch or play while the local session manages game state and controls.
-4. Hand control to the agent and take it back at any point.
-5. Preserve the result and export a compatible save for the intended cartridge or game.
+![How long a hunt takes: the chance of a hit by each attempt, with each real hunt marked](docs/charts/time-to-target.svg)
 
-The foundation combines a game runtime, game-specific state readers, local routines, and local decision making. The runtime for original games is mGBA in isolated worker processes. Co-play decisions come from a scripted policy, optionally assisted by a model you run on your own hardware; PokéBrute prepares structured state and a short list of allowed actions for it. Exact stat calculations and shiny checks belong in game-specific code. Nothing requires a paid service or account.
+| Hunt | Result | Attempts | Time | By hand (estimate) |
+| --- | --- | --- | --- | --- |
+| Crystal Cyndaquil | shiny | 9,741 | 3 min | 5 days |
+| Crystal Totodile | perfect shiny, 15/10/10/10 | 16,648 | 4 min | 9 days |
+| Crystal Cyndaquil | perfect shiny, 15/10/10/10 | 50,768 | 12 min | 26 days |
+| Blue Charmander | perfect, 15/15/15/15 | 12,813 | 3 min | 7 days |
+| Blue Squirtle | perfect, 15/15/15/15 | 82,927 | 20 min | 43 days |
 
-Local state extraction comes first: use tested game readers and text decoding, then compare OCR and small vision models where they add useful information. Ollama is an optional inference runtime. Manual play, deterministic starter/hunt routines, and scripted co-play work without any model service or account. See the [architecture](docs/architecture.md) and [research](docs/research.md) for the proposed evaluation.
+The [hunt analysis](docs/hunt-analysis.md) has every hunt, the odds, luck, speed, and checks that the game's dice were fair.
 
-## Games and computers
+## Quick start
 
-The application targets native desktop operation on Windows, macOS, and Linux, with a natively rendered interface and no embedded browser. CPU execution is the baseline for the core and original-game workflow; NVIDIA, AMD, and Apple inference acceleration are optional. Native games and 3D mods retain their own graphics requirements. Targeted support must be distinguished from configurations actually tested.
+You need Rust, CMake, and a C/C++ toolchain. The [development guide](docs/development.md#build-on-windows-macos-and-linux) lists everything for Windows, macOS, and Linux.
 
-The implementation uses a Rust core and workers with a narrow native bridge to a pinned mGBA. The experimental Slint interface uses a native winit backend and software rendering; final toolkit selection still requires the remaining platform and interaction checks. Keep dependencies deliberate, with optional model services and game backends. The base application requires no Python, Node, Docker, or database server. Initial Windows dependency counts are recorded in the [development guide](docs/development.md#dependency-baseline) and [stack policy](docs/stack-decision.md).
+```sh
+cmake -S native -B build/native -DCMAKE_BUILD_TYPE=Release
+cmake --build build/native --config Release --parallel
+cargo build --locked --release --features desktop
+target/release/pokebrute doctor
+```
 
-Yellow is the first target: its local ROM matches the canonical input hash, and early-game and later-progress save copies are available for testing. The original game runs on mGBA, which provides cartridge-faithful behavior, deterministic checkpoints, and save verification. The supported builds are English Yellow and Crystal 1.1. Crystal 1.1 checks saves, observes from memory, and has a verified shiny starter hunt. Further games need their own adapters. Fixture inspection does not establish runtime compatibility. See the [local intake status](ROADMAP.md#local-input-status).
+`doctor` checks the build with a generated test ROM, so it needs no game files. Then bring your own game:
 
-Fan-made games are included in the roadmap:
+```sh
+# Copy your game and save into a new session. The originals are never changed.
+pokebrute prepare --rom crystal.gbc --save crystal.sav --sessions sessions
 
-- Gen1Recomp, a native recreation with presentation mods, is deferred to an optional later track. Its Gen 1/2 RNG is not the cartridge's, and it has no external control interface. See the [Gen1Recomp assessment](docs/gen1recomp.md).
-- ROM hacks such as Crystal Legacy, Emerald Legacy, Polished Crystal, Emerald Seaglass, Radical Red, and Unbound need adapters for the exact build and rules.
-- Standalone games such as Infinite Fusion need a separate game-control and observation integration.
-- Running a game, automating it, detecting shinies, and exporting its save are separate compatibility claims.
+# Play it in the desktop window.
+pokebrute play --session sessions/<session>
 
-These are research candidates, not a supported-game list. See the [compatibility plan](docs/compatibility.md) for project sources, platform targets, and admission requirements.
+# Or hunt a perfect shiny starter with 12 workers, and save it in the game.
+pokebrute starter-search --session sessions/<session> --starter cyndaquil --workers 12 --save best
 
-## Returning to a cartridge
+# Write the newest save to a file for an emulator or a cartridge.
+pokebrute export --session sessions/<session>
+```
 
-The GB Operator can back up and upload saves through Epilogue's Playback application. The planned first integration exports a checked save for that documented workflow. A physical transfer replaces the destination save, so the original backup and selected result must remain identifiable. [Epilogue save transfers](https://www.epilogue.co/support/playing-games/transfer-saves)
+With a GB Operator, `pokebrute cart-dump` reads your cartridge and `cart-write` puts the result back. Run `pokebrute --help` for every command, and see the [cartridge reader guide](docs/development.md#gb-operator-cartridge-reader).
 
-A cartridge save and an emulator save state serve different purposes. Fan-game saves also need the matching game build. A save from a ROM hack does not turn a retail cartridge into that hack. Separate hunts produce separate save branches; exporting one does not merge their collections.
+## Where it is going
 
-## Development order
+- An autopilot that plays and beats games well, which you can also point at a goal such as levelling up: like passing the controller to a friend.
+- An agent interface (skill, plugin, and MCP) that lets any AI play well, with the same play-only rule.
+- More hunts (gifts, breeding, roaming Pokémon), more games, and Game Boy Advance play, each through its own tested adapter.
+- Fan games and ROM hacks are research candidates, not supported games. See [compatibility](docs/compatibility.md).
 
-The [roadmap](ROADMAP.md) is ordered by dependencies and observable completion criteria, without calendar estimates. The first Windows integration has boot/control/frame evidence. The runtime is decided (mGBA); milestone 0 remains open for the UI toolkit decision, performance budgets, and platform checks. The roadmap's [next steps](ROADMAP.md#next-steps) list the current priorities. Reliable saves and controller behavior precede autonomous actions.
+The [roadmap](ROADMAP.md) has the order and the completion criteria.
 
-| Document | Purpose |
+## Documentation
+
+| Document | What it covers |
 | --- | --- |
-| [Product design](DESIGN.md) | User experience, shared decisions, and document ownership |
-| [Specification](docs/specification.md) | Stable acceptance requirements for the planned application |
-| [Development guide](docs/development.md) | Build/run commands, current behavior, evidence, and limitations |
-| [Shiny hunting](docs/shiny-hunting.md) | How a hunt works, the odds, measured hunts, and DV fairness checks |
+| [Development guide](docs/development.md) | Building, every command, what works now, and the evidence for it |
+| [Shiny hunting](docs/shiny-hunting.md) | How a hunt works, the odds, and why it is the same as hunting by hand |
+| [Hunt analysis](docs/hunt-analysis.md) | Every hunt so far, with charts |
+| [Save protection](docs/save-safety.md) | How saves and cartridges are kept safe, and the limits |
+| [Product design](DESIGN.md) | The experience, the hunting principle, and who owns which decision |
+| [Specification](docs/specification.md) | Acceptance requirements |
 | [Roadmap](ROADMAP.md) | Priorities, dependencies, and acceptance gates |
-| [Architecture](docs/architecture.md) | State extraction, local decisions and models, controls, and saves |
-| [Language and stack](docs/stack-decision.md) | Rust/Go tradeoffs, native UI, dependency policy, and quality gates |
+| [Architecture](docs/architecture.md) | Game state, local decisions and models, controls, and saves |
 | [Compatibility](docs/compatibility.md) | Operating systems, hardware, official games, and fan games |
-| [Gen1Recomp](docs/gen1recomp.md) | Deferred native recreation track, its limits, and revisit conditions |
-| [Research](docs/research.md) | Dated findings, primary sources, and open experiments |
-| [Prototype review](docs/legacy-review.md) | What exists and why it cannot yet deliver the product |
-| [Historical files](WIP/README.md) | Earlier experiments and superseded notes |
+| [Language and stack](docs/stack-decision.md) | Rust, the native interface, and dependency policy |
+| [Research](docs/research.md) | Dated findings and primary sources |
+| [Backend continuity](docs/backend-continuity.md) | The pinned mGBA engine and alternatives |
+| [Gen1Recomp](docs/gen1recomp.md) and [prototype review](docs/legacy-review.md) | Deferred and historical tracks |
 
-The legacy `requirements.txt` and Python launch scripts are historical inputs. Use Cargo and the native build instructions for the current application. Development is hosted in the [private repository](https://github.com/pueo-labs/pokebrute). Game files and private evidence stay outside version control. [AGENTS.md](AGENTS.md) contains the shared engineering instructions.
+Engineering instructions for people and agents are in [AGENTS.md](AGENTS.md). Development is hosted in the [private repository](https://github.com/pueo-labs/pokebrute).
 
-## License and project scope
+## License and scope
 
-PokéBrute's original code and documentation are licensed under [Apache 2.0](LICENSE) (private now, open source when published). Dependencies retain their own licenses and obligations; see [third-party notices](THIRD_PARTY_NOTICES.md). The project is unofficial and is not affiliated with, endorsed by, or sponsored by Nintendo, The Pokémon Company, Game Freak, or Creatures. Pokémon and related names belong to their respective rights holders.
+PokéBrute's original code and documentation are licensed under [Apache 2.0](LICENSE). Dependencies keep their own licenses; see [third-party notices](THIRD_PARTY_NOTICES.md). PokéBrute is unofficial and is not affiliated with, endorsed by, or sponsored by Nintendo, The Pokémon Company, Game Freak, or Creatures. Pokémon and related names belong to their respective rights holders.
 
-No commercial ROMs, firmware, game assets, or keys are included. Supply game files you are authorized to use and comply with applicable law and license terms. Owning a cartridge does not establish permission for every copying, modification, or distribution activity. The software is provided as-is under its license, without a warranty of save recovery, cartridge compatibility, or particular gameplay results. Keep independent backups before importing, experimenting, or transferring to a cartridge.
-
-The emulator runs locally and does not need its upstream website during play. The current backend is pinned mGBA; a retained source checkout can build it without fetching that engine again. [Backend continuity](docs/backend-continuity.md) tracks independent alternatives and offline rebuild requirements. Alternative engines must pass their own save and gameplay checks before use.
+No ROMs, firmware, game assets, or keys are included. Use game files you are authorized to use, and follow the law and license terms where you live; owning a cartridge does not by itself permit every kind of copying or distribution. The software is provided as is, without a warranty of save recovery, cartridge compatibility, or any gameplay result. Keep your own backups before importing, experimenting, or writing to a cartridge.

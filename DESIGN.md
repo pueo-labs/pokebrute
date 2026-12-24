@@ -1,6 +1,6 @@
 # PokéBrute product design
 
-Updated: 2026-09-24. Status: product design with an experimental Rust/Slint/mGBA integration on Windows. Headless starter search (Yellow and Crystal), a Crystal shiny starter hunt, and a local scripted Yellow co-player work end to end; broader co-play and encounter hunts remain planned. The Crystal scripts are historical prototypes. See the [development evidence](docs/development.md).
+Updated: 2026-12-23. Status: product design with an experimental Rust/Slint/mGBA integration. English Red, Blue, Yellow, and Crystal 1.1 are supported builds. Starter hunts for perfect stats or a shiny run in all four; Crystal also has grass, fishing, headbutt, and Odd Egg hunts; a local scripted co-player plays Route 1 and Viridian in Gen 1 and plays a new Crystal game to the Day Care; and the command line reads and writes cartridges through a GB Operator. A model-driven co-player, gifts other than the starter and the Odd Egg, and breeding remain planned. The Crystal scripts are historical prototypes. See the [development evidence](docs/development.md).
 
 PokéBrute lets you hand your own Pokémon game to a co-player, watch it make progress, and take the controller back. Starter selection and shiny hunting use the same session, viewing, control, and save system.
 
@@ -21,7 +21,7 @@ Every hunt, in every game, is the player's own loop run faster: save before the 
 | State | Memory-assisted game readers by default, with explicit unknown values; screen-only and visual extraction evaluated separately |
 | Decisions | Local routines own control and exact rules; a scripted policy or an optional user-run local model chooses bounded actions; no paid services |
 | Hardware | CPU baseline for the core and original-game workflow; optional inference acceleration and separately declared game graphics requirements |
-| Cartridge | Checked save export for the documented GB Operator/Playback workflow; physical compatibility verified separately |
+| Cartridge | Direct GB Operator dump, and a save write from the command line after a backup, with read-back; Playback remains an alternative for the checked export; physical compatibility verified separately |
 
 The [specification](docs/specification.md) defines acceptance requirements. The [stack decision](docs/stack-decision.md) records implementation rationale and dependency policy. The development guide distinguishes the implemented experimental stack from other candidates and verified release support.
 
@@ -69,7 +69,7 @@ At narrow widths the companion panel moves below the game or into a drawer; the 
 ### Other screens
 
 - **Library** (start screen): recent sessions as cards with game, player, location, team, and last played; Add a game identifies the build and lists what it supports (play, co-play, starter search, shiny hunt, export), with reasons for anything unavailable. A living dex and a shiny dex count species only from published revisions of identified builds. An unknown field is not counted as uncaught or as not shiny. The library does not edit a party, a DV, an item, or a box. Built so far: the Library opens from More inside a session window, not as a start screen, and Add a game is still the `prepare` command.
-- **Saves**: in-game save history with time, location, and team; which save is current; export to a labeled file that names its length and clock handling; recovery notices. The steps for a cartridge name the destination and say that the upload replaces it. The application does not write the cartridge.
+- **Saves**: in-game save history with time, location, and team; which save is current; export to a labeled file that names its length and clock handling; recovery notices. The steps for a cartridge name the destination and say that the upload replaces it. The window does not write a cartridge; `pokebrute cart-write` on the command line does, for Game Boy saves only, after a backup and a confirm code, and it reads the result back.
 - **Sessions** (hunting 1 to 16+): a grid of session tiles with state (running, paused, found, failed), counts, and rate. Background search workers without video show status only; selecting a tile makes it the main view without moving the controller.
 
 ### Principles
@@ -100,7 +100,7 @@ A runtime checkpoint resumes a compatible engine state; a cartridge save contain
 | Mode | Initial useful workflow | What the result means |
 | --- | --- | --- |
 | Co-play | Grind in a specified area to a target level, with healing and intervention handling | Progress verified from the actual session; broader story coverage is added per tested segment |
-| Starter search | Generate Yellow starter candidates in a separate fresh-game branch and compare DVs | Best observed candidate or a verified target match, with exact values distinguished from inferred ranges |
+| Starter search | Generate starter candidates (Red, Blue, Yellow, Crystal) in a separate fresh-game branch and compare DVs | Best observed candidate or a verified target match, with exact values distinguished from inferred ranges |
 | Shiny hunt | Complete one tested method on an admitted game | A confirmed result acquired, preserved, and verified after saving and reloading. The same session also carries co-play and the read-only collection. Another game needs its own adapter |
 
 The existing Yellow saves are post-starter. Searching for a new starter must use a fresh branch or a verified checkpoint before generation. Red, Blue, and Yellow have hidden DVs but no native shiny presentation. Native recreation indicators and mod-defined rules must be labeled separately. The [research](docs/research.md#shiny-and-starter-correctness) records the rule evidence.

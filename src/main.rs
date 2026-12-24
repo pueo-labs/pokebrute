@@ -357,7 +357,7 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "grind",
-        usage: "Usage: pokebrute grind --session DIRECTORY --target-level N [options]\n  --session DIRECTORY  Yellow session to continue. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --target-level N  Party-lead level to reach. Required.\n  --heal-below PERCENT  Heal below this HP percent. Default: 40.\n  --heal-at PLACE  auto, home, or center. Default: auto.\n  --wild POLICY  fight, flee, or catch. Default: fight.\n  --max-battles N  Stop after this many battles. Default: 100.\n  --save  Save in the game afterwards. Default: off. Also accepts true.\nLocal scripted co-player raising the party lead on Route 1.\nauto heals at the Viridian Pokemon Center once the save has been to\nViridian City, and with Mom until then.\nThe controller comes back when the lead faints, a move that does not\nfit is offered, the battle budget is hit, or a catch cannot be made.",
+        usage: "Usage: pokebrute grind --session DIRECTORY --target-level N [options]\n  --session DIRECTORY  Red, Blue, or Yellow session to continue. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --target-level N  Party-lead level to reach. Required.\n  --heal-below PERCENT  Heal below this HP percent. Default: 40.\n  --heal-at PLACE  auto, home, or center. Default: auto.\n  --wild POLICY  fight, flee, or catch. Default: fight.\n  --max-battles N  Stop after this many battles. Default: 100.\n  --save  Save in the game afterwards. Default: off. Also accepts true.\nLocal scripted co-player raising the party lead on Route 1.\nauto heals at the Viridian Pokemon Center once the save has been to\nViridian City, and with Mom until then.\nThe controller comes back when the lead faints, a move that does not\nfit is offered, the battle budget is hit, or a catch cannot be made.",
         options: &[
             value("--session"),
             value("--backend"),
@@ -373,7 +373,7 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "travel",
-        usage: "Usage: pokebrute travel --session DIRECTORY --to PLACE [options]\n  --session DIRECTORY  Yellow session to continue. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --to PLACE  viridian-city, center, or route-1. Required.\n  --wild POLICY  fight, flee, or catch. Default: flee.\n  --save  Save in the game afterwards. Default: off.\n  --trace  Write scene, place, battle, and text changes to standard error.\nLocal scripted co-player walking one segment of Yellow.\nStart on Route 1, in Viridian City, or in its Pokemon Center.\ncenter heals at the Viridian Pokemon Center and stops at its door.\nroute-1 stops on the nearest Route 1 grass.\nThe controller comes back when the lead faints or a move is offered.",
+        usage: "Usage: pokebrute travel --session DIRECTORY --to PLACE [options]\n  --session DIRECTORY  Red, Blue, or Yellow session to continue. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --to PLACE  viridian-city, center, or route-1. Required.\n  --wild POLICY  fight, flee, or catch. Default: flee.\n  --save  Save in the game afterwards. Default: off.\n  --trace  Write scene, place, battle, and text changes to standard error.\nLocal scripted co-player walking one segment of Red, Blue, or Yellow.\nStart on Route 1, in Viridian City, or in its Pokemon Center.\ncenter heals at the Viridian Pokemon Center and stops at its door.\nroute-1 stops on the nearest Route 1 grass.\nThe controller comes back when the lead faints or a move is offered.",
         options: &[
             value("--session"),
             value("--backend"),
@@ -1713,7 +1713,7 @@ fn require_yellow(session: &Path) -> Result<()> {
     let game = session_game(session)?;
     if !game.gen1() {
         return Err(format!(
-            "This command supports Yellow and Blue sessions; this session is {}",
+            "This command supports Red, Blue, and Yellow sessions; this session is {}",
             game.id()
         )
         .into());
@@ -1725,7 +1725,7 @@ fn require_crystal(session: &Path) -> Result<()> {
     let game = session_game(session)?;
     if game != game::Game::Crystal {
         return Err(format!(
-            "A grass hunt needs English Crystal 1.1; this session is {}",
+            "An encounter hunt needs English Crystal 1.1; this session is {}",
             game.id()
         )
         .into());

@@ -357,7 +357,7 @@ mod tests {
                 "The game's own Pokédex marks 2 owned.",
                 "1 egg, not counted as a species.",
                 "Counted from saved revision 2, 2 hours ago.",
-                "This build supports play, starter search, shiny hunt, export. Not here: co-play (Co-play routes are written for Yellow and Blue so far).",
+                "This build supports play, starter search, shiny hunt, export. Not here: co-play (Co-play routes are written for Red, Blue, and Yellow so far).",
             ]
         );
         // This game is listed first.
