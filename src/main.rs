@@ -501,7 +501,7 @@ this engine, which says nothing about the proof.",
     },
     CommandSpec {
         name: "grind",
-        usage: "Usage: pokebrute grind --session DIRECTORY --target-level N [options]\n  --session DIRECTORY  Red, Blue, or Yellow session to continue. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --target-level N  Party-lead level to reach. Required.\n  --heal-below PERCENT  Heal below this HP percent. Default: 40.\n  --heal-at PLACE  auto, home, or center. Default: auto.\n  --wild POLICY  fight, flee, or catch. Default: fight.\n  --max-battles N  Stop after this many battles. Default: 100.\n  --save  Save in the game afterwards. Default: off. Also accepts true.\n    Nothing is saved after the controller comes back early.\nLocal scripted co-player raising the party lead on Route 1.\nauto heals at the Viridian Pokemon Center once the save has been to\nViridian City, and with Mom until then.\nThe controller comes back when the lead faints, a move that does not\nfit is offered, or a catch cannot be made. \"handback\" then says why.",
+        usage: "Usage: pokebrute grind --session DIRECTORY --target-level N [options]\n  --session DIRECTORY  Red, Blue, or Yellow session to continue. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --target-level N  Party-lead level to reach. Required.\n  --heal-below PERCENT  Heal below this HP percent. Default: 40.\n  --heal-at PLACE  auto, home, or center. Default: auto.\n  --wild POLICY  fight, flee, or catch. Default: fight.\n  --max-battles N  Stop after this many battles. Default: 100.\n  --save  Save in the game afterwards. Default: off. Also accepts true.\n    Nothing is saved when the controller comes back in a\n    battle or a prompt.\nLocal scripted co-player raising the party lead on Route 1.\nauto heals at the Viridian Pokemon Center once the save has been to\nViridian City, and with Mom until then.\nThe controller comes back when the lead faints, a move that does not\nfit is offered, or a catch cannot be made. \"handback\" then says why.",
         options: &[
             value("--session"),
             value("--backend"),
@@ -1817,10 +1817,10 @@ fn search_starters<V: pokebrute::search::Roll>(
     });
     // The best starter of a miss is played again by its delay, from the
     // checkpoint in this session. Its copy of the session is of no more use,
-    // and would be left behind by every run. A search the user stopped keeps
-    // its copy, because the moment itself was all there was time for.
+    // and would be left behind by every run.
+    let stopped = progress.cancel.load(std::sync::atomic::Ordering::Acquire);
     if missed.is_some()
-        && !progress.cancel.load(std::sync::atomic::Ordering::Acquire)
+        && copy_is_spare(stopped, report.ledger.as_ref())
         && let Some(best) = &mut report.best
         && let Some(copy) = best.session.take()
     {
@@ -1959,6 +1959,18 @@ fn search_starters<V: pokebrute::search::Roll>(
         .into()),
         None => Ok(()),
     }
+}
+
+/// Whether the copy that holds the best of a missed search can go, because
+/// its delay plays that starter again. A search the user stopped keeps the
+/// copy: the moment itself was all there was time for. So does one whose
+/// replays came out differently, or were not all compared, because the copy
+/// may then be the only way to that starter.
+fn copy_is_spare<V: pokebrute::search::Roll>(
+    stopped: bool,
+    ledger: Option<&pokebrute::ledger::Summary<V>>,
+) -> bool {
+    !stopped && ledger.is_some_and(|ledger| ledger.conflicts == 0 && ledger.error.is_none())
 }
 
 /// How a best that was not kept is kept after all.
@@ -2259,6 +2271,7 @@ fn grind(options: &BTreeMap<String, String>) -> Result<()> {
         return Err("--heal-below must be from 0 to 100".into());
     }
     let save = options.contains_key("--save");
+    let before = session::Session::open(directory)?.revision();
     let mut client = Client::spawn_headless(&std::env::current_exe()?, directory, &backend)?;
     let mut driver = WorkerDriver::start(&mut client)?;
     routine::continue_saved_game(&mut driver, 6000)?;
@@ -2297,6 +2310,9 @@ fn grind(options: &BTreeMap<String, String>) -> Result<()> {
         None
     };
     let stopped = client.stop();
+    // Gone, so that the session can be read.
+    drop(client);
+    let kept = kept.after_stop(before, published(directory));
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
@@ -2321,6 +2337,39 @@ struct Kept {
     not_saved: Option<String>,
     /// A save that was tried and failed, which the command ends on.
     error: Option<String>,
+}
+
+impl Kept {
+    /// Correct this by the session's newest revision after the worker
+    /// stopped. A worker publishes the game's save as it stops, so a save
+    /// that could not be confirmed may be in the session after all.
+    fn after_stop(mut self, before: u64, after: Option<u64>) -> Self {
+        if self.saved {
+            return self;
+        }
+        match (after, &self.error) {
+            (Some(after), _) if after > before => {
+                self.saved = true;
+                self.not_saved = None;
+                self.error = self.error.map(|error| {
+                    format!("The progress is saved in the session as revision {after}, which was published as the worker stopped. Before that: {error}")
+                });
+            }
+            (None, Some(error)) => {
+                self.not_saved = Some(format!(
+                    "{error}. Whether it was published as the worker stopped could not be read"
+                ));
+            }
+            _ => {}
+        }
+        self
+    }
+}
+
+/// The session's newest revision, 0 for the save it started from.
+fn published(directory: &Path) -> Option<u64> {
+    let session = session::Session::open(directory).ok()?;
+    Some(session.revision())
 }
 
 /// Save the game a co-play command played, unless it gave the controller
@@ -2371,6 +2420,7 @@ fn travel(options: &BTreeMap<String, String>) -> Result<()> {
     let wild = get("--wild").map_or(Ok(Wild::Flee), Wild::parse)?;
     let save = options.contains_key("--save");
     let backend = backend(options)?;
+    let before = session::Session::open(directory)?.revision();
     let mut client = Client::spawn_headless(&std::env::current_exe()?, directory, &backend)?;
     let mut driver = WorkerDriver::start(&mut client)?;
     fn go(driver: &mut impl routine::Driver, to: &str, wild: Wild) -> Result<Walked> {
@@ -2401,6 +2451,8 @@ fn travel(options: &BTreeMap<String, String>) -> Result<()> {
     // A handback leaves a battle or a prompt open, and that is not saved.
     let kept = save_after_play(save, handback, || driver.save_and_confirm().map(drop));
     let stopped = client.stop();
+    drop(client);
+    let kept = kept.after_stop(before, published(directory));
     let location = observation.location.as_ref();
     let lead = observation.party.as_ref().and_then(|party| party.first());
     println!(
@@ -3600,6 +3652,53 @@ mod tests {
         let kept = save_after_play(true, None, || Err("disk full".into()));
         assert!(!kept.saved && kept.error.is_some());
         assert!(kept.not_saved.unwrap().contains("disk full"));
+    }
+
+    /// The worker publishes the game's save as it stops, also one that could
+    /// not be confirmed before.
+    #[test]
+    fn a_save_published_by_the_stop_is_reported_as_saved() {
+        let failed = || save_after_play(true, None, || Err("too slow".into()));
+        let kept = failed().after_stop(3, Some(4));
+        assert!(kept.saved && kept.not_saved.is_none());
+        let error = kept.error.unwrap();
+        assert!(
+            error.contains("saved in the session as revision 4"),
+            "{error}"
+        );
+        assert!(error.contains("too slow"), "{error}");
+        assert_eq!(failed().after_stop(3, Some(3)), failed());
+        let kept = failed().after_stop(3, None);
+        assert!(!kept.saved && kept.error == failed().error);
+        assert!(kept.not_saved.unwrap().contains("could not be read"));
+        // Nothing was asked for, and the game's save changed all the same.
+        let unasked = || save_after_play(false, None, || Ok(()));
+        let kept = unasked().after_stop(0, Some(1));
+        assert!(kept.saved && kept.not_saved.is_none() && kept.error.is_none());
+        assert_eq!(unasked().after_stop(1, Some(1)), unasked());
+        let saved = || save_after_play(true, None, || Ok(()));
+        assert_eq!(saved().after_stop(1, Some(2)), saved());
+    }
+
+    #[test]
+    fn the_copy_of_a_missed_search_goes_only_when_its_delay_is_sure() {
+        let ledger = |conflicts, error: Option<&str>| pokebrute::ledger::Summary::<game::Dvs> {
+            key: String::new(),
+            file: String::new(),
+            new: 1,
+            repeated: conflicts,
+            conflicts,
+            damaged_lines: 0,
+            next_delay: 1,
+            cumulative: Default::default(),
+            error: error.map(str::to_owned),
+        };
+        let sure = ledger(0, None);
+        assert!(copy_is_spare(false, Some(&sure)));
+        assert!(!copy_is_spare(true, Some(&sure)), "the user stopped it");
+        assert!(!copy_is_spare(false, Some(&ledger(1, None))));
+        assert!(!copy_is_spare(false, Some(&ledger(0, Some("disk full")))));
+        assert!(!copy_is_spare::<game::Dvs>(false, None));
     }
 
     #[test]
