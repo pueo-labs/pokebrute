@@ -415,3 +415,24 @@ fn an_argument_that_is_not_utf8_is_named() {
         "{error}"
     );
 }
+
+/// The client says what the real worker says, not that a pipe broke.
+#[test]
+fn a_worker_that_cannot_open_its_session_says_why() {
+    let nowhere = scratch();
+    let mut client = pokebrute::client::Client::spawn(
+        std::path::Path::new(env!("CARGO_BIN_EXE_pokebrute")),
+        &nowhere,
+        std::path::Path::new("none"),
+    )
+    .unwrap();
+    let error = client
+        .request(pokebrute::protocol::Command::Flush)
+        .err()
+        .unwrap()
+        .to_string();
+    let opened = pokebrute::session::Session::open(&nowhere).err().unwrap();
+    assert_eq!(error, opened.to_string());
+    drop(client);
+    let _ = fs::remove_dir_all(nowhere);
+}

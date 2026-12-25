@@ -79,6 +79,48 @@ fn a_grind_that_hands_back_reports_and_saves_nothing() {
     assert!(Path::new(report["export"].as_str().unwrap()).is_file());
 }
 
+/// A walk that hands the controller back with a wild battle open leaves the
+/// game as it was saved before.
+#[test]
+#[ignore = "Requires the private Yellow fixtures and POKEBRUTE_BACKEND; see docs/development.md"]
+fn a_walk_that_hands_back_saves_nothing() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join(".local/fixtures/yellow");
+    let scratch = Scratch::new("walk");
+    let session = session::prepare(
+        &fixture.join("yellow.gb"),
+        Some(&fixture.join("progress.sav")),
+        &scratch.0,
+    )
+    .unwrap();
+    // The bag has no Poke Balls, so the first wild battle ends a walk. A
+    // walk that met none arrives and is saved, and is then walked back.
+    let (_, report) = grind(&session, &["--target-level", "100", "--max-battles", "0"]);
+    assert_eq!(report["saved"], true, "{report}");
+    let mut saves = 1;
+    for to in ["viridian-city", "route-1"].into_iter().cycle().take(20) {
+        let output = Command::new(env!("CARGO_BIN_EXE_pokebrute"))
+            .args(["travel", "--save", "--wild", "catch", "--to", to])
+            .arg("--session")
+            .arg(&session)
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect(&error);
+        assert_eq!(output.status.code(), Some(0), "{error}");
+        let arrived = report["arrived"] == true;
+        saves += usize::from(arrived);
+        assert_eq!(report["saved"], arrived, "{report}");
+        let revisions = fs::read_dir(session.join("revisions")).unwrap().count();
+        assert_eq!(revisions, saves);
+        if !arrived {
+            assert_eq!(report["handback"], "no Poke Balls for the catch policy");
+            assert!(report["not_saved"].as_str().unwrap().contains("Balls"));
+            return;
+        }
+    }
+    panic!("no wild battle in twenty walks");
+}
+
 /// The file size limit stands in for a full disk: the ROM cannot be copied.
 #[test]
 #[cfg(unix)]

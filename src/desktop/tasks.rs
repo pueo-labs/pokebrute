@@ -870,6 +870,21 @@ impl Batches {
     }
 }
 
+/// Record a search's result. Then the better one is on record, so the other
+/// batch's copy of the game is of no more use, and goes. One that holds more
+/// than its result stays, and so does every copy when nothing was recorded.
+fn record(
+    session: &Path,
+    receipt: &starter_result::StarterResultReceipt,
+    beaten_copy: Option<&str>,
+) -> Result<()> {
+    starter_result::save(session, receipt)?;
+    if let Some(copy) = beaten_copy {
+        let _ = pokebrute::session::remove_branch(Path::new(copy));
+    }
+    Ok(())
+}
+
 fn run_hunt(
     driver: &mut UiDriver,
     files: &SessionFiles,
@@ -984,14 +999,8 @@ fn run_hunt(
                 save_revision: driver.state.lock().unwrap().revision.unwrap_or(0),
             },
         );
-        match starter_result::save(files.session, &receipt) {
-            // The better one is on record, so the other batch's copy of the
-            // game is of no more use. One that holds more stays.
-            Ok(_) => {
-                if let Some(copy) = beaten_copy {
-                    let _ = pokebrute::session::remove_branch(Path::new(&copy));
-                }
-            }
+        match record(files.session, &receipt, beaten_copy.as_deref()) {
+            Ok(()) => {}
             Err(error) => state.lock().unwrap().event(&format!(
                 "The search result could not be recorded ({error}); the starter stays in {}",
                 best.session.as_deref().unwrap_or("its search copy")
@@ -1471,6 +1480,42 @@ mod tests {
         assert_eq!(next.best().unwrap().0, 4);
         // The next batch counts its own attempts from zero.
         assert_eq!(next.finished.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_beaten_copy_stays_until_the_better_result_is_recorded() {
+        let root = std::env::temp_dir().join(format!("pokebrute-beaten-{}", std::process::id()));
+        let copy = root.join("copy");
+        std::fs::create_dir_all(&copy).unwrap();
+        let manifest = r#"{"schema_version":3,"session_id":"copy","game_id":"yellow-en-canonical","rom_sha256":"x","source_save":null,"parent":{"session_id":"p","checkpoint":"c","save_sha256":"s"}}"#;
+        std::fs::write(copy.join("session.json"), manifest).unwrap();
+        let receipt = starter_result::StarterResultReceipt::from_params(
+            starter_result::StarterCandidateParams {
+                session_id: "better",
+                parent_session: "",
+                candidate_checkpoint: "checkpoint-1",
+                branch_session: None,
+                game: Game::Yellow,
+                engine: "mGBA",
+                goal: "",
+                delay: 1,
+                dvs: Dvs::from_packed([0xff, 0xff]),
+                attempts: 1,
+                readable_attempts: 1,
+                save_revision: 0,
+            },
+        );
+        // A file where the session's folder should be stands in for a disk
+        // that takes no more.
+        let full = root.join("full");
+        std::fs::write(&full, b"").unwrap();
+        assert!(record(&full, &receipt, copy.to_str()).is_err());
+        assert!(copy.is_dir());
+        let session = root.join("session");
+        record(&session, &receipt, copy.to_str()).unwrap();
+        assert!(!copy.exists());
+        assert!(starter_result::load(&session).unwrap().is_some());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
