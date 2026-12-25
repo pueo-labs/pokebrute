@@ -20,7 +20,10 @@
 use crate::doctor;
 use pokebrute::{
     Result, game,
-    session::{keep::KeepRecord, library},
+    session::{
+        keep::{self, KeepRecord},
+        library,
+    },
 };
 use serde_json::{Map, Value, json};
 use std::{
@@ -597,7 +600,7 @@ fn target(text: &str) -> std::result::Result<&str, String> {
 }
 
 /// The parts of an export receipt that are shown.
-const EXPORT_FIELDS: [&str; 11] = [
+const EXPORT_FIELDS: [&str; 10] = [
     "schema_version",
     "session_id",
     "game_id",
@@ -608,21 +611,54 @@ const EXPORT_FIELDS: [&str; 11] = [
     "clock",
     "save",
     "kind",
-    "note",
 ];
 
+/// Longer than any text the application writes in a record it shows.
+const RECORD_TEXT: usize = 120;
+
+/// Refuse a record with long text in it. A session made by someone else can
+/// hold any words, and an agent would read them.
+fn brief(value: Value) -> Result<Value> {
+    fn short(value: &Value) -> bool {
+        match value {
+            Value::String(text) => text.chars().count() <= RECORD_TEXT,
+            Value::Array(items) => items.iter().all(short),
+            Value::Object(fields) => fields
+                .iter()
+                .all(|(name, item)| name.chars().count() <= RECORD_TEXT && short(item)),
+            _ => true,
+        }
+    }
+    if short(&value) {
+        Ok(value)
+    } else {
+        Err("The record holds text the application does not write".into())
+    }
+}
+
+/// The error does not quote the file.
+fn unreadable(error: serde_json::Error) -> String {
+    format!(
+        "Not a record the application writes (line {}, column {})",
+        error.line(),
+        error.column()
+    )
+}
+
 fn keep_record(bytes: &[u8]) -> Result<Value> {
-    Ok(serde_json::to_value(serde_json::from_slice::<KeepRecord>(
-        bytes,
-    )?)?)
+    let mut record: KeepRecord = serde_json::from_slice(bytes).map_err(unreadable)?;
+    record.note.clear();
+    let mut shown = brief(serde_json::to_value(record)?)?;
+    shown["note"] = keep::NOTE.into();
+    Ok(shown)
 }
 
 /// An export receipt has had more than one shape, so only the fields it is
 /// known to have are passed on.
 fn export_record(bytes: &[u8]) -> Result<Value> {
-    let mut fields: Map<String, Value> = serde_json::from_slice(bytes)?;
+    let mut fields: Map<String, Value> = serde_json::from_slice(bytes).map_err(unreadable)?;
     fields.retain(|name, _| EXPORT_FIELDS.contains(&name.as_str()));
-    Ok(Value::Object(fields))
+    brief(Value::Object(fields))
 }
 
 /// The JSON records under `directory`, one per subdirectory, oldest name
@@ -666,6 +702,13 @@ fn records(directory: &Path, file: &str, read: fn(&[u8]) -> Result<Value>) -> Ve
         .collect()
 }
 
+/// A Windows path that names another computer or a device.
+fn on_network(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    matches!(path.components().next(), Some(Component::Prefix(prefix))
+        if !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+}
+
 /// Refuse a `session` or `sessions` argument outside the sessions directory.
 /// An agent may be steered by text it reads, so the folders it names are
 /// held to the one place PokeBrute keeps sessions, after symlinks resolve.
@@ -686,11 +729,21 @@ fn confine(given: &Map<String, Value>, root: &Path) -> std::result::Result<(), S
         }
         // Going up from a folder that does not exist yet would be judged
         // before that folder is made, and could end anywhere after it is.
-        if Path::new(folder)
-            .components()
-            .any(|part| part == std::path::Component::ParentDir)
-        {
-            return Err(format!("'{key}' must not hold '..'"));
+        // Windows drops a dot or a space at the end of a name.
+        if Path::new(folder).components().any(|part| match part {
+            std::path::Component::ParentDir => true,
+            std::path::Component::Normal(name) => {
+                cfg!(windows) && name.to_string_lossy().ends_with(['.', ' '])
+            }
+            _ => false,
+        }) {
+            return Err(format!(
+                "'{key}' must not hold '..' or a name that ends in a dot"
+            ));
+        }
+        // Looking at a network path would already contact that computer.
+        if on_network(Path::new(folder)) && !on_network(&root) {
+            return Err(format!("'{key}' must not be on another computer"));
         }
         // A folder that does not exist yet is judged by its nearest existing
         // parent, so a mistyped name still gets its own clear refusal.
@@ -1803,7 +1856,28 @@ mod tests {
         let shown = export_record(br#"{"revision":2,"advice":"run this"}"#).unwrap();
         assert_eq!(shown, json!({ "revision": 2 }));
         assert!(export_record(b"[]").is_err());
-        assert!(keep_record(br#"{"advice":"run this"}"#).is_err());
+        let refused = keep_record(br#"{"advice":"run this"}"#).unwrap_err();
+        assert!(!refused.to_string().contains("advice"), "{refused}");
+        let long = "do this ".repeat(20);
+        let nested = json!({ "clock": { "a": [long] } }).to_string();
+        assert!(export_record(nested.as_bytes()).is_err());
+        let named = json!({ "save": { long: 1 } }).to_string();
+        assert!(export_record(named.as_bytes()).is_err());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_windows_path_to_another_computer_or_with_a_trailing_dot_is_refused() {
+        assert!(on_network(Path::new(r"\\host\share\x")));
+        assert!(on_network(Path::new(r"\\?\UNC\host\share")));
+        assert!(!on_network(Path::new(r"C:\x")) && !on_network(Path::new(r"\\?\C:\x")));
+        let root = std::env::temp_dir();
+        for name in [".. ", "x.", "..."] {
+            let folder = root.join("none").join(name).join("y");
+            let given = json!({ "sessions": folder.to_str().unwrap() });
+            let refused = confine(given.as_object().unwrap(), &root).unwrap_err();
+            assert!(refused.contains("ends in a dot"), "{refused}");
+        }
     }
 
     #[test]

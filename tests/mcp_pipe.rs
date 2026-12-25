@@ -234,7 +234,10 @@ fn an_agent_discovers_lists_reads_and_is_refused_over_pipes() {
     assert_eq!(one["isError"], false);
     let keeps = one["structuredContent"]["keeps"].as_array().unwrap();
     assert_eq!(keeps.len(), 2);
-    assert_eq!(keeps[0]["record"]["note"], "synthetic", "{keeps:?}");
+    assert_eq!(keeps[0]["record"]["target"], "shiny", "{keeps:?}");
+    // The application's own words, not the file's.
+    let note = keeps[0]["record"]["note"].as_str().unwrap();
+    assert!(note.starts_with("This record is what was preserved"));
     assert!(keeps[1]["record"].is_null() && keeps[1]["problem"].is_string());
     assert_eq!(
         one["structuredContent"]["exports"]

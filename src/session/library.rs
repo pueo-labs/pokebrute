@@ -188,11 +188,22 @@ fn written(file: &Path) -> Option<u64> {
 }
 
 fn identified(directory: &Path) -> Result<(Manifest, Game)> {
-    let manifest: Manifest = serde_json::from_slice(&game::read_bounded(
-        &directory.join("session.json"),
-        16384,
-        "session manifest",
-    )?)?;
+    // The list is also shown to agents, and an error can quote what it could
+    // not read, so another file must not be read in the manifest's place.
+    let path = directory.join("session.json");
+    if fs::symlink_metadata(&path).is_ok_and(|found| found.is_symlink()) {
+        return Err("session.json is a link, and links are not followed".into());
+    }
+    let manifest: Manifest =
+        serde_json::from_slice(&game::read_bounded(&path, 16384, "session manifest")?).map_err(
+            |error| {
+                format!(
+                    "session.json is not a session manifest (line {}, column {})",
+                    error.line(),
+                    error.column()
+                )
+            },
+        )?;
     if !(1..=SESSION_SCHEMA).contains(&manifest.schema_version) {
         return Err("Unsupported session schema".into());
     }
@@ -445,6 +456,24 @@ mod tests {
         view.problem = None;
         fill(&mut view, directory, &manifest, Game::Crystal);
         view
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_manifest_that_is_a_link_or_something_else_is_not_quoted() {
+        let base = std::env::temp_dir().join(format!("pokebrute-manifest-{}", std::process::id()));
+        let directory = base.join("one");
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(base.join("other"), r#""hidden words""#).unwrap();
+        let manifest = directory.join("session.json");
+        std::os::unix::fs::symlink(base.join("other"), &manifest).unwrap();
+        let problem = session(&directory).problem.unwrap();
+        assert!(problem.contains("is a link"), "{problem}");
+        fs::remove_file(&manifest).unwrap();
+        fs::copy(base.join("other"), &manifest).unwrap();
+        let problem = session(&directory).problem.unwrap();
+        assert!(problem.contains("line 1") && !problem.contains("hidden"));
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

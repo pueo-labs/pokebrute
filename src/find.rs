@@ -261,9 +261,6 @@ mod tests {
     use super::*;
     use pokebrute::{probe, proof::Inputs};
 
-    /// The generated ROM on the real engine: it writes the buttons of every
-    /// frame to memory, so a changed input shows. It is not one of the games,
-    /// so species and saves are tested elsewhere.
     #[test]
     fn the_printed_verify_command_quotes_the_proof() {
         let mut output = serde_json::json!({});
@@ -275,6 +272,9 @@ mod tests {
         assert_eq!(output["proof"]["verify"], wanted);
     }
 
+    /// The generated ROM on the real engine: it writes the buttons of every
+    /// frame to memory, so a changed input shows. It is not one of the games,
+    /// so species and saves are tested elsewhere.
     #[test]
     fn a_replay_on_the_engine_is_exact_and_shows_one_changed_button() {
         let Ok(backend) = crate::backend(&Default::default()) else {
