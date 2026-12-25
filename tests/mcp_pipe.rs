@@ -211,7 +211,8 @@ fn an_agent_discovers_lists_reads_and_is_refused_over_pipes() {
 
     let listed = agent.ask(2, "tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 11);
+    assert_eq!(tools.len(), 12);
+    assert!(tools.iter().any(|tool| tool["name"] == "finds"));
     assert!(listed["result"]["ttlMs"].as_u64().is_some());
     assert_eq!(listed["result"]["cacheScope"], "public");
 
@@ -353,7 +354,7 @@ fn an_earlier_client_still_gets_through_its_handshake() {
     agent.send(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }));
     let listed = agent.next();
     assert_eq!(listed["id"], 1, "the notification got no reply");
-    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 11);
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 12);
     agent.send(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call",
         "params": { "name": "reach", "arguments": { "session": "s" } } }));
     let refused = agent.next();

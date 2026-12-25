@@ -299,15 +299,25 @@ pub fn hunt_odd_egg(
     target: Target,
     budget: u64,
 ) -> Result<EggHunt> {
-    hunt_odd_egg_over(driver, target, budget, 0..MAX_ATTEMPTS, &mut |_, _| {})
+    hunt_odd_egg_over(
+        driver,
+        target,
+        budget,
+        None,
+        0..MAX_ATTEMPTS,
+        &mut |_, _| {},
+    )
 }
 
 /// `hunt_odd_egg` over exactly these delays, in this order. `tried` gets each
-/// delay as it is played, with the egg if one was read.
+/// delay as it is played, with the egg if one was read. `from` is the
+/// checkpoint an earlier hunt started its attempts at, when the driver has
+/// restored it; without one a new checkpoint is made here.
 pub fn hunt_odd_egg_over(
     driver: &mut impl SearchDriver,
     target: Target,
     budget: u64,
+    from: Option<&str>,
     delays: impl Iterator<Item = u32>,
     tried: &mut dyn FnMut(u32, Option<&Seen>),
 ) -> Result<EggHunt> {
@@ -336,7 +346,10 @@ pub fn hunt_odd_egg_over(
         return Err("The Odd Egg needs a party of one to five. Nothing was pressed.".into());
     }
     let limit = driver.frames() + budget;
-    let base = driver.checkpoint(BASE_LABEL)?;
+    let base = match from {
+        Some(base) => base.to_owned(),
+        None => driver.checkpoint(BASE_LABEL)?,
+    };
     let mut log = WorkerLog::new();
     let mut seen = Vec::new();
     let mut stop = "frame budget";

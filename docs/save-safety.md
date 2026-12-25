@@ -19,6 +19,11 @@ it does not preserve the current battle or every frame of unsaved play.
 | `checkpoints/checkpoint-ID/` | Immutable runtime checkpoint: raw engine `state.bin`, the SRAM captured with it, and a receipt binding session, ROM, engine build, model, frame, and hashes (schema 2 adds the origin of a branched copy). Never exported as a cartridge save |
 | `ledger/KEY.jsonl` | What hunts from one start have played: delays or frames with the DVs met. Append-only, and not a save: losing it costs only replays (see [the hunt ledger](development.md#the-hunt-ledger)) |
 | `proofs/proof-ID/` | Immutable proof of a find: every input from power-on and the starting save, which can hold the player's name (see [proofs of a find](development.md#proofs-of-a-find)). A branch that holds one is not removed |
+| `hunts/hunt-ID/plan.json` | What a wild hunt plays, with one worker or several: the save, the session's folder, and each worker's wait, budget, and branch folder. Written before anything is pressed, so that the same hunt can be played again |
+| `hunts/hunt-ID/settled.json` | Which of the hunt's workers are accounted for, whether it was cut short, and the waits after which an encounter was read and never written. A missing or unreadable one counts as nothing settled |
+| `finds/CHECKPOINT/` | A find of a wild or Odd Egg hunt: `find.json` says what it is and is never rewritten; `state.json` beside it says undecided, caught in revision N, or set aside, and is replaced as a whole. A missing or unreadable state is undecided |
+| `catching.json` | Which find a catch is being made for, written before the first ball, so that a published save settles the find it was made from and no other |
+| `older-matches.json` | Match checkpoints from before finds had a state that were already listed once |
 | `routes/CHECKPOINT/` | How a checkpoint was reached from power-on: the starting save and the inputs, so that a find made from it later can be proven |
 | `roads/CHECKPOINT.json` | What a Crystal road remembered at that checkpoint: its settings, the part it was on, the losses so far, and hashes of itself and of the route's inputs, which catch damage and not forgery. Written after the in-game save and the route, and a road goes on only from a checkpoint that has both undamaged (see [roads in pieces](development.md#roads-in-pieces)) |
 
@@ -37,6 +42,9 @@ imported. The parent
 is only read. Opening a branch refuses starting SRAM that differs from the
 recorded lineage. Branches are separate collections with their own writer
 locks, revisions, and exports.
+
+A hunt worker's branch starts from a published revision instead of a
+checkpoint: its manifest names `revision-N`, and the worker plays from power-on.
 
 A search worker's mark (protocol 5) is engine state and SRAM held only in that
 worker's memory so attempts can resume from their last delay. It is never
@@ -76,6 +84,126 @@ written), close and flush publish nothing, succeed, and leave earlier revisions
 intact; export refuses it. Save inside the game first. A failed persistence operation revokes controller authority and
 pauses the worker. A failed close keeps the window open; the user can retry or
 explicitly close using the last saved revision, losing unpreserved runtime progress.
+
+## Finds of a hunt
+
+A find is a match, or a shiny that stops a hunt. It is worth more than the time
+it took, so everything about it is on disk before anything goes on:
+
+1. The hunt's plan is published and flushed before a button is pressed, also
+   with one worker.
+2. A worker stays at the encounter. It writes a checkpoint in its branch, whose
+   label alone says which Pokemon it is, then the way there and the record.
+   All of it is copied into the player's session and read back there. Only then
+   are other workers told to stop, and only then can a ball be thrown.
+3. A write that fails is told of at once, with the Pokemon, the error, and the
+   command that meets it again, and is tried again while the other workers play
+   on. Saying so cannot end the hunt: a message that cannot be written, as on
+   the same full disk or to a closed pipe, is dropped. A worker's thread that
+   ends for any reason with an encounter read and not kept counts as a write
+   that failed. If it still fails when nobody plays any more, the command exits
+   with an error, repeats those commands in `play_again`, and names the branch
+   folder if anything is left in it. They need the same save, so such a hunt
+   catches nothing by itself, not even with `--catch`.
+4. If the worker's process dies, another one plays the same inputs again and
+   must arrive at the same memory.
+5. Finds of the same moment are all kept. A branch is removed only after
+   everything in it was read back from the player's session. That is done with
+   the branch's own writer lock held from the first look to the deletion, so no
+   worker can add a find in between: the finds are copied and read back, the
+   folder is renamed to `removing-BRANCH`, looked through once more, and only
+   then deleted. A removal that was cut short is finished by the next look. A
+   branch that a worker still has open, or with a checkpoint that cannot be
+   read, stays. (On Windows the lock is let go for the rename itself and taken
+   again before the last look.)
+6. The next `hunt`, or `hunt --finds`, first settles what a killed hunt left.
+   A session touches only the branches that its own plans name and that were
+   started from the save the plan names. Others, such as those of a copied
+   session, are named and left alone. A plan also says where the session was
+   then. That place is told in `folders_were_in` and never opened or looked at,
+   because a plan can come from somebody else and name any place. So after
+   moving a session, move the folders of its workers beside it as well, and
+   their finds come home. A session of the recorded name beside this one that has
+   the same hunt shows that this one is a copy; the branches are then the other
+   one's.
+   A plan is only a file, so it never leads to a deletion by itself. A folder
+   is removed only from beside the session, under a name this program gives
+   branches, and only when its own manifest ties it to the plan. Without a
+   manifest it must have the `removing-` name and hold nothing but what a
+   worker writes, with no link in it: that is what a removal, or the making of a
+   branch, leaves when it is cut short. Anything else is named and stays.
+7. A hunt that was cut short, or that lost an encounter, is named in
+   `unfinished_hunts` with the command that plays it again. The next hunt says
+   so on standard error before it plays, and every report after that has it,
+   until each wait that is still open was played again to its end or to a find
+   that is kept, or `hunt --set-aside hunt-ID` lets it go. Being told is not
+   enough. If folders of its workers are not beside the session and were not
+   settled, `folders_were_in` says where they were.
+8. The way back to such an encounter is the save it was met on. While a hunt
+   from the newest save is open like that, nothing is caught in the session,
+   because a catch saves. The refusal names the hunt and the command that lets it
+   go. When the save has moved on, the commands have `--from-revision N`: that
+   hunt plays on copies of revision N, saves nothing in this session, and does
+   not take `--catch`. A find it keeps is caught by going back, as below. When
+   revision N does not read back as it was, `cannot_be_met_again` says so and
+   there is no command. A save made in the window is not held back by any of
+   this.
+
+**No links inside a session.** A session that somebody else made can hold
+links, and a write through one would land anywhere. So a session does not open,
+and a branch is not settled or removed, when its `writer.lock`, a folder it
+writes to (`checkpoints`, `exports`, `finds`, `hunts`, `keeps`, `ledger`,
+`proofs`, `revisions`, `roads`, `routes`), or an entry of one is a symbolic link. On
+Windows junctions and all other reparse points count as links. The session's own
+folder may still be reached through a link. The search copy that a recorded
+starter names is only used, and later removed, when it is a folder beside the
+session with the name in its own manifest.
+
+**Told means written out.** Two things are said once: that a catch set a find
+aside (`set_aside_by_a_catch`), and that there are match checkpoints from before
+finds had a state (`older_matches`). They count as told only after a report that
+names them was written to standard output and flushed. A report that cannot be
+written makes the command fail, and then they are named again. What a program
+that reads the report does with it is not known here, so why a find was set
+aside also stays in its entry in `--finds`.
+
+No hunt starts while a branch that may hold a find is not settled. The refusal
+says what is in the way and what to do. A stray file in `finds/` or `hunts/` is
+named in `ignored_files` and stops nothing. A find with a damaged record is
+rebuilt from its checkpoint, or listed with what is wrong in `trouble`. When its
+checkpoint is damaged it is listed with the command that meets it again, and a
+later hunt that meets it does not pass it. The same goes for a checkpoint of
+another engine build, which a restore refuses. When the state of a find cannot
+be written, as on a full disk, the list is right all the same and `not_written`
+gives the error.
+
+**A find waits for the player.** While one is undecided, no other hunt starts in
+the session. Catching it (`hunt --checkpoint ID --catch`) or setting it aside
+(`hunt --set-aside ID`) decides it. Setting aside deletes nothing, and the find
+can still be caught. A catch counts once a published revision that holds the
+Pokemon was read back, and only as long as that revision still reads back: if it
+is damaged later, the find is undecided again. One catch settles one find. When
+two finds are the same Pokemon and nothing on disk says which was caught, both
+stay undecided. A catch also sets aside the other finds of the same hunt,
+because they continue the same save and one save cannot hold two of them. Each
+of them says which catch did that. After a failed catch or save everything stays
+undecided. When a run ends between the published save and the record of it, the
+next one reads the revisions and records the catch; the other finds then stay
+undecided. The next hunt starts from the revision with the caught Pokemon, so
+finds of later hunts add up in one save.
+
+**Going back.** A find from before the newest save can be caught instead of what
+was saved since, with `--instead-of N`, where N is the newest revision. The
+command says what the newest save will then lack, and without the option it does
+nothing. Nothing is published until the game itself saves, so a catch that
+fails leaves revision N the newest. After it, the new revision continues the
+find's own save (its `parent` says which), holds that find, and does not hold
+what revision N has. Revision N is untouched, and
+`pokebrute export --revision N` writes it out. Nothing is ever merged.
+
+`src/session/crash_tests.rs` cuts the power at every point of such a hunt with
+two finds, a decision, a catch, and going back. That is a model of the disk. The
+tests in `tests/native_finds.rs` kill real hunts and catches on the real ROM.
 
 ## Recovery behavior
 

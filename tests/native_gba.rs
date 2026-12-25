@@ -154,6 +154,7 @@ impl Play {
                 checkpoint: checkpoint.into(),
                 epoch: self.epoch,
                 owner: Owner::Agent,
+                instead_of: None,
             })
             .unwrap();
         assert_eq!(reply.header.error, None);

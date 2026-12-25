@@ -1176,6 +1176,7 @@ fn open_checkpoint(client: &mut Client, checkpoint: &str) -> Result<Reply> {
         checkpoint: checkpoint.into(),
         epoch: taken.header.epoch,
         owner: Owner::Agent,
+        instead_of: None,
     })?;
     if let Some(error) = restored.header.error {
         return Err(format!("The checkpoint was not opened: {error}").into());

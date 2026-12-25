@@ -211,6 +211,7 @@ impl search::SearchDriver for UiDriver<'_> {
             checkpoint: checkpoint.into(),
             epoch: self.epoch,
             owner: Owner::Agent,
+            instead_of: None,
         };
         self.agent_request(command).map(drop)
     }
@@ -769,7 +770,7 @@ pub fn keep_recorded(
         let receipt = starter_result::load(files.session)?
             .filter(|receipt| !receipt.kept)
             .ok_or("no unkept result is recorded in this session")?;
-        let base = receipt.base_checkpoint(files.session)?;
+        let (copy, base) = receipt.copy(files.session)?;
         keep(
             &mut driver,
             files,
@@ -777,7 +778,7 @@ pub fn keep_recorded(
             &base,
             receipt.delay,
             receipt.dvs,
-            receipt.branch_session.as_deref(),
+            copy.to_str(),
         )
     })();
     let (epoch, worker_owner) = (driver.epoch, driver.worker_owner);

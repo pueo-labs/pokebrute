@@ -11,7 +11,7 @@ runs on the user's machine. It makes no network call and needs no model.
 There are two ways in, and they run the same code:
 
 - The `pokebrute mcp` server, when its tools are listed (`doctor`, `library`,
-  `session`, `inspect`, `prepare`, `reach`, `hunt`, `grind`, `travel`,
+  `session`, `inspect`, `prepare`, `reach`, `hunt`, `finds`, `grind`, `travel`,
   `starter_search`, `export`).
 - The `pokebrute` command line. The played commands and `library`,
   `inspect`, and `export` print JSON on standard output and messages on
@@ -74,6 +74,20 @@ exists only on the server.
   (for the Odd Egg, by the rest of the Day-Care Man's talk), an
   in-game save, and a keep record. Ask the user before setting `catch`:
   it spends their Poke Balls and saves their game.
+  `workers` above 1 hunts that many copies of the save at once, in grass,
+  water, or at a tree. `trials.distinct` counts each encounter once.
+- `finds` (Crystal): lists what the session's hunts found, best first, and
+  each one's state. A find is `undecided` until it is caught and saved or
+  set aside, and until then `hunt` starts no other hunt in the session.
+  Show the user the list and ask. To catch one, call `hunt` with what its
+  `catch` line says. To set one aside, pass its checkpoint as `set_aside`:
+  nothing is deleted. Never do either without the user's word. That is an
+  instruction to you: the server cannot check it and does not stop you.
+  `unfinished_hunts` names hunts that were cut short or lost an encounter:
+  tell the user, and offer the `again` command. Nothing is caught from that
+  save until it was played, or the user lets it go with its `set_aside`. `branches_left` names folders
+  that may hold a find and stop the next hunt; read its `what_to_do` to the
+  user and never delete one. A find with `trouble` may be damaged: say so.
 - `grind` (Red, Blue, Yellow): battles on Route 1 until the lead reaches
   `target_level`, healing on the way.
 - `travel` (Red, Blue, Yellow): walks between Route 1, Viridian City, and its Pokemon
@@ -84,15 +98,17 @@ exists only on the server.
   it gives that starter again. `another: true` looks for one more. In the result, `ledger.new` is what
   this call added and `ledger.cumulative.attempts` is every distinct
   attempt so far: quote that one for luck, and never add calls together.
-  A `hunt` in grass, water, or a tree replays the same trials from the same
-  save, and `ledger.repeated` counts them; ask for more `frames` to go on.
+  A `hunt` in grass, water, or a tree plays new trials when it is called
+  again from the same save. Set `wait` only when an `again` or `play_again`
+  line has it: that meets an earlier encounter again.
 - `proof` in a `hunt` or `starter_search` result names a folder with
   every input from power-on. It shows that those inputs on that ROM and
   engine from that save give that Pokemon, and nothing about who played,
   how many tries it took, or whether it is legitimate. Do not call it
   verified until the user has run the printed `pokebrute verify` command.
   Its `start.sav` can hold the player's name: say so before it is shared.
-- `export`: writes the newest saved revision as `save.sav` with a receipt.
+- `export`: writes the newest saved revision, or the one in `revision`, as
+  `save.sav` with a receipt.
 
 Every played tool needs an explicit budget (`frames`, `max_battles`,
 `attempts`, or `max_seconds`). On the command line `hunt`, `grind`, and
@@ -117,9 +133,16 @@ the user what happened.
 - `travel`: `arrived` true is success. Otherwise `handback` names the
   reason, with the same words.
 - A `hunt` match, and a shiny that is not the target (`stop` is `other
-  shiny`), is kept as `match_checkpoint`. Tell the user, and pass it as
+  shiny`), is a find. Tell the user, and pass its checkpoint as
   `checkpoint` with `catch` when they want it caught. Never set
   `pass_shinies` unless the user asked for that.
+- Finds of one hunt continue the same save, so one save cannot hold two of
+  them. With `catch`, the best is caught and `others_set_aside` names the
+  rest. A find with `goes_back` was met before the newest save: catching it
+  gives a newest save without what was saved since. Read `goes_back` to the
+  user, and set `instead_of` only when they agree. The report's
+  `current_save` says what the newest save then lacks and how to export the
+  other one.
 - `hunt` trial outcomes: `matched`, `other_shiny`, `fled_by_us`, `fled_by_pokemon`,
   `fainted`, `unreadable`. With `catch`, the catch ends as `caught`, `no
   balls`, `party full`, `gone`, `fainted`, `unreadable`, or `frame budget`.

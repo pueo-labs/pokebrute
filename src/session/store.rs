@@ -43,6 +43,17 @@ pub(super) struct Store {
     save: Vec<u8>,
     skipped: Vec<Skipped>,
     recovery: Option<String>,
+    /// Set while play goes on from an older revision than the head.
+    gone_back: Option<GoneBack>,
+}
+
+/// Play that continues an older revision, at the player's explicit request.
+/// Until the game itself saves there is nothing to publish: the older save
+/// alone must never become the newest one.
+struct GoneBack {
+    /// The revision played from; 0 is the starting save.
+    revision: u64,
+    save: Vec<u8>,
 }
 
 impl Store {
@@ -83,6 +94,7 @@ impl Store {
             save: baseline,
             skipped,
             recovery: None,
+            gone_back: None,
         };
         for (sequence, path) in entries.iter().rev() {
             match read_revision(path, session_id, game, *sequence) {
@@ -141,11 +153,56 @@ impl Store {
     }
 
     pub(super) fn unpublished(&self, save: &[u8]) -> bool {
-        !self.game.same_save_block(save, &self.save)
+        !self.game.same_save_block(save, self.played_from())
+    }
+
+    /// The save play goes on from: the head's, unless it went back.
+    fn played_from(&self) -> &[u8] {
+        self.gone_back
+            .as_ref()
+            .map_or(&self.save, |back| &back.save)
+    }
+
+    /// The revision play goes on from.
+    pub(super) fn played_revision(&self) -> u64 {
+        self.gone_back
+            .as_ref()
+            .map_or(self.sequence(), |back| back.revision)
+    }
+
+    /// Whether play went back and the game has not saved since.
+    pub(super) fn gone_back(&self) -> bool {
+        self.gone_back.is_some()
+    }
+
+    /// Go on from `revision`, whose save `save` is, instead of from the head.
+    /// No revision is touched. The next in-game save is published after the
+    /// head and names `revision` as its parent.
+    pub(super) fn go_back(&mut self, revision: u64, save: &[u8]) -> Result<()> {
+        if revision > self.sequence() {
+            return Err("The checkpoint names a revision this session does not have".into());
+        }
+        // Revision 0 has no receipt to compare with; its checkpoint was
+        // checked against its own.
+        if revision > 0 && !self.game.same_save_block(save, &self.revision(revision)?.1) {
+            return Err(format!(
+                "The checkpoint's save is not revision {revision}, so what it continues is not known"
+            )
+            .into());
+        }
+        self.gone_back = Some(GoneBack {
+            revision,
+            save: save.to_vec(),
+        });
+        Ok(())
     }
 
     pub(super) fn would_publish(&self, save: &[u8]) -> bool {
-        self.recovery.is_some() || !self.game.same_progress(save, &self.save)
+        self.recovery.is_some()
+            || match &self.gone_back {
+                Some(_) => self.unpublished(save),
+                None => !self.game.same_progress(save, &self.save),
+            }
     }
 
     pub(super) fn sequence(&self) -> u64 {
@@ -202,10 +259,17 @@ impl Store {
         if self.recovery.is_some() {
             return Err("Acknowledge recovered progress before writing a new revision".into());
         }
+        // After going back only a real in-game save counts.
+        if self.gone_back.is_some() && !self.unpublished(bytes) {
+            return Ok(self.sequence());
+        }
         // Unchanged progress needs no revision: that includes a new game's
         // untouched SRAM and changes only in the game's scratch memory, which
         // Gen 1 rewrites whenever a battle decompresses Pokemon pictures.
         if self.game.same_progress(bytes, &self.save) {
+            // After going back the game saved what the head holds, so play
+            // goes on from the head.
+            self.gone_back = None;
             return Ok(self.sequence());
         }
         // Half a save holds nothing new. The finished one is published.
@@ -224,7 +288,10 @@ impl Store {
         let revision = Revision {
             schema_version: 1,
             sequence: self.next,
-            parent: self.head.as_ref().map(|head| head.sequence),
+            parent: match &self.gone_back {
+                Some(back) => Some(back.revision).filter(|&revision| revision > 0),
+                None => self.head.as_ref().map(|head| head.sequence),
+            },
             session_id: self.session_id.clone(),
             rom_sha256: self.game.rom_sha256().into(),
             save_sha256: summary.sha256,
@@ -240,6 +307,7 @@ impl Store {
         self.next = next;
         self.save = bytes.to_vec();
         self.head = Some(revision);
+        self.gone_back = None;
         Ok(self.sequence())
     }
 }
@@ -360,6 +428,12 @@ pub(super) fn unique_name() -> Result<String> {
         std::process::id(),
         SERIAL.fetch_add(1, Ordering::Relaxed)
     ))
+}
+
+/// Whether `name` is what `unique_name` makes: three numbers.
+pub(super) fn is_unique(name: &str) -> bool {
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    name.split('-').count() == 3 && name.split('-').all(digits)
 }
 
 /// Stage on the same filesystem, flush/read back every file, then publish the

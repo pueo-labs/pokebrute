@@ -13,6 +13,8 @@ pub mod checkpoint;
 mod crash_tests;
 pub mod durable;
 pub mod evidence;
+pub mod finds;
+pub mod hunts;
 pub mod keep;
 pub mod library;
 pub mod starter_result;
@@ -320,12 +322,303 @@ pub fn branch(parent: &Path, checkpoint_id: &str, root: &Path) -> Result<(PathBu
     Ok((fs::canonicalize(&directory)?, copy))
 }
 
+/// What a branch's parent names when it starts from a revision and not from
+/// a checkpoint: a wild hunt's worker plays from power-on.
+const FROM_REVISION: &str = "revision-";
+
+/// A new folder name for a branch, so that it can be on record before the
+/// branch exists.
+pub fn branch_name(game: Game) -> Result<String> {
+    Ok(format!("{}-branch-{}", prefix(game), store::unique_name()?))
+}
+
+/// Whether `name` is one that `branch_name` makes. A name that was read from
+/// disk leads to a folder only when it is.
+fn is_branch_name(game: Game, name: &str) -> bool {
+    name.strip_prefix(prefix(game))
+        .and_then(|rest| rest.strip_prefix("-branch-"))
+        .is_some_and(store::is_unique)
+}
+
+/// Whether two paths lead to one folder. A session that is opened through
+/// another mount has another path and is the same one. Where the system's
+/// file number is not to be had from the standard library (Windows), the
+/// resolved paths are compared.
+fn same_folder(one: &Path, other: &Path) -> bool {
+    #[cfg(unix)]
+    let id = |path: &Path| {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(path).map(|found| (found.dev(), found.ino()))
+    };
+    #[cfg(not(unix))]
+    let id = |path: &Path| fs::canonicalize(path);
+    matches!((id(one), id(other)), (Ok(one), Ok(other)) if one == other)
+}
+
+/// Create the session `name` beside `parent`, starting from power-on with the
+/// save of its revision `from`. The parent is only read.
+pub fn branch_revision(parent: &Session, name: &str, from: u64) -> Result<PathBuf> {
+    let save = parent.revision_save(from)?;
+    let root = parent
+        .directory
+        .parent()
+        .ok_or("The session has no containing directory")?;
+    if !is_branch_name(parent.game, name) {
+        return Err("Invalid branch name".into());
+    }
+    // Until its manifest is there it has the name of a folder that is being
+    // removed, so that what a kill leaves of it is known to be nothing.
+    let directory = root.join(format!("{REMOVING}{name}"));
+    durable::create_dir(&directory)?;
+    write_new(&directory.join("game.gb"), &parent.rom)?;
+    write_new(&directory.join("working.sav"), &save)?;
+    let manifest = Manifest {
+        schema_version: PLAIN_SCHEMA,
+        session_id: name.into(),
+        game_id: parent.game.id().into(),
+        rom_sha256: parent.game.rom_sha256().into(),
+        source_save: None,
+        parent: Some(Parent {
+            session_id: parent.manifest.session_id.clone(),
+            checkpoint: format!("{FROM_REVISION}{from:020}"),
+            save_sha256: game::sha256(&save),
+        }),
+    };
+    publish_manifest(&directory, &manifest)?;
+    let finished = root.join(name);
+    if fs::symlink_metadata(&finished).is_ok() {
+        return Err("There is a folder with the branch's name already".into());
+    }
+    durable::rename(&directory, &finished)?;
+    Ok(fs::canonicalize(finished)?)
+}
+
+/// The number of a session's newest revision, read without its lock.
+pub fn newest_revision(directory: &Path) -> Result<u64> {
+    let (revisions, _) = store::published(&directory.join("revisions"))?;
+    Ok(revisions.last().map_or(0, |(sequence, _)| *sequence))
+}
+
+/// A session's manifest, read without its lock.
+fn read_manifest(directory: &Path) -> Result<Manifest> {
+    let manifest: Manifest = serde_json::from_slice(&game::read_bounded(
+        &directory.join("session.json"),
+        16384,
+        "session manifest",
+    )?)?;
+    if !(1..=SCHEMA_VERSION).contains(&manifest.schema_version) {
+        return Err("Unsupported session schema".into());
+    }
+    Ok(manifest)
+}
+
+/// The last name of a path that was read from a file, when it can only be an
+/// entry of a folder. The path itself is never opened or looked at: it can
+/// lead anywhere, on Windows also to another computer.
+fn last_name(recorded: &str) -> Option<&str> {
+    let name = Path::new(recorded).file_name()?.to_str()?;
+    (!name.contains(['/', '\\', ':'])).then_some(name)
+}
+
+/// The search copy that a file in the session at `session` names, and the
+/// checkpoint it was branched from. Only a folder beside the session is one,
+/// whose manifest has the folder's name and says it came from this session.
+pub fn search_copy(session: &Path, recorded: &str) -> Result<(PathBuf, String)> {
+    let session = fs::canonicalize(session)?;
+    let root = session.parent();
+    let root = root.ok_or("The session has no containing directory")?;
+    let name = last_name(recorded).ok_or("the search copy has no usable name")?;
+    let copy = root.join(name);
+    match fs::symlink_metadata(&copy) {
+        Ok(found) if found.is_dir() && !is_link(&found) => {}
+        _ => return Err("the search copy is not beside this session".into()),
+    }
+    no_links(&copy)?;
+    let manifest = read_manifest(&copy)?;
+    match manifest.parent {
+        Some(parent)
+            if manifest.session_id == name
+                && parent.session_id == read_manifest(&session)?.session_id =>
+        {
+            Ok((copy, parent.checkpoint))
+        }
+        _ => Err("the search copy was not branched from this session".into()),
+    }
+}
+
+/// The folders of a session that are written to.
+const FOLDERS: [&str; 10] = [
+    "checkpoints",
+    "exports",
+    "finds",
+    "hunts",
+    "keeps",
+    "ledger",
+    "proofs",
+    "revisions",
+    "roads",
+    "routes",
+];
+
+/// A symbolic link, and on Windows also a junction or any other reparse
+/// point: what is written there can end up anywhere.
+fn is_link(found: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const REPARSE_POINT: u32 = 0x400;
+        found.file_attributes() & REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    found.file_type().is_symlink()
+}
+
+/// Refuse a path that is a link. One that is not there is none.
+fn no_link(path: &Path) -> Result<()> {
+    if fs::symlink_metadata(path).is_ok_and(|found| is_link(&found)) {
+        return Err(format!(
+            "{} is a link. A session keeps its files in its own folder, so nothing is written there",
+            path.display()
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Refuse a session whose lock file, or a folder it writes to, or an entry of
+/// one, is a link. A session that somebody else made can hold any. The
+/// session's own folder may be reached through one.
+fn no_links(directory: &Path) -> Result<()> {
+    no_link(&directory.join("writer.lock"))?;
+    for folder in FOLDERS {
+        let folder = directory.join(folder);
+        no_link(&folder)?;
+        // One that is missing or cannot be read says so where it is used.
+        for entry in fs::read_dir(&folder).into_iter().flatten().flatten() {
+            no_link(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Starts the name of a branch folder while it is removed.
+const REMOVING: &str = "removing-";
+
+/// A worker still has the session open.
+#[derive(Debug)]
+pub struct InUse;
+
+impl std::fmt::Display for InUse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a worker still has it open")
+    }
+}
+
+impl std::error::Error for InUse {}
+
+/// A branch no worker can open: its writer lock is held here.
+struct Claimed {
+    folder: PathBuf,
+    lock: File,
+}
+
+/// Take a branch's writer lock before anything in it is looked at. A worker
+/// that is still there has it.
+fn claim(folder: &Path) -> Result<Claimed> {
+    no_links(folder)?;
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(folder.join("writer.lock"))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(Claimed {
+            folder: folder.into(),
+            lock,
+        }),
+        Err(TryLockError::WouldBlock) => Err(InUse.into()),
+        Err(TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
+impl Claimed {
+    /// An export, a keep, a proof, or a recording may be the only copy. A
+    /// branch with one stays until someone removes it.
+    fn nothing_kept(&self) -> Result<()> {
+        for (folder, what) in [
+            ("exports", "an export"),
+            ("keeps", "a keep"),
+            ("proofs", "a proof"),
+            ("roads", "a recording"),
+        ] {
+            self.nothing_in(folder, what)?;
+        }
+        Ok(())
+    }
+
+    fn nothing_in(&self, folder: &str, what: &str) -> Result<()> {
+        let held = match fs::read_dir(self.folder.join(folder)) {
+            // A file the desktop left in the folder is not a result.
+            Ok(mut entries) => {
+                !entries.all(|entry| entry.as_ref().is_ok_and(store::is_system_file))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
+        if held {
+            return Err(format!(
+                "Refusing to remove branch {}: it holds {what}",
+                self.folder.display()
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Give the folder the name of one that is being removed, so that nobody
+    /// opens it by its own.
+    fn set_aside(self) -> Result<Self> {
+        let name = self.folder.file_name().and_then(|name| name.to_str());
+        let name = name.ok_or("Invalid branch folder")?;
+        if name.starts_with(REMOVING) {
+            return Ok(self);
+        }
+        let aside = self.folder.with_file_name(format!("{REMOVING}{name}"));
+        // Windows does not move a folder with an open file in it. A worker
+        // that opens it in between makes the move fail there.
+        #[cfg(windows)]
+        drop(self.lock);
+        durable::rename(&self.folder, &aside)?;
+        #[cfg(windows)]
+        return claim(&aside);
+        #[cfg(not(windows))]
+        Ok(Self {
+            folder: aside,
+            lock: self.lock,
+        })
+    }
+
+    fn remove(self) -> Result<()> {
+        #[cfg(windows)]
+        drop(self.lock);
+        durable::remove_session(&self.folder)?;
+        #[cfg(not(windows))]
+        drop(self.lock);
+        Ok(())
+    }
+}
+
 /// Remove a branch session directory safely. Refuses to remove anything that is
 /// not a valid branch session manifest (with a parent lineage) to protect primary
-/// sessions and unrelated directories.
+/// sessions and unrelated directories. The branch's writer lock is held from
+/// before the first look until it is gone.
 pub fn remove_branch(directory: &Path) -> Result<()> {
     if !directory.is_dir() {
         return Ok(());
+    }
+    if fs::symlink_metadata(directory)?.is_symlink() {
+        return Err("Refusing to remove what a link leads to".into());
     }
     let manifest_path = directory.join("session.json");
     if !manifest_path.is_file() {
@@ -338,56 +631,23 @@ pub fn remove_branch(directory: &Path) -> Result<()> {
     if manifest.parent.is_none() {
         return Err("Refusing to remove a session that is not a branch".into());
     }
-    // A branch a worker still has open may publish while it is removed.
-    // Its writer lock is held for the checks and, where the platform allows
-    // removing an open file, for the removal too.
-    let lock_path = directory.join("writer.lock");
-    let lock = if lock_path.is_file() {
-        let lock = OpenOptions::new().read(true).write(true).open(&lock_path)?;
-        match lock.try_lock() {
-            Ok(()) => Some(lock),
-            Err(TryLockError::WouldBlock) => {
-                return Err(format!(
-                    "Refusing to remove branch {}: a worker still has it open",
-                    directory.display()
-                )
-                .into());
-            }
-            Err(TryLockError::Error(error)) => return Err(error.into()),
-        }
-    } else {
-        None
-    };
-    // A branch whose game was saved, or that holds an export or a keep, may
-    // hold the only copy of a result. It stays until someone removes it.
-    for (folder, what) in [
-        ("revisions", "saved progress"),
-        ("exports", "an export"),
-        ("keeps", "a keep"),
-        ("proofs", "a proof"),
-    ] {
-        let held = match fs::read_dir(directory.join(folder)) {
-            // A file the desktop left in the folder is not a result.
-            Ok(mut entries) => {
-                !entries.all(|entry| entry.as_ref().is_ok_and(store::is_system_file))
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-            Err(error) => return Err(error.into()),
-        };
-        if held {
-            return Err(format!(
-                "Refusing to remove branch {}: it holds {what}",
-                directory.display()
-            )
-            .into());
-        }
+    let name = directory.file_name().and_then(|name| name.to_str());
+    let name = name.map(|name| name.strip_prefix(REMOVING).unwrap_or(name));
+    if name != Some(&*manifest.session_id) {
+        return Err("Refusing to remove a branch under another name than its own".into());
     }
-    #[cfg(windows)]
-    drop(lock);
-    fs::remove_dir_all(directory)?;
-    #[cfg(not(windows))]
-    drop(lock);
-    Ok(())
+    let refused = |why: String| format!("Refusing to remove branch {}: {why}", directory.display());
+    let claimed = claim(directory).map_err(|error| refused(error.to_string()))?;
+    if !finds::held_by(&claimed.folder)?.is_empty() {
+        return Err(refused("it holds a find".into()).into());
+    }
+    claimed.nothing_in("revisions", "saved progress")?;
+    claimed.nothing_kept()?;
+    let claimed = claimed.set_aside()?;
+    if !finds::held_by(&claimed.folder)?.is_empty() {
+        return Err(refused("it holds a find".into()).into());
+    }
+    claimed.remove()
 }
 
 /// List active branch session directories that belong to `parent`.
@@ -555,6 +815,7 @@ impl Session {
             return Err("Unsupported session schema".into());
         }
         let game = manifest_game(&manifest)?;
+        no_links(&directory)?;
         // The manifest is valid. Only then take the writer lock.
         let lock = OpenOptions::new()
             .read(true)
@@ -664,6 +925,54 @@ impl Session {
         self.store.would_publish(save)
     }
 
+    /// The save of the newest revision, or the starting one. `save` is what
+    /// the session was opened with.
+    pub fn newest_save(&self) -> &[u8] {
+        self.store.save()
+    }
+
+    /// Go on from an older revision because the player asked for it, after
+    /// loading a checkpoint taken there. See `store::Store::go_back`.
+    pub fn go_back(&mut self, revision: u64, save: &[u8]) -> Result<()> {
+        self.store.go_back(revision, save)
+    }
+
+    /// Whether play went back and the game has not saved since, so that what
+    /// is played is not the newest revision.
+    pub fn gone_back(&self) -> bool {
+        self.store.gone_back()
+    }
+
+    /// One published revision's save, checked as on open. Revision 0 is the
+    /// starting save.
+    pub fn revision_save(&self, sequence: u64) -> Result<Vec<u8>> {
+        if sequence == 0 {
+            return game::read_bounded(
+                &self.directory.join("working.sav"),
+                self.game.save_bytes(),
+                "starting save",
+            );
+        }
+        Ok(self.store.revision(sequence)?.1)
+    }
+
+    /// The revision that revision `sequence` continued; None for the
+    /// starting save.
+    pub fn revision_parent(&self, sequence: u64) -> Result<Option<u64>> {
+        Ok(self.store.revision(sequence)?.0.parent)
+    }
+
+    /// Export a published revision, the newest or an older one. No revision
+    /// changes.
+    pub fn export_revision(&self, sequence: u64) -> Result<PathBuf> {
+        if sequence == 0 {
+            return Err(
+                "Revision 0 is the save the session started from. Nothing was saved yet".into(),
+            );
+        }
+        self.export_as(&self.revision_save(sequence)?, sequence)
+    }
+
     pub fn persist(&mut self, save: &[u8]) -> Result<u64> {
         self.store.persist(save)
     }
@@ -674,6 +983,10 @@ impl Session {
     /// handling. Schema 1 receipts omitted those fields. This does not write
     /// the file to a cartridge.
     pub fn export(&self, save: &[u8]) -> Result<PathBuf> {
+        self.export_as(save, self.revision())
+    }
+
+    fn export_as(&self, save: &[u8], revision: u64) -> Result<PathBuf> {
         let summary = self.game.inspect_save(save)?;
         // The save this session's line began with: the imported one, also for
         // a branch. cart-write compares it with the cartridge, so progress
@@ -697,7 +1010,7 @@ impl Session {
             "session_id": self.manifest.session_id,
             "game_id": self.manifest.game_id,
             "rom_sha256": self.manifest.rom_sha256,
-            "revision": self.revision(),
+            "revision": revision,
             "bytes": save.len(),
             "source_sram_sha256": source_sram_sha256,
             "clock": clock_note(&import, branch.is_some(), file),
@@ -730,7 +1043,7 @@ impl Session {
                 engine,
                 frame,
                 label,
-                save_revision: self.revision(),
+                save_revision: self.store.played_revision(),
                 state,
                 save,
                 origin: None,
@@ -878,12 +1191,12 @@ impl Session {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A Crystal save that passes the save checks, with this party. Each
     /// member is a species and its two packed DV bytes.
-    pub(super) fn crystal_save(party: &[(u8, [u8; 2])]) -> Vec<u8> {
+    pub(crate) fn crystal_save(party: &[(u8, [u8; 2])]) -> Vec<u8> {
         let at = |address: usize| 0x2000 + address - 0xa000;
         let mut save = vec![0u8; game::SAVE_SIZE];
         save[at(0xa008)] = 99;
@@ -905,6 +1218,116 @@ mod tests {
             .fold(0u16, |sum, byte| sum.wrapping_add(u16::from(*byte)));
         save[at(0xad0d)..at(0xad0d) + 2].copy_from_slice(&sum.to_le_bytes());
         save
+    }
+
+    /// A folder a session writes to, an entry of one, and the lock may be links
+    /// in a session that somebody else made.
+    #[test]
+    #[cfg(unix)]
+    fn a_session_with_links_in_it_does_not_open() {
+        use std::os::unix::fs::symlink;
+        let session = crystal_session("links", &crystal_save(&[]));
+        let directory = session.directory.clone();
+        let manifest = serde_json::to_vec(&session.manifest).unwrap();
+        fs::write(directory.join("session.json"), manifest).unwrap();
+        let open = no_links(&directory);
+        assert!(open.is_ok(), "{open:?}");
+        let out = directory.with_extension("out");
+        fs::create_dir(&out).unwrap();
+        let refuses = |link: &Path, to: &Path| {
+            let _ = fs::create_dir(link.parent().unwrap());
+            let held = link.with_extension("held");
+            let there = fs::rename(link, &held).is_ok();
+            symlink(to, link).unwrap();
+            for error in [
+                Session::open(&directory).err().unwrap(),
+                super::claim(&directory).err().unwrap(),
+            ] {
+                assert!(error.to_string().contains("is a link"), "{error}");
+            }
+            fs::remove_file(link).unwrap();
+            if there {
+                fs::rename(&held, link).unwrap();
+            }
+        };
+        for folder in FOLDERS {
+            refuses(&directory.join(folder), &out);
+            refuses(&directory.join(folder).join("entry"), &out);
+        }
+        // Through a link that leads nowhere, the lock would be made there.
+        let made = out.join("made");
+        refuses(&directory.join("writer.lock"), &made);
+        assert!(!made.exists());
+        assert_eq!(fs::read_dir(&out).unwrap().count(), 0);
+        // The folder itself may be reached through one.
+        let alias = directory.with_extension("alias");
+        symlink(&directory, &alias).unwrap();
+        assert!(no_links(&require_session(&alias).unwrap()).is_ok());
+        fs::remove_file(alias).unwrap();
+        fs::remove_dir(out).unwrap();
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// A file in the session names its search copy, and that copy is removed
+    /// in the end. It leads to no other folder.
+    #[test]
+    fn a_search_copy_is_only_a_branch_beside_its_session() {
+        let session = crystal_session("copies", &crystal_save(&[]));
+        let directory = session.directory.clone();
+        let id = &session.manifest.session_id.clone();
+        let manifest = serde_json::to_vec(&session.manifest).unwrap();
+        fs::write(directory.join("session.json"), manifest).unwrap();
+        // Windows does not move a folder with an open file in it, and the
+        // session holds its lock.
+        drop(session);
+        let root = directory.with_extension("root");
+        let own = root.join("own");
+        fs::create_dir(&root).unwrap();
+        fs::rename(&directory, &own).unwrap();
+        let write = |folder: &Path, id: &str, parent: &str| {
+            fs::create_dir_all(folder.join("photos")).unwrap();
+            let mut manifest = read_manifest(&own).unwrap();
+            manifest.session_id = id.into();
+            manifest.source_save = None;
+            manifest.parent = Some(Parent {
+                session_id: parent.into(),
+                checkpoint: "checkpoint-1-2-3".into(),
+                save_sha256: String::new(),
+            });
+            let manifest = serde_json::to_vec(&manifest).unwrap();
+            fs::write(folder.join("session.json"), manifest).unwrap();
+        };
+        let copy = |recorded: &Path| search_copy(&own, recorded.to_str().unwrap());
+        // Far away, and whole.
+        let far = root.join("far").join("branch-1");
+        write(&far, "branch-1", id);
+        assert!(copy(&far).is_err());
+        // Beside the session, under a name that is not its own.
+        write(&root.join("documents"), "branch-2", id);
+        assert!(copy(&root.join("documents")).is_err());
+        assert!(remove_branch(&root.join("documents")).is_err());
+        assert!(root.join("documents/photos").exists());
+        // Of another session.
+        write(&root.join("branch-3"), "branch-3", "another");
+        assert!(copy(&root.join("branch-3")).is_err());
+        for name in ["..", "", "/", r"\\host\share\branch-4", "C:branch-4"] {
+            assert!(search_copy(&own, name).is_err(), "{name}");
+            let one = |last: &str| !last.contains(['/', '\\', ':']);
+            assert!(last_name(name).is_none_or(one), "{name}");
+        }
+        // The right one, by its name, wherever the sessions were before.
+        write(&root.join("branch-4"), "branch-4", id);
+        let beside = fs::canonicalize(root.join("branch-4")).unwrap();
+        for recorded in [root.join("branch-4"), root.join("before/branch-4")] {
+            let (found, checkpoint) = copy(&recorded).unwrap();
+            assert_eq!((&found, &*checkpoint), (&beside, "checkpoint-1-2-3"));
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&far, root.join("branch-1")).unwrap();
+            assert!(copy(&root.join("branch-1")).is_err());
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     /// A Crystal session on disk that started from `save`. Synthetic: no
@@ -1105,7 +1528,7 @@ mod tests {
         fs::create_dir_all(&branch).unwrap();
         let branch_manifest = Manifest {
             schema_version: SCHEMA_VERSION,
-            session_id: "branch-1".into(),
+            session_id: "yellow-branch-1".into(),
             game_id: "yellow".into(),
             rom_sha256: "sha".into(),
             source_save: None,

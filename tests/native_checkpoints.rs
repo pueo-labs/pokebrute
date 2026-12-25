@@ -136,6 +136,7 @@ fn checkpoints_replay_deterministically_and_memory_matches_the_save() {
             checkpoint: id.clone(),
             epoch,
             owner: Owner::Agent,
+            instead_of: None,
         })
         .unwrap();
     assert!(
@@ -172,6 +173,7 @@ fn checkpoints_replay_deterministically_and_memory_matches_the_save() {
                 checkpoint: bad.into(),
                 epoch,
                 owner: Owner::Agent,
+                instead_of: None,
             })
             .unwrap();
         assert!(reply.header.error.is_some(), "{bad} was accepted");
@@ -241,6 +243,7 @@ fn checkpoints_replay_deterministically_and_memory_matches_the_save() {
             checkpoint: id,
             epoch: paused.header.epoch,
             owner: Owner::Agent,
+            instead_of: None,
         })
         .unwrap();
     assert!(
@@ -450,6 +453,7 @@ fn crystal_sessions_replay_deterministically_and_export_cartridge_sram() {
             checkpoint: id,
             epoch,
             owner: Owner::Agent,
+            instead_of: None,
         })
         .unwrap();
     assert!(

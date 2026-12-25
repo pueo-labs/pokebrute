@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[macro_use]
+mod say;
+
 pub mod cart;
 pub mod catch;
 pub mod charts;
@@ -29,5 +32,6 @@ pub mod stats;
 mod testkit;
 pub mod tree;
 pub mod walk;
+pub mod wild;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;

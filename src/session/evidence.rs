@@ -30,7 +30,7 @@ pub struct Way {
     pub inputs: Inputs,
 }
 
-fn checkpoint_name(id: &str) -> Result<&str> {
+pub(super) fn checkpoint_name(id: &str) -> Result<&str> {
     let valid = id.len() <= 80
         && id
             .strip_prefix("checkpoint-")

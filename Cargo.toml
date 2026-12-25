@@ -1,6 +1,6 @@
 [package]
 name = "pokebrute"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.99"
 authors = ["Nick Seal <32712898+blisspixel@users.noreply.github.com>"]
@@ -34,3 +34,7 @@ unsafe_op_in_unsafe_fn = "deny"
 
 [lints.clippy]
 undocumented_unsafe_blocks = "deny"
+
+# Tests hash every save and engine state they read, thousands of times.
+[profile.dev.package.sha2]
+opt-level = 3

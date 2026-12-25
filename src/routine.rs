@@ -21,13 +21,18 @@ pub const DOWN: u8 = 128;
 
 /// Frames of one waiting request. A worker that does not answer in time is
 /// ended, and a wait must not get there on a machine that is full of other work.
-const IDLE_FRAMES: u64 = 120;
+pub(crate) const IDLE_FRAMES: u64 = 120;
 
 /// Executes schedules and returns the observation after them.
 pub trait Driver {
     fn run(&mut self, segments: &[Segment]) -> Result<Observation>;
     /// Total frames executed through this driver.
     fn frames(&self) -> u64;
+    /// Memory at the last frame played, or empty when it was not read.
+    fn sampled(&self) -> &[u8] {
+        &[]
+    }
+
     /// The share of its HP below which the lead runs from a wild Pokemon.
     fn flee_below_percent(&self) -> u8 {
         crate::errand::FLEE_BELOW_PERCENT
@@ -46,6 +51,9 @@ pub struct WorkerDriver<'a> {
     /// The two memory samples of the last observed run, or empty once the
     /// worker has moved on without one.
     samples: Vec<u8>,
+    /// The session's newest revision, when the player asked to go back past
+    /// it. See `Command::Restore`.
+    pub instead_of: Option<u64>,
 }
 
 impl<'a> WorkerDriver<'a> {
@@ -73,6 +81,7 @@ impl<'a> WorkerDriver<'a> {
             game,
             rom,
             samples: Vec::new(),
+            instead_of: None,
         })
     }
 
@@ -107,6 +116,7 @@ impl<'a> WorkerDriver<'a> {
             checkpoint: checkpoint.into(),
             epoch: self.epoch,
             owner: Owner::Agent,
+            instead_of: self.instead_of,
         })?;
         if let Some(error) = reply.header.error {
             return Err(error.into());
@@ -261,6 +271,10 @@ impl Driver for WorkerDriver<'_> {
     fn frames(&self) -> u64 {
         self.frames
     }
+
+    fn sampled(&self) -> &[u8] {
+        self.memory()
+    }
 }
 
 /// Wraps a driver and writes one line to standard error whenever the scene,
@@ -327,6 +341,10 @@ impl<D: Driver> Driver for Traced<'_, D> {
 
     fn frames(&self) -> u64 {
         self.inner.frames()
+    }
+
+    fn sampled(&self) -> &[u8] {
+        self.inner.sampled()
     }
 }
 

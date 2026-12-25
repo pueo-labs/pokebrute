@@ -68,26 +68,15 @@ impl StarterResultReceipt {
         }
     }
 
-    /// The checkpoint in this session that the attempt is replayed from. The
-    /// search copy's manifest names it; it is trusted only when the copy was
-    /// branched from the session at `session`.
-    pub fn base_checkpoint(&self, session: &Path) -> Result<String> {
+    /// The search copy, and the checkpoint in this session that the attempt is
+    /// replayed from. The copy's manifest names it; it is trusted only when the
+    /// copy is beside the session at `session` and was branched from it.
+    pub fn copy(&self, session: &Path) -> Result<(PathBuf, String)> {
         let copy = self
             .branch_session
             .as_deref()
             .ok_or("this result has no search copy to replay from")?;
-        let read = |directory: &Path| -> Result<super::Manifest> {
-            Ok(serde_json::from_slice(&game::read_bounded(
-                &directory.join("session.json"),
-                16384,
-                "session manifest",
-            )?)?)
-        };
-        let own = read(session)?;
-        match read(Path::new(copy))?.parent {
-            Some(parent) if parent.session_id == own.session_id => Ok(parent.checkpoint),
-            _ => Err("the search copy was not branched from this session".into()),
-        }
+        super::search_copy(session, copy)
     }
 }
 

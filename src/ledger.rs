@@ -595,7 +595,9 @@ impl<V: Roll> Ledger<V> {
     }
 
     /// Add one encounter and write it if the last write is a second old.
-    pub fn trial(&mut self, at: u64, trial: Trial) {
+    /// False when an earlier run played it already.
+    pub fn trial(&mut self, at: u64, trial: Trial) -> bool {
+        let known = self.trials.contains_key(&at);
         match self.trials.get(&at) {
             // Read now where it was not before is worth keeping. Read before
             // and not now changes nothing.
@@ -627,6 +629,7 @@ impl<V: Roll> Ledger<V> {
         if self.synced.elapsed() >= SYNC_EVERY {
             self.sync();
         }
+        !known
     }
 
     fn line(&mut self, line: &Line) {
@@ -638,7 +641,7 @@ impl<V: Roll> Ledger<V> {
 
     /// Write and sync what is waiting. A failure keeps it for the next try
     /// and is reported at the end: a full disk must not end a hunt.
-    fn sync(&mut self) {
+    pub fn sync(&mut self) {
         self.synced = Instant::now();
         if self.waiting.is_empty() {
             return;
