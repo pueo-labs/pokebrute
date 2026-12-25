@@ -397,6 +397,23 @@ fn unknown_command_exits_2_and_points_to_help() {
     assert!(err.contains("Run pokebrute --help"), "{err}");
 }
 
+#[test]
+fn an_error_never_sends_control_characters_to_the_terminal() {
+    // Sets the title, and clears the screen in one character.
+    let name = "missing\u{1b}]0;title\u{7}\u{9b}2J.gb";
+    let inspect = bin()
+        .args(["inspect", "--rom", name, "--save", "none.sav"])
+        .output()
+        .unwrap();
+    let unknown = bin().arg(name).output().unwrap();
+    for output in [inspect, unknown] {
+        let err = text(&output.stderr);
+        assert!(!output.status.success());
+        assert!(err.contains("missing\\u{1b}]0;title\\u{7}"), "{err}");
+        assert!(!err.trim_end().chars().any(char::is_control), "{err:?}");
+    }
+}
+
 /// Arguments are kept as text, so another one is refused by name. It used to
 /// end the program with a panic.
 #[cfg(unix)]

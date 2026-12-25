@@ -1,4 +1,4 @@
-use pokebrute::{Result, game, session};
+use pokebrute::{Result, game, printable::printable, session};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -39,7 +39,7 @@ fn main() {
     }
     if command == "--version" || command == "version" {
         if let Err(error) = print_version(&BTreeMap::new()) {
-            eprintln!("PokéBrute: {error}");
+            eprintln!("PokéBrute: {}", printable(&error.to_string()));
             std::process::exit(1);
         }
         return;
@@ -59,12 +59,15 @@ fn main() {
             std::process::exit(2);
         }
         unknown => {
-            eprintln!("Unknown command '{unknown}'. Run pokebrute --help.");
+            eprintln!(
+                "Unknown command '{}'. Run pokebrute --help.",
+                printable(unknown)
+            );
             std::process::exit(2);
         }
     }
     if let Err(error) = run(&command, args) {
-        eprintln!("PokéBrute: {error}");
+        eprintln!("PokéBrute: {}", printable(&error.to_string()));
         std::process::exit(1);
     }
 }

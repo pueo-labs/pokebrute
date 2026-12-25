@@ -155,9 +155,27 @@ fn clock_note(
     }
 }
 
-/// The manifest in a session's directory.
+/// Read a session's manifest. An error can reach an agent, so another file
+/// is not read in the manifest's place, and what the file holds is not quoted.
 fn manifest_at(directory: &Path) -> Result<Manifest> {
-    game::read_json(&directory.join("session.json"), 16384, "session manifest")
+    let path = directory.join("session.json");
+    if fs::symlink_metadata(&path).is_ok_and(|found| found.is_symlink()) {
+        return Err("session.json is a link, and links are not followed".into());
+    }
+    let bytes = game::read_bounded(&path, 16384, "session manifest")?;
+    serde_json::from_slice(&bytes).map_err(|error| {
+        if error.is_data() {
+            // Only these errors quote the file: a value or a field's name.
+            format!(
+                "session.json is not a session manifest (line {}, column {})",
+                error.line(),
+                error.column()
+            )
+        } else {
+            format!("Cannot read session.json: {error}")
+        }
+        .into()
+    })
 }
 
 /// The game a manifest names, if its identity and ROM hash agree.

@@ -458,6 +458,27 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn a_manifest_that_is_a_link_or_something_else_is_not_quoted() {
+        let base = std::env::temp_dir().join(format!("pokebrute-manifest-{}", std::process::id()));
+        let directory = base.join("one");
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(base.join("other"), r#""hidden words""#).unwrap();
+        let manifest = directory.join("session.json");
+        std::os::unix::fs::symlink(base.join("other"), &manifest).unwrap();
+        let problem = session(&directory).problem.unwrap();
+        assert!(problem.contains("is a link"), "{problem}");
+        let opened = || super::super::Session::open(&directory).err().unwrap();
+        assert!(opened().to_string().contains("is a link"));
+        fs::remove_file(&manifest).unwrap();
+        fs::copy(base.join("other"), &manifest).unwrap();
+        let problem = session(&directory).problem.unwrap();
+        assert!(problem.contains("line 1") && !problem.contains("hidden"));
+        assert!(!opened().to_string().contains("hidden"));
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn a_session_whose_rom_is_not_the_identified_build_is_not_counted() {
         let root = scratch("unidentified");
         let directory = session_with(&root.0, "one", &[crystal_save(&[(155, PLAIN)], &[])]);
