@@ -21,7 +21,7 @@ env:
 jobs:
   lint:
     name: Format and supply chain
-    runs-on: [self-hosted, Linux, X64, pueo-linux]
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
       code_changed: ${{ steps.detect_changes.outputs.code_changed }}
@@ -49,7 +49,7 @@ jobs:
                 while IFS= read -r file; do
                   [ -n "$file" ] || continue
                   case "$file" in
-                    *.md|docs/*|LICENSE|NOTICE|legal/*|WIP/*)
+                    *.md|docs/*|LICENSE|NOTICE|legal/*)
                       ;;
                     *)
                       non_docs=1
@@ -64,17 +64,6 @@ jobs:
             fi
           fi
           echo "code_changed=$code_changed" >> "$GITHUB_OUTPUT"
-      - name: Put the self-hosted runner's rustup on PATH
-        if: runner.environment == 'self-hosted' && runner.os != 'Windows'
-        run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-      - name: Put the self-hosted runner's rustup on PATH (Windows)
-        if: runner.environment == 'self-hosted' && runner.os == 'Windows'
-        shell: pwsh
-        run: Add-Content -Path $env:GITHUB_PATH -Value 'C:\rust\cargo\bin'
-      - name: Install the pinned Rust toolchain on a self-hosted runner
-        # rust-toolchain.toml selects the toolchain inside this checkout; nothing global changes.
-        if: runner.environment == 'self-hosted'
-        run: rustup toolchain install --no-self-update
       - name: Install pinned Rust tools
         run: rustup toolchain install
       - name: Check formatting
@@ -83,9 +72,8 @@ jobs:
         run: bash scripts/check-versions.sh
       - name: Check advisories, licenses, bans, and sources
         # cargo-deny 0.22.3 is the release binary that EmbarkStudios/cargo-deny-action wraps.
-        # The action's container downloads a musl toolchain for rust-toolchain.toml on
-        # every run, and that download times out on the organization runner. This step
-        # uses the toolchain installed above.
+        # Installing the pinned release directly avoids downloading an extra musl toolchain
+        # inside the action container and uses the toolchain installed above.
         run: |
           version=0.22.3
           file="cargo-deny-${version}-x86_64-unknown-linux-musl.tar.gz"
@@ -105,31 +93,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2025, ubuntu-26.04, macos-26]
-    # All three legs run on the organization runners. The Linux leg also
-    # requires pokebrute-native: that label is only on runners that have
-    # CMake. The wider pueo-linux pool includes machines that have Rust and
-    # not CMake, and this job cannot install packages there.
-    runs-on: ${{ matrix.os == 'ubuntu-26.04' && fromJSON('["self-hosted","Linux","X64","pueo-linux","pokebrute-native"]') || matrix.os == 'windows-2025' && fromJSON('["self-hosted","Windows","X64","pueo-windows"]') || fromJSON('["self-hosted","macOS","ARM64","pueo-macos"]') }}
+        os: [windows-2025, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Put the self-hosted runner's rustup on PATH
-        if: runner.environment == 'self-hosted' && runner.os != 'Windows'
-        run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-      - name: Put the self-hosted runner's rustup on PATH (Windows)
-        if: runner.environment == 'self-hosted' && runner.os == 'Windows'
-        shell: pwsh
-        run: Add-Content -Path $env:GITHUB_PATH -Value 'C:\rust\cargo\bin'
       - name: Install pinned Rust tools
         run: rustup toolchain install --no-self-update
       - name: Cache Cargo registry and targets
-        # The self-hosted runners took 10 minutes to download this cache and 12
-        # to upload it, against about 2 minutes of building and testing, and
-        # reached the job's time limit on main. They build without it.
-        if: runner.environment == 'github-hosted'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -137,18 +110,14 @@ jobs:
         id: image
         if: runner.os != 'Windows'
         shell: bash
-        # Self-hosted runners have no image variables; the OS name stands in and CMake still
-        # verifies the cached mGBA checkout.
-        run: echo "version=${ImageOS:-${RUNNER_OS}}-${ImageVersion:-self-hosted}" >> "$GITHUB_OUTPUT"
+        run: echo "version=${ImageOS:-${RUNNER_OS}}-${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
       - name: Identify runner image (Windows)
         id: image_windows
         if: runner.os == 'Windows'
         shell: pwsh
-        # The Windows self-hosted runner has Git's cmd directory on PATH and not bash.
-        # GitHub-hosted Windows sets ImageOS and ImageVersion; a self-hosted runner does not.
         run: |
           $imageOs = if ([string]::IsNullOrEmpty($env:ImageOS)) { $env:RUNNER_OS } else { $env:ImageOS }
-          $imageVersion = if ([string]::IsNullOrEmpty($env:ImageVersion)) { 'self-hosted' } else { $env:ImageVersion }
+          $imageVersion = if ([string]::IsNullOrEmpty($env:ImageVersion)) { 'unknown' } else { $env:ImageVersion }
           "version=$imageOs-$imageVersion" | Add-Content -Path $env:GITHUB_OUTPUT
       - name: Identify work directory
         id: workdir
@@ -157,7 +126,6 @@ jobs:
         run: cmake -P scripts/native-workspace-key.cmake
       - name: Restore native bridge build
         id: native_cache
-        if: runner.environment == 'github-hosted'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: build/native
@@ -171,7 +139,7 @@ jobs:
         run: cmake -E rm -rf build/native
       - name: Retry native bridge restore
         id: native_cache_retry
-        if: runner.environment == 'github-hosted' && steps.native_cache.outputs.cache-hit != 'true'
+        if: steps.native_cache.outputs.cache-hit != 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: build/native
@@ -193,8 +161,7 @@ jobs:
       - name: Check portable core warnings
         run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
       - name: Linux desktop prerequisites
-        # The organization Linux runner already has these packages and no sudo.
-        if: runner.os == 'Linux' && runner.environment == 'github-hosted'
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libfontconfig1-dev libx11-xcb-dev libxcursor-dev libxkbcommon-x11-dev libx11-dev libasound2-dev libudev-dev
@@ -203,7 +170,7 @@ jobs:
       - name: Check desktop warnings
         run: cargo clippy --locked --all-targets --features desktop -- -D warnings
       - name: Save native bridge build
-        if: success() && runner.environment == 'github-hosted' && steps.native_cache.outputs.cache-hit != 'true' && steps.native_cache_retry.outputs.cache-hit != 'true'
+        if: success() && steps.native_cache.outputs.cache-hit != 'true' && steps.native_cache_retry.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: build/native

@@ -12,19 +12,16 @@ permissions:
 
 jobs:
   report:
-    runs-on: [self-hosted, Linux, X64, pueo-linux]
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Put the self-hosted runner's rustup on PATH
-        if: runner.environment == 'self-hosted'
-        run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: Install pinned Rust tools
         run: rustup toolchain install --no-self-update
       - name: Install gh when the runner does not have it
-        # GitHub-hosted images include gh. The organization runner does not, and it has no sudo.
+        # GitHub-hosted images include gh; keep this pinned fallback for environments without it.
         run: |
           if command -v gh >/dev/null 2>&1; then
             exit 0
