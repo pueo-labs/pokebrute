@@ -241,6 +241,7 @@ fn party(memory: &Snapshot) -> Result<Vec<Pokemon>> {
                 defense: word(record, 40),
                 speed: word(record, 42),
                 special: word(record, 44),
+                special_defense: Some(word(record, 46)),
             },
             experience: Some(u32::from_be_bytes([0, record[8], record[9], record[10]])),
             shiny: Some(gen2_shiny(&dvs)),
@@ -272,6 +273,7 @@ fn battle_mon(memory: &Snapshot, address: u16) -> Result<Pokemon> {
             defense: word(record, 22),
             speed: word(record, 24),
             special: word(record, 26),
+            special_defense: Some(word(record, 28)),
         },
         experience: None,
         shiny: Some(gen2_shiny(&dvs)),
@@ -833,6 +835,11 @@ mod tests {
             record[31] = 5;
             record[34..36].copy_from_slice(&20u16.to_be_bytes());
             record[36..38].copy_from_slice(&20u16.to_be_bytes());
+            record[38..40].copy_from_slice(&11u16.to_be_bytes());
+            record[40..42].copy_from_slice(&10u16.to_be_bytes());
+            record[42..44].copy_from_slice(&12u16.to_be_bytes());
+            record[44..46].copy_from_slice(&13u16.to_be_bytes());
+            record[46..48].copy_from_slice(&14u16.to_be_bytes());
             set(PARTY_MONS, &record);
         });
         let party = observe(None, &with_starter, &with_starter, 2)
@@ -841,6 +848,15 @@ mod tests {
         assert_eq!(party[0].species.as_deref(), Some("Cyndaquil"));
         assert_eq!(party[0].shiny, Some(true));
         assert_eq!(party[0].held_item, Some(0));
+        assert_eq!(party[0].stats.special, 13);
+        assert_eq!(party[0].stats.special_defense, Some(14));
+        // Gen 1 / older JSON without `special_defense` still deserializes as None
+        // and omits the field when serialized back out.
+        let legacy: Stats =
+            serde_json::from_str(r#"{"attack":11,"defense":10,"speed":12,"special":13}"#).unwrap();
+        assert_eq!(legacy.special_defense, None);
+        let encoded = serde_json::to_string(&legacy).unwrap();
+        assert!(!encoded.contains("special_defense"));
 
         let wild = snapshot(|set| {
             set(BATTLE_MODE, &[1]);
@@ -852,6 +868,11 @@ mod tests {
             record[13] = 3;
             record[16..18].copy_from_slice(&12u16.to_be_bytes());
             record[18..20].copy_from_slice(&12u16.to_be_bytes());
+            record[20..22].copy_from_slice(&8u16.to_be_bytes());
+            record[22..24].copy_from_slice(&9u16.to_be_bytes());
+            record[24..26].copy_from_slice(&10u16.to_be_bytes());
+            record[26..28].copy_from_slice(&11u16.to_be_bytes());
+            record[28..30].copy_from_slice(&12u16.to_be_bytes());
             set(BATTLE_MON, &record);
             record[1] = 0x20;
             set(ENEMY_MON, &record);
@@ -859,6 +880,8 @@ mod tests {
         let opponent = observe(None, &wild, &wild, 3).battle.unwrap().opponent;
         assert_eq!(opponent.held_item, Some(0x20));
         assert_eq!(opponent.shiny, Some(true));
+        assert_eq!(opponent.stats.special, 11);
+        assert_eq!(opponent.stats.special_defense, Some(12));
 
         // The wild text is on screen before the lead is copied into the
         // battle struct. The party lead stands in for that side.
