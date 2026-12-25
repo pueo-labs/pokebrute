@@ -55,6 +55,8 @@ pub enum ProofPredicate {
     IndigoFlyUnlocked,
     /// Every child predicate must be satisfied.
     All(&'static [ProofPredicate]),
+    /// At least one child predicate must be satisfied.
+    Any(&'static [ProofPredicate]),
 }
 
 /// Completion state for one milestone proof.
@@ -70,7 +72,9 @@ pub enum MilestoneStatus {
 ///
 /// Any unread field returns `MilestoneStatus::Unknown`. Inside `All`, a known
 /// `Pending` child yields `Pending`, while any `Unknown` child without a known
-/// `Pending` child yields `Unknown`.
+/// `Pending` child yields `Unknown`. Inside `Any`, a known `Done` child yields
+/// `Done`, while any `Unknown` child without a known `Done` child yields
+/// `Unknown`.
 pub fn evaluate_proof(proof: &ProofPredicate, facts: &StoryFacts) -> MilestoneStatus {
     match *proof {
         ProofPredicate::EventFlag(name) => match facts.flags.get(name).copied() {
@@ -111,6 +115,21 @@ pub fn evaluate_proof(proof: &ProofPredicate, facts: &StoryFacts) -> MilestoneSt
                 MilestoneStatus::Unknown
             } else {
                 MilestoneStatus::Done
+            }
+        }
+        ProofPredicate::Any(children) => {
+            let mut saw_unknown = false;
+            for child in children {
+                match evaluate_proof(child, facts) {
+                    MilestoneStatus::Done => return MilestoneStatus::Done,
+                    MilestoneStatus::Pending => {}
+                    MilestoneStatus::Unknown => saw_unknown = true,
+                }
+            }
+            if saw_unknown {
+                MilestoneStatus::Unknown
+            } else {
+                MilestoneStatus::Pending
             }
         }
     }
@@ -157,12 +176,6 @@ pub struct CampaignEvaluation {
     pub blocked_by_unknown: Vec<String>,
 }
 
-fn total_badge_count(facts: &StoryFacts) -> Option<u8> {
-    let johto = facts.johto_badges?;
-    let kanto = facts.kanto_badges?;
-    Some((johto.count_ones() + kanto.count_ones()) as u8)
-}
-
 /// Evaluate every milestone in `table` against `facts`.
 pub fn evaluate_campaign(table: &[MilestoneSpec], facts: &StoryFacts) -> CampaignEvaluation {
     let mut statuses = BTreeMap::new();
@@ -170,7 +183,7 @@ pub fn evaluate_campaign(table: &[MilestoneSpec], facts: &StoryFacts) -> Campaig
     let mut pending_count = 0usize;
     let mut unknown_count = 0usize;
     let mut blocked_by_unknown = Vec::new();
-    let total_badges = total_badge_count(facts);
+    let total_badges = facts.total_badges().map(|count| count as u8);
 
     for spec in table {
         let status = evaluate_proof(&spec.proof, facts);
@@ -301,7 +314,7 @@ pub fn referenced_flags(proof: &ProofPredicate, out: &mut BTreeSet<&'static str>
         ProofPredicate::EventFlag(name) => {
             out.insert(name);
         }
-        ProofPredicate::All(children) => {
+        ProofPredicate::All(children) | ProofPredicate::Any(children) => {
             for child in children {
                 referenced_flags(child, out);
             }
@@ -413,6 +426,22 @@ mod tests {
         let eval4 = evaluate_campaign(SAMPLE, &facts);
         assert_eq!(eval4.unlocked_next, vec!["M3"]);
         assert_eq!(episode_milestones(SAMPLE, 2).len(), 2);
+
+        const ANY_PROOF: &[ProofPredicate] = &[
+            ProofPredicate::EventFlag("left"),
+            ProofPredicate::EventFlag("right"),
+        ];
+        let any = ProofPredicate::Any(ANY_PROOF);
+        let mut f = empty_facts();
+        assert_eq!(evaluate_proof(&any, &f), MilestoneStatus::Unknown);
+        f.flags.insert("left".into(), false);
+        assert_eq!(evaluate_proof(&any, &f), MilestoneStatus::Unknown);
+        f.flags.insert("right".into(), false);
+        assert_eq!(evaluate_proof(&any, &f), MilestoneStatus::Pending);
+        f.flags.insert("left".into(), true);
+        assert_eq!(evaluate_proof(&any, &f), MilestoneStatus::Done);
+        f.flags.remove("right");
+        assert_eq!(evaluate_proof(&any, &f), MilestoneStatus::Done);
     }
 
     #[test]

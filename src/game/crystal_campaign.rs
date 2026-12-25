@@ -33,6 +33,21 @@ const C24_PROOF: &[ProofPredicate] = &[
     ProofPredicate::EventFlag("beat_champion_lance"),
 ];
 
+// Indigo Plateau Pokecenter clears events 1464..=1468 on every lobby visit,
+// so `entered_hall_of_fame` preserves C24 completion post-game.
+const C24_OR_HOF_PROOF: &[ProofPredicate] = &[
+    ProofPredicate::All(C24_PROOF),
+    ProofPredicate::EventFlag("entered_hall_of_fame"),
+];
+
+// New Game initializes `beat_red` (event 1890) to true until Hall of Fame
+// clears it, so K15 requires Hall of Fame and Mt. Silver open as well.
+const K15_PROOF: &[ProofPredicate] = &[
+    ProofPredicate::EventFlag("entered_hall_of_fame"),
+    ProofPredicate::EventFlag("mt_silver_open"),
+    ProofPredicate::EventFlag("beat_red"),
+];
+
 /// Full 40-milestone English Crystal 1.1 campaign (`C1..C25` Johto, `K1..K15` Kanto).
 pub const CRYSTAL_CAMPAIGN: &[MilestoneSpec] = &[
     // Episode 2: Goldenrod, Sudowoodo, and Ecruteak.
@@ -502,7 +517,7 @@ pub const CRYSTAL_CAMPAIGN: &[MilestoneSpec] = &[
         name: "Elite Four and Lance",
         arc: MilestoneArc::Johto,
         episode: 8,
-        proof: ProofPredicate::All(C24_PROOF),
+        proof: ProofPredicate::Any(C24_OR_HOF_PROOF),
         requires: &["C23"],
         min_badges: None,
         target_level: Some(50),
@@ -796,7 +811,7 @@ pub const CRYSTAL_CAMPAIGN: &[MilestoneSpec] = &[
         name: "Red beaten",
         arc: MilestoneArc::PostGame,
         episode: 11,
-        proof: ProofPredicate::EventFlag("beat_red"),
+        proof: ProofPredicate::All(K15_PROOF),
         requires: &["K14"],
         min_badges: None,
         target_level: Some(75),
@@ -955,5 +970,42 @@ mod tests {
         assert_eq!(eval16.total_badges, Some(16));
         assert!(eval16.unlocked_next.contains(&"K14".to_owned()));
         assert_eq!(eval16.statuses["K15"], MilestoneStatus::Pending);
+    }
+
+    #[test]
+    fn crystal_flag_lifecycle_handles_new_game_red_and_league_lobby_reset() {
+        let mut flags = BTreeMap::new();
+        for spec in CRYSTAL_FLAGS {
+            flags.insert(spec.name.to_owned(), false);
+        }
+        // New Game state: event 1890 (`beat_red`) starts set before Hall of Fame.
+        flags.insert("beat_red".into(), true);
+        let mut facts = StoryFacts {
+            flags,
+            johto_badges: Some(0),
+            kanto_badges: Some(0),
+            pokegear_flags: Some(0),
+            indigo_fly_unlocked: Some(false),
+            weekday: None,
+        };
+        let new_game = evaluate_campaign(CRYSTAL_CAMPAIGN, &facts);
+        assert_eq!(new_game.statuses["K15"], MilestoneStatus::Pending);
+
+        // Post-game lobby revisit: Indigo Plateau cleared E4 flags, but Hall of Fame is set.
+        facts.johto_badges = Some(0xff);
+        facts.kanto_badges = Some(0xff);
+        facts.indigo_fly_unlocked = Some(true);
+        facts.flags.insert("entered_hall_of_fame".into(), true);
+        facts.flags.insert("mt_silver_open".into(), true);
+        facts.flags.insert("beat_red".into(), false);
+        let lobby_revisit = evaluate_campaign(CRYSTAL_CAMPAIGN, &facts);
+        assert_eq!(lobby_revisit.statuses["C24"], MilestoneStatus::Done);
+        assert!(!lobby_revisit.unlocked_next.contains(&"C24".to_owned()));
+        assert_eq!(lobby_revisit.statuses["K15"], MilestoneStatus::Pending);
+
+        // Red defeated after Hall of Fame and Mt. Silver open.
+        facts.flags.insert("beat_red".into(), true);
+        let after_red = evaluate_campaign(CRYSTAL_CAMPAIGN, &facts);
+        assert_eq!(after_red.statuses["K15"], MilestoneStatus::Done);
     }
 }
