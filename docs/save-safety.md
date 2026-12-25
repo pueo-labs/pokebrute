@@ -103,11 +103,13 @@ it took, so everything about it is on disk before anything goes on:
 6. The next `hunt`, or `hunt --finds`, first settles what a killed hunt left.
    A session touches only the branches that its own plans name and that were
    started from the save the plan names. Others, such as those of a copied
-   session, are named and left alone. If the session was moved, the finds of
-   its branches are copied home from where the plan says it was, and the
-   folders there are named and never removed. A session that is opened through
-   another mount or link is the same session, not a copy: on Linux and macOS the
-   device and the inode are compared, on Windows the resolved paths.
+   session, are named and left alone. A plan also says where the session was
+   then. That place is told in `folders_were_in` and never opened or looked at,
+   because a plan can come from somebody else and name any place. So after
+   moving a session, move the folders of its workers beside it as well, and
+   their finds come home. A session of the recorded name beside this one that has
+   the same hunt shows that this one is a copy; the branches are then the other
+   one's.
    A plan is only a file, so it never leads to a deletion by itself. A folder
    is removed only from beside the session, under a name this program gives
    branches, and only when its own manifest ties it to the plan. Without a
@@ -119,8 +121,8 @@ it took, so everything about it is on disk before anything goes on:
    so on standard error before it plays, and every report after that has it,
    until each wait that is still open was played again to its end or to a find
    that is kept, or `hunt --set-aside hunt-ID` lets it go. Being told is not
-   enough. If folders of its workers are gone without being settled,
-   `folders_were_in` says where they were.
+   enough. If folders of its workers are not beside the session and were not
+   settled, `folders_were_in` says where they were.
 8. The way back to such an encounter is the save it was met on. While a hunt
    from the newest save is open like that, nothing is caught in the session,
    because a catch saves. The refusal names the hunt and the command that lets it
@@ -130,6 +132,16 @@ it took, so everything about it is on disk before anything goes on:
    revision N does not read back as it was, `cannot_be_met_again` says so and
    there is no command. A save made in the window is not held back by any of
    this.
+
+**No links inside a session.** A session that somebody else made can hold
+links, and a write through one would land anywhere. So a session does not open,
+and a branch is not settled or removed, when its `writer.lock`, a folder it
+writes to (`checkpoints`, `exports`, `finds`, `hunts`, `keeps`, `ledger`,
+`proofs`, `revisions`, `routes`), or an entry of one is a symbolic link. On
+Windows junctions and all other reparse points count as links. The session's own
+folder may still be reached through a link. The search copy that a recorded
+starter names is only used, and later removed, when it is a folder beside the
+session with the name in its own manifest.
 
 **Told means written out.** Two things are said once: that a catch set a find
 aside (`set_aside_by_a_catch`), and that there are match checkpoints from before

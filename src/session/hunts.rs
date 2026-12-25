@@ -12,9 +12,10 @@
 //! only then removes the branch. It holds the branch's writer lock from its
 //! first look to the last, so no worker can add a find in between.
 //!
-//! A session settles only the branches that its own plans name. The plan says
-//! where the session was, so that a moved session still finds them and a copy
-//! of one leaves them alone.
+//! A session settles only the branches that its own plans name and that are
+//! beside it. The plan says where the session was. That place is told and
+//! never looked at; a session of that name beside this one shows a copy, which
+//! leaves the branches alone.
 //!
 //! A plan is read from disk and may be damaged or made up, so it alone never
 //! leads to a deletion. A folder is removed only from beside the session,
@@ -365,6 +366,8 @@ fn settled(session: &Path, hunt: &str) -> Settled {
 }
 
 fn change(session: &Path, hunt: &str, change: impl FnOnce(&mut Settled)) -> Result<()> {
+    super::no_link(&session.join(HUNTS))?;
+    super::no_link(&session.join(HUNTS).join(hunt))?;
     let before = settled(session, hunt);
     let mut after = before.clone();
     change(&mut after);
@@ -455,16 +458,15 @@ impl Branch<'_> {
     ///
     /// Only a removal leaves a folder without a manifest, and it gives it
     /// another name first.
-    fn check(&self, parent: &Path) -> Result<Option<&'static str>> {
+    fn check(&self) -> Result<Option<&'static str>> {
         if !fs::symlink_metadata(self.folder)?.is_dir() {
             return Err("It is a link or a file, and not the folder of a worker".into());
         }
-        let beside = self.folder.parent().zip(parent.parent());
-        let beside = beside.is_some_and(|(one, other)| same_folder(one, other));
+        super::no_links(self.folder)?;
         if fs::symlink_metadata(self.folder.join("session.json")).is_err() {
             let name = self.folder.file_name().and_then(|name| name.to_str());
             let aside = name.is_some_and(|name| name.starts_with(REMOVING));
-            return Ok(if !beside || !aside {
+            return Ok(if !aside {
                 Some("It has no session.json that says it is a worker's")
             } else if !only_a_workers(self.folder, 0)? {
                 Some("It holds something that no worker writes")
@@ -482,7 +484,7 @@ impl Branch<'_> {
                     == (plan.session_id.clone(), from, plan.base_save_sha256.clone())
             });
         if known {
-            Ok((!beside).then_some("It is not beside this session"))
+            Ok(None)
         } else {
             Err("It is not the folder its hunt's plan describes".into())
         }
@@ -683,7 +685,7 @@ pub struct Home {
 /// The branch's writer lock is held from before the first look. A worker that
 /// still plays has it, and then nothing is touched.
 pub fn settle(parent: &Path, branch: &Branch) -> Result<Home> {
-    let stays = branch.check(parent)?;
+    let stays = branch.check()?;
     let mut kept = Vec::new();
     let mark = |kept: &[Kept]| {
         change(parent, &branch.plan.id, |settled| {
@@ -804,7 +806,8 @@ impl Recovered {
 
 /// Whether the session at `folder` is the one that made this plan.
 fn holds(folder: &Path, plan: &Plan) -> bool {
-    read_manifest(folder).is_ok_and(|manifest| manifest.session_id == plan.session_id)
+    super::no_links(folder).is_ok()
+        && read_manifest(folder).is_ok_and(|manifest| manifest.session_id == plan.session_id)
         && folder.join(HUNTS).join(&plan.id).is_dir()
 }
 
@@ -834,29 +837,25 @@ pub fn recover(session: &Session) -> Result<Recovered> {
         };
         named.extend(plan.branches());
         let unsettled = |seat: &&Seat| !settled.branches.contains(&seat.branch);
-        let was = plan.folder.as_ref().map(PathBuf::from);
-        if let Some(was) = &was
-            && !same_folder(was, folder)
-            && holds(was, &plan)
+        // Where the session was then is only told, and never looked at: the
+        // plan is a file that anybody can have written. Its last name is
+        // looked for beside this session.
+        let was = plan.folder.as_deref();
+        if let Some(other) = was.and_then(super::last_name).map(|name| root.join(name))
+            && super::no_link(&other).is_ok()
+            && !same_folder(&other, folder)
+            && holds(&other, &plan)
         {
             // This folder is a copy. The branches are the other one's.
             if plan.seats.iter().any(|seat| unsettled(&seat)) {
-                recovered.elsewhere.push((plan.clone(), was.clone()));
+                recovered.elsewhere.push((plan.clone(), other));
             }
             continue;
-        }
-        let was = was.as_deref().and_then(Path::parent).unwrap_or(root);
-        let mut roots = vec![root];
-        if !same_folder(was, root) {
-            roots.push(was);
         }
         let mut cut_short = settled.cut_short || !settled.lost.is_empty();
         let mut missing = false;
         for (worker, seat) in plan.seats.iter().enumerate() {
-            let places: Vec<_> = roots
-                .iter()
-                .flat_map(|root| places(root, &seat.branch))
-                .collect();
+            let places = places(root, &seat.branch);
             if places.is_empty() {
                 if seat.branch.is_empty() {
                     cut_short |= unsettled(&seat);
@@ -873,7 +872,7 @@ pub fn recover(session: &Session) -> Result<Recovered> {
                     worker,
                 };
                 // One that was gone through before and stays says nothing new.
-                let known = !unsettled(&seat) && matches!(branch.check(folder), Ok(Some(_)));
+                let known = !unsettled(&seat) && matches!(branch.check(), Ok(Some(_)));
                 if !known {
                     cut_short = true;
                     // On disk before the branch goes. On a full disk this is
@@ -913,7 +912,12 @@ pub fn recover(session: &Session) -> Result<Recovered> {
             continue;
         }
         if missing {
-            recovered.missing.push((plan, was.to_owned()));
+            let was = was.map(Path::new);
+            let place = was
+                .and_then(Path::parent)
+                .filter(|place| place != &Path::new(""));
+            let place = place.or(was).unwrap_or(root).to_owned();
+            recovered.missing.push((plan, place));
         } else if cut_short {
             recovered.hunts.push(plan);
         }
@@ -1289,7 +1293,10 @@ mod tests {
             set_aside(&session.directory, &plan.id).unwrap();
             recover(&session).unwrap();
             assert_eq!((everything(&home), everything(&victim)), before, "{branch}");
-            let named = recovered.branches.iter().any(|left| left.folder == victim);
+            let there = recovered.branches.iter().any(|left| left.folder == victim);
+            let gone = [(plan.clone(), home.clone())];
+            let named = there || recovered.missing == gone;
+            assert_eq!(there, named && !victim.starts_with(&home), "{branch}");
             assert!(named || recovered.unreadable.contains(&plan.id), "{branch}");
             assert!(!recovered.open());
             // A plan with a made-up name is not written in the first place.
@@ -1465,28 +1472,27 @@ mod tests {
     }
 
     #[test]
-    fn a_moved_session_brings_home_what_it_left_at_the_old_place() {
+    fn a_moved_session_names_the_old_place_and_does_not_look_there() {
         let (scratch, session) = session("hunts-moved");
         let plan = planned(&session, &[0]);
         let branch = started(&session, &plan, 0);
         checkpoint(&branch, A);
+        let old = session.directory.parent().unwrap().to_owned();
         let session = moved(&scratch, session);
-        let recovered = recover(&session).unwrap();
-        // Its only worker has a find at home, and lost nothing.
-        assert_eq!((recovered.finds.len(), recovered.hunts.len()), (1, 0));
-        assert_eq!(listed(&session), 1);
-        // Nothing is removed there. It is named, and nothing waits for it.
+        let before = everything(&old);
         for _ in 0..2 {
             let recovered = recover(&session).unwrap();
-            assert_eq!(recovered.branches[0].folder, branch);
-            assert!(recovered.branches[0].home && !recovered.open());
-            assert!(recovered.finds.is_empty());
-            let again = |known: &Plan| known.id == plan.id;
-            assert!(!recovered.hunts.iter().any(again));
-            assert!(!recovered.missing.iter().any(|(known, _)| again(known)));
+            assert_eq!(recovered.missing, [(plan.clone(), old.clone())]);
+            assert!(recovered.finds.is_empty() && recovered.branches.is_empty());
+            assert_eq!(everything(&old), before);
         }
-        fs::remove_dir_all(&branch).unwrap();
-        assert_eq!(recover(&session).unwrap().branches, []);
+        // Moved as well, it is found, and its find comes home.
+        let name = session.directory.with_file_name(&plan.seats[0].branch);
+        fs::rename(&branch, &name).unwrap();
+        let recovered = recover(&session).unwrap();
+        assert_eq!((recovered.finds.len(), recovered.missing.len()), (1, 0));
+        assert_eq!(listed(&session), 1);
+        assert!(!name.exists());
     }
 
     /// Branches that are nowhere are named every time, until they are found
@@ -1519,6 +1525,84 @@ mod tests {
         assert_eq!((recovered.finds.len(), recovered.missing.len()), (1, 1));
         set_aside(&session.directory, &plan.id).unwrap();
         assert!(recover(&session).unwrap().missing.is_empty());
+    }
+
+    /// Whatever place a plan names, only a name beside the session is used.
+    #[test]
+    fn a_plan_leads_to_no_other_place() {
+        let (scratch, session) = session("hunts-places");
+        let far = scratch.0.join("far");
+        fs::create_dir(&far).unwrap();
+        // A copy of the session with the plan and a finished branch, far away.
+        let mut plan = planned(&session, &[0]);
+        copy(&session.directory, &far.join("other"));
+        let branch = started(&session, &plan, 0);
+        checkpoint(&branch, A);
+        fs::rename(&branch, far.join(&plan.seats[0].branch)).unwrap();
+        let before = everything(&far);
+        let file = session.directory.join(HUNTS).join(&plan.id).join(PLAN);
+        let far = far.join("other").to_str().unwrap().to_owned();
+        for place in [&far, r"\\host\share\other", r"C:\other", "..", "/", ""] {
+            plan.folder = Some(place.into());
+            fs::write(&file, serde_json::to_vec(&plan).unwrap()).unwrap();
+            let recovered = recover(&session).unwrap();
+            assert_eq!(recovered.missing.len(), 1, "{place}");
+            assert_eq!(recovered.missing[0].0, plan);
+            assert!(recovered.finds.is_empty() && recovered.elsewhere.is_empty());
+        }
+        assert_eq!(everything(&scratch.0.join("far")), before);
+        // One of that name beside the session is the one that made the plan.
+        plan.folder = Some(far);
+        fs::write(&file, serde_json::to_vec(&plan).unwrap()).unwrap();
+        let other = session.directory.with_file_name("other");
+        copy(&session.directory, &other);
+        let recovered = recover(&session).unwrap();
+        assert_eq!(recovered.elsewhere, [(plan, other)]);
+    }
+
+    /// Links in a session or in a branch lead nowhere.
+    #[test]
+    #[cfg(unix)]
+    fn a_link_in_a_session_is_not_written_through() {
+        use std::os::unix::fs::symlink;
+        let (scratch, session) = session("hunts-links");
+        let plan = planned(&session, &[0]);
+        let out = scratch.0.join("out");
+        fs::create_dir(&out).unwrap();
+        fs::write(out.join(SETTLED), b"somebody's own").unwrap();
+        fs::write(out.join("state.json"), b"somebody's own").unwrap();
+        let before = everything(&out);
+
+        let hunt = session.directory.join(HUNTS).join(&plan.id);
+        let aside = scratch.0.join("aside");
+        fs::rename(&hunt, &aside).unwrap();
+        symlink(&out, &hunt).unwrap();
+        assert!(set_aside(&session.directory, &plan.id).is_err());
+        fs::remove_file(&hunt).unwrap();
+        fs::rename(&aside, &hunt).unwrap();
+        set_aside(&session.directory, &plan.id).unwrap();
+
+        let directory = session.directory.clone();
+        drop(session);
+        let id = checkpoint(&directory, A);
+        let session = Session::open(&directory).unwrap();
+        let find = session.directory.join("finds").join(&id);
+        let _ = fs::remove_dir_all(&find);
+        fs::create_dir_all(find.parent().unwrap()).unwrap();
+        symlink(&out, &find).unwrap();
+        assert!(finds::set_aside(&session.directory, &id).is_err());
+        assert_eq!(everything(&out), before);
+
+        // A branch with one stays, and nothing is brought from behind it.
+        let plan = planned(&session, &[1]);
+        let branch = started(&session, &plan, 0);
+        checkpoint(&branch, A);
+        fs::rename(branch.join("checkpoints"), &aside).unwrap();
+        symlink(&aside, branch.join("checkpoints")).unwrap();
+        fs::remove_file(&find).unwrap();
+        let recovered = recover(&session).unwrap();
+        assert!(recovered.branches[0].why.contains("is a link"));
+        assert!(recovered.finds.is_empty() && branch.exists());
     }
 
     /// The plan of one worker alone, which has no branch.

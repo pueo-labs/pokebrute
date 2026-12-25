@@ -571,6 +571,8 @@ pub(super) fn met_by(session: &Path) -> Result<BTreeSet<(String, u32)>> {
 
 /// Write a find's state and read it back.
 fn decide(session: &Path, find: &Find, state: State, instead: Option<Instead>) -> Result<()> {
+    super::no_link(&session.join(FINDS))?;
+    super::no_link(&folder(session, &find.checkpoint)?)?;
     if load(session, &find.checkpoint).is_err() {
         let folder = folder(session, &find.checkpoint)?;
         if folder.exists() {
