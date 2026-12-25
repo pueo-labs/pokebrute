@@ -185,7 +185,7 @@ impl<'a, D: SearchDriver> Recorder<'a, D> {
     }
 
     /// The driver under the recording, for requests that play no frame.
-    pub fn inner(&mut self) -> &mut D {
+    pub(crate) fn inner(&mut self) -> &mut D {
         self.inner
     }
 

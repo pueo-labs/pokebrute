@@ -460,7 +460,7 @@ this engine, which says nothing about the proof.",
     },
     CommandSpec {
         name: "reach",
-        usage: "Usage: pokebrute reach --session DIRECTORY [options]\n  --session DIRECTORY  English Crystal 1.1 session. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --starter NAME  chikorita, cyndaquil, or totodile. Default: cyndaquil.\n  --until STOP  grass, poke-balls, old-rod, headbutt, or day-care.\n      Default: grass.\n  --gym-level N  The lead challenges Falkner at this level. Default: 14.\n  --heal-below PERCENT  Go back to heal below this share of HP. Default: 50.\n  --checkpoint ID  Go on from the recording an earlier reach ended with.\n      Keeps that run's starter and, unless given, its settings.\n  --trace  Write scene, place, battle, and text changes to standard error.\nPlay from a new game, or the current save, to Route 29.\nStop on land once grass is visible, then save in the game.\nWith poke-balls, first carry the Mystery Egg from Route 30 to Elm,\nwhich is how the game hands over its first five Poke Balls.\nWith old-rod, play on from there: train on Route 31, win Falkner's badge,\ntake the egg from Elm's aide, cross Route 32, accept the Old Rod, put it\non SELECT, and stop on Route 32 facing water. It fights trainers and wild\nPokemon with the local move policy and heals at the Pokemon Centers.\nWith headbutt, play on again: Union Cave, Azalea Town, Kurt and the\nSlowpoke Well, Bugsy's badge, the rival, the Farfetch'd in Ilex Forest,\nHM01, and TM02. For Cut and then for Headbutt the lead forgets a move:\nits first with no power, or else its weakest. The game does not let\nCut be forgotten. The stop is in Ilex Forest facing a tree.\nWith day-care, play on north through the gate and up Route 34 into the\nDay Care, and stop facing the Day-Care Man without talking to him.\nThe report counts faints, lost battles, and blackouts, and names the\nrecording: every input from power-on to the save, kept in the session.\nThis does not hunt and does not seal a result.",
+        usage: "Usage: pokebrute reach --session DIRECTORY [options]\n  --session DIRECTORY  English Crystal 1.1 session. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --starter NAME  chikorita, cyndaquil, or totodile. Default: cyndaquil.\n  --until STOP  grass, poke-balls, old-rod, headbutt, or day-care.\n      Default: grass.\n  --gym-level N  The lead challenges Falkner at this level, 1 to 30.\n      Default: 14.\n  --heal-below PERCENT  Go back to heal below this share of HP. Default: 50.\n      With less than 40, the lead also runs from wild battles later.\n  --checkpoint ID  Go on from the recording an earlier reach ended with.\n      Keeps that run's starter, so not with --starter, and, unless\n      given, its settings.\n  --trace  Write scene, place, battle, and text changes to standard error.\nPlay from a new game, or the current save, to Route 29.\nStop on land once grass is visible, then save in the game.\nWith poke-balls, first carry the Mystery Egg from Route 30 to Elm,\nwhich is how the game hands over its first five Poke Balls.\nWith old-rod, play on from there: train on Route 31, win Falkner's badge,\ntake the egg from Elm's aide, cross Route 32, accept the Old Rod, put it\non SELECT, and stop on Route 32 facing water. It fights trainers and wild\nPokemon with the local move policy and heals at the Pokemon Centers.\nWith headbutt, play on again: Union Cave, Azalea Town, Kurt and the\nSlowpoke Well, Bugsy's badge, the rival, the Farfetch'd in Ilex Forest,\nHM01, and TM02. For Cut and then for Headbutt the lead forgets a move:\nits first with no power, or else its weakest. The game does not let\nCut be forgotten. The stop is in Ilex Forest facing a tree.\nWith day-care, play on north through the gate and up Route 34 into the\nDay Care, and stop facing the Day-Care Man without talking to him.\nThe report counts faints, lost battles, and blackouts, and names the\nrecording: every input from power-on to the save, kept in the session.\nThe recording is not replayed here. Without --checkpoint, a save that was\nplayed before counts losses only since this power-on.\nThis does not hunt and does not seal a result.",
         options: &[
             value("--session"),
             value("--backend"),
@@ -2376,30 +2376,17 @@ fn hunt_frames(spec: Option<&str>) -> Result<u64> {
     }
 }
 
-/// Play a Crystal session to the stop `until`. Returns what the road
-/// remembers there. Does not save, hunt, or seal a result.
-fn reach_stop<D: pokebrute::routine::Driver>(
-    driver: &mut D,
-    starter: pokebrute::search::CrystalStarter,
-    until: &str,
-    mut trip: pokebrute::road::Trip<'_, D>,
-) -> Result<(pokebrute::observation::Observation, pokebrute::road::Memory)> {
-    use pokebrute::road::Went;
-    let on = &mut trip;
-    let went = if until == "day-care" {
-        pokebrute::egg::reach_day_care_with(driver, starter, on)
-    } else if until == "headbutt" {
-        pokebrute::tree::reach_ilex_forest_with_headbutt_with(driver, starter, on)
-    } else if until == "old-rod" {
-        pokebrute::rod::reach_route_32_with_rod_with(driver, starter, on)
-    } else if until == "poke-balls" {
-        pokebrute::errand::reach_route_29_with_poke_balls_with(driver, starter, on)
-    } else {
-        pokebrute::search::reach_route_29_with(driver, starter, on)
-    }?;
-    // Without a callback nothing asks for a stop.
-    let (Went::Arrived(standing) | Went::Stopped(standing)) = went;
-    Ok((standing, trip.memory))
+/// The starter a new run takes. A run that goes on from a checkpoint already
+/// has one, so asking for another is refused and not passed over.
+fn reach_starter(options: &BTreeMap<String, String>) -> Result<pokebrute::search::CrystalStarter> {
+    use pokebrute::search::CrystalStarter;
+    match options.get("--starter") {
+        Some(_) if options.contains_key("--checkpoint") => {
+            Err("The run at this checkpoint already has its starter: leave out --starter".into())
+        }
+        Some(name) => CrystalStarter::parse(name),
+        None => Ok(CrystalStarter::Cyndaquil),
+    }
 }
 
 /// The settings of a road: the options given, over `base`.
@@ -2433,7 +2420,8 @@ fn reach_until(asked: Option<&str>) -> Result<&'static str> {
 fn reach(options: &BTreeMap<String, String>) -> Result<()> {
     use pokebrute::{
         client::Client,
-        road::{Kept, Run, Trip},
+        reach::Opening,
+        road::{Kept, Run},
         routine::WorkerDriver,
         search,
     };
@@ -2446,12 +2434,7 @@ fn reach(options: &BTreeMap<String, String>) -> Result<()> {
         )
         .into());
     }
-    let starter = options
-        .get("--starter")
-        .map(String::as_str)
-        .map(search::CrystalStarter::parse)
-        .transpose()?
-        .unwrap_or(search::CrystalStarter::Cyndaquil);
+    let starter = reach_starter(options)?;
     let until = reach_until(options.get("--until").map(String::as_str))?;
     let (stop_map, stop_key) = if until == "day-care" {
         ("DAY_CARE", game::methods::map_key("DAY_CARE"))
@@ -2466,18 +2449,13 @@ fn reach(options: &BTreeMap<String, String>) -> Result<()> {
         .get("--checkpoint")
         .map(|id| Kept::load(directory, id))
         .transpose()?;
-    let settings = road_settings(
-        options,
-        earlier
-            .as_ref()
-            .map_or_else(Default::default, |kept| kept.notes.settings),
-    )?;
     let backend = backend(options)?;
-    // What the console is switched on with, read before the worker locks it.
-    let start = match &earlier {
-        Some(kept) => kept.way.start.clone(),
-        None => session::Session::open(directory)?.save.clone(),
-    };
+    // The save is read before the worker locks the session.
+    let opening = Opening::choose(
+        earlier.as_ref(),
+        || Ok(session::Session::open(directory)?.save.clone()),
+        |base| road_settings(options, base),
+    )?;
     let mut client = Client::spawn_headless(&std::env::current_exe()?, directory, &backend)?;
     let mut worker = WorkerDriver::start(&mut client)?;
     if worker.game != game::Game::Crystal {
@@ -2488,20 +2466,14 @@ fn reach(options: &BTreeMap<String, String>) -> Result<()> {
         .into());
     }
     let mut driver = Run::new(&mut worker);
-    let memory = match &earlier {
-        Some(kept) => {
-            driver.go_to(kept)?;
-            kept.notes.memory.clone()
-        }
-        None => Default::default(),
-    };
+    if let Some(kept) = &earlier {
+        driver.go_to(kept)?;
+    }
     let (standing, memory) = if options.contains_key("--trace") {
         let mut traced = pokebrute::routine::Traced::new(&mut driver);
-        let trip = Trip::resume(settings, memory);
-        reach_stop(&mut traced, starter, until, trip)?
+        opening.play(&mut traced, starter, until)?
     } else {
-        let trip = Trip::resume(settings, memory);
-        reach_stop(&mut driver, starter, until, trip)?
+        opening.play(&mut driver, starter, until)?
     };
     let on_stop_map = |observation: &pokebrute::observation::Observation| {
         observation.location.as_ref().is_some_and(|location| {
@@ -2542,18 +2514,13 @@ fn reach(options: &BTreeMap<String, String>) -> Result<()> {
         )
         .into());
     }
-    let before = driver.inner().flush()?;
+    let before = driver.flush()?;
     let saved = search::save_in_game(&mut driver)?;
-    let after = driver.inner().flush()?;
+    let after = driver.flush()?;
     if after <= before {
         return Err(pokebrute::routine::not_published(before).into());
     }
-    // The save is safe by now, so a recording that cannot be kept is
-    // reported and does not fail the command.
-    let kept = driver
-        .keep(&format!("reach {until}"), &start, settings, &memory)
-        .and_then(|kept| Ok((kept.save(directory)?, kept)));
-    let losses = driver.losses().cloned();
+    let mut report = opening.close(&mut driver, &memory, until, directory);
     client.stop()?;
     let location = saved.location.as_ref().ok_or("No position after saving")?;
     if !on_stop_map(&saved) {
@@ -2574,44 +2541,29 @@ fn reach(options: &BTreeMap<String, String>) -> Result<()> {
             })
         })
         .collect();
-    let recording = match &kept {
-        Ok((path, kept)) => serde_json::json!({
-            "directory": path,
-            "checkpoint": kept.notes.checkpoint,
-            "frames": kept.notes.frames,
-            "from_blank_cartridge": start == game.blank_save(),
-        }),
-        Err(error) => serde_json::json!({ "error": error.to_string() }),
-    };
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&serde_json::json!({
-            "settings": settings,
-            "losses": losses.map(|losses| serde_json::json!({
-                "faints": losses.faints,
-                "lost_battles": losses.lost_battles,
-                "blackouts": losses.blackouts,
-            })),
-            "recording": recording,
-            "game_id": saved.game_id,
-            "map": location.map,
-            "map_group": location.map_group,
-            "map_id": location.map_id,
-            "x": location.x,
-            "y": location.y,
-            "grass_visible": grass,
-            "water_ahead": water_ahead,
-            "tree_ahead": tree_ahead,
-            "faces_day_care_man": pokebrute::egg::faces_the_man(&saved),
-            "knows_headbutt": pokebrute::tree::knows(&saved, pokebrute::tree::HEADBUTT),
-            "registered_item": saved.registered_item,
-            "old_rod": pokebrute::rod::has_rod(&saved),
-            "badges": saved.player.as_ref().map(|player| player.badges),
-            "saved": true,
-            "poke_balls": pokebrute::errand::poke_balls(&saved),
-            "party": party,
-        }))?
-    );
+    let stop = serde_json::json!({
+        "game_id": saved.game_id,
+        "map": location.map,
+        "map_group": location.map_group,
+        "map_id": location.map_id,
+        "x": location.x,
+        "y": location.y,
+        "grass_visible": grass,
+        "water_ahead": water_ahead,
+        "tree_ahead": tree_ahead,
+        "faces_day_care_man": pokebrute::egg::faces_the_man(&saved),
+        "knows_headbutt": pokebrute::tree::knows(&saved, pokebrute::tree::HEADBUTT),
+        "registered_item": saved.registered_item,
+        "old_rod": pokebrute::rod::has_rod(&saved),
+        "badges": saved.player.as_ref().map(|player| player.badges),
+        "saved": true,
+        "poke_balls": pokebrute::errand::poke_balls(&saved),
+        "party": party,
+    });
+    if let (Some(report), serde_json::Value::Object(stop)) = (report.as_object_mut(), stop) {
+        report.extend(stop);
+    }
+    println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
 }
 
@@ -3492,6 +3444,17 @@ mod tests {
         ] {
             assert!(set(&wrong).is_err(), "{wrong:?}");
         }
+        let starter = |options: &[&str]| {
+            let options = options.iter().map(|text| (*text).to_string());
+            reach_starter(&parse_options("reach", options).unwrap())
+        };
+        use pokebrute::search::CrystalStarter::{Cyndaquil, Totodile};
+        assert_eq!(starter(&[]).unwrap(), Cyndaquil);
+        assert_eq!(starter(&["--starter", "totodile"]).unwrap(), Totodile);
+        assert!(starter(&["--checkpoint", "checkpoint-1"]).is_ok());
+        let both = ["--starter", "totodile", "--checkpoint", "checkpoint-1"];
+        let refused = starter(&both).unwrap_err().to_string();
+        assert!(refused.contains("leave out --starter"), "{refused}");
         let refused = reach_until(Some("league")).unwrap_err().to_string();
         assert!(refused.contains("day-care"), "{refused}");
     }

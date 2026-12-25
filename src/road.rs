@@ -9,12 +9,12 @@
 
 use crate::{
     Result,
-    game::Dvs,
+    game::{Dvs, sha256},
     observation::{Observation, Scene},
     proof::{Recorder, Taken},
     protocol::Segment,
     rod,
-    routine::Driver,
+    routine::{Driver, WorkerDriver},
     search::SearchDriver,
     session::{
         durable,
@@ -299,6 +299,19 @@ pub struct Losses {
 }
 
 impl Losses {
+    /// The counters are what the log lists.
+    fn agree_with_log(&self) -> bool {
+        [
+            (LossKind::Faint, self.faints),
+            (LossKind::LostBattle, self.lost_battles),
+            (LossKind::Blackout, self.blackouts),
+        ]
+        .into_iter()
+        .all(|(what, count)| {
+            self.log.iter().filter(|loss| loss.what == what).count() == count as usize
+        })
+    }
+
     /// Read one observation. True when something was added to `log`; its
     /// frame is filled in by the caller.
     fn see(&mut self, observation: &Observation) -> bool {
@@ -448,11 +461,6 @@ impl<'a, D: SearchDriver> Run<'a, D> {
         self.whole.then_some(&self.losses)
     }
 
-    /// The driver under the recording, for requests that play no frame.
-    pub fn inner(&mut self) -> &mut D {
-        self.recorder.inner()
-    }
-
     /// Make a checkpoint here and return it with everything a run needs to
     /// go on from it: what the road remembers, the losses, and the way from
     /// power-on. `start` is the save the console was switched on with.
@@ -478,6 +486,8 @@ impl<'a, D: SearchDriver> Run<'a, D> {
                 schema_version: NOTES_SCHEMA,
                 checkpoint,
                 frames: inputs.frames(),
+                start_sha256: sha256(start),
+                inputs_sha256: sha256(inputs.encode().as_bytes()),
                 settings,
                 memory: memory.clone(),
                 losses,
@@ -500,9 +510,20 @@ impl<'a, D: SearchDriver> Run<'a, D> {
     }
 }
 
+impl Run<'_, WorkerDriver<'_>> {
+    /// Publish the save memory as it is. Plays no frame, so there is nothing
+    /// to record.
+    pub fn flush(&mut self) -> Result<u64> {
+        self.recorder.inner().flush()
+    }
+}
+
 impl<D: SearchDriver> Driver for Run<'_, D> {
     fn run(&mut self, segments: &[Segment]) -> Result<Observation> {
+        // A request that fails may still have played frames.
+        let whole = std::mem::take(&mut self.whole);
         let observation = self.recorder.run(segments)?;
+        self.whole = whole;
         let seen = self.losses.log.len();
         if self.losses.see(&observation) {
             let frame = self.recorder.log().inputs.frames();
@@ -524,6 +545,7 @@ impl<D: SearchDriver> SearchDriver for Run<'_, D> {
     }
 
     fn restore(&mut self, checkpoint: &str) -> Result<()> {
+        self.whole = false;
         self.recorder.restore(checkpoint)?;
         (self.losses, self.whole) = self
             .checkpoints
@@ -541,6 +563,7 @@ impl<D: SearchDriver> SearchDriver for Run<'_, D> {
     }
 
     fn rewind(&mut self) -> Result<()> {
+        self.whole = false;
         self.recorder.rewind()?;
         (self.losses, self.whole) = self.mark.clone().unwrap_or_default();
         Ok(())
@@ -548,7 +571,10 @@ impl<D: SearchDriver> SearchDriver for Run<'_, D> {
 
     /// Waiting presses nothing, so no battle can be lost in it.
     fn idle(&mut self, frames: u64) -> Result<()> {
-        self.recorder.idle(frames)
+        let whole = std::mem::take(&mut self.whole);
+        self.recorder.idle(frames)?;
+        self.whole = whole;
+        Ok(())
     }
 
     /// Played without an observation, so the count is no longer whole.
@@ -592,9 +618,28 @@ pub struct Notes {
     pub checkpoint: String,
     /// Frames from power-on to the checkpoint.
     pub frames: u64,
+    /// SHA-256 of the starting save and of the inputs, as `Way` holds them.
+    pub start_sha256: String,
+    pub inputs_sha256: String,
     pub settings: Settings,
     pub memory: Memory,
     pub losses: Losses,
+}
+
+/// The notes as they are on disk. The hash is over the notes written without
+/// spaces. It finds damage, not forgery: whoever changes the notes on
+/// purpose can write a new one.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Sealed {
+    sha256: String,
+    notes: Notes,
+}
+
+impl Notes {
+    fn digest(&self) -> Result<String> {
+        Ok(sha256(&serde_json::to_vec(self)?))
+    }
 }
 
 /// A checkpoint of a run, with its notes and the way there from power-on.
@@ -623,7 +668,11 @@ impl Kept {
         let file = Self::file(session, &self.notes.checkpoint);
         durable::create_dir_all(&session.join("roads"))?;
         let staged = file.with_extension("pending");
-        write_new(&staged, &serde_json::to_vec_pretty(&self.notes)?)?;
+        let sealed = Sealed {
+            sha256: self.notes.digest()?,
+            notes: self.notes.clone(),
+        };
+        write_new(&staged, &serde_json::to_vec_pretty(&sealed)?)?;
         durable::rename(&staged, &file)?;
         Ok(route)
     }
@@ -642,13 +691,35 @@ impl Kept {
         .map_err(|error| {
             format!("What the road remembered at {checkpoint} was not kept, so no road goes on from it: {error}")
         })?;
-        let notes: Notes = serde_json::from_slice(&bytes)
+        let Sealed {
+            sha256: seal,
+            notes,
+        } = serde_json::from_slice(&bytes)
             .map_err(|error| format!("The road notes of {checkpoint} cannot be read: {error}"))?;
-        if notes.schema_version != NOTES_SCHEMA
-            || notes.checkpoint != checkpoint
-            || notes.frames != way.inputs.frames()
-        {
+        if seal != notes.digest()? {
+            return Err(format!(
+                "The road notes of {checkpoint} are damaged, so no road goes on from it"
+            )
+            .into());
+        }
+        if notes.schema_version != NOTES_SCHEMA || notes.checkpoint != checkpoint {
             return Err(format!("The road notes of {checkpoint} do not match it").into());
+        }
+        if notes.frames != way.inputs.frames()
+            || notes.start_sha256 != sha256(&way.start)
+            || notes.inputs_sha256 != sha256(way.inputs.encode().as_bytes())
+        {
+            return Err(format!(
+                "The recording of {checkpoint} is not the one its road notes were written with, \
+                 so no road goes on from it"
+            )
+            .into());
+        }
+        if !notes.losses.agree_with_log() {
+            return Err(format!(
+                "The losses noted at {checkpoint} do not add up, so no road goes on from it"
+            )
+            .into());
         }
         notes.settings.check()?;
         Ok(Self { notes, way })
@@ -677,7 +748,7 @@ macro_rules! hopped {
 pub(crate) use {arrive, hopped};
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         game::{Game, methods},
@@ -688,7 +759,7 @@ mod tests {
     const LEAD: u8 = 155;
 
     /// Crystal on `map` with one lead at `hp` and this much money.
-    fn standing(map: &str, x: u8, y: u8, hp: u16, money: u32) -> Observation {
+    pub(crate) fn standing(map: &str, x: u8, y: u8, hp: u16, money: u32) -> Observation {
         let mut observation = overworld(vec![mon(LEAD, [0x12, 0x34], hp)], 0);
         observation.game_id = Game::Crystal.id().into();
         let (group, number) = methods::map_key(map).unwrap();
@@ -792,6 +863,22 @@ mod tests {
             standing("VIOLET_CITY", 31, 26, 20, 450),
         ];
         assert_eq!(count(&walked), (1, 0, 1));
+        // Lost where the player is sent back to: only the money tells.
+        let door = |hp, money| standing("AZALEA_TOWN", 15, 10, hp, money);
+        let shown = [fighting(&door(20, 900), 20), fighting(&door(0, 900), 0)];
+        let at_home = [shown.as_slice(), &[door(20, 450)]].concat();
+        assert_eq!(count(&at_home), (1, 1, 1));
+        // With no money to lose, one step from the battle is a step, and a
+        // script may take it. Two are a blackout.
+        let broke = |x, hp| standing("AZALEA_TOWN", x, 10, hp, 0);
+        for (x, blackouts) in [(15, 0), (16, 0), (14, 0), (17, 1), (13, 1)] {
+            let shown = [
+                fighting(&broke(15, 20), 20),
+                fighting(&broke(15, 0), 0),
+                broke(x, 20),
+            ];
+            assert_eq!(count(&shown), (1, 1, blackouts), "{x}");
+        }
         // Winning, and spending money, are not losses.
         let up = standing("AZALEA_TOWN", 5, 10, 20, 900);
         let spent = standing("AZALEA_TOWN", 5, 10, 20, 100);
@@ -874,22 +961,37 @@ mod tests {
     }
 
     /// A worker whose checkpoints hold the observations still to come.
-    struct Worker {
-        script: Script,
+    pub(crate) struct Worker {
+        pub(crate) script: Script,
+        /// Every request to play or go back fails after this many of them.
+        fails_after: Option<u32>,
         kept: Vec<(u64, std::collections::VecDeque<Observation>)>,
     }
 
     impl Worker {
-        fn new(shown: &[Observation]) -> Self {
+        pub(crate) fn new(shown: &[Observation]) -> Self {
             Self {
                 script: Script::new(shown.to_vec(), standing("ROUTE_29", 5, 5, 20, 1)),
+                fails_after: None,
                 kept: Vec::new(),
+            }
+        }
+
+        fn answer(&mut self) -> Result<()> {
+            match self.fails_after.as_mut() {
+                Some(0) => Err("the worker is gone".into()),
+                Some(left) => {
+                    *left -= 1;
+                    Ok(())
+                }
+                None => Ok(()),
             }
         }
     }
 
     impl Driver for Worker {
         fn run(&mut self, segments: &[Segment]) -> Result<Observation> {
+            self.answer()?;
             self.script.run(segments)
         }
 
@@ -904,6 +1006,7 @@ mod tests {
         }
 
         fn restore(&mut self, checkpoint: &str) -> Result<()> {
+            self.answer()?;
             let index: usize = checkpoint.trim_start_matches("checkpoint-").parse()?;
             if let Some((_, next)) = self.kept.get(index) {
                 self.script.next.clone_from(next);
@@ -916,10 +1019,11 @@ mod tests {
         }
 
         fn rewind(&mut self) -> Result<()> {
-            Ok(())
+            self.answer()
         }
 
         fn idle(&mut self, frames: u64) -> Result<()> {
+            self.answer()?;
             self.script.frames += frames;
             Ok(())
         }
@@ -933,7 +1037,7 @@ mod tests {
 
     const STEP: [Segment; 1] = [Segment { keys: 1, frames: 4 }];
 
-    fn lost_battle() -> Vec<Observation> {
+    pub(crate) fn lost_battle() -> Vec<Observation> {
         let up = standing("AZALEA_GYM", 5, 8, 20, 3000);
         let down = standing("AZALEA_GYM", 5, 8, 0, 3000);
         vec![
@@ -1033,20 +1137,7 @@ mod tests {
         let whole = run.keep("end", &start, settings, &memory).unwrap();
         assert_eq!(whole.way.inputs.encode(), "0:30 1:12");
 
-        // Notes that are missing, of another checkpoint, or of another way
-        // are refused.
         let file = scratch.0.join("roads").join(format!("{id}.json"));
-        let text = std::fs::read_to_string(&file).unwrap();
-        for changed in [
-            text.replace("\"frames\": 38", "\"frames\": 39"),
-            text.replace(&id, "checkpoint-9"),
-            text.replace("\"rod\"", "\"rood\""),
-            text.replace("\"gym_level\": 16", "\"gym_level\": 0"),
-        ] {
-            assert_ne!(changed, text);
-            std::fs::write(&file, changed).unwrap();
-            assert!(Kept::load(&scratch.0, &id).is_err());
-        }
         std::fs::remove_file(&file).unwrap();
         let error = Kept::load(&scratch.0, &id).unwrap_err().to_string();
         assert!(error.contains("was not kept"), "{error}");
@@ -1055,6 +1146,141 @@ mod tests {
             .to_string();
         assert!(error.contains("no road goes on"), "{error}");
         assert!(Kept::load(&scratch.0, "../checkpoint-5").is_err());
+    }
+
+    /// One defeat, kept with its recording in a session.
+    fn kept_defeat(scratch: &Scratch) -> (Kept, PathBuf, PathBuf) {
+        let mut worker = Worker::new(&lost_battle());
+        let mut run = Run::new(&mut worker);
+        run.idle(30).unwrap();
+        run.run(&STEP).unwrap();
+        run.run(&[Segment {
+            keys: 32,
+            frames: 16,
+        }])
+        .unwrap();
+        let start = crate::game::blank_save();
+        let kept = run
+            .keep("x", &start, Settings::default(), &Memory::default())
+            .unwrap();
+        let route = kept.save(&scratch.0).unwrap().join("route.json");
+        let notes = Kept::file(&scratch.0, &kept.notes.checkpoint);
+        (kept, route, notes)
+    }
+
+    #[test]
+    fn a_damaged_recording_or_damaged_notes_are_refused() {
+        let scratch = Scratch::new("damage");
+        let (kept, route, notes) = kept_defeat(&scratch);
+        let id = &kept.notes.checkpoint;
+        let refused = |file: &Path, from: &str, to: &str| {
+            let text = std::fs::read_to_string(file).unwrap();
+            assert!(text.contains(from), "{from} is not in {text}");
+            std::fs::write(file, text.replacen(from, to, 1)).unwrap();
+            let error = Kept::load(&scratch.0, id).unwrap_err().to_string();
+            std::fs::write(file, text).unwrap();
+            assert_eq!(Kept::load(&scratch.0, id).unwrap(), kept);
+            error
+        };
+        // One other button for the same time: every length still agrees.
+        let error = refused(&route, "32:16", "16:16");
+        assert!(error.contains("recording of"), "{error}");
+        for (from, to) in [
+            ("\"faints\": 1", "\"faints\": 0"),
+            ("\"what\": \"faint\"", "\"what\": \"blackout\""),
+            ("\"frames\": 50", "\"frames\": 51"),
+            ("\"gym_level\": 14", "\"gym_level\": 15"),
+            ("\"stage\": \"start\"", "\"stage\": \"rod\""),
+        ] {
+            let error = refused(&notes, from, to);
+            assert!(error.contains("are damaged"), "{from}: {error}");
+        }
+        let error = refused(&notes, "\"rod\"", "\"rood\"");
+        assert!(error.contains("cannot be read"), "{error}");
+    }
+
+    #[test]
+    fn notes_that_contradict_themselves_or_the_recording_are_refused() {
+        let scratch = Scratch::new("contradiction");
+        let (kept, _, file) = kept_defeat(&scratch);
+        let id = &kept.notes.checkpoint;
+        // Written with a hash of their own, so only their content is wrong.
+        let refused = |change: fn(&mut Notes)| {
+            let mut notes = kept.notes.clone();
+            change(&mut notes);
+            let sealed = Sealed {
+                sha256: notes.digest().unwrap(),
+                notes,
+            };
+            std::fs::write(&file, serde_json::to_vec(&sealed).unwrap()).unwrap();
+            Kept::load(&scratch.0, id).unwrap_err().to_string()
+        };
+        type Change = fn(&mut Notes);
+        let changes: [(Change, &str); 9] = [
+            (|notes| notes.frames += 1, "recording of"),
+            (|notes| notes.start_sha256 = sha256(b""), "recording of"),
+            (|notes| notes.inputs_sha256 = sha256(b""), "recording of"),
+            (
+                |notes| notes.checkpoint = "checkpoint-9".into(),
+                "not match",
+            ),
+            (|notes| notes.schema_version = 9, "not match"),
+            (|notes| notes.losses.faints += 1, "do not add up"),
+            (|notes| notes.losses.lost_battles = 0, "do not add up"),
+            (|notes| notes.losses.blackouts = 3, "do not add up"),
+            (|notes| notes.settings.gym_level = 0, "gym level"),
+        ];
+        for (change, why) in changes {
+            let error = refused(change);
+            assert!(error.contains(why), "{why}: {error}");
+        }
+    }
+
+    #[test]
+    fn notes_that_could_not_be_written_whole_are_not_there() {
+        let scratch = Scratch::new("staged");
+        let (mut kept, _, _) = kept_defeat(&scratch);
+        kept.notes.checkpoint = "checkpoint-44".into();
+        let file = Kept::file(&scratch.0, "checkpoint-44");
+        // Where the notes are staged, nothing can be written.
+        std::fs::create_dir(file.with_extension("pending")).unwrap();
+        assert!(kept.save(&scratch.0).is_err());
+        assert!(!file.exists());
+        assert!(Kept::load(&scratch.0, "checkpoint-44").is_err());
+    }
+
+    #[test]
+    fn a_count_that_may_be_short_is_not_given() {
+        // The worker had already played.
+        let mut worker = Worker::new(&[]);
+        worker.script.frames = 1;
+        assert_eq!(Run::new(&mut worker).losses(), None);
+        // Played without a reading.
+        let mut worker = Worker::new(&[]);
+        let mut run = Run::new(&mut worker);
+        assert!(run.losses().is_some());
+        run.play(&STEP).unwrap();
+        assert_eq!(run.losses(), None);
+        // A request that failed, whichever it was.
+        type Request = fn(&mut Run<'_, Worker>) -> Result<()>;
+        let requests: [Request; 5] = [
+            |run| run.run(&STEP).map(drop),
+            |run| run.idle(5),
+            |run| run.play(&STEP),
+            |run| run.restore("checkpoint-0"),
+            |run| run.rewind(),
+        ];
+        for (index, request) in requests.into_iter().enumerate() {
+            let mut worker = Worker::new(&[]);
+            worker.fails_after = Some(1);
+            let mut run = Run::new(&mut worker);
+            run.checkpoint("x").unwrap();
+            run.mark().unwrap();
+            run.run(&STEP).unwrap();
+            assert!(run.losses().is_some());
+            assert!(request(&mut run).is_err(), "{index}");
+            assert_eq!(run.losses(), None, "{index}");
+        }
     }
 
     #[test]

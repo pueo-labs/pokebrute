@@ -441,7 +441,7 @@ pub fn finish_talk(driver: &mut impl Driver, egg: Reading) -> Result<Observation
 mod tests {
     use super::*;
     use crate::observation::{Facing, Location};
-    use crate::testkit::{mon, overworld};
+    use crate::testkit::{Script, mon, overworld};
 
     const PICHU: u8 = 172;
     const TOGEPI: u8 = 175;
@@ -465,6 +465,29 @@ mod tests {
         });
         observation.facing = Some(facing);
         observation
+    }
+
+    #[test]
+    fn a_save_past_ilex_forest_is_remembered_as_on_the_road_to_the_day_care() {
+        let at = |map: &str| {
+            let mut shown = day_care(vec![mon(156, [0x12, 0x34], 20)], Facing::Down);
+            let (group, number) = methods::map_key(map).unwrap();
+            shown.location = Some(Location {
+                map_group: Some(group),
+                map_id: number,
+                map: Some(map.into()),
+                x: 11,
+                y: 10,
+            });
+            shown
+        };
+        // Continued on Route 34, and stopped after one hop.
+        let mut driver = Script::new(vec![at("ROUTE_34"); 8], at("DAY_CARE"));
+        let mut trip = Trip::default().on_hop(|_: &mut Script, _| Ok(crate::road::Next::Stop));
+        let starter = crate::search::CrystalStarter::Totodile;
+        let went = reach_day_care_with(&mut driver, starter, &mut trip).unwrap();
+        assert!(matches!(went, Went::Stopped(_)));
+        assert_eq!(trip.memory.stage(), Stage::DayCare);
     }
 
     /// A driver that hands over the next scripted egg after two presses.
