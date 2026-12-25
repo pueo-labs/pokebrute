@@ -432,14 +432,31 @@ pub fn named(path: &Path, error: std::io::Error) -> std::io::Error {
     std::io::Error::new(error.kind(), format!("{}: {text}", path.display()))
 }
 
+/// What is wrong with JSON the application should have written. A file can
+/// come from someone else and an agent can read the error, so the errors that
+/// quote the file, by a value or a field's name, only say where it is wrong.
+pub fn json_error(error: &serde_json::Error) -> String {
+    if error.is_data() {
+        format!(
+            "not what the application writes here (line {}, column {})",
+            error.line(),
+            error.column()
+        )
+    } else {
+        error.to_string()
+    }
+}
+
 /// Read a JSON file. What is wrong with it is said with its path.
 pub fn read_json<T: serde::de::DeserializeOwned>(
     path: &Path,
     limit: usize,
     role: &str,
 ) -> Result<T> {
-    serde_json::from_slice(&read_bounded(path, limit, role)?)
-        .map_err(|error| format!("Cannot read {role} {}: {error}", path.display()).into())
+    serde_json::from_slice(&read_bounded(path, limit, role)?).map_err(|error| {
+        let error = json_error(&error);
+        format!("Cannot read {role} {}: {error}", path.display()).into()
+    })
 }
 
 /// Write a file, replacing an earlier one, without following a symlink at

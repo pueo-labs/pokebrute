@@ -17,7 +17,7 @@ Every hunt, in every game, is the player's own loop run faster: save before the 
 | Dependencies | Small, deliberate set of libraries and runtime requirements; optional services enabled only for capabilities that need them |
 | Interface | Slint with Rust is the first candidate; toolkit and rendering path remain subject to milestone 0 evidence |
 | First game | Yellow, using the identified ROM and isolated progress/early-save fixtures |
-| Runtime | mGBA through isolated native workers for original ROMs (decided 2026-09-24); Gen1Recomp is a later optional presentation track |
+| Runtime | mGBA through isolated native workers for original ROMs (decided 2026-09-24); Gen1Recomp is a planned optional 3D picture, and a game of its own (decided 2026-12-25) |
 | State | Memory-assisted game readers by default, with explicit unknown values; screen-only and visual extraction evaluated separately |
 | Decisions | Local routines own control and exact rules; a scripted policy or an optional user-run local model chooses bounded actions; no paid services |
 | Hardware | CPU baseline for the core and original-game workflow; optional inference acceleration and separately declared game graphics requirements |

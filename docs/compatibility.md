@@ -49,7 +49,7 @@ These examples cover different engineering requirements. The priority is integra
 
 | Candidate and primary source | Kind | Implication for PokéBrute |
 | --- | --- | --- |
-| [Gen1Recomp](https://github.com/bryanthaboi/gen1recomp) | Native Lua/LÖVE recreation with its own mod system | Deferred optional presentation track: non-cartridge Gen 1/2 RNG, no external control path, GPLv3 plus additional terms. See the [assessment](gen1recomp.md). |
+| [Gen1Recomp](https://github.com/bryanthaboi/gen1recomp) | Native Lua/LÖVE recreation with its own mod system | Planned optional 3D picture and separate game, nothing built: non-cartridge Gen 1/2 RNG, control through a mod, GPLv3 plus additional terms. See the [assessment](gen1recomp.md). |
 | [Crystal Legacy](https://github.com/cRz-Shadows/Pokemon_Crystal_Legacy) | Crystal ROM hack with public source | Candidate for the first GBC fan adapter. Build-specific symbols and rules can be investigated. |
 | [Emerald Legacy](https://github.com/cRz-Shadows/Pokemon_Emerald_Legacy) | Emerald ROM hack with public source | Candidate for the first GBA fan adapter. Verify changed data, encounters, and save structures. |
 | [Polished Crystal](https://github.com/rangi42/polishedcrystal) | Expanded Crystal ROM project | Test substantially changed mechanics and structures with a separate adapter. |

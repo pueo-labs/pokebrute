@@ -62,15 +62,15 @@ pub struct HuntSummary {
     pub repeat_profile: [u32; 4],
     /// The same, expected for fair dice (Poisson occupancy).
     pub expected_repeat_profile: [f64; 4],
-    /// How many equally likely combinations would give the distinct count
-    /// seen. 65,536 means every combination is reachable and even.
-    pub effective_combinations: Option<f64>,
     /// Repeated outcomes measured over those expected for fair dice: 1.0 is
-    /// fair, above 1.0 means some combinations come up more often.
+    /// fair. Above the range means that the attempts are not independent; it
+    /// does not say that some combinations are favored.
     pub repeat_ratio: Option<f64>,
     /// The range of that ratio that fair dice land in 95 percent of the time.
     pub fair_repeat_range: Option<(f64, f64)>,
-    /// Average time to meet the target at the measured rate, in seconds.
+    /// Average time to meet the target at the measured rate, in seconds. None
+    /// for a run that began at a later delay: every worker first plays up to
+    /// it, which is no part of the rate a new hunt has.
     pub expected_seconds: Option<f64>,
 }
 
@@ -118,6 +118,7 @@ pub fn summarize(label: &str, report: &Report) -> HuntSummary {
     for count in seen.values() {
         repeat_profile[(*count as usize).clamp(1, 4) - 1] += 1;
     }
+    let from_start = report.attempts.iter().any(|attempt| attempt.delay == 0);
     let hand_hours = n as f64 * HAND_SECONDS_PER_ATTEMPT / 3600.0;
     let (repeat_ratio, fair_repeat_range) = repeat_ratio(n, seen.len());
     let expected_attempts = target_odds.filter(|p| *p > 0.0).map(|p| 1.0 / p);
@@ -140,7 +141,7 @@ pub fn summarize(label: &str, report: &Report) -> HuntSummary {
         chance_by_then,
         expected_attempts,
         expected_seconds: expected_attempts
-            .filter(|_| rate > 0.0)
+            .filter(|_| rate > 0.0 && from_start)
             .map(|attempts| attempts / rate),
         repeat_ratio,
         fair_repeat_range,
@@ -149,7 +150,6 @@ pub fn summarize(label: &str, report: &Report) -> HuntSummary {
         dv_counts,
         repeat_profile,
         expected_repeat_profile: expected_repeats(n),
-        effective_combinations: effective_combinations(n, seen.len()),
     }
 }
 
@@ -209,27 +209,6 @@ pub fn repeat_ratio(n: usize, distinct: usize) -> (Option<f64>, Option<(f64, f64
             (expected + spread) / expected,
         )),
     )
-}
-
-/// Solve `K (1 - (1 - 1/K)^n) = distinct` for K by bisection. None when the
-/// sample is too small to say, or every draw was distinct.
-pub fn effective_combinations(n: usize, distinct: usize) -> Option<f64> {
-    if n < 1000 || distinct >= n {
-        return None;
-    }
-    let n = n as f64;
-    let distinct = distinct as f64;
-    let expected = |k: f64| k * (1.0 - (1.0 - 1.0 / k).powf(n));
-    let (mut low, mut high) = (distinct, 1.0e9);
-    for _ in 0..200 {
-        let middle = (low + high) / 2.0;
-        if expected(middle) < distinct {
-            low = middle;
-        } else {
-            high = middle;
-        }
-    }
-    Some((low + high) / 2.0)
 }
 
 /// A named SVG file.
@@ -296,12 +275,12 @@ pub fn slug(label: &str) -> String {
 /// A Markdown table of the summaries.
 pub fn table(hunts: &[HuntSummary]) -> String {
     let mut out = String::from(
-        "| Hunt | Target | Odds | Found at | Average | Luck | Attempts | Time | Rate | Average time | By hand | Faster | Reachable combinations | Repeats vs fair |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n",
+        "| Hunt | Target | Odds | Found at | Average | Luck | Attempts | Time | Rate | Average time | By hand | Faster | Repeats vs fair |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|\n",
     );
     for hunt in hunts {
         let _ = writeln!(
             out,
-            "| {} | {} | {} | {} | {} | {} | {} | {} | {:.1}/s | {} | {} | {}x | {} | {} |",
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {:.1}/s | {} | {} | {}x | {} |",
             hunt.label,
             hunt.target.map_or_else(|| "best".to_owned(), target_text),
             hunt.target_odds.map_or_else(
@@ -323,11 +302,9 @@ pub fn table(hunts: &[HuntSummary]) -> String {
                 .map_or_else(|| "-".to_owned(), duration),
             duration(hunt.hand_hours * 3600.0),
             thousands(hunt.speedup.round()),
-            hunt.effective_combinations
-                .map_or_else(|| "-".to_owned(), |k| thousands(k.round())),
             match (hunt.repeat_ratio, hunt.fair_repeat_range) {
                 (Some(ratio), Some((low, high))) => format!(
-                    "{:.0}% (fair {:.0} to {:.0}%)",
+                    "{:.1}% (fair {:.1} to {:.1}%)",
                     ratio * 100.0,
                     low * 100.0,
                     high * 100.0
@@ -836,7 +813,8 @@ fn speed(hunts: &[HuntSummary]) -> String {
 }
 
 /// Repeated DV outcomes over what fair dice give, with the range fair dice
-/// land in. A dot right of its band means some combinations are favored.
+/// land in. A dot right of its band means that attempts met the same dice
+/// again more often than independent rolls would.
 fn repeats(hunts: &[HuntSummary]) -> String {
     let rows: Vec<&HuntSummary> = hunts
         .iter()
@@ -1055,17 +1033,6 @@ mod tests {
     }
 
     #[test]
-    fn effective_combinations_recover_the_size_of_a_fair_space() {
-        let k = 65_536.0f64;
-        let n = 40_000usize;
-        let distinct = (k * (1.0 - (1.0 - 1.0 / k).powf(n as f64))).round() as usize;
-        let estimate = effective_combinations(n, distinct).unwrap();
-        assert!((estimate - k).abs() / k < 0.01, "{estimate}");
-        assert!(effective_combinations(100, 90).is_none());
-        assert!(effective_combinations(5000, 5000).is_none());
-    }
-
-    #[test]
     fn numbers_read_as_people_write_them() {
         assert_eq!(thousands(1234567.0), "1,234,567");
         assert_eq!(thousands(12.0), "12");
@@ -1108,6 +1075,16 @@ mod tests {
         assert!(hunt.found_at.is_some_and(|found| found <= 4001));
         assert!(hunt.chance_by_then.is_some());
         assert_eq!(hunt.dv_counts[0].iter().sum::<u32>(), 6000);
+        assert!(hunt.expected_seconds.is_some());
+        let mut resumed = report.clone();
+        for attempt in &mut resumed.attempts {
+            attempt.delay += 200_000;
+        }
+        assert!(summarize("resumed", &resumed).expected_seconds.is_none());
+        let hunts = table(std::slice::from_ref(&hunt));
+        let columns = |line: &str| line.matches('|').count();
+        assert!(hunts.lines().all(|line| columns(line) == 14), "{hunts}");
+        assert!(!hunts.contains("Reachable"));
         let charts = draw(std::slice::from_ref(&hunt));
         assert_eq!(charts.len(), 5);
         for chart in &charts {
