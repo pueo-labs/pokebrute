@@ -679,6 +679,12 @@ pub fn observe(
     let facing = stable(&mut unknown, "facing", facing(previous), facing(current));
     let story = stable(&mut unknown, "story", story(previous), story(current));
     let story_facts = super::crystal_facts::read_story_facts(previous, current);
+    if story_facts.flags.len() < super::crystal_facts::CRYSTAL_FLAGS.len() {
+        unknown.insert(
+            "story_facts.flags".into(),
+            "one or more story flags changed between frames".into(),
+        );
+    }
     if story_facts.johto_badges.is_none() {
         unknown.insert(
             "story_facts.johto_badges".into(),
@@ -688,6 +694,18 @@ pub fn observe(
     if story_facts.kanto_badges.is_none() {
         unknown.insert(
             "story_facts.kanto_badges".into(),
+            "changed between frames".into(),
+        );
+    }
+    if story_facts.pokegear_flags.is_none() {
+        unknown.insert(
+            "story_facts.pokegear_flags".into(),
+            "changed between frames".into(),
+        );
+    }
+    if story_facts.indigo_fly_unlocked.is_none() {
+        unknown.insert(
+            "story_facts.indigo_fly_unlocked".into(),
             "changed between frames".into(),
         );
     }
@@ -1181,6 +1199,25 @@ mod tests {
             }
         );
         assert_eq!(story(&snapshot(|_| {})).unwrap(), Story::default());
+        // Disagreement across frames records unknown entries for pokegear,
+        // indigo fly unlock, and torn story flags.
+        let before = snapshot(|_| {});
+        let after = snapshot(|set| {
+            set(EVENT_FLAGS + 3, &[0x80]);
+            set(super::super::crystal_facts::POKEGEAR_FLAGS_ADDR, &[0x02]);
+            set(
+                super::super::crystal_facts::VISITED_SPAWNS_ADDR + 1,
+                &[1 << 5],
+            );
+        });
+        let split = observe(None, &before, &after, 1);
+        assert!(split.unknown.contains_key("story_facts.flags"));
+        assert!(split.unknown.contains_key("story_facts.pokegear_flags"));
+        assert!(
+            split
+                .unknown
+                .contains_key("story_facts.indigo_fly_unlocked")
+        );
     }
 
     #[test]

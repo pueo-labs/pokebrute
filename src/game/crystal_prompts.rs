@@ -109,13 +109,14 @@ pub const CRYSTAL_PROMPTS: &[PromptRule] = &[
         answer: PromptAnswer::Yes,
     },
     // C14: Team Rocket Hideout passwords and second talks.
+    // Tokens are strictly disjoint across B2F/B3F so flag order never causes ambiguity.
     PromptRule {
         id: "c14_rocket_grunt_password_1",
         milestone: "C14",
-        map: "TEAM_ROCKET_BASE_B2F",
+        map: "TEAM_ROCKET_BASE_B3F",
         step: None,
         kind: PromptKind::SecondTalk,
-        match_token: "PASSWORD",
+        match_token: "SLOWPOKETAIL",
         requires_flags: &[],
         forbids_flags: &["rocket_password_1"],
         answer: PromptAnswer::ContinueTalk,
@@ -126,7 +127,7 @@ pub const CRYSTAL_PROMPTS: &[PromptRule] = &[
         map: "TEAM_ROCKET_BASE_B3F",
         step: None,
         kind: PromptKind::SecondTalk,
-        match_token: "PASSWORD",
+        match_token: "RATICATE",
         requires_flags: &[],
         forbids_flags: &["rocket_password_2"],
         answer: PromptAnswer::ContinueTalk,
@@ -205,7 +206,7 @@ pub const CRYSTAL_PROMPTS: &[PromptRule] = &[
         map: "DRAGON_SHRINE",
         step: Some(1),
         kind: PromptKind::QuizAnswer,
-        match_token: "DRAGON",
+        match_token: "PAL",
         requires_flags: &[],
         forbids_flags: &[],
         answer: PromptAnswer::ChoiceRow(1),
@@ -216,7 +217,7 @@ pub const CRYSTAL_PROMPTS: &[PromptRule] = &[
         map: "DRAGON_SHRINE",
         step: Some(2),
         kind: PromptKind::QuizAnswer,
-        match_token: "DRAGON",
+        match_token: "STRATEGY",
         requires_flags: &[],
         forbids_flags: &[],
         answer: PromptAnswer::ChoiceRow(1),
@@ -227,7 +228,7 @@ pub const CRYSTAL_PROMPTS: &[PromptRule] = &[
         map: "DRAGON_SHRINE",
         step: Some(3),
         kind: PromptKind::QuizAnswer,
-        match_token: "DRAGON",
+        match_token: "ANYBODY",
         requires_flags: &[],
         forbids_flags: &[],
         answer: PromptAnswer::ChoiceRow(2),
@@ -238,7 +239,7 @@ pub const CRYSTAL_PROMPTS: &[PromptRule] = &[
         map: "DRAGON_SHRINE",
         step: Some(4),
         kind: PromptKind::QuizAnswer,
-        match_token: "DRAGON",
+        match_token: "LOVE",
         requires_flags: &[],
         forbids_flags: &[],
         answer: PromptAnswer::ChoiceRow(1),
@@ -249,7 +250,7 @@ pub const CRYSTAL_PROMPTS: &[PromptRule] = &[
         map: "DRAGON_SHRINE",
         step: Some(5),
         kind: PromptKind::QuizAnswer,
-        match_token: "DRAGON",
+        match_token: "BOTH",
         requires_flags: &[],
         forbids_flags: &[],
         answer: PromptAnswer::ChoiceRow(2),
@@ -273,7 +274,7 @@ pub const CRYSTAL_PROMPTS: &[PromptRule] = &[
         map: "RADIO_TOWER_1F",
         step: Some(1),
         kind: PromptKind::QuizAnswer,
-        match_token: "MORNING",
+        match_token: "TOWN MAP",
         requires_flags: &[],
         forbids_flags: &[],
         answer: PromptAnswer::Yes,
@@ -284,7 +285,7 @@ pub const CRYSTAL_PROMPTS: &[PromptRule] = &[
         map: "RADIO_TOWER_1F",
         step: Some(2),
         kind: PromptKind::QuizAnswer,
-        match_token: "BERRY",
+        match_token: "NIDORINA",
         requires_flags: &[],
         forbids_flags: &[],
         answer: PromptAnswer::Yes,
@@ -295,7 +296,7 @@ pub const CRYSTAL_PROMPTS: &[PromptRule] = &[
         map: "RADIO_TOWER_1F",
         step: Some(3),
         kind: PromptKind::QuizAnswer,
-        match_token: "HM01",
+        match_token: "KURT",
         requires_flags: &[],
         forbids_flags: &[],
         answer: PromptAnswer::No,
@@ -306,7 +307,7 @@ pub const CRYSTAL_PROMPTS: &[PromptRule] = &[
         map: "RADIO_TOWER_1F",
         step: Some(4),
         kind: PromptKind::QuizAnswer,
-        match_token: "FALKNER",
+        match_token: "MAGIKARP",
         requires_flags: &[],
         forbids_flags: &[],
         answer: PromptAnswer::Yes,
@@ -317,7 +318,7 @@ pub const CRYSTAL_PROMPTS: &[PromptRule] = &[
         map: "RADIO_TOWER_1F",
         step: Some(5),
         kind: PromptKind::QuizAnswer,
-        match_token: "CHARMANDER",
+        match_token: "OAK",
         requires_flags: &[],
         forbids_flags: &[],
         answer: PromptAnswer::No,
@@ -443,13 +444,19 @@ mod tests {
         );
 
         // Dragon Shrine quiz rows 1, 1, 2, 1, 2.
-        for (step, expected_row) in [(1, 1), (2, 1), (3, 2), (4, 1), (5, 2)] {
+        for (step, choice, expected_row) in [
+            (1, "Pal Underling", 1),
+            (2, "Strategy Cheating", 1),
+            (3, "Anybody Weak", 2),
+            (4, "Love Violence", 1),
+            (5, "Both Strong Weak", 2),
+        ] {
             assert_eq!(
                 decide_crystal_prompt(&PromptContext {
                     milestone: "C22",
                     map: Some("DRAGON_SHRINE"),
                     step: Some(step),
-                    screen_text: &lines(&["What is a DRAGON?"]),
+                    screen_text: &lines(&[choice]),
                     story: None,
                 }),
                 PromptDecision::Answer {
@@ -462,11 +469,11 @@ mod tests {
 
         // Radio Card quiz: Yes, Yes, No, Yes, No.
         for (step, token, expected) in [
-            (1, "morning", PromptAnswer::Yes),
-            (2, "berry", PromptAnswer::Yes),
-            (3, "HM01", PromptAnswer::No),
-            (4, "Falkner", PromptAnswer::Yes),
-            (5, "Charmander", PromptAnswer::No),
+            (1, "TOWN MAP", PromptAnswer::Yes),
+            (2, "NIDORINA", PromptAnswer::Yes),
+            (3, "KURT", PromptAnswer::No),
+            (4, "MAGIKARP", PromptAnswer::Yes),
+            (5, "OAK", PromptAnswer::No),
         ] {
             assert_eq!(
                 decide_crystal_prompt(&PromptContext {
@@ -483,6 +490,56 @@ mod tests {
                 }
             );
         }
+
+        // Rocket Hideout B2F/B3F rules are never ambiguous regardless of flag order.
+        let mut rocket = StoryFacts::default();
+        rocket.flags.insert("rocket_murkrow_password".into(), true);
+        rocket.flags.insert("rocket_password_1".into(), false);
+        rocket.flags.insert("rocket_password_2".into(), false);
+        rocket.flags.insert("rocket_b2f_door_open".into(), false);
+        rocket.flags.insert("rocket_b3f_office_open".into(), false);
+        assert_eq!(
+            decide_crystal_prompt(&PromptContext {
+                milestone: "C14",
+                map: Some("TEAM_ROCKET_BASE_B2F"),
+                step: None,
+                screen_text: &lines(&["PASSWORD"]),
+                story: Some(&rocket),
+            }),
+            PromptDecision::Answer {
+                rule_id: "c14_rocket_b2f_door".into(),
+                kind: PromptKind::Password,
+                answer: PromptAnswer::ContinueTalk,
+            }
+        );
+        assert_eq!(
+            decide_crystal_prompt(&PromptContext {
+                milestone: "C14",
+                map: Some("TEAM_ROCKET_BASE_B3F"),
+                step: None,
+                screen_text: &lines(&["SLOWPOKETAIL"]),
+                story: Some(&rocket),
+            }),
+            PromptDecision::Answer {
+                rule_id: "c14_rocket_grunt_password_1".into(),
+                kind: PromptKind::SecondTalk,
+                answer: PromptAnswer::ContinueTalk,
+            }
+        );
+        assert_eq!(
+            decide_crystal_prompt(&PromptContext {
+                milestone: "C14",
+                map: Some("TEAM_ROCKET_BASE_B3F"),
+                step: None,
+                screen_text: &lines(&["RATICATE"]),
+                story: Some(&rocket),
+            }),
+            PromptDecision::Answer {
+                rule_id: "c14_rocket_grunt_password_2".into(),
+                kind: PromptKind::SecondTalk,
+                answer: PromptAnswer::ContinueTalk,
+            }
+        );
 
         // Unknown question never gets answered.
         assert_eq!(
