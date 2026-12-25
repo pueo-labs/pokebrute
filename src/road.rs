@@ -9,6 +9,7 @@
 
 use crate::{
     Result,
+    game::Dvs,
     observation::{Observation, Scene},
     proof::{Recorder, Taken},
     protocol::Segment,
@@ -251,6 +252,9 @@ pub struct Losses {
     /// This battle was counted as lost.
     lost: bool,
     beaten: Option<Beaten>,
+    /// The DVs of Eggs in the party. What comes out of an Egg has 0 HP for a
+    /// moment, which is no faint: it counts from its first reading with HP.
+    eggs: Vec<Dvs>,
 }
 
 impl Losses {
@@ -270,8 +274,17 @@ impl Losses {
         };
         let mut down = 0;
         let mut able = 0;
-        for member in party.iter().filter(|member| !member.egg) {
-            if member.hp == 0 { down += 1 } else { able += 1 }
+        for member in party {
+            if member.egg {
+                if !self.eggs.contains(&member.dvs) {
+                    self.eggs.push(member.dvs);
+                }
+            } else if member.hp > 0 {
+                able += 1;
+                self.eggs.retain(|dvs| *dvs != member.dvs);
+            } else if !self.eggs.contains(&member.dvs) {
+                down += 1;
+            }
         }
         if let Some(battle) = battle {
             let active = &battle.player;
@@ -774,6 +787,25 @@ mod tests {
         let mut last = party(0);
         last.party.as_mut().unwrap()[1].hp = 0;
         assert_eq!(count(&[fighting(&last, 0)]), (2, 1, 0));
+    }
+
+    #[test]
+    fn what_comes_out_of_an_egg_has_not_fainted() {
+        let party = |egg, hp| {
+            let mut shown = standing("ROUTE_33", 11, 13, 20, 3000);
+            let mut member = mon(175, [0x66, 0x66], hp);
+            member.egg = egg;
+            shown.party.as_mut().unwrap().push(member);
+            shown
+        };
+        // Route 33, frame 799,473 of a recorded run: the Egg is a Togepi and
+        // its HP is not written yet.
+        let hatched = [party(true, 0), scripted(party(false, 0)), party(false, 17)];
+        assert_eq!(count(&hatched), (0, 0, 0));
+        // From then on it can faint as any other.
+        let mut later = hatched.to_vec();
+        later.push(party(false, 0));
+        assert_eq!(count(&later), (1, 0, 0));
     }
 
     #[test]
