@@ -723,8 +723,9 @@ fn hop(
     }
     if here == maps.forest {
         if worn(&current, settings) && knows(&current, HEADBUTT) != Some(true) {
-            // The gate back to Azalea Town is at (3, 42) and (3, 43).
-            return exit(driver, here, (4, 42), LEFT);
+            // The gate back to Azalea Town is on the east side at (3, 42) and
+            // (3, 43), left by stepping right.
+            return exit(driver, here, (3, 42), RIGHT);
         }
         return forest(driver, here, &current, &story, hive);
     }
@@ -836,6 +837,7 @@ pub fn reach_ilex_forest_with_headbutt_with<D: Driver>(
 mod tests {
     use super::*;
     use crate::observation::{Location, Menu, Player};
+    use crate::rod::mark;
     use crate::testkit::{Script, battle, mon, overworld};
 
     const TACKLE: u8 = 33;
@@ -1359,5 +1361,184 @@ mod tests {
         let error = learn_headbutt(&mut script).unwrap_err();
         assert!(error.to_string().contains("does not know this map"));
         assert!(script.presses.is_empty());
+    }
+
+    const ILEX_FOREST_ROWS: [&str; 54] = [
+        "############TTT...........TT##",
+        "############....TTTTTT......##",
+        "##############.T######....####",
+        "##############.T#######.######",
+        "##########.....T######.......T",
+        "#.########..TTTT######..TTTT..",
+        "....TTTT....####TT####.T####T.",
+        "............####T.####.T####T.",
+        "....~~~~~~######T...TT.T####T.",
+        "....~~~~~~######TT.....T####T.",
+        "####~~~~~~...........T######T.",
+        "####~~~~~~.....TTTTTTT######..",
+        "####~~~~...TT.############T..T",
+        "####~~~~..TTT.############...T",
+        "##T......T##T.#.T.####......##",
+        "##......TT##T.#...####..TTTT##",
+        "TT..##..TT######T......T######",
+        "T..###....######TTTTTTTT######",
+        "....##########################",
+        "...T##########################",
+        ".T############################",
+        ".T############################",
+        ".T####T.#.####TTTTTT..#....#..",
+        ".T####T...####T.......###.##..",
+        "..........####T.####..........",
+        "TTTTTTTTcT####T.####TTTTTTTTT.",
+        "########.T####..############T.",
+        "########.T####..############T.",
+        "##.......T####.........T####..",
+        "##.......T####.........T####..",
+        "##..####.T####..######..TTTT..",
+        "##..####.T####..######........",
+        "TT..####.T####.T####...T####..",
+        "....####.T####.T####...T####..",
+        "..######.......T####..TTTTTT.T",
+        "..######.......T####.........T",
+        "..############################",
+        "..############################",
+        "..############################",
+        "..############################",
+        "....##########################",
+        "....##########################",
+        "....##########################",
+        "....##########################",
+        "##############################",
+        "##############################",
+        "##############################",
+        "##############################",
+        "##############################",
+        "##############################",
+        "##############################",
+        "##############################",
+        "##############################",
+        "##############################",
+    ];
+
+    fn ilex_area(bird_pos: Option<(u8, u8)>, cut_open: bool) -> Vec<String> {
+        use crate::observation::AREA_BORDER;
+        let border = AREA_BORDER as usize;
+        let inner_w = ILEX_FOREST_ROWS[0].len();
+        let width = inner_w + 2 * border;
+        let height = ILEX_FOREST_ROWS.len() + 2 * border;
+        let mut grid = vec![vec![b'#'; width]; height];
+        for (y, row) in ILEX_FOREST_ROWS.iter().enumerate() {
+            for (x, cell) in row.bytes().enumerate() {
+                grid[y + border][x + border] = if cut_open && cell == b'c' { b'.' } else { cell };
+            }
+        }
+        if let Some((bx, by)) = bird_pos {
+            grid[usize::from(by) + border][usize::from(bx) + border] = b'o';
+        }
+        grid.into_iter()
+            .map(|row| String::from_utf8(row).unwrap())
+            .collect()
+    }
+
+    fn reachable_tiles(
+        area: &[String],
+        start: (i32, i32),
+    ) -> std::collections::BTreeSet<(i32, i32)> {
+        use std::collections::{BTreeSet, VecDeque};
+        let mut seen = BTreeSet::new();
+        let mut queue = VecDeque::new();
+        if matches!(mark(area, start.0, start.1), b'.' | b',') {
+            seen.insert(start);
+            queue.push_back(start);
+        }
+        while let Some((x, y)) = queue.pop_front() {
+            for (dx, dy) in [(0, -1), (0, 1), (-1, 0), (1, 0)] {
+                let next = (x + dx, y + dy);
+                if matches!(mark(area, next.0, next.1), b'.' | b',') && seen.insert(next) {
+                    queue.push_back(next);
+                }
+            }
+        }
+        seen
+    }
+
+    #[test]
+    fn every_reachable_ilex_forest_tile_has_a_path_back_to_the_azalea_gate() {
+        let base = ilex_area(None, false);
+        assert_eq!(mark(&base, 4, 42), b'#');
+        assert_eq!(mark(&base, 3, 42), b'.');
+        assert_eq!(walk::plan(&base, (28, 30), Goal::Tile(4, 42), &[]), None);
+
+        // Before Cut, with Farfetch'd at every position 1..=9.
+        for position in 1..=9u8 {
+            let (target, facings) = bird(position);
+            let grid = ilex_area(Some(target), false);
+            let tiles = reachable_tiles(&grid, (3, 42));
+            assert!(
+                facings
+                    .iter()
+                    .filter_map(|&toward| stand(target, toward))
+                    .any(|(sx, sy)| tiles.contains(&(i32::from(sx), i32::from(sy)))),
+                "no valid standing tile reachable for Farfetch'd position {position}"
+            );
+            if position == 6 {
+                assert!(tiles.contains(&(28, 30)));
+                assert!(walk::plan(&grid, (28, 30), Goal::Tile(3, 42), &[]).is_some());
+            }
+            for &tile in &tiles {
+                if tile == (3, 42) {
+                    continue;
+                }
+                assert!(
+                    walk::plan(&grid, tile, Goal::Tile(3, 42), &[]).is_some(),
+                    "no path back to (3, 42) from {tile:?} with Farfetch'd at {position}"
+                );
+            }
+        }
+
+        // After herding Farfetch'd (Master at (5, 28)).
+        let herded = reachable_tiles(&base, (5, 29));
+        assert!(herded.contains(&(3, 42)));
+        for &tile in &herded {
+            if tile == (3, 42) {
+                continue;
+            }
+            assert!(
+                walk::plan(&base, tile, Goal::Tile(3, 42), &[]).is_some(),
+                "no path back to (3, 42) from {tile:?} after herding"
+            );
+        }
+
+        // After cutting the tree at (8, 25) (Headbutt Guy at (15, 14), stand at (15, 15)).
+        let cut_grid = ilex_area(None, true);
+        let north = reachable_tiles(&cut_grid, (15, 15));
+        assert!(north.contains(&(3, 42)));
+        for &tile in &north {
+            if tile == (3, 42) {
+                continue;
+            }
+            assert!(
+                walk::plan(&cut_grid, tile, Goal::Tile(3, 42), &[]).is_some(),
+                "no path back to (3, 42) from {tile:?} after cutting"
+            );
+        }
+    }
+
+    #[test]
+    fn a_worn_lead_in_ilex_forest_leaves_through_the_east_azalea_gate() {
+        let mut worn_lead = crystal("ILEX_FOREST", 3, 42);
+        let lead = &mut worn_lead.party.as_mut().unwrap()[0];
+        lead.max_hp = 60;
+        lead.hp = 10;
+        worn_lead.story.as_mut().unwrap().farfetchd_position = 6;
+        worn_lead.area = Some(ilex_area(Some(bird(6).0), false));
+        let gate = crystal("ILEX_FOREST_AZALEA_GATE", 0, 4);
+        let mut driver = Script::new(vec![worn_lead.clone(); 6], gate.clone());
+        let mut trip = Trip::default().on_hop(|_: &mut Script, _| Ok(road::Next::Stop));
+        let went = learn_headbutt_with(&mut driver, &mut trip).unwrap();
+        assert_eq!(went, Went::Stopped(gate));
+        drop(trip);
+        assert!(driver.presses.contains(&RIGHT), "{:?}", driver.presses);
+        assert!(!driver.presses.contains(&LEFT), "{:?}", driver.presses);
     }
 }

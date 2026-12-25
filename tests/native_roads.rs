@@ -307,3 +307,30 @@ fn every_hop_to_the_day_care_can_be_gone_on_from() {
     assert!(end.notes.losses.log.starts_with(&before.log));
     assert!(end.notes.frames > middle.notes.frames);
 }
+
+#[test]
+#[ignore = "Requires the private Crystal ROM and built native bridge; see docs/development.md"]
+fn worn_chikorita_in_ilex_forest_reaches_headbutt() {
+    let scratch = Scratch::new("ilex-worn-211");
+    let session = blank_cartridge(&scratch.0);
+    let mut client = worker(&session);
+    let mut driver = WorkerDriver::start(&mut client).unwrap();
+    let mut run = Run::new(&mut driver);
+    run.idle(211).unwrap();
+
+    let mut trip = Trip::default();
+    let went =
+        tree::reach_ilex_forest_with_headbutt_with(&mut run, CrystalStarter::Chikorita, &mut trip)
+            .unwrap();
+    let Went::Arrived(observation) = went else {
+        panic!("expected arrival, got {went:?}");
+    };
+    assert_eq!(tree::knows(&observation, tree::HEADBUTT), Some(true));
+    assert_eq!(
+        observation
+            .location
+            .as_ref()
+            .and_then(|location| location.map.as_deref()),
+        Some("ILEX_FOREST")
+    );
+}
