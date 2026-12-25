@@ -1127,6 +1127,102 @@ impl Session {
         )
     }
 
+    /// Adopt a verified checkpoint created in a direct child branch of this
+    /// session, keeping ROM, engine build, hash, lineage, and save-rollback
+    /// checks intact. Returns the new checkpoint id inside this session.
+    ///
+    /// Refuses while a recovery notice is pending, when the branch is this
+    /// session or does not directly descend from it, when the branch checkpoint
+    /// contains an in-game save made inside the branch (`save_revision != 0`),
+    /// or when adopting it would roll back a newer save already published in
+    /// this session.
+    pub fn adopt_checkpoint(
+        &self,
+        branch: &Path,
+        checkpoint_id: &str,
+        engine: &str,
+    ) -> Result<String> {
+        if let Some(notice) = self.recovery() {
+            return Err(
+                format!("A checkpoint cannot be adopted until recovery is read: {notice}").into(),
+            );
+        }
+        no_links(branch)?;
+        let branch = fs::canonicalize(branch)?;
+        if branch == self.directory {
+            return Err("Checkpoint already belongs to this session".into());
+        }
+        let branch_manifest = manifest_at(&branch)?;
+        if !(1..=SCHEMA_VERSION).contains(&branch_manifest.schema_version) {
+            return Err("Unsupported branch session schema".into());
+        }
+        let branch_game = manifest_game(&branch_manifest)?;
+        if branch_game != self.game || branch_manifest.rom_sha256 != self.manifest.rom_sha256 {
+            return Err("Branch session ROM differs from this session".into());
+        }
+        no_link(&self.directory.join("game.gb"))?;
+        no_link(&branch.join("game.gb"))?;
+        let parent_rom =
+            game::read_bounded(&self.directory.join("game.gb"), game::MAX_ROM_SIZE, "ROM")?;
+        let rom = game::read_bounded(&branch.join("game.gb"), game::MAX_ROM_SIZE, "ROM")?;
+        if Game::identify(&rom)? != self.game || game::sha256(&rom) != game::sha256(&parent_rom) {
+            return Err("Branch session ROM bytes differ from this session".into());
+        }
+        let Some(parent) = branch_manifest.parent.as_ref() else {
+            return Err("Branch session has no parent lineage".into());
+        };
+        if parent.session_id != self.manifest.session_id {
+            return Err("Branch session does not descend from this session".into());
+        }
+        if parent.checkpoint.starts_with(FROM_REVISION) {
+            return Err("Cannot adopt a checkpoint from a revision-based branch".into());
+        }
+        let parent_checkpoint = self.load_checkpoint(&parent.checkpoint, engine)?;
+        if parent_checkpoint.receipt.save_sha256 != parent.save_sha256 {
+            return Err("Branch parent checkpoint save hash differs from this session".into());
+        }
+        let branch_checkpoints = branch.join("checkpoints");
+        no_link(&branch_checkpoints)?;
+        let source = checkpoint::load(
+            &branch_checkpoints,
+            checkpoint_id,
+            &branch_manifest.session_id,
+            &self.manifest.rom_sha256,
+            engine,
+        )?;
+        if source.receipt.save_revision != 0 {
+            return Err(
+                "Branch checkpoint was captured after an in-game save inside the branch".into(),
+            );
+        }
+        if self.moved_past(&source.save, parent_checkpoint.receipt.save_revision) {
+            return Err(format!(
+                "This session moved past checkpoint {} (revision {} is newer than {}), so adopting this branch checkpoint would roll back a newer save",
+                parent.checkpoint,
+                self.revision(),
+                parent_checkpoint.receipt.save_revision
+            )
+            .into());
+        }
+        checkpoint::create(
+            &self.directory.join("checkpoints"),
+            checkpoint::Capture {
+                session_id: &self.manifest.session_id,
+                rom_sha256: &self.manifest.rom_sha256,
+                engine: &source.receipt.engine,
+                frame: source.receipt.frame,
+                label: &source.receipt.label,
+                save_revision: parent_checkpoint.receipt.save_revision,
+                state: &source.state,
+                save: &source.save,
+                origin: Some(checkpoint::Origin {
+                    session_id: branch_manifest.session_id,
+                    checkpoint: checkpoint_id.into(),
+                }),
+            },
+        )
+    }
+
     /// Seal a kept encounter.
     ///
     /// Reads the revision from before the encounter and the current head
@@ -2120,5 +2216,159 @@ pub(crate) mod tests {
         // Both Session::open and claim succeed immediately once released.
         drop(Session::open(&dir).unwrap());
         drop(super::claim(&dir).unwrap());
+    }
+
+    #[test]
+    fn adopt_checkpoint_verifies_lineage_rom_engine_hashes_and_save_rollback() {
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let root =
+            std::env::temp_dir().join(format!("pokebrute-adopt-{}", store::unique_name().unwrap()));
+        fs::create_dir(&root).unwrap();
+        let _scratch = Scratch(root.clone());
+
+        let rom = root.join("rom.gb");
+        let save = root.join("save.sav");
+        let initial_save = crystal_save(&[]);
+        fs::write(&rom, game::tests::SYNTHETIC_CRYSTAL).unwrap();
+        fs::write(&save, &initial_save).unwrap();
+
+        let make_state = |tag: u8| {
+            let mut state = vec![tag; game::Platform::GameBoy.state_bytes()];
+            state[..4].copy_from_slice(&game::Platform::GameBoy.state_magic().to_le_bytes());
+            state[8] = 0x80;
+            state
+        };
+
+        let parent_dir = prepare(&rom, Some(&save), &root.join("parents")).unwrap();
+        let other_dir = prepare(&rom, Some(&save), &root.join("others")).unwrap();
+        let parent_cp = {
+            let parent = Session::open(&parent_dir).unwrap();
+            parent
+                .checkpoint(
+                    "engine-a",
+                    100,
+                    "parent start",
+                    &make_state(1),
+                    &initial_save,
+                )
+                .unwrap()
+        };
+        let other_cp = {
+            let other = Session::open(&other_dir).unwrap();
+            other
+                .checkpoint(
+                    "engine-a",
+                    100,
+                    "other start",
+                    &make_state(1),
+                    &initial_save,
+                )
+                .unwrap()
+        };
+
+        // Valid adoption from a direct child branch.
+        let (branch_dir, _seed_cp) =
+            branch(&parent_dir, &parent_cp, &root.join("branches")).unwrap();
+        let branch_state = make_state(2);
+        let branch_save = crystal_save(&[(155, [0x12, 0x34])]);
+        let branch_cp = {
+            let child = Session::open(&branch_dir).unwrap();
+            child
+                .checkpoint("engine-a", 500, "piece 1", &branch_state, &branch_save)
+                .unwrap()
+        };
+        let parent = Session::open(&parent_dir).unwrap();
+        let adopted_id = parent
+            .adopt_checkpoint(&branch_dir, &branch_cp, "engine-a")
+            .unwrap();
+        let adopted = parent.load_checkpoint(&adopted_id, "engine-a").unwrap();
+        assert_eq!(adopted.state, branch_state);
+        assert_eq!(adopted.save, branch_save);
+        assert_eq!(adopted.receipt.frame, 500);
+        assert_eq!(adopted.receipt.label, "piece 1");
+        assert_eq!(adopted.receipt.save_revision, 0);
+        assert_eq!(
+            adopted
+                .receipt
+                .origin
+                .as_ref()
+                .map(|o| o.checkpoint.as_str()),
+            Some(branch_cp.as_str())
+        );
+
+        // Wrong engine build, self-adoption, and unrelated branch are refused.
+        assert!(
+            parent
+                .adopt_checkpoint(&branch_dir, &branch_cp, "engine-b")
+                .is_err()
+        );
+        assert!(
+            parent
+                .adopt_checkpoint(&parent_dir, &parent_cp, "engine-a")
+                .is_err()
+        );
+        let (other_branch, other_seed) =
+            branch(&other_dir, &other_cp, &root.join("other-branches")).unwrap();
+        assert!(
+            parent
+                .adopt_checkpoint(&other_branch, &other_seed, "engine-a")
+                .is_err()
+        );
+
+        // Branch checkpoint created after an in-game save inside the branch is refused.
+        let (saved_branch_dir, _) =
+            branch(&parent_dir, &parent_cp, &root.join("saved-branches")).unwrap();
+        let saved_branch_cp = {
+            let mut child = Session::open(&saved_branch_dir).unwrap();
+            let saved = crystal_save(&[(155, [0x56, 0x78])]);
+            child.persist(&saved).unwrap();
+            child
+                .checkpoint("engine-a", 600, "after save", &make_state(3), &saved)
+                .unwrap()
+        };
+        assert!(
+            parent
+                .adopt_checkpoint(&saved_branch_dir, &saved_branch_cp, "engine-a")
+                .is_err()
+        );
+
+        // Tampered branch state is refused.
+        let (bad_branch, _) = branch(&parent_dir, &parent_cp, &root.join("bad-branches")).unwrap();
+        let bad_cp = {
+            let child = Session::open(&bad_branch).unwrap();
+            child
+                .checkpoint("engine-a", 700, "tampered", &make_state(4), &initial_save)
+                .unwrap()
+        };
+        let state_file = bad_branch
+            .join("checkpoints")
+            .join(&bad_cp)
+            .join("state.bin");
+        let mut bytes = fs::read(&state_file).unwrap();
+        bytes[100] ^= 1;
+        fs::write(&state_file, bytes).unwrap();
+        assert!(
+            parent
+                .adopt_checkpoint(&bad_branch, &bad_cp, "engine-a")
+                .is_err()
+        );
+
+        // Once the parent session persists a newer save, adopting an older
+        // branch checkpoint that would roll it back is refused.
+        drop(parent);
+        let mut parent = Session::open(&parent_dir).unwrap();
+        let newer = crystal_save(&[(155, [0x99, 0x99])]);
+        parent.persist(&newer).unwrap();
+        assert!(
+            parent
+                .adopt_checkpoint(&branch_dir, &branch_cp, "engine-a")
+                .is_err()
+        );
     }
 }
