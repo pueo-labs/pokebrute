@@ -818,6 +818,7 @@ pub fn reach_ilex_forest_with_headbutt_with<D: Driver>(
             .into());
         }
         trip.memory.stage = Stage::Tree;
+        hopped!(trip, driver, observation);
     }
     let observation = face_mark(driver, maps.forest, AREA_HEADBUTT_TREE)?;
     trip.memory.stage = Stage::DayCare;
