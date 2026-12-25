@@ -132,6 +132,15 @@ pub struct Report {
     pub events: Vec<Event>,
 }
 
+impl Report {
+    /// Why the controller went back to the player, if it did. The game is
+    /// then wherever it stopped, often in an open battle, so nothing may be
+    /// pressed after it, not even to save.
+    pub fn handback(&self) -> Option<&str> {
+        (self.interventions_needed > 0).then_some(self.stop_reason.as_str())
+    }
+}
+
 /// Direction toward grass in the map view: an adjacent grass step if there is
 /// one (pacing), otherwise the first step toward the nearest visible grass.
 pub fn grass_direction(view: &[String]) -> Option<u8> {
@@ -622,7 +631,9 @@ pub fn grind<D: Driver>(
                     &mut report,
                     observation.frame,
                     "heal",
-                    format!("HP {hp}/{max_hp}"),
+                    lead(&observation).map_or("HP not read".into(), |(_, hp, max)| {
+                        format!("HP {hp}/{max}")
+                    }),
                 );
             }
             Scene::Overworld => {
@@ -703,6 +714,7 @@ mod tests {
         assert_eq!(report.events[0].kind, "policy");
         assert_eq!(report.events[0].detail, "Wild Pokemon: flee");
         assert_eq!(report.stop_reason, "battle budget exhausted");
+        assert_eq!(report.handback(), None);
         assert!(script.presses.is_empty());
     }
 
@@ -716,6 +728,7 @@ mod tests {
         let mut script = Script::new([], down);
         let report = grind(&mut script, goal(Wild::Fight), no_heal, 100_000, |_| {}).unwrap();
         assert_eq!(report.stop_reason, "the lead fainted");
+        assert_eq!(report.handback(), Some("the lead fainted"));
         assert_eq!(report.interventions_needed, 1);
         assert_eq!(report.lost, 1);
         // Nothing was pressed: the faint text is still up for the player.
@@ -789,6 +802,28 @@ mod tests {
         assert_eq!(report.stop_reason, "the lead fainted");
         assert_eq!(report.heals, 0);
         assert_eq!(report.interventions_needed, 1);
+    }
+
+    #[test]
+    fn a_heal_reports_the_hp_from_before_and_after_it() {
+        let mut hurt = mon(25, [0x11, 0x11], 20);
+        hurt.hp = 2;
+        let mut well = hurt.clone();
+        well.hp = well.max_hp;
+        let max = well.max_hp;
+        let mut script = Script::new(
+            // The first look waits for three that agree.
+            vec![overworld(vec![hurt], 0); 3],
+            overworld(vec![well], 0),
+        );
+        let report = grind(&mut script, goal(Wild::Fight), |_| Ok(None), 2_000, |_| {}).unwrap();
+        let said = |kind| {
+            let event = report.events.iter().find(|event| event.kind == kind);
+            event.unwrap().detail.clone()
+        };
+        assert_eq!(said("healing"), format!("HP 2/{max}"));
+        assert_eq!(said("heal"), format!("HP {max}/{max}"));
+        assert_eq!(report.heals, 1);
     }
 
     #[test]
