@@ -1551,8 +1551,20 @@ fn is_already_done(
     observation: &Observation,
     context: &SkillContext,
 ) -> bool {
+    if observation.scene == Scene::Unknown {
+        return false;
+    }
+    let game = Game::from_id(&observation.game_id);
     match skill {
         Skill::FindStarter { starter } => {
+            if game != Some(Game::Crystal)
+                || !matches!(
+                    observation.scene,
+                    Scene::Overworld | Scene::TextOrMenu | Scene::OutsideMap
+                )
+            {
+                return false;
+            }
             let Some(party) = observation.party.as_ref() else {
                 return false;
             };
@@ -1564,15 +1576,27 @@ fn is_already_done(
                     check_target(*target, observation, None, None, Some(first)).met == Some(true)
                 })
         }
-        Skill::StoryTo { milestone, .. } => milestone.reached(observation) == Some(true),
+        Skill::StoryTo { milestone, .. } => {
+            game == Some(Game::Crystal)
+                && matches!(
+                    observation.scene,
+                    Scene::Overworld | Scene::TextOrMenu | Scene::OutsideMap
+                )
+                && milestone.reached(observation) == Some(true)
+        }
         Skill::Travel { destination } => {
-            observation
-                .location
-                .as_ref()
-                .and_then(|loc| loc.map.as_deref())
-                == Some(destination.as_str())
+            game == Some(Game::Crystal)
+                && observation.scene == Scene::Overworld
+                && observation
+                    .location
+                    .as_ref()
+                    .and_then(|loc| loc.map.as_deref())
+                    == Some(destination.as_str())
         }
         Skill::Heal => {
+            if game != Some(Game::Crystal) || observation.scene != Scene::Overworld {
+                return false;
+            }
             let Some(map) = observation
                 .location
                 .as_ref()
@@ -1585,9 +1609,15 @@ fn is_already_done(
                 && center_checked_in(map, &context.memory)
         }
         Skill::Train { target_level } => {
-            rod::lead_level(observation).is_some_and(|level| level >= *target_level)
+            game == Some(Game::Crystal)
+                && observation.scene == Scene::Overworld
+                && rod::lead_level(observation).is_some_and(|level| level >= *target_level)
         }
-        Skill::BeatGym { gym } => gym.has_badge(observation) == Some(true),
+        Skill::BeatGym { gym } => {
+            game == Some(Game::Crystal)
+                && observation.scene == Scene::Overworld
+                && gym.has_badge(observation) == Some(true)
+        }
         Skill::Hunt { .. }
         | Skill::Catch
         | Skill::AnswerMove { .. }
@@ -2707,14 +2737,38 @@ fn check_target(
 }
 
 /// Verify a skill's completion on a fresh observation taken after execution.
-/// A skill cannot self-declare `Done`: `after_frames > before_frames`, the
-/// skill's postcondition, and every attached `Target` must all agree on the
-/// fresh reading.
+/// Delegates to `verify_fresh_observation_from` with no pre-execution snapshot.
 pub fn verify_fresh_observation(
     skill: &Skill,
     targets: &[Target],
     before_frames: u64,
     after_frames: u64,
+    after: &Observation,
+    losses_observed: Option<LossDelta>,
+    save_confirmed: Option<bool>,
+) -> Verification {
+    verify_fresh_observation_from(
+        skill,
+        targets,
+        before_frames,
+        after_frames,
+        None,
+        after,
+        losses_observed,
+        save_confirmed,
+    )
+}
+
+/// Verify a skill's completion using both the pre-execution snapshot (when
+/// available, required for `Skill::Catch` party-growth verification) and the
+/// fresh post-execution observation.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_fresh_observation_from(
+    skill: &Skill,
+    targets: &[Target],
+    before_frames: u64,
+    after_frames: u64,
+    before: Option<&Observation>,
     after: &Observation,
     losses_observed: Option<LossDelta>,
     save_confirmed: Option<bool>,
@@ -2795,15 +2849,28 @@ pub fn verify_fresh_observation(
             },
         },
         Skill::Catch => {
-            if after.scene == Scene::Overworld {
-                if let Some(party) = after.party.as_ref() {
-                    subject_pokemon = party.last();
+            if after.scene != Scene::Overworld {
+                (Some(false), Some(Reason::WrongScene))
+            } else if let (Some(before_party), Some(after_party)) =
+                (before.and_then(|o| o.party.as_ref()), after.party.as_ref())
+            {
+                let expected = before
+                    .and_then(|o| o.battle.as_ref())
+                    .map(|b| (b.opponent.species_index, b.opponent.dvs));
+                let grew_by_one = after_party.len() == before_party.len() + 1;
+                let matched = after_party.last().is_some_and(|last| {
+                    expected.is_none_or(|(species, dvs)| {
+                        last.species_index == species && last.dvs == dvs
+                    })
+                });
+                if grew_by_one && matched {
+                    subject_pokemon = after_party.last();
                     (Some(true), None)
                 } else {
-                    (None, Some(Reason::UnknownState(Field::Party)))
+                    (Some(false), Some(Reason::TargetNotMet))
                 }
             } else {
-                (Some(false), Some(Reason::WrongScene))
+                (None, Some(Reason::UnknownState(Field::Party)))
             }
         }
         Skill::AnswerMove { move_id } => {
@@ -3816,6 +3883,69 @@ struct ExecHooks<'a> {
     search_driver: Option<&'a mut dyn SearchHost>,
     losses_fn: Option<&'a dyn Fn() -> Option<Losses>>,
     flush_fn: Option<&'a mut dyn FnMut() -> Result<u64>>,
+    defer_finalize: bool,
+}
+
+struct PendingVerification {
+    before: Observation,
+    after: Observation,
+    exec_start_frames: u64,
+    save_confirmed: Option<bool>,
+}
+
+struct PendingExecution {
+    report: SkillReport,
+    verify: Option<PendingVerification>,
+}
+
+fn finalize_pending(
+    mut pending: PendingExecution,
+    after_frames: u64,
+    alive: Option<bool>,
+    losses_observed: Option<LossDelta>,
+    losses_after: Option<Losses>,
+    context: &mut SkillContext,
+) -> SkillReport {
+    if losses_after.is_some() {
+        context.losses = losses_after;
+    }
+    if losses_observed.is_some() {
+        pending.report.losses_observed = losses_observed;
+    }
+    if alive == Some(false) && !pending.report.outcome.is_crash() {
+        let message = pending
+            .report
+            .detail
+            .clone()
+            .unwrap_or_else(|| "worker stopped responding".to_owned());
+        pending.report.outcome = SkillOutcome::WorkerCrashed(message);
+        pending.report.verification = None;
+    } else if let Some(v) = pending.verify {
+        let verification = verify_fresh_observation_from(
+            &pending.report.skill,
+            &pending.report.targets,
+            v.exec_start_frames,
+            after_frames,
+            Some(&v.before),
+            &v.after,
+            losses_observed,
+            v.save_confirmed,
+        );
+        let outcome = if verification.verified {
+            SkillOutcome::Done
+        } else if verification.reason == Some(Reason::SaveNotPublished) {
+            SkillOutcome::Blocked(Reason::SaveNotPublished)
+        } else if let Some(Reason::UnknownState(field)) = verification.reason.clone() {
+            SkillOutcome::Blocked(Reason::UnknownState(field))
+        } else {
+            SkillOutcome::NotDone
+        };
+        pending.report.detail = verification.reason.as_ref().map(ToString::to_string);
+        pending.report.verification = Some(verification);
+        pending.report.outcome = outcome;
+    }
+    context.note_result(&pending.report);
+    pending.report
 }
 
 fn execute_with_hooks(
@@ -3825,17 +3955,36 @@ fn execute_with_hooks(
     targets: &[Target],
     budget: u64,
     context: &mut SkillContext,
-) -> SkillReport {
+) -> PendingExecution {
     let ExecHooks {
         search_driver,
         losses_fn,
-        mut flush_fn,
+        flush_fn,
+        defer_finalize,
     } = hooks;
     let start_frames = driver.frames();
     let losses_before = losses_fn
         .and_then(|f| f())
         .or_else(|| context.losses.clone());
     context.search_driver_available = search_driver.is_some();
+
+    let finish = |report: SkillReport,
+                  verify: Option<PendingVerification>,
+                  ctx: &mut SkillContext,
+                  after_frames: u64,
+                  losses_after: Option<Losses>| {
+        let pending = PendingExecution { report, verify };
+        if defer_finalize {
+            pending
+        } else {
+            let delta = LossDelta::diff(losses_before.as_ref(), losses_after.as_ref());
+            let finalized = finalize_pending(pending, after_frames, None, delta, losses_after, ctx);
+            PendingExecution {
+                report: finalized,
+                verify: None,
+            }
+        }
+    };
 
     if let Skill::HandBack { reason } = skill {
         let report = SkillReport {
@@ -3848,8 +3997,7 @@ fn execute_with_hooks(
             losses_observed: Some(LossDelta::default()),
             detail: Some(reason.to_string()),
         };
-        context.note_result(&report);
-        return report;
+        return finish(report, None, context, start_frames, losses_before.clone());
     }
 
     // Take a fresh pre-execution observation before checking preconditions.
@@ -3868,8 +4016,8 @@ fn execute_with_hooks(
                 losses_observed: None,
                 detail: Some(msg),
             };
-            context.note_result(&report);
-            return report;
+            let frames = driver.frames();
+            return finish(report, None, context, frames, None);
         }
     };
 
@@ -3893,8 +4041,8 @@ fn execute_with_hooks(
             losses_observed: Some(LossDelta::default()),
             detail: Some("already satisfied on fresh pre-execution observation".to_owned()),
         };
-        context.note_result(&report);
-        return report;
+        let frames = driver.frames();
+        return finish(report, None, context, frames, losses_before.clone());
     }
 
     let preconditions = evaluate_preconditions(skill, targets, &before, context);
@@ -3909,8 +4057,8 @@ fn execute_with_hooks(
             losses_observed: losses_before.as_ref().map(|_| LossDelta::default()),
             detail: Some(format!("precondition blocked: {reason}")),
         };
-        context.note_result(&report);
-        return report;
+        let frames = driver.frames();
+        return finish(report, None, context, frames, losses_before.clone());
     }
 
     let exec_start_frames = driver.frames();
@@ -4070,13 +4218,19 @@ fn execute_with_hooks(
             }
         }
         Skill::Save => {
-            let rev_before = flush_fn.as_deref_mut().and_then(|f| f().ok());
-            match search::save_in_game(driver) {
+            let mut budgeted = Budgeted::new(driver, budget);
+            match search::save_in_game(&mut budgeted) {
                 Ok(_) => {
-                    if let (Some(before_rev), Some(flush)) = (rev_before, flush_fn) {
+                    if let Some(flush) = flush_fn {
                         match flush() {
                             Ok(after_rev) => {
-                                save_confirmed = Some(after_rev > before_rev);
+                                // Never probe flush() before saving; require a prior
+                                // session revision baseline to prove a new publish.
+                                save_confirmed = Some(
+                                    context
+                                        .save_revision
+                                        .is_some_and(|before_rev| after_rev > before_rev),
+                                );
                                 context.save_revision = Some(after_rev);
                             }
                             Err(err) => exec_err = Some(err.to_string()),
@@ -4093,10 +4247,6 @@ fn execute_with_hooks(
 
     if let Some(reason) = handed_back {
         let losses_after = losses_fn.and_then(|f| f());
-        let losses_observed = LossDelta::diff(losses_before.as_ref(), losses_after.as_ref());
-        if losses_after.is_some() {
-            context.losses = losses_after;
-        }
         let report = SkillReport {
             skill: skill.clone(),
             targets: targets.to_vec(),
@@ -4104,20 +4254,16 @@ fn execute_with_hooks(
             preconditions,
             verification: None,
             frames_spent: driver.frames().saturating_sub(start_frames),
-            losses_observed,
+            losses_observed: None,
             detail: Some(reason.to_string()),
         };
-        context.note_result(&report);
-        return report;
+        let frames = driver.frames();
+        return finish(report, None, context, frames, losses_after);
     }
 
     if let Some(msg) = exec_err {
         let outcome = classify_error(&msg, None);
         let losses_after = losses_fn.and_then(|f| f());
-        let losses_observed = LossDelta::diff(losses_before.as_ref(), losses_after.as_ref());
-        if losses_after.is_some() {
-            context.losses = losses_after;
-        }
         let report = SkillReport {
             skill: skill.clone(),
             targets: targets.to_vec(),
@@ -4125,19 +4271,15 @@ fn execute_with_hooks(
             preconditions,
             verification: None,
             frames_spent: driver.frames().saturating_sub(start_frames),
-            losses_observed,
+            losses_observed: None,
             detail: Some(msg),
         };
-        context.note_result(&report);
-        return report;
+        let frames = driver.frames();
+        return finish(report, None, context, frames, losses_after);
     }
 
     if let Some(outcome) = explicit_outcome {
         let losses_after = losses_fn.and_then(|f| f());
-        let losses_observed = LossDelta::diff(losses_before.as_ref(), losses_after.as_ref());
-        if losses_after.is_some() {
-            context.losses = losses_after;
-        }
         let report = SkillReport {
             skill: skill.clone(),
             targets: targets.to_vec(),
@@ -4145,11 +4287,11 @@ fn execute_with_hooks(
             preconditions,
             verification: None,
             frames_spent: driver.frames().saturating_sub(start_frames),
-            losses_observed,
+            losses_observed: None,
             detail: None,
         };
-        context.note_result(&report);
-        return report;
+        let frames = driver.frames();
+        return finish(report, None, context, frames, losses_after);
     }
 
     // Fresh post-execution observation: a skill cannot self-declare done.
@@ -4168,46 +4310,34 @@ fn execute_with_hooks(
                 losses_observed: None,
                 detail: Some(msg),
             };
-            context.note_result(&report);
-            return report;
+            let frames = driver.frames();
+            return finish(report, None, context, frames, None);
         }
     };
     let losses_after = losses_fn.and_then(|f| f());
-    let losses_observed = LossDelta::diff(losses_before.as_ref(), losses_after.as_ref());
-    if losses_after.is_some() {
-        context.losses = losses_after;
-    }
-    let verification = verify_fresh_observation(
-        skill,
-        targets,
-        exec_start_frames,
-        driver.frames(),
-        &after,
-        losses_observed,
-        save_confirmed,
-    );
-    let outcome = if verification.verified {
-        SkillOutcome::Done
-    } else if verification.reason == Some(Reason::SaveNotPublished) {
-        SkillOutcome::Blocked(Reason::SaveNotPublished)
-    } else if matches!(verification.reason, Some(Reason::UnknownState(_))) {
-        SkillOutcome::Blocked(verification.reason.clone().unwrap())
-    } else {
-        SkillOutcome::NotDone
-    };
-    let detail = verification.reason.as_ref().map(ToString::to_string);
+    let frames = driver.frames();
     let report = SkillReport {
         skill: skill.clone(),
         targets: targets.to_vec(),
-        outcome,
+        outcome: SkillOutcome::NotDone,
         preconditions,
-        verification: Some(verification),
-        frames_spent: driver.frames().saturating_sub(start_frames),
-        losses_observed,
-        detail,
+        verification: None,
+        frames_spent: frames.saturating_sub(start_frames),
+        losses_observed: None,
+        detail: None,
     };
-    context.note_result(&report);
-    report
+    finish(
+        report,
+        Some(PendingVerification {
+            before,
+            after,
+            exec_start_frames,
+            save_confirmed,
+        }),
+        context,
+        frames,
+        losses_after,
+    )
 }
 
 trait SearchHost {
@@ -4231,15 +4361,21 @@ struct SearchRunner<'a, D>(&'a mut D);
 impl<D: SearchDriver> SearchHost for SearchRunner<'_, D> {
     fn find_starter(
         &mut self,
-        _starter: CrystalStarter,
+        starter: CrystalStarter,
         target: Option<search::Target>,
         attempts: u32,
         base: Option<&str>,
     ) -> Result<bool> {
         let base_id = match base {
             Some(id) => id.to_owned(),
-            None => self.0.checkpoint(search::BASE_LABEL)?,
+            None => {
+                search::route_to_crystal_starter(self.0, starter)?;
+                search::approach_roll(self.0)?;
+                self.0.checkpoint(search::BASE_LABEL)?
+            }
         };
+        // `search_with` drives `Roll = Dvs` (shared across GB games including Crystal)
+        // from the checkpoint created at the chosen starter's YES/NO prompt.
         let report =
             search::search_with(self.0, &base_id, 0..attempts, target, &Progress::default())?;
         Ok(report.target_met)
@@ -4279,10 +4415,14 @@ pub fn run_skill(
         budget,
         context,
     )
+    .report
 }
 
 /// Run a `Save` skill with an explicit save-revision flush callback so "saved"
 /// is only reported when a new revision is actually published.
+///
+/// Set `context.save_revision` to the session's current revision beforehand;
+/// `flush` is called only once after `save_in_game` completes.
 pub fn run_save_skill(
     driver: &mut impl Driver,
     targets: &[Target],
@@ -4301,10 +4441,11 @@ pub fn run_save_skill(
         budget,
         context,
     )
+    .report
 }
 
 /// Run any skill against a `SearchDriver`, classifying dead workers as
-/// `SkillOutcome::WorkerCrashed`.
+/// `SkillOutcome::WorkerCrashed` and recording the final outcome once.
 pub fn run_skill_with_search(
     driver: &mut impl SearchDriver,
     skill: &Skill,
@@ -4312,35 +4453,33 @@ pub fn run_skill_with_search(
     budget: u64,
     context: &mut SkillContext,
 ) -> SkillReport {
-    let mut report = if skill.requires_search_driver() {
-        run_search_only_skill(driver, skill, targets, budget, context)
+    let pending = if skill.requires_search_driver() {
+        run_search_only_pending(driver, skill, targets, budget, context)
     } else {
         execute_with_hooks(
             driver,
-            ExecHooks::default(),
+            ExecHooks {
+                defer_finalize: true,
+                ..ExecHooks::default()
+            },
             skill,
             targets,
             budget,
             context,
         )
     };
-    if !driver.alive() && !report.outcome.is_crash() {
-        let message = report
-            .detail
-            .clone()
-            .unwrap_or_else(|| "worker stopped responding".to_owned());
-        report.outcome = SkillOutcome::WorkerCrashed(message);
-    }
-    report
+    let alive = driver.alive();
+    let frames = driver.frames();
+    finalize_pending(pending, frames, Some(alive), None, None, context)
 }
 
-fn run_search_only_skill(
+fn run_search_only_pending(
     driver: &mut impl SearchDriver,
     skill: &Skill,
     targets: &[Target],
     budget: u64,
     context: &mut SkillContext,
-) -> SkillReport {
+) -> PendingExecution {
     let start_frames = driver.frames();
     context.search_driver_available = true;
     let before = match fresh_sample(driver) {
@@ -4348,57 +4487,60 @@ fn run_search_only_skill(
         Err(err) => {
             let msg = err.to_string();
             let outcome = classify_error(&msg, Some(driver.alive()));
-            let report = SkillReport {
-                skill: skill.clone(),
-                targets: targets.to_vec(),
-                outcome,
-                preconditions: Vec::new(),
-                verification: None,
-                frames_spent: driver.frames().saturating_sub(start_frames),
-                losses_observed: None,
-                detail: Some(msg),
+            return PendingExecution {
+                report: SkillReport {
+                    skill: skill.clone(),
+                    targets: targets.to_vec(),
+                    outcome,
+                    preconditions: Vec::new(),
+                    verification: None,
+                    frames_spent: driver.frames().saturating_sub(start_frames),
+                    losses_observed: None,
+                    detail: Some(msg),
+                },
+                verify: None,
             };
-            context.note_result(&report);
-            return report;
         }
     };
     if is_already_done(skill, targets, &before, context) {
-        let report = SkillReport {
-            skill: skill.clone(),
-            targets: targets.to_vec(),
-            outcome: SkillOutcome::AlreadyDone,
-            preconditions: Vec::new(),
-            verification: Some(Verification {
-                verified: true,
-                frame: before.frame,
-                fresh_after_execution: true,
-                target_checks: targets
-                    .iter()
-                    .map(|&t| check_target(t, &before, Some(LossDelta::default()), None, None))
-                    .collect(),
-                reason: None,
-            }),
-            frames_spent: driver.frames().saturating_sub(start_frames),
-            losses_observed: Some(LossDelta::default()),
-            detail: Some("already satisfied on fresh pre-execution observation".to_owned()),
+        return PendingExecution {
+            report: SkillReport {
+                skill: skill.clone(),
+                targets: targets.to_vec(),
+                outcome: SkillOutcome::AlreadyDone,
+                preconditions: Vec::new(),
+                verification: Some(Verification {
+                    verified: true,
+                    frame: before.frame,
+                    fresh_after_execution: true,
+                    target_checks: targets
+                        .iter()
+                        .map(|&t| check_target(t, &before, Some(LossDelta::default()), None, None))
+                        .collect(),
+                    reason: None,
+                }),
+                frames_spent: driver.frames().saturating_sub(start_frames),
+                losses_observed: Some(LossDelta::default()),
+                detail: Some("already satisfied on fresh pre-execution observation".to_owned()),
+            },
+            verify: None,
         };
-        context.note_result(&report);
-        return report;
     }
     let preconditions = evaluate_preconditions(skill, targets, &before, context);
     if let Some(reason) = first_failure(&preconditions) {
-        let report = SkillReport {
-            skill: skill.clone(),
-            targets: targets.to_vec(),
-            outcome: SkillOutcome::Blocked(reason.clone()),
-            preconditions,
-            verification: None,
-            frames_spent: driver.frames().saturating_sub(start_frames),
-            losses_observed: None,
-            detail: Some(format!("precondition blocked: {reason}")),
+        return PendingExecution {
+            report: SkillReport {
+                skill: skill.clone(),
+                targets: targets.to_vec(),
+                outcome: SkillOutcome::Blocked(reason.clone()),
+                preconditions,
+                verification: None,
+                frames_spent: driver.frames().saturating_sub(start_frames),
+                losses_observed: None,
+                detail: Some(format!("precondition blocked: {reason}")),
+            },
+            verify: None,
         };
-        context.note_result(&report);
-        return report;
     }
     let exec_start_frames = driver.frames();
     let mut host = SearchRunner(driver);
@@ -4437,39 +4579,8 @@ fn run_search_only_skill(
     };
     if let Some(msg) = exec_err {
         let outcome = classify_error(&msg, Some(driver.alive()));
-        let report = SkillReport {
-            skill: skill.clone(),
-            targets: targets.to_vec(),
-            outcome,
-            preconditions,
-            verification: None,
-            frames_spent: driver.frames().saturating_sub(start_frames),
-            losses_observed: None,
-            detail: Some(msg),
-        };
-        context.note_result(&report);
-        return report;
-    }
-    if let Some(outcome) = explicit_outcome {
-        let report = SkillReport {
-            skill: skill.clone(),
-            targets: targets.to_vec(),
-            outcome,
-            preconditions,
-            verification: None,
-            frames_spent: driver.frames().saturating_sub(start_frames),
-            losses_observed: None,
-            detail: None,
-        };
-        context.note_result(&report);
-        return report;
-    }
-    let after = match fresh_sample(driver) {
-        Ok(obs) => obs,
-        Err(err) => {
-            let msg = err.to_string();
-            let outcome = classify_error(&msg, Some(driver.alive()));
-            let report = SkillReport {
+        return PendingExecution {
+            report: SkillReport {
                 skill: skill.clone(),
                 targets: targets.to_vec(),
                 outcome,
@@ -4478,44 +4589,69 @@ fn run_search_only_skill(
                 frames_spent: driver.frames().saturating_sub(start_frames),
                 losses_observed: None,
                 detail: Some(msg),
+            },
+            verify: None,
+        };
+    }
+    if let Some(outcome) = explicit_outcome {
+        return PendingExecution {
+            report: SkillReport {
+                skill: skill.clone(),
+                targets: targets.to_vec(),
+                outcome,
+                preconditions,
+                verification: None,
+                frames_spent: driver.frames().saturating_sub(start_frames),
+                losses_observed: None,
+                detail: None,
+            },
+            verify: None,
+        };
+    }
+    let after = match fresh_sample(driver) {
+        Ok(obs) => obs,
+        Err(err) => {
+            let msg = err.to_string();
+            let outcome = classify_error(&msg, Some(driver.alive()));
+            return PendingExecution {
+                report: SkillReport {
+                    skill: skill.clone(),
+                    targets: targets.to_vec(),
+                    outcome,
+                    preconditions,
+                    verification: None,
+                    frames_spent: driver.frames().saturating_sub(start_frames),
+                    losses_observed: None,
+                    detail: Some(msg),
+                },
+                verify: None,
             };
-            context.note_result(&report);
-            return report;
         }
     };
-    let verification = verify_fresh_observation(
-        skill,
-        targets,
-        exec_start_frames,
-        driver.frames(),
-        &after,
-        None,
-        None,
-    );
-    let outcome = if verification.verified {
-        SkillOutcome::Done
-    } else if matches!(verification.reason, Some(Reason::UnknownState(_))) {
-        SkillOutcome::Blocked(verification.reason.clone().unwrap())
-    } else {
-        SkillOutcome::NotDone
-    };
-    let detail = verification.reason.as_ref().map(ToString::to_string);
-    let report = SkillReport {
-        skill: skill.clone(),
-        targets: targets.to_vec(),
-        outcome,
-        preconditions,
-        verification: Some(verification),
-        frames_spent: driver.frames().saturating_sub(start_frames),
-        losses_observed: None,
-        detail,
-    };
-    context.note_result(&report);
-    report
+    let frames = driver.frames();
+    PendingExecution {
+        report: SkillReport {
+            skill: skill.clone(),
+            targets: targets.to_vec(),
+            outcome: SkillOutcome::NotDone,
+            preconditions,
+            verification: None,
+            frames_spent: frames.saturating_sub(start_frames),
+            losses_observed: None,
+            detail: None,
+        },
+        verify: Some(PendingVerification {
+            before,
+            after,
+            exec_start_frames,
+            save_confirmed: None,
+        }),
+    }
 }
 
-/// Run any skill inside a `road::Run`, recording exact loss deltas and
-/// separating worker crashes from skill failures.
+/// Run any skill inside a `road::Run`, computing exact loss deltas before
+/// verification and recording the final outcome once (keeping worker crashes
+/// separate from skill failures).
 pub fn run_skill_in_run<D: SearchDriver>(
     run: &mut Run<'_, D>,
     skill: &Skill,
@@ -4524,29 +4660,26 @@ pub fn run_skill_in_run<D: SearchDriver>(
     context: &mut SkillContext,
 ) -> SkillReport {
     let losses_before = run.losses().cloned();
-    let mut report = run_skill_with_search(run, skill, targets, budget, context);
+    let pending = if skill.requires_search_driver() {
+        run_search_only_pending(run, skill, targets, budget, context)
+    } else {
+        execute_with_hooks(
+            run,
+            ExecHooks {
+                defer_finalize: true,
+                ..ExecHooks::default()
+            },
+            skill,
+            targets,
+            budget,
+            context,
+        )
+    };
+    let alive = run.alive();
+    let frames = run.frames();
     let losses_after = run.losses().cloned();
     let delta = LossDelta::diff(losses_before.as_ref(), losses_after.as_ref());
-    report.losses_observed = delta;
-    context.losses = losses_after;
-
-    // Re-check `NoFaints` with the real run loss delta if the skill claimed Done.
-    if report.outcome == SkillOutcome::Done && targets.contains(&Target::NoFaints) {
-        if delta.is_none() {
-            report.outcome = SkillOutcome::Blocked(Reason::UnknownState(Field::Losses));
-            if let Some(verification) = report.verification.as_mut() {
-                verification.verified = false;
-                verification.reason = Some(Reason::UnknownState(Field::Losses));
-            }
-        } else if delta.is_some_and(|d| !d.is_clean()) {
-            report.outcome = SkillOutcome::NotDone;
-            if let Some(verification) = report.verification.as_mut() {
-                verification.verified = false;
-                verification.reason = Some(Reason::LossesObserved);
-            }
-        }
-    }
-    report
+    finalize_pending(pending, frames, Some(alive), delta, losses_after, context)
 }
 
 /// Play a whole Crystal road milestone through the typed skill layer with
@@ -4958,22 +5091,127 @@ mod tests {
 
     #[test]
     fn no_faints_target_catches_losses_through_run_skill_in_run() {
-        let mut worker = Worker::new(&lost_battle());
-        let mut run = Run::new(&mut worker);
-        let mut ctx = SkillContext::default();
-        let obs = violet_obs(14, 40, 40, 0);
-        // Prime an initial valid frame and then simulate a lost battle on Travel.
-        let report = run_skill_in_run(
-            &mut run,
+        // 1. Clean 0-loss Travel in a Run with Target::NoFaints must return Done
+        //    and record the single Done entry in last_results.
+        let violet = violet_obs(14, 40, 40, 0);
+        let center = standing("VIOLET_POKECENTER_1F", 3, 7, 40, 3000);
+        let mut clean_seq = vec![violet.clone(); 4];
+        clean_seq.extend(vec![center.clone(); 6]);
+        let mut clean_worker = Worker::new(&clean_seq);
+        let mut clean_run = Run::new(&mut clean_worker);
+        let mut clean_ctx = SkillContext::default();
+        let clean_report = run_skill_in_run(
+            &mut clean_run,
             &Skill::Travel {
                 destination: "VIOLET_POKECENTER_1F".to_owned(),
             },
             &[Target::NoFaints],
-            1000,
-            &mut ctx,
+            10_000,
+            &mut clean_ctx,
         );
-        assert!(!report.outcome.is_success());
-        // AlreadyDone on Heal verifies cleanly when party is at full HP and checked in.
+        assert_eq!(clean_report.outcome, SkillOutcome::Done, "{clean_report:?}");
+        assert_eq!(clean_report.losses_observed, Some(LossDelta::default()));
+        assert!(
+            clean_report
+                .verification
+                .as_ref()
+                .is_some_and(|v| v.verified)
+        );
+        assert_eq!(clean_ctx.last_results.len(), 1);
+        assert_eq!(clean_ctx.last_results[0].outcome, SkillOutcome::Done);
+
+        // 2. Travel that finishes at the destination after a faint/blackout must
+        //    fail Target::NoFaints with LossesObserved (never Done or UnknownState).
+        let loss_frames = lost_battle();
+        let mut faint_seq = vec![
+            violet.clone(),
+            violet.clone(),
+            loss_frames[0].clone(),
+            loss_frames[1].clone(),
+        ];
+        let mut settled_center = center;
+        settled_center.player.as_mut().unwrap().money = 1500;
+        faint_seq.extend(vec![settled_center; 16]);
+        let mut loss_worker = Worker::new(&faint_seq);
+        let mut loss_run = Run::new(&mut loss_worker);
+        let mut loss_ctx = SkillContext::default();
+        let loss_report = run_skill_in_run(
+            &mut loss_run,
+            &Skill::Travel {
+                destination: "VIOLET_POKECENTER_1F".to_owned(),
+            },
+            &[Target::NoFaints],
+            20_000,
+            &mut loss_ctx,
+        );
+        assert_eq!(
+            loss_report.outcome,
+            SkillOutcome::NotDone,
+            "{loss_report:?}"
+        );
+        assert_eq!(
+            loss_report
+                .verification
+                .as_ref()
+                .and_then(|v| v.reason.clone()),
+            Some(Reason::LossesObserved)
+        );
+        assert!(loss_report.losses_observed.is_some_and(|d| !d.is_clean()));
+        assert_eq!(loss_ctx.last_results.len(), 1);
+        assert_eq!(loss_ctx.last_results[0].outcome, SkillOutcome::NotDone);
+
+        // 3. A worker that stops responding must record WorkerCrashed once in
+        //    last_results (never a stale NotDone).
+        struct DyingWorker {
+            frames: u64,
+            alive: bool,
+        }
+        impl Driver for DyingWorker {
+            fn run(&mut self, segments: &[Segment]) -> Result<Observation> {
+                self.frames += segments.iter().map(|s| u64::from(s.frames)).sum::<u64>();
+                self.alive = false;
+                Ok(violet_obs(14, 40, 40, 0))
+            }
+            fn frames(&self) -> u64 {
+                self.frames
+            }
+        }
+        impl SearchDriver for DyingWorker {
+            fn game(&self) -> Game {
+                Game::Crystal
+            }
+            fn restore(&mut self, _checkpoint: &str) -> Result<()> {
+                Ok(())
+            }
+            fn mark(&mut self) -> Result<()> {
+                Ok(())
+            }
+            fn rewind(&mut self) -> Result<()> {
+                Ok(())
+            }
+            fn idle(&mut self, frames: u64) -> Result<()> {
+                self.frames += frames;
+                Ok(())
+            }
+            fn checkpoint(&mut self, _label: &str) -> Result<String> {
+                Ok("cp".to_owned())
+            }
+            fn alive(&mut self) -> bool {
+                self.alive
+            }
+        }
+        let mut dying = DyingWorker {
+            frames: 0,
+            alive: true,
+        };
+        let mut dying_ctx = SkillContext::default();
+        let crash_report =
+            run_skill_with_search(&mut dying, &Skill::Heal, &[], 1_000, &mut dying_ctx);
+        assert!(crash_report.outcome.is_crash(), "{crash_report:?}");
+        assert_eq!(dying_ctx.last_results.len(), 1);
+        assert!(dying_ctx.last_results[0].outcome.is_crash());
+
+        // 4. AlreadyDone on Heal verifies cleanly when party is at full HP and checked in.
         let mut healed_ctx = SkillContext {
             memory: serde_json::from_value(serde_json::json!({
                 "stage": "rod",
@@ -4984,9 +5222,102 @@ mod tests {
             .unwrap(),
             ..SkillContext::default()
         };
-        let mut script = Script::new([obs.clone()], obs);
+        let mut script = Script::new([violet.clone()], violet);
         let report = run_skill(&mut script, &Skill::Heal, &[], 1000, &mut healed_ctx);
         assert_eq!(report.outcome, SkillOutcome::AlreadyDone);
+    }
+
+    #[test]
+    fn already_done_never_fires_on_unsupported_game_or_invalid_scene() {
+        let travel = Skill::Travel {
+            destination: "VIOLET_CITY".to_owned(),
+        };
+        let mut ctx = SkillContext::default();
+
+        let mut yellow = violet_obs(14, 40, 40, 0);
+        yellow.game_id = "yellow-en-canonical".to_owned();
+        let mut script = Script::new([yellow.clone()], yellow);
+        let report = run_skill(&mut script, &travel, &[], 1000, &mut ctx);
+        assert_eq!(
+            report.outcome,
+            SkillOutcome::Blocked(Reason::UnsupportedGame)
+        );
+
+        let mut unknown_scene = violet_obs(14, 40, 40, 0);
+        unknown_scene.scene = Scene::Unknown;
+        let mut script = Script::new([unknown_scene.clone()], unknown_scene);
+        let report = run_skill(&mut script, &travel, &[], 1000, &mut ctx);
+        assert_eq!(
+            report.outcome,
+            SkillOutcome::Blocked(Reason::UnknownState(Field::Scene))
+        );
+
+        let mut battle_scene = battle(&violet_obs(14, 40, 40, 0), mon(16, [0x11, 0x22], 12), &[]);
+        battle_scene.location = violet_obs(14, 40, 40, 0).location;
+        let mut script = Script::new([battle_scene.clone()], battle_scene);
+        let report = run_skill(&mut script, &travel, &[], 1000, &mut ctx);
+        assert_eq!(report.outcome, SkillOutcome::Blocked(Reason::WrongScene));
+    }
+
+    #[test]
+    fn catch_verification_requires_party_growth_and_matching_species_dvs() {
+        let base = route_31_obs(10, 20, 20);
+        let wild = mon(16, [0x28, 0x54], 12);
+        let before_battle = battle(&base, wild.clone(), &[]);
+
+        // Without a pre-execution snapshot, Catch cannot claim Done.
+        let no_before = verify_fresh_observation(&Skill::Catch, &[], 100, 102, &base, None, None);
+        assert!(!no_before.verified);
+        assert_eq!(no_before.reason, Some(Reason::UnknownState(Field::Party)));
+
+        // If the wild Pokemon fled or fainted, party length did not grow.
+        let fled = verify_fresh_observation_from(
+            &Skill::Catch,
+            &[],
+            100,
+            102,
+            Some(&before_battle),
+            &base,
+            None,
+            None,
+        );
+        assert!(!fled.verified);
+        assert_eq!(fled.reason, Some(Reason::TargetNotMet));
+
+        // Party grew by one with the exact wild species and DVs -> verified.
+        let mut caught_obs = base.clone();
+        caught_obs.party.as_mut().unwrap().push(wild);
+        let caught = verify_fresh_observation_from(
+            &Skill::Catch,
+            &[],
+            100,
+            102,
+            Some(&before_battle),
+            &caught_obs,
+            None,
+            None,
+        );
+        assert!(caught.verified);
+
+        // Party grew by one with a different spread -> not verified.
+        let mut wrong_obs = base;
+        wrong_obs
+            .party
+            .as_mut()
+            .unwrap()
+            .push(mon(16, [0x01, 0x02], 12));
+        let wrong = verify_fresh_observation_from(
+            &Skill::Catch,
+            &[],
+            100,
+            102,
+            Some(&before_battle),
+            &wrong_obs,
+            None,
+            None,
+        );
+        assert!(!wrong.verified);
+        assert_eq!(wrong.reason, Some(Reason::TargetNotMet));
     }
 
     #[test]
@@ -5020,23 +5351,61 @@ mod tests {
             saved_text,
         ];
 
+        // Confirmed publish with prior baseline: flush called exactly once.
         let mut script = Script::new(seq.clone(), over.clone());
-        let mut ctx = SkillContext::default();
+        let mut ctx = SkillContext {
+            save_revision: Some(1),
+            ..SkillContext::default()
+        };
         let mut calls = 0u64;
         let report = run_save_skill(&mut script, &[], 10_000, &mut ctx, &mut || {
             calls += 1;
-            Ok(calls) // revision 1 -> 2
+            Ok(2)
         });
         assert_eq!(report.outcome, SkillOutcome::Done, "{report:?}");
+        assert_eq!(calls, 1);
         assert_eq!(ctx.save_revision, Some(2));
 
-        let mut script2 = Script::new(seq, over);
-        let mut ctx2 = SkillContext::default();
-        let report2 = run_save_skill(&mut script2, &[], 10_000, &mut ctx2, &mut || Ok(5));
+        // Unchanged revision: blocked with SaveNotPublished, flush called once.
+        let mut script2 = Script::new(seq.clone(), over.clone());
+        let mut ctx2 = SkillContext {
+            save_revision: Some(5),
+            ..SkillContext::default()
+        };
+        let mut calls2 = 0u64;
+        let report2 = run_save_skill(&mut script2, &[], 10_000, &mut ctx2, &mut || {
+            calls2 += 1;
+            Ok(5)
+        });
         assert_eq!(
             report2.outcome,
             SkillOutcome::Blocked(Reason::SaveNotPublished)
         );
+        assert_eq!(calls2, 1);
+
+        // Unknown baseline: cannot claim saved from a single post-save reading.
+        let mut script3 = Script::new(seq, over.clone());
+        let mut ctx3 = SkillContext::default();
+        let mut calls3 = 0u64;
+        let report3 = run_save_skill(&mut script3, &[], 10_000, &mut ctx3, &mut || {
+            calls3 += 1;
+            Ok(5)
+        });
+        assert_eq!(
+            report3.outcome,
+            SkillOutcome::Blocked(Reason::SaveNotPublished)
+        );
+        assert_eq!(calls3, 1);
+        assert_eq!(ctx3.save_revision, Some(5));
+
+        // Tight budget stops save_in_game with BudgetSpent.
+        let mut tight_script = Script::new([over.clone()], over);
+        let mut tight_ctx = SkillContext {
+            save_revision: Some(1),
+            ..SkillContext::default()
+        };
+        let tight = run_save_skill(&mut tight_script, &[], 10, &mut tight_ctx, &mut || Ok(2));
+        assert_eq!(tight.outcome, SkillOutcome::BudgetSpent);
     }
 
     #[test]
