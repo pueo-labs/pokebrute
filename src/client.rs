@@ -16,13 +16,27 @@ use std::{
 
 /// How long an ordinary request may take before the worker is ended.
 const REQUEST_LIMIT: Duration = Duration::from_secs(5);
-/// How long a request that publishes files may take.
+/// How long a request that publishes files may take. A checkpoint is one: on
+/// 2026-12-25 a disk busy with other work took more than 20 seconds to flush
+/// one, twice, and that limit ended every worker of the search.
 const PUBLISH_LIMIT: Duration = Duration::from_secs(60);
-/// How long a checkpoint may take: native state capture, then one publish.
-const CHECKPOINT_LIMIT: Duration = Duration::from_secs(20);
 /// How long a dropped client waits for the worker to save and exit: as long
 /// as a publish may take, so slow storage is not cut off partway.
 const EXIT_LIMIT: Duration = PUBLISH_LIMIT;
+
+/// Commands that publish files fsync; on slow storage they get longer before
+/// the watchdog ends the worker mid-publish. So does the first request, which
+/// waits for the worker to open its session: that flushes directories and
+/// hashes the ROM.
+fn limit(command: &Command, opened: bool) -> Duration {
+    match command {
+        Command::Stop | Command::Export | Command::Flush | Command::Checkpoint { .. } => {
+            PUBLISH_LIMIT
+        }
+        _ if !opened => PUBLISH_LIMIT,
+        _ => REQUEST_LIMIT,
+    }
+}
 
 pub struct Client {
     session: std::path::PathBuf,
@@ -159,17 +173,7 @@ impl Client {
     }
 
     pub fn request(&mut self, command: Command) -> Result<Reply> {
-        // Commands that publish files fsync several times; on slow storage
-        // they get longer before the watchdog ends the worker mid-publish.
-        let limit = match command {
-            Command::Stop | Command::Export | Command::Flush => PUBLISH_LIMIT,
-            // Mostly native work, then one publish.
-            Command::Checkpoint { .. } => CHECKPOINT_LIMIT,
-            // The first request also waits for the worker to open its
-            // session, which flushes directories and hashes the ROM.
-            _ if !self.opened => PUBLISH_LIMIT,
-            _ => REQUEST_LIMIT,
-        };
+        let limit = limit(&command, self.opened);
         *self.pending.lock().unwrap() = Some((Instant::now(), limit));
         let result = (|| {
             let input = self.input.as_mut().ok_or("Worker input is closed")?;
@@ -293,6 +297,26 @@ mod tests {
         std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         path
+    }
+
+    #[test]
+    fn a_checkpoint_gets_as_long_as_any_other_publish() {
+        let frames = Command::Run {
+            segments: vec![],
+            epoch: 1,
+            owner: crate::control::Owner::Agent,
+            video: false,
+            observe: false,
+        };
+        let checkpoint = Command::Checkpoint {
+            label: "x".into(),
+            epoch: 1,
+            owner: crate::control::Owner::Agent,
+        };
+        assert_eq!(limit(&checkpoint, true), PUBLISH_LIMIT);
+        assert_eq!(limit(&Command::Export, true), PUBLISH_LIMIT);
+        assert_eq!(limit(&frames, true), REQUEST_LIMIT);
+        assert_eq!(limit(&frames, false), PUBLISH_LIMIT);
     }
 
     #[test]
