@@ -9,7 +9,7 @@ it does not preserve the current battle or every frame of unsaved play.
 | Artifact | Meaning |
 | --- | --- |
 | `game.gb`, `source.sav`, `working.sav` | Exact imported ROM (`game.gb` is its name for a Game Boy Advance game too), immutable source backup, and immutable starting save. New-game sessions have no `source.sav` and start from blank SRAM or erased flash, which is never published as a revision or export |
-| `session.json` | Session identity (schema 3): game, exact ROM fingerprint, source fingerprint, limited validation summary, and branch lineage |
+| `session.json` | Session identity (schema 3, or 4 for a branch that records an import): game, exact ROM fingerprint, source fingerprint, limited validation summary, and branch lineage |
 | `writer.lock` | OS exclusive lock held for the session owner's lifetime |
 | `revisions/revision-N/` | Published revision: `save.sav` plus `receipt.json`; N is a zero-padded 20-digit sequence |
 | `revisions/.pending-*/` | Unfinished publication, never selected for play or automatically deleted |
@@ -22,9 +22,18 @@ it does not preserve the current battle or every frame of unsaved play.
 | `routes/CHECKPOINT/` | How a checkpoint was reached from power-on: the starting save and the inputs, so that a find made from it later can be proven |
 | `roads/CHECKPOINT.json` | What a Crystal road remembered at that checkpoint: its settings, the part it was on, the losses so far, and hashes of itself and of the route's inputs, which catch damage and not forgery. Written after the in-game save and the route, and a road goes on only from a checkpoint that has both undamaged (see [roads in pieces](development.md#roads-in-pieces)) |
 
-A branch session (`GAME-branch-ID`, session schema 3) starts from another
+A branch session (`GAME-branch-ID`) starts from another
 session's checkpoint. Its manifest records the parent session, checkpoint, and
-starting SRAM hash, and it holds a verified copy of that checkpoint. The parent
+starting SRAM hash, and it holds a verified copy of that checkpoint. It also
+records in `source_save` what the first session of its line imported, through
+branches of branches. The starting SRAM cannot stand
+in for that: the game has rewritten its scratch memory by the time a checkpoint
+is taken, so its hash is one no cartridge has. A branch that records an import
+is session schema 4, which an earlier build refuses as `Unsupported session
+schema`. Every other session is still written as schema 3, which earlier builds
+open. A branch from before the import was recorded asks the parents beside it,
+and a parent counts only while its `source.sav` holds what its manifest says it
+imported. The parent
 is only read. Opening a branch refuses starting SRAM that differs from the
 recorded lineage. Branches are separate collections with their own writer
 locks, revisions, and exports.
@@ -51,6 +60,12 @@ directory holding the new name is flushed before the save is reported. Prior
 published directories are never rewritten. Unchanged saves create no new revision.
 There is no automatic pruning or retention cap; disk exhaustion pauses progress
 and requires intervention rather than deleting older copies.
+
+A file the operating system leaves in a folder it showed (`.DS_Store`, `._*`,
+`Thumbs.db`, `desktop.ini`) is passed over in `revisions/`, `keeps/`, `exports/`,
+and `checkpoints/`. Anything else that does not belong there is still refused, and
+the message names it. A `prepare` or a branch that fails, on a full disk for
+example, removes the folder it made while that folder has no manifest.
 
 The worker samples SRAM at intervals of at least 60 emulated frames and persists
 two consecutive identical, checksum-valid samples. This avoids routine mid-write
@@ -160,6 +175,13 @@ than guesses. Details and the review that drove them are in the
 - A worker that loses its controller publishes its last save before it exits,
   and waits up to 60 seconds to do so. "Saved" is reported only after the
   revision is published and read back.
+- `grind` and `travel` never save after they hand the controller back in a
+  battle or a prompt. What follows, a blackout for example, is the player's to
+  decide. The report then has `saved` false and `not_saved` says why. A run that
+  stops where the player can move, for its budget for example, is saved. A battle
+  or text that is open when `grind` is done is played to its end first. A save
+  that could not be confirmed is still reported as saved when the worker
+  published it as it stopped.
 - A slow disk does not cut a save short: the worker says it is publishing, and
   then has 60 seconds.
 - Restoring or rewinding to a checkpoint is refused when it would roll back a
@@ -167,7 +189,10 @@ than guesses. Details and the review that drove them are in the
   new session from the checkpoint instead.
 - A search copy is removed only after the kept save is confirmed to hold the
   kept Pokemon, and never while it holds revisions, exports, or keeps, or while
-  a worker still has it open.
+  a worker still has it open. The copy with the best of a search that missed
+  its target is removed too, because the report's delay replays that starter from
+  the searched session. It stays when the user stopped the search, and when the
+  ledger found a repeated delay that came out differently or could not be written.
 
 ## Cartridges
 
@@ -177,12 +202,19 @@ replaces a Game Boy save only after these steps:
 
 1. The ROM is a supported build and the file is a valid save for it.
 2. The cartridge still holds the save the file was made from, or
-   `--replace-progress` is given.
+   `--replace-progress` is given. For a branch, that is the save its first
+   session was imported from. When that cannot be told, the write is refused.
 3. A run without `--confirm` writes nothing and prints a plan and a code
    derived from both saves, the ROM, and the cartridge.
 4. With the code, the current cartridge save (and its clock) is written to a
    new backup directory, synced, and read back from disk.
 5. The save is written, read back twice, and must equal the file.
+
+Red, Blue, and Yellow lay their saves out alike, so a save of one reads as
+valid for the others. `prepare`, `inspect`, and the start screen warn, and do not
+refuse, when the starter the save records cannot come from the ROM's version:
+only Yellow starts with Pikachu. A save from before the starter, and Red against
+Blue, cannot be told apart.
 
 Restore with `cart-write --save BACKUP/cart-before.sav`. The clock, the ROM,
 and the reader's settings are never written. See the

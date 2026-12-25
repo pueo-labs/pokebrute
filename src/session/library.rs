@@ -188,11 +188,7 @@ fn written(file: &Path) -> Option<u64> {
 }
 
 fn identified(directory: &Path) -> Result<(Manifest, Game)> {
-    let manifest: Manifest = serde_json::from_slice(&game::read_bounded(
-        &directory.join("session.json"),
-        16384,
-        "session manifest",
-    )?)?;
+    let manifest = super::manifest_at(directory)?;
     if !(1..=SESSION_SCHEMA).contains(&manifest.schema_version) {
         return Err("Unsupported session schema".into());
     }
@@ -246,13 +242,21 @@ fn fill(view: &mut SessionView, directory: &Path, manifest: &Manifest, game: Gam
             return;
         }
     };
-    if manifest.source_save.is_some() {
+    // `Session::open` refuses a session whose starting files are not whole,
+    // so a listing must not show it as one that opens.
+    let start = game::read_bounded(&directory.join("working.sav"), game.save_bytes(), "save");
+    // A branch names the save its line began with, and starts from another.
+    if manifest.source_save.is_some() && manifest.parent.is_none() {
         let mut imported = RevisionView::unread(0, view.created_unix);
-        match game::read_bounded(&directory.join("working.sav"), game.save_bytes(), "save") {
-            Ok(save) => imported.holds_save(game, &save),
+        match &start {
+            Ok(save) => imported.holds_save(game, save),
             Err(error) => imported.problem = Some(error.to_string()),
         }
         view.imported = Some(imported);
+    }
+    if let Err(error) = start.and_then(|save| super::check_start(directory, manifest, game, &save))
+    {
+        view.problem = Some(error.to_string());
     }
     view.unfinished = u32::try_from(unfinished.len()).unwrap_or(u32::MAX);
     view.recovery = unfinished
@@ -310,6 +314,10 @@ fn fill(view: &mut SessionView, directory: &Path, manifest: &Manifest, game: Gam
     let accepted = acknowledged(directory, &manifest.session_id).entries;
     view.recovery
         .retain(|skipped| !accepted.contains(&skipped.entry));
+    // The revisions are listed, but a session with a problem is not counted.
+    if view.problem.is_some() {
+        view.dex = None;
+    }
 }
 
 /// Every session directory directly under `root`, by name. A directory
@@ -324,8 +332,9 @@ pub fn list(root: &Path) -> Result<Library> {
         .into());
     }
     let mut directories = Vec::new();
-    for entry in fs::read_dir(root)? {
-        let path = entry?.path();
+    let named = |error| game::named(root, error);
+    for entry in fs::read_dir(root).map_err(named)? {
+        let path = entry.map_err(named)?.path();
         if path.join("session.json").is_file() {
             directories.push(path);
         }
@@ -405,6 +414,7 @@ mod tests {
             serde_json::to_vec(&manifest).unwrap(),
         )
         .unwrap();
+        fs::write(directory.join("working.sav"), Game::Crystal.blank_save()).unwrap();
         for (index, save) in saves.iter().enumerate() {
             let sequence = index as u64 + 1;
             let receipt = store::Revision {
@@ -445,6 +455,27 @@ mod tests {
         view.problem = None;
         fill(&mut view, directory, &manifest, Game::Crystal);
         view
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_manifest_that_is_a_link_or_something_else_is_not_quoted() {
+        let base = std::env::temp_dir().join(format!("pokebrute-manifest-{}", std::process::id()));
+        let directory = base.join("one");
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(base.join("other"), r#""hidden words""#).unwrap();
+        let manifest = directory.join("session.json");
+        std::os::unix::fs::symlink(base.join("other"), &manifest).unwrap();
+        let problem = session(&directory).problem.unwrap();
+        assert!(problem.contains("is a link"), "{problem}");
+        let opened = || super::super::Session::open(&directory).err().unwrap();
+        assert!(opened().to_string().contains("is a link"));
+        fs::remove_file(&manifest).unwrap();
+        fs::copy(base.join("other"), &manifest).unwrap();
+        let problem = session(&directory).problem.unwrap();
+        assert!(problem.contains("line 1") && !problem.contains("hidden"));
+        assert!(!opened().to_string().contains("hidden"));
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
@@ -644,5 +675,24 @@ mod tests {
         assert_eq!(age(Some(1_000_000 - 7200), now), "2 hours ago");
         assert_eq!(age(Some(1_000_000 - 3 * 86_400), now), "3 days ago");
         assert_eq!(age(None, now), "time not recorded");
+    }
+
+    /// What `Session::open` refuses is not listed as a session that opens.
+    #[test]
+    fn a_session_without_its_starting_save_has_a_problem() {
+        let root = scratch("no-start");
+        let save = crystal_save(&[(155, PLAIN)], &[]);
+        let directory = session_with(&root.0, "one", std::slice::from_ref(&save));
+        fs::write(directory.join("game.gb"), vec![0u8; 1024]).unwrap();
+        assert!(read(&directory).problem.is_none());
+        // Not the blank save a new game starts from.
+        fs::write(directory.join("working.sav"), save).unwrap();
+        let view = read(&directory);
+        assert!(view.problem.unwrap().contains("blank SRAM"));
+        fs::remove_file(directory.join("working.sav")).unwrap();
+        let view = read(&directory);
+        assert!(view.problem.unwrap().contains("working.sav"));
+        // Its revisions are still named, and nothing is counted.
+        assert!(view.revisions.len() == 1 && view.dex.is_none());
     }
 }

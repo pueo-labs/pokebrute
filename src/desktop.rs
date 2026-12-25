@@ -81,6 +81,8 @@ struct HuntRequest {
 struct HuntView {
     progress: Arc<search::Progress>,
     started: Instant,
+    /// How long the batches before this one searched.
+    prior_time: Duration,
     attempts: u32,
     shiny: bool,
     /// Only the best shiny, Attack 15: one in 65,536 instead of 8,192.
@@ -150,6 +152,8 @@ struct State {
     location: Option<String>,
     /// When and where the game last saved during this window.
     saved: Option<(Instant, Option<String>)>,
+    /// The session holds no in-game save yet: a new game nobody saved in.
+    unsaved: bool,
     /// The player has pressed a game key; the controls hint can go.
     input_seen: bool,
     /// The session's game, for game-specific readings such as growth curves.
@@ -218,6 +222,7 @@ impl State {
             player: None,
             location: None,
             saved: None,
+            unsaved: false,
             input_seen: false,
             game: None,
             phrase: None,
@@ -245,8 +250,11 @@ impl State {
     /// Take team, player, and place from an observation. Unknown fields keep
     /// what was known.
     fn note(&mut self, observation: &Observation) {
-        // Title screens and menus leave stale or default values in memory.
-        if observation.scene == pokebrute::observation::Scene::OutsideMap {
+        use pokebrute::observation::Scene;
+        // Title screens and menus leave stale or default values in memory,
+        // and right after power-on it holds whatever it holds: the scene is
+        // then unknown, and map 0 is Pallet Town.
+        if matches!(observation.scene, Scene::OutsideMap | Scene::Unknown) {
             return;
         }
         if let Some(lead) = observation.party.as_ref().and_then(|party| party.first())
@@ -282,7 +290,11 @@ impl State {
                     .collect(),
             );
         }
-        if let Some(player) = &observation.player {
+        // A battle someone else fights to show how, such as Oak's for
+        // Pikachu, puts their name where the player's is.
+        if let Some(player) = &observation.player
+            && observation.scene != Scene::Battle
+        {
             self.player = Some(player.name.clone());
         }
         if let Some(map) = observation
@@ -301,6 +313,7 @@ impl State {
             && known != revision
         {
             self.saved = Some((Instant::now(), self.location.clone()));
+            self.unsaved = false;
             let text = match &self.location {
                 Some(place) => format!("Saved in game at {place}"),
                 None => "Saved in game".to_owned(),
@@ -472,9 +485,8 @@ fn play(session: &Path, backend: &Path, theme: ThemeKind, checkpoint: Option<&st
     let app = App::new()?;
     theme::apply(&app, theme);
     // The game comes from the session manifest; the worker validates it again.
-    let manifest: pokebrute::session::Manifest = serde_json::from_slice(
-        &pokebrute::game::read_bounded(&session.join("session.json"), 16384, "session manifest")?,
-    )?;
+    let manifest: pokebrute::session::Manifest =
+        pokebrute::game::read_json(&session.join("session.json"), 16384, "session manifest")?;
     let game = Game::from_id(&manifest.game_id).ok_or("Unsupported session game")?;
     // Only Crystal shows shiny Pokémon; Crystal and Blue offer three starters.
     app.set_shiny_supported(game == Game::Crystal);
@@ -487,6 +499,10 @@ fn play(session: &Path, backend: &Path, theme: ThemeKind, checkpoint: Option<&st
         state.game = Some(game);
         state.activity = playing(state.game);
         state.theme = theme;
+        // Unread, the worker says why the session does not open.
+        state.unsaved =
+            pokebrute::game::read_bounded(&session.join("working.sav"), game.save_bytes(), "save")
+                .is_ok_and(|save| game.inspect_save(&save).is_err());
     }
     // The stream stays on this thread; the supervisor only feeds its queue.
     let (_output, sink) = match audio::Output::start() {
@@ -865,7 +881,8 @@ fn search_activity(hunt: &HuntView, title: &str) -> Activity {
     let total_unreadable = hunt.prior_unreadable + unreadable_batch;
     let distinct = hunt.progress.distinct_outcomes();
 
-    let rate = f64::from(total_finished) / hunt.started.elapsed().as_secs_f64().max(0.001);
+    let time = hunt.prior_time + hunt.started.elapsed();
+    let rate = f64::from(total_finished) / time.as_secs_f64().max(0.001);
     let mut facts = vec![format!(
         "{rate:.1} attempts per second with {} background copies (up to {}).",
         hunt.progress.workers.load(Ordering::Relaxed),
@@ -928,7 +945,8 @@ fn search_activity(hunt: &HuntView, title: &str) -> Activity {
         ),
         None => (Vec::new(), String::new()),
     };
-    let total_budget = hunt.batch.max(1) * hunt.attempts;
+    // A batch can end early, when it meets the target.
+    let total_budget = hunt.prior_finished.saturating_add(hunt.attempts);
     let (progress_fraction, progress_label) = if hunt.batch > 1 {
         (
             total_finished as f32 / total_budget.max(1) as f32,
@@ -1005,6 +1023,11 @@ fn render(app: &App, state: &mut State, game: Game, shown: &mut Shown) {
                 stale && state.owner == Owner::Manual,
             )
         }
+        None if state.unsaved => (
+            "This game has not been saved yet. Save inside the game to keep your progress."
+                .to_owned(),
+            false,
+        ),
         None => (
             "Playing from your last in-game save. Save inside the game to keep new progress."
                 .to_owned(),
@@ -1231,7 +1254,11 @@ fn supervise(
     let initial = client.request(Command::Control {
         owner: Owner::Paused,
     })?;
-    state.lock().unwrap().note_revision(initial.header.revision);
+    {
+        let mut state = state.lock().unwrap();
+        state.unsaved &= initial.header.revision == 0;
+        state.note_revision(initial.header.revision);
+    }
     if let Some(recovery) = initial.header.recovery {
         let mut state = state.lock().unwrap();
         state.owner = Owner::Paused;
@@ -1594,6 +1621,41 @@ mod tests {
         assert_eq!(tasks::stat_bars(&dvs)[0], ("ATK".into(), 10, 15));
     }
 
+    #[test]
+    fn a_new_game_does_not_claim_a_save_a_place_or_another_trainer() {
+        let seen = |scene: &str, name: &str, map: &str| {
+            serde_json::from_value::<pokebrute::observation::Observation>(serde_json::json!({
+                "schema_version": pokebrute::observation::SCHEMA_VERSION,
+                "game_id": Game::Yellow.id(),
+                "policy": pokebrute::observation::Policy::MemoryAssisted,
+                "frame": 1,
+                "scene": scene,
+                "location": {"map_id": 0, "map": map, "x": 0, "y": 0},
+                "player": {"name": name, "trainer_id": 1, "money": 3000, "badges": 0},
+                "party": null, "battle": null, "screen_text": null, "menu": null,
+                "map_view": null, "unknown": {},
+            }))
+            .unwrap()
+        };
+        let mut state = State::new();
+        state.unsaved = true;
+        // Memory right after power-on, then a player in the game.
+        state.note(&seen("unknown", "", "PALLET_TOWN"));
+        assert!(state.location.is_none() && state.player.is_none());
+        state.note(&seen("overworld", "RED", "REDS_HOUSE_2F"));
+        assert_eq!(state.player.as_deref(), Some("RED"));
+        let place = state.location.clone();
+        assert!(place.is_some());
+        // Oak fights the first battle in the player's place.
+        state.note(&seen("battle", "PROF.OAK", "PALLET_TOWN"));
+        assert_eq!(state.player.as_deref(), Some("RED"));
+        // The first save inside the game ends the new game's note.
+        state.note_revision(0);
+        assert!(state.unsaved);
+        state.note_revision(1);
+        assert!(!state.unsaved);
+    }
+
     /// Render each companion panel offscreen with the software renderer and
     /// write PPM images to `.local/renders` for inspection. Needs no display.
     #[test]
@@ -1740,6 +1802,7 @@ mod tests {
                     state.hunt = Some(HuntView {
                         progress,
                         started: Instant::now() - Duration::from_secs(131),
+                        prior_time: Duration::from_secs(0),
                         attempts: 50_000,
                         shiny: true,
                         perfect_shiny: false,
@@ -1899,6 +1962,7 @@ mod tests {
         let hunt = HuntView {
             progress,
             started: Instant::now() - Duration::from_secs(100),
+            prior_time: Duration::from_secs(0),
             attempts: 50_000,
             shiny: true,
             perfect_shiny: false,
@@ -1933,6 +1997,7 @@ mod tests {
         let hunt = HuntView {
             progress,
             started: Instant::now() - Duration::from_secs(10),
+            prior_time: Duration::from_secs(0),
             attempts: 1000,
             shiny: true,
             perfect_shiny: false,
@@ -1975,6 +2040,7 @@ mod tests {
         let hunt = HuntView {
             progress,
             started: Instant::now() - Duration::from_secs(5),
+            prior_time: Duration::from_secs(25),
             attempts: 100,
             shiny: false,
             perfect_shiny: false,
@@ -2002,5 +2068,12 @@ mod tests {
             "missing multi-batch progress fact: {:?}",
             activity.facts
         );
+        // 15 attempts in 25 + 5 seconds, not in this batch's 5.
+        assert!(
+            activity.facts[0].starts_with("0.5 attempts per second"),
+            "{:?}",
+            activity.facts
+        );
+        assert_eq!(activity.progress.unwrap().1, "15 of 110 attempts (batch 2)");
     }
 }

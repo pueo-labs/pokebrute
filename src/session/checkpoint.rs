@@ -180,11 +180,8 @@ pub(super) fn load_verified(
             return Err("Checkpoint files must be regular files".into());
         }
     }
-    let receipt: Receipt = serde_json::from_slice(&game::read_bounded(
-        &directory.join("receipt.json"),
-        16384,
-        "checkpoint receipt",
-    )?)?;
+    let receipt: Receipt =
+        game::read_json(&directory.join("receipt.json"), 16384, "checkpoint receipt")?;
     if !(1..=SCHEMA_VERSION).contains(&receipt.schema_version)
         || (receipt.schema_version == 1 && receipt.origin.is_some())
         || receipt.id != id

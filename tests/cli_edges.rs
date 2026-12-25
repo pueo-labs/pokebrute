@@ -396,3 +396,60 @@ fn unknown_command_exits_2_and_points_to_help() {
     assert!(err.contains("Unknown command 'bogus'"), "{err}");
     assert!(err.contains("Run pokebrute --help"), "{err}");
 }
+
+#[test]
+fn an_error_never_sends_control_characters_to_the_terminal() {
+    // Sets the title, and clears the screen in one character.
+    let name = "missing\u{1b}]0;title\u{7}\u{9b}2J.gb";
+    let inspect = bin()
+        .args(["inspect", "--rom", name, "--save", "none.sav"])
+        .output()
+        .unwrap();
+    let unknown = bin().arg(name).output().unwrap();
+    for output in [inspect, unknown] {
+        let err = text(&output.stderr);
+        assert!(!output.status.success());
+        assert!(err.contains("missing\\u{1b}]0;title\\u{7}"), "{err}");
+        assert!(!err.trim_end().chars().any(char::is_control), "{err:?}");
+    }
+}
+
+/// Arguments are kept as text, so another one is refused by name. It used to
+/// end the program with a panic.
+#[cfg(unix)]
+#[test]
+fn an_argument_that_is_not_utf8_is_named() {
+    use std::os::unix::ffi::OsStrExt;
+    let output = bin()
+        .args(["library", "--sessions"])
+        .arg(std::ffi::OsStr::from_bytes(b"/nowhere/\xff"))
+        .output()
+        .unwrap();
+    let error = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{error}");
+    assert!(
+        error.contains(r#""/nowhere/\xFF" is not valid UTF-8"#),
+        "{error}"
+    );
+}
+
+/// The client says what the real worker says, not that a pipe broke.
+#[test]
+fn a_worker_that_cannot_open_its_session_says_why() {
+    let nowhere = scratch();
+    let mut client = pokebrute::client::Client::spawn(
+        std::path::Path::new(env!("CARGO_BIN_EXE_pokebrute")),
+        &nowhere,
+        std::path::Path::new("none"),
+    )
+    .unwrap();
+    let error = client
+        .request(pokebrute::protocol::Command::Flush)
+        .err()
+        .unwrap()
+        .to_string();
+    let opened = pokebrute::session::Session::open(&nowhere).err().unwrap();
+    assert_eq!(error, opened.to_string());
+    drop(client);
+    let _ = fs::remove_dir_all(nowhere);
+}

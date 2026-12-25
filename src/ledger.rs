@@ -363,7 +363,7 @@ impl<V: Roll> Ledger<V> {
     /// session through its worker, so there is one writer.
     pub fn open(session: &Path, key: &Key) -> Result<Self> {
         let directory = session.join("ledger");
-        fs::create_dir_all(&directory)?;
+        fs::create_dir_all(&directory).map_err(|error| game::named(&directory, error))?;
         let id = key.id()?;
         let path = directory.join(format!("{id}.jsonl"));
         let created = match fs::symlink_metadata(&path) {
@@ -374,14 +374,18 @@ impl<V: Roll> Ledger<V> {
             }
             Ok(_) => false,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(game::named(&path, error).into()),
         };
         let bytes = if created {
             Vec::new()
         } else {
             game::read_bounded(&path, MAX_BYTES, "hunt ledger")?
         };
-        let file = OpenOptions::new().append(true).create(true).open(&path)?;
+        let file = OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(&path)
+            .map_err(|error| game::named(&path, error))?;
         let mut ledger = Self {
             id,
             path,

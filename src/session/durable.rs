@@ -8,7 +8,7 @@
 //! Test builds also record each operation, after it succeeds, so that
 //! `crash_tests` can rebuild the disk states a power cut could leave.
 
-use crate::Result;
+use crate::{Result, game::named};
 use std::{
     fs::{self, OpenOptions},
     io::Write,
@@ -18,13 +18,19 @@ use std::{
 /// Create a file that must not exist and flush its contents. The name is not
 /// durable until its directory is flushed: finish with `sync_directory`.
 pub fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    #[cfg(all(test, unix))]
+    record::refused(path)?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|error| named(path, error))?;
     #[cfg(all(test, unix))]
     record::push(record::Op::Create(path.into()));
-    file.write_all(bytes)?;
+    file.write_all(bytes).map_err(|error| named(path, error))?;
     #[cfg(all(test, unix))]
     record::push(record::Op::Data(path.into(), bytes.into()));
-    file.sync_all()?;
+    file.sync_all().map_err(|error| named(path, error))?;
     #[cfg(all(test, unix))]
     record::push(record::Op::SyncFile(path.into()));
     Ok(())
@@ -33,7 +39,7 @@ pub fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
 /// Create a directory that must not exist. Its name is not durable until its
 /// parent is flushed: finish with `sync_parent` or `rename`.
 pub(super) fn create_dir(path: &Path) -> std::io::Result<()> {
-    fs::create_dir(path)?;
+    fs::create_dir(path).map_err(|error| named(path, error))?;
     #[cfg(all(test, unix))]
     record::push(record::Op::CreateDir(path.into()));
     Ok(())
@@ -74,7 +80,7 @@ pub(super) fn replace(target: &Path, bytes: &[u8]) -> Result<()> {
 
 /// Rename within one directory and make the new name durable.
 pub fn rename(from: &Path, to: &Path) -> Result<()> {
-    fs::rename(from, to)?;
+    fs::rename(from, to).map_err(|error| named(to, error))?;
     #[cfg(all(test, unix))]
     record::push(record::Op::Rename(from.into(), to.into()));
     sync_parent(to)
@@ -96,7 +102,9 @@ fn parent(path: &Path) -> PathBuf {
 /// Make every entry in a directory durable.
 pub fn sync_directory(path: &Path) -> Result<()> {
     #[cfg(unix)]
-    fs::File::open(path)?.sync_all()?;
+    fs::File::open(path)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|error| named(path, error))?;
     // Rust has no portable Windows directory-flush primitive. File contents are
     // flushed above; sudden power-loss durability still needs platform evidence.
     #[cfg(not(unix))]
@@ -123,6 +131,23 @@ pub(super) mod record {
 
     thread_local! {
         static LOG: RefCell<Option<Vec<Op>>> = const { RefCell::new(None) };
+    }
+
+    thread_local! {
+        static REFUSED: RefCell<Option<&'static str>> = const { RefCell::new(None) };
+    }
+
+    /// Let writing a new file of this name fail on this thread, as a full
+    /// disk would. None ends it.
+    pub fn refuse(name: Option<&'static str>) {
+        REFUSED.set(name);
+    }
+
+    pub fn refused(path: &std::path::Path) -> std::io::Result<()> {
+        match REFUSED.with_borrow(|name| name.is_some_and(|name| path.ends_with(name))) {
+            true => Err(std::io::ErrorKind::StorageFull.into()),
+            false => Ok(()),
+        }
     }
 
     pub fn push(op: Op) {
