@@ -14,6 +14,7 @@ pub mod hunt;
 pub mod journey;
 pub mod ledger;
 pub mod observation;
+pub mod printable;
 pub mod probe;
 pub mod proof;
 pub mod protocol;

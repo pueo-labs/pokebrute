@@ -18,7 +18,10 @@
 //! command's own JSON, hashes, and paths. ROM and save bytes never appear.
 
 use crate::doctor;
-use pokebrute::{Result, game, session::library};
+use pokebrute::{
+    Result, game,
+    session::{keep::KeepRecord, library},
+};
 use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -593,15 +596,49 @@ fn target(text: &str) -> std::result::Result<&str, String> {
     }
 }
 
+/// The parts of an export receipt that are shown.
+const EXPORT_FIELDS: [&str; 11] = [
+    "schema_version",
+    "session_id",
+    "game_id",
+    "rom_sha256",
+    "revision",
+    "bytes",
+    "source_sram_sha256",
+    "clock",
+    "save",
+    "kind",
+    "note",
+];
+
+fn keep_record(bytes: &[u8]) -> Result<Value> {
+    Ok(serde_json::to_value(serde_json::from_slice::<KeepRecord>(
+        bytes,
+    )?)?)
+}
+
+/// An export receipt has had more than one shape, so only the fields it is
+/// known to have are passed on.
+fn export_record(bytes: &[u8]) -> Result<Value> {
+    let mut fields: Map<String, Value> = serde_json::from_slice(bytes)?;
+    fields.retain(|name, _| EXPORT_FIELDS.contains(&name.as_str()));
+    Ok(Value::Object(fields))
+}
+
 /// The JSON records under `directory`, one per subdirectory, oldest name
-/// first. Reads only.
-fn records(directory: &Path, file: &str) -> Vec<Value> {
+/// first. Reads only. A session can come from someone else, so a link is
+/// never followed out of it: every folder and file must be a real one.
+fn records(directory: &Path, file: &str, read: fn(&[u8]) -> Result<Value>) -> Vec<Value> {
+    let folder = |path: &Path| path.symlink_metadata().is_ok_and(|kind| kind.is_dir());
+    if !folder(directory) {
+        return Vec::new();
+    }
     let mut paths: Vec<PathBuf> = std::fs::read_dir(directory)
         .map(|entries| {
             entries
                 .filter_map(|entry| entry.ok())
                 .map(|entry| entry.path())
-                .filter(|path| path.is_dir())
+                .filter(|path| folder(path))
                 .collect()
         })
         .unwrap_or_default();
@@ -613,9 +650,13 @@ fn records(directory: &Path, file: &str) -> Vec<Value> {
                 .is_some_and(|name| !name.to_string_lossy().starts_with('.'))
         })
         .map(|path| {
-            let read = game::read_bounded(&path.join(file), RECORD_LIMIT, "record")
-                .and_then(|bytes| Ok(serde_json::from_slice::<Value>(&bytes)?));
-            match read {
+            let name = path.join(file);
+            let found = if name.symlink_metadata().is_ok_and(|kind| kind.is_symlink()) {
+                Err(format!("{} is a link, and links are not followed", name.display()).into())
+            } else {
+                game::read_bounded(&name, RECORD_LIMIT, "record").and_then(|bytes| read(&bytes))
+            };
+            match found {
                 Ok(record) => json!({ "directory": path.display().to_string(), "record": record }),
                 Err(error) => {
                     json!({ "directory": path.display().to_string(), "problem": error.to_string() })
@@ -643,12 +684,23 @@ fn confine(given: &Map<String, Value>, root: &Path) -> std::result::Result<(), S
         if folder.starts_with('-') {
             continue;
         }
+        // Going up from a folder that does not exist yet would be judged
+        // before that folder is made, and could end anywhere after it is.
+        if Path::new(folder)
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+        {
+            return Err(format!("'{key}' must not hold '..'"));
+        }
         // A folder that does not exist yet is judged by its nearest existing
         // parent, so a mistyped name still gets its own clear refusal.
         let mut existing = Path::new(folder);
         let resolved = loop {
             match std::fs::canonicalize(existing) {
                 Ok(resolved) => break resolved,
+                Err(_) if existing.symlink_metadata().is_ok() => {
+                    return Err(format!("'{key}' goes through a link that leads nowhere"));
+                }
                 Err(_) => match existing.parent() {
                     Some(parent) if !parent.as_os_str().is_empty() => existing = parent,
                     _ => break std::env::current_dir().map_err(|error| error.to_string())?,
@@ -701,8 +753,8 @@ fn plan(name: &str, given: &Map<String, Value>) -> std::result::Result<Plan, Str
             }
             return Ok(Plan::Read(json!({
                 "session": library::session(directory),
-                "keeps": records(&directory.join("keeps"), "keep.json"),
-                "exports": records(&directory.join("exports"), "receipt.json"),
+                "keeps": records(&directory.join("keeps"), "keep.json", keep_record),
+                "exports": records(&directory.join("exports"), "receipt.json", export_record),
             })));
         }
         "inspect" => {
@@ -1730,13 +1782,50 @@ mod tests {
         let climbing = root.join("one/../../elsewhere");
         assert!(confine(&given("session", &climbing), &root).is_err());
         assert!(confine(&given("sessions", Path::new("/")), &root).is_err());
+        // The first folder does not exist, so nothing resolves the rest yet.
+        let later = root.join("none/../../elsewhere/new");
+        assert!(confine(&given("sessions", &later), &root).is_err());
+        assert!(confine(&given("sessions", &root.join("none/new")), &root).is_ok());
         #[cfg(unix)]
         {
             let link = root.join("link");
             std::os::unix::fs::symlink(&outside, &link).unwrap();
             assert!(confine(&given("session", &link), &root).is_err());
+            let nowhere = root.join("nowhere");
+            std::os::unix::fs::symlink(base.join("missing"), &nowhere).unwrap();
+            assert!(confine(&given("sessions", &nowhere.join("x")), &root).is_err());
         }
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn a_receipt_passes_on_only_the_fields_it_is_known_to_have() {
+        let shown = export_record(br#"{"revision":2,"advice":"run this"}"#).unwrap();
+        assert_eq!(shown, json!({ "revision": 2 }));
+        assert!(export_record(b"[]").is_err());
+        assert!(keep_record(br#"{"advice":"run this"}"#).is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn records_never_follow_a_link_out_of_the_session() {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!("pokebrute-records-{}", std::process::id()));
+        let (exports, outside) = (base.join("session/exports"), base.join("outside"));
+        for folder in [&exports.join("a"), &exports.join("b"), &outside] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        std::fs::write(exports.join("a/receipt.json"), r#"{"revision":1}"#).unwrap();
+        std::fs::write(outside.join("receipt.json"), r#"{"revision":9}"#).unwrap();
+        symlink(outside.join("receipt.json"), exports.join("b/receipt.json")).unwrap();
+        symlink(&outside, exports.join("c")).unwrap();
+        let found = records(&exports, "receipt.json", export_record);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(found[0]["record"]["revision"], 1);
+        assert!(found[1]["problem"].as_str().unwrap().contains("is a link"));
+        symlink(&exports, base.join("linked")).unwrap();
+        assert!(records(&base.join("linked"), "receipt.json", export_record).is_empty());
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     fn planned(name: &str, arguments: Value) -> std::result::Result<Vec<String>, String> {

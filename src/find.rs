@@ -152,7 +152,10 @@ pub fn describe(
         Ok(path) => {
             output["proof"] = serde_json::json!({
                 "directory": path.display().to_string(),
-                "verify": format!("pokebrute verify {} --rom ROM", path.display()),
+                "verify": format!(
+                    "pokebrute verify {} --rom ROM",
+                    crate::shell_word(&path.to_string_lossy())
+                ),
                 "note": "Not played again yet; the verify command does that. start.sav can hold the player's name, so look before sharing it.",
             });
         }
@@ -261,6 +264,17 @@ mod tests {
     /// The generated ROM on the real engine: it writes the buttons of every
     /// frame to memory, so a changed input shows. It is not one of the games,
     /// so species and saves are tested elsewhere.
+    #[test]
+    fn the_printed_verify_command_quotes_the_proof() {
+        let mut output = serde_json::json!({});
+        let proof = PathBuf::from("a b;touch x/proof-1");
+        super::describe(&mut output, Ok::<_, String>(proof.clone()));
+        let word = crate::shell_word(proof.to_str().unwrap());
+        assert_ne!(word, proof.to_str().unwrap());
+        let wanted = format!("pokebrute verify {word} --rom ROM");
+        assert_eq!(output["proof"]["verify"], wanted);
+    }
+
     #[test]
     fn a_replay_on_the_engine_is_exact_and_shows_one_changed_button() {
         let Ok(backend) = crate::backend(&Default::default()) else {
