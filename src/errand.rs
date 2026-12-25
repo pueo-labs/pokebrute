@@ -655,6 +655,7 @@ mod tests {
                 defense: 6,
                 speed: 6,
                 special: 6,
+                special_defense: None,
             },
             experience: None,
             shiny,

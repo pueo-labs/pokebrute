@@ -582,20 +582,226 @@ fn text_contains(observation: &Observation, needle: &str) -> bool {
         .is_some_and(|lines| lines.iter().any(|line| line.contains(needle)))
 }
 
-/// The best-scoring usable move slot for the active battler, if any has PP.
+/// How the scripted battler chooses moves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MovePolicy {
+    /// Original power * accuracy * STAB * type effectiveness heuristic.
+    LegacyTypeOnly,
+    /// Gen 1/2 stat-aware expected damage, KO preference, and PP conservation.
+    ExpectedDamage,
+}
+
+/// Checked battle policy for `fight_with_plan`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BattlePlan {
+    pub move_policy: MovePolicy,
+    /// Maximum accuracy-lowering moves (Smokescreen, Sand-Attack, Flash,
+    /// Kinesis) used per trainer opponent. Zero disables setup.
+    pub max_accuracy_drops: u8,
+    /// Minimum estimated turns to KO before opening with an accuracy drop.
+    pub setup_min_turns: u8,
+}
+
+impl BattlePlan {
+    /// Original baseline before #149, kept for paired arena comparisons.
+    pub const LEGACY: Self = Self {
+        move_policy: MovePolicy::LegacyTypeOnly,
+        max_accuracy_drops: 0,
+        setup_min_turns: 0,
+    };
+    /// Stat-aware expected damage, KO preference, and PP conservation only.
+    pub const DAMAGE_ONLY: Self = Self {
+        move_policy: MovePolicy::ExpectedDamage,
+        max_accuracy_drops: 0,
+        setup_min_turns: 0,
+    };
+    /// Stat-aware expected damage plus up to two accuracy drops against
+    /// tough trainer opponents that take at least four turns to knock out.
+    pub const SMOKESCREEN: Self = Self {
+        move_policy: MovePolicy::ExpectedDamage,
+        max_accuracy_drops: 2,
+        setup_min_turns: 4,
+    };
+    /// Default policy used by `fight` and `fight_with`.
+    pub const DEFAULT: Self = Self::SMOKESCREEN;
+}
+
+impl Default for BattlePlan {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OpponentKey {
+    species_index: u8,
+    level: u8,
+    max_hp: u16,
+    dvs: crate::game::Dvs,
+}
+
+/// Per-battle state keeping accuracy-drop setup bounded per trainer opponent.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct BattleState {
+    opponent: Option<OpponentKey>,
+    last_opponent_hp: u16,
+    drops_used: u8,
+    pending_drop: bool,
+}
+
+impl BattleState {
+    fn observe(&mut self, observation: &Observation) {
+        if let Some(battle) = &observation.battle {
+            let key = OpponentKey {
+                species_index: battle.opponent.species_index,
+                level: battle.opponent.level,
+                max_hp: battle.opponent.max_hp,
+                dvs: battle.opponent.dvs,
+            };
+            if self.opponent != Some(key) || (self.last_opponent_hp == 0 && battle.opponent.hp > 0)
+            {
+                self.opponent = Some(key);
+                self.drops_used = 0;
+                self.pending_drop = false;
+            }
+            self.last_opponent_hp = battle.opponent.hp;
+        }
+        let in_move_menu = observation.scene == Scene::Battle
+            && text_contains(observation, "TYPE/")
+            && observation.menu.is_some();
+        if self.pending_drop
+            && observation.scene != Scene::Unknown
+            && (!in_move_menu || self.last_opponent_hp == 0)
+        {
+            self.drops_used = self.drops_used.saturating_add(1);
+            self.pending_drop = false;
+        }
+    }
+
+    pub fn drops_used(&self) -> u8 {
+        self.drops_used
+    }
+}
+
+/// The best-scoring usable damaging move slot for the active battler, using
+/// Gen 1/2 split stats, KO preference, accuracy, and PP conservation.
+/// Stateless callers never receive setup moves (preventing loops).
 pub fn best_move(observation: &Observation) -> Option<usize> {
+    choose_move(
+        observation,
+        &BattlePlan::DAMAGE_ONLY,
+        &BattleState::default(),
+    )
+}
+
+/// Choose a usable move slot under `plan` and the current `state`.
+pub fn choose_move(
+    observation: &Observation,
+    plan: &BattlePlan,
+    state: &BattleState,
+) -> Option<usize> {
     let battle = observation.battle.as_ref()?;
     let game = crate::game::Game::from_id(&observation.game_id)?;
-    let attacker = crate::game::species_types(game, battle.player.species_index)?;
-    let defender = crate::game::species_types(game, battle.opponent.species_index)?;
     let moves = &battle.player.moves;
-    let usable = (0..4).filter(|&slot| moves.ids[slot] != 0 && moves.pp[slot] > 0);
-    usable.max_by_key(|&slot| {
-        (
-            crate::game::move_score(game, moves.ids[slot], attacker, defender),
+    let usable: Vec<usize> = (0..4)
+        .filter(|&slot| moves.ids[slot] != 0 && moves.pp[slot] > 0)
+        .collect();
+    if usable.is_empty() {
+        return None;
+    }
+    if plan.move_policy == MovePolicy::LegacyTypeOnly {
+        let attacker = crate::game::species_types(game, battle.player.species_index)?;
+        let defender = crate::game::species_types(game, battle.opponent.species_index)?;
+        return usable.into_iter().max_by_key(|&slot| {
+            (
+                crate::game::move_score(game, moves.ids[slot], attacker, defender),
+                std::cmp::Reverse(slot),
+            )
+        });
+    }
+    let opponent_hp = u32::from(battle.opponent.hp);
+    let mut best_ko: Option<(u8, u8, u32, u8, u8, std::cmp::Reverse<usize>)> = None;
+    let mut best_damage_key: Option<(u32, u8, u8, u8, std::cmp::Reverse<usize>)> = None;
+    let mut best_avg_damage = 0u32;
+    for &slot in &usable {
+        let Some(est) =
+            crate::game::estimate_move(game, moves.ids[slot], &battle.player, &battle.opponent)
+        else {
+            continue;
+        };
+        let remaining_pp = moves.pp[slot];
+        if opponent_hp > 0 && est.min_damage >= opponent_hp {
+            // Guaranteed KO on hit: maximize accuracy, then conserve low-PP
+            // strong moves (prefer higher max PP, then higher remaining PP).
+            let key = (
+                2u8,
+                est.accuracy,
+                0u32,
+                est.max_pp,
+                remaining_pp,
+                std::cmp::Reverse(slot),
+            );
+            if best_ko.is_none_or(|best| key > best) {
+                best_ko = Some(key);
+            }
+        } else if opponent_hp > 0 && est.average_damage >= opponent_hp {
+            // Roll-dependent KO: prefer higher accuracy, then higher expected
+            // damage (higher KO odds), then PP conservation.
+            let key = (
+                1u8,
+                est.accuracy,
+                est.expected_score,
+                est.max_pp,
+                remaining_pp,
+                std::cmp::Reverse(slot),
+            );
+            if best_ko.is_none_or(|best| key > best) {
+                best_ko = Some(key);
+            }
+        }
+        let dmg_key = (
+            est.expected_score,
+            est.accuracy,
+            est.max_pp,
+            remaining_pp,
             std::cmp::Reverse(slot),
-        )
-    })
+        );
+        if best_damage_key.is_none_or(|best| dmg_key > best) {
+            best_damage_key = Some(dmg_key);
+            best_avg_damage = est.average_damage;
+        }
+    }
+    if let Some((_, _, _, _, _, std::cmp::Reverse(slot))) = best_ko {
+        return Some(slot);
+    }
+    let Some((_, _, _, _, std::cmp::Reverse(dmg_slot))) = best_damage_key else {
+        // No usable damaging move scored; fall back to the first usable slot.
+        return usable.first().copied();
+    };
+    let can_setup = battle.kind == crate::observation::BattleKind::Trainer
+        && plan.max_accuracy_drops > 0
+        && !state.pending_drop
+        && state.drops_used < plan.max_accuracy_drops
+        && best_avg_damage > 0
+        && opponent_hp.div_ceil(best_avg_damage) >= u32::from(plan.setup_min_turns)
+        && u32::from(battle.player.hp) * 2 > u32::from(battle.player.max_hp)
+        && opponent_hp * 2 >= u32::from(battle.opponent.max_hp);
+    if can_setup
+        && let Some(setup_slot) = usable
+            .iter()
+            .copied()
+            .filter(|&slot| crate::game::is_accuracy_drop_move(game, moves.ids[slot]))
+            .max_by_key(|&slot| {
+                let accuracy =
+                    crate::game::move_data(game, moves.ids[slot]).map_or(0, |d| d.accuracy);
+                (accuracy, moves.pp[slot], std::cmp::Reverse(slot))
+            })
+    {
+        return Some(setup_slot);
+    }
+    Some(dmg_slot)
 }
 
 /// The current HP on a party list row such as `▶  QUILAVA     0/ 45`: the
@@ -613,8 +819,12 @@ fn row_hp(row: &str) -> Option<u32> {
     digits.chars().rev().collect::<String>().parse().ok()
 }
 
-/// Input for one battle decision under the local scripted policy.
-fn battle_input(observation: &Observation) -> Vec<Segment> {
+/// Input for one battle decision under the given plan and state.
+fn battle_input_with_plan(
+    observation: &Observation,
+    plan: &BattlePlan,
+    state: &mut BattleState,
+) -> Vec<Segment> {
     let cursor = observation.menu.as_ref();
     // Keep the current moves when a new one cannot fit.
     if text_contains(observation, "make room") && cursor.is_some() {
@@ -643,23 +853,38 @@ fn battle_input(observation: &Observation) -> Vec<Segment> {
         return press(A, 4, 16);
     }
     if text_contains(observation, "TYPE/")
-        && let (Some(menu), Some(best)) = (cursor, best_move(observation))
+        && let (Some(menu), Some(best)) = (cursor, choose_move(observation, plan, state))
     {
         // The move list cursor is 1-based in wCurrentMenuItem.
         let current = usize::from(menu.current_item).saturating_sub(1);
         return match current.cmp(&best) {
             std::cmp::Ordering::Less => press(DOWN, 4, 8),
             std::cmp::Ordering::Greater => press(UP, 4, 8),
-            std::cmp::Ordering::Equal => press(A, 4, 16),
+            std::cmp::Ordering::Equal => {
+                if let (Some(battle), Some(game)) = (
+                    observation.battle.as_ref(),
+                    crate::game::Game::from_id(&observation.game_id),
+                ) && crate::game::is_accuracy_drop_move(game, battle.player.moves.ids[best])
+                {
+                    state.pending_drop = true;
+                }
+                press(A, 4, 16)
+            }
         };
     }
     press(A, 4, 12)
 }
 
+#[cfg(test)]
+fn battle_input(observation: &Observation) -> Vec<Segment> {
+    let mut state = BattleState::default();
+    battle_input_with_plan(observation, &BattlePlan::DEFAULT, &mut state)
+}
+
 /// Fight the current battle with the local scripted policy: FIGHT, then the
-/// usable move with the best expected damage against the opponent's types,
-/// declining to replace moves on level-up and advancing all other text.
-/// Returns once the battle has ended and the state settles.
+/// move chosen by `BattlePlan::DEFAULT`, declining to replace moves on
+/// level-up and advancing all other text. Returns once the battle has ended
+/// and the state settles.
 pub fn fight(driver: &mut impl Driver, budget: u64) -> Result<(Observation, BattleOutcome)> {
     fight_with(driver, budget, Returns::NEVER)
 }
@@ -671,11 +896,23 @@ pub fn fight_with(
     budget: u64,
     returns: Returns,
 ) -> Result<(Observation, BattleOutcome)> {
+    fight_with_plan(driver, budget, returns, BattlePlan::DEFAULT)
+}
+
+/// `fight_with`, using an explicit `BattlePlan`.
+pub fn fight_with_plan(
+    driver: &mut impl Driver,
+    budget: u64,
+    returns: Returns,
+    plan: BattlePlan,
+) -> Result<(Observation, BattleOutcome)> {
     let limit = driver.frames() + budget;
     let mut observation = driver.run(&[Segment { keys: 0, frames: 2 }])?;
     let mut last = None;
     let mut left_battle = 0;
+    let mut state = BattleState::default();
     loop {
+        state.observe(&observation);
         if let Some(battle) = &observation.battle {
             last = Some((battle.player.hp, battle.opponent.hp));
             if returns.on_faint && observation.scene == Scene::Battle && battle.player.hp == 0 {
@@ -704,7 +941,7 @@ pub fn fight_with(
             return Err(format!("Battle did not end within {budget} frames").into());
         }
         let input = if observation.scene == Scene::Battle {
-            battle_input(&observation)
+            battle_input_with_plan(&observation, &plan, &mut state)
         } else {
             press(A, 4, 12)
         };
@@ -948,5 +1185,282 @@ mod tests {
             &["▶YES", "NO", "Give up?"],
         );
         assert_eq!(battle_input(&other)[0].keys, A);
+    }
+
+    #[test]
+    fn move_choice_uses_stats_ko_accuracy_pp_and_bounded_smokescreen() {
+        use crate::game::{Dvs, Game};
+        use crate::observation::{Battle, BattleKind, Menu, Moves, Pokemon, Stats};
+        use crate::testkit::{Script, overworld};
+
+        const TACKLE: u8 = 33;
+        const EMBER: u8 = 52;
+        const FLAMETHROWER: u8 = 53;
+        const FIRE_BLAST: u8 = 126;
+        const SMOKESCREEN: u8 = 108;
+
+        let crystal_mon =
+            |species_index, level, hp, max_hp, ids: [u8; 4], pp: [u8; 4], stats| Pokemon {
+                species_index,
+                species: None,
+                nickname: None,
+                level,
+                hp,
+                max_hp,
+                status: 0,
+                dvs: Dvs::from_packed([0x88, 0x88]),
+                moves: Moves { ids, pp },
+                stats,
+                experience: None,
+                shiny: None,
+                held_item: None,
+                egg: false,
+            };
+        let make_obs = |kind, player: Pokemon, opponent: Pokemon, current_item: u8| {
+            let mut obs = overworld(vec![player.clone()], 0);
+            obs.game_id = Game::Crystal.id().into();
+            obs.scene = Scene::Battle;
+            obs.battle = Some(Battle {
+                kind,
+                player,
+                opponent,
+            });
+            obs.screen_text = Some(vec!["TYPE/".into()]);
+            obs.menu = Some(Menu {
+                cursor_line: "▶MOVE".into(),
+                current_item,
+                max_item: 4,
+            });
+            obs
+        };
+        let quilava_stats = Stats {
+            attack: 36,
+            defense: 34,
+            speed: 44,
+            special: 43,
+            special_defense: Some(36),
+        };
+        let croconaw_stats = Stats {
+            attack: 40,
+            defense: 40,
+            speed: 31,
+            special: 32,
+            special_defense: Some(33),
+        };
+
+        // Exact Quilava vs Croconaw case: legacy chooses Tackle (slot 0),
+        // expected damage chooses Ember (slot 1), and Smokescreen plan
+        // chooses Smokescreen (slot 2) on turns 1 and 2, then Ember.
+        let quilava = crystal_mon(
+            156,
+            22,
+            56,
+            56,
+            [TACKLE, EMBER, SMOKESCREEN, 0],
+            [35, 25, 20, 0],
+            quilava_stats,
+        );
+        let croconaw = crystal_mon(
+            159,
+            20,
+            54,
+            54,
+            [TACKLE, 0, 0, 0],
+            [35, 0, 0, 0],
+            croconaw_stats,
+        );
+        let obs = make_obs(BattleKind::Trainer, quilava.clone(), croconaw.clone(), 1);
+        assert_eq!(
+            choose_move(&obs, &BattlePlan::LEGACY, &BattleState::default()),
+            Some(0)
+        );
+        assert_eq!(
+            choose_move(&obs, &BattlePlan::DAMAGE_ONLY, &BattleState::default()),
+            Some(1)
+        );
+        assert_eq!(best_move(&obs), Some(1));
+        assert_eq!(
+            choose_move(&obs, &BattlePlan::SMOKESCREEN, &BattleState::default()),
+            Some(2)
+        );
+
+        // Wild battles never use Smokescreen.
+        let wild = make_obs(BattleKind::Wild, quilava.clone(), croconaw.clone(), 1);
+        assert_eq!(
+            choose_move(&wild, &BattlePlan::SMOKESCREEN, &BattleState::default()),
+            Some(1)
+        );
+
+        // Low player HP or weakened opponent skips Smokescreen.
+        let hurt_player = crystal_mon(
+            156,
+            22,
+            28,
+            56,
+            [TACKLE, EMBER, SMOKESCREEN, 0],
+            [35, 25, 20, 0],
+            quilava_stats,
+        );
+        let hurt_obs = make_obs(BattleKind::Trainer, hurt_player, croconaw.clone(), 1);
+        assert_eq!(
+            choose_move(&hurt_obs, &BattlePlan::SMOKESCREEN, &BattleState::default()),
+            Some(1)
+        );
+        let low_enemy = crystal_mon(
+            159,
+            20,
+            26,
+            54,
+            [TACKLE, 0, 0, 0],
+            [35, 0, 0, 0],
+            croconaw_stats,
+        );
+        let low_enemy_obs = make_obs(BattleKind::Trainer, quilava.clone(), low_enemy, 1);
+        assert_eq!(
+            choose_move(
+                &low_enemy_obs,
+                &BattlePlan::SMOKESCREEN,
+                &BattleState::default()
+            ),
+            Some(1)
+        );
+
+        // KO preference: guaranteed KO (Ember, 100% acc, 25 max PP) beats
+        // stronger low-PP moves (Flamethrower 15 PP, Fire Blast 5 PP) and
+        // lower-accuracy Tackle (95% acc), even when Ember has fewer PP left.
+        let strong = crystal_mon(
+            156,
+            30,
+            80,
+            80,
+            [FIRE_BLAST, FLAMETHROWER, EMBER, TACKLE],
+            [5, 15, 10, 35],
+            Stats {
+                attack: 50,
+                defense: 48,
+                speed: 60,
+                special: 65,
+                special_defense: Some(50),
+            },
+        );
+        let weak_foe = crystal_mon(
+            19,
+            5,
+            10,
+            10,
+            [TACKLE, 0, 0, 0],
+            [35, 0, 0, 0],
+            Stats {
+                attack: 12,
+                defense: 10,
+                speed: 12,
+                special: 9,
+                special_defense: Some(10),
+            },
+        );
+        let ko_obs = make_obs(BattleKind::Trainer, strong, weak_foe, 1);
+        assert_eq!(best_move(&ko_obs), Some(2));
+
+        // When max PP ties, higher remaining PP wins.
+        let tied = crystal_mon(
+            156,
+            30,
+            80,
+            80,
+            [1, 10, 0, 0], // Pound and Scratch (both Normal, 40 power, 100 acc, 35 PP)
+            [5, 30, 0, 0],
+            Stats {
+                attack: 50,
+                defense: 48,
+                speed: 60,
+                special: 65,
+                special_defense: Some(50),
+            },
+        );
+        let tied_foe = crystal_mon(
+            19,
+            5,
+            10,
+            10,
+            [TACKLE, 0, 0, 0],
+            [35, 0, 0, 0],
+            Stats {
+                attack: 12,
+                defense: 10,
+                speed: 12,
+                special: 9,
+                special_defense: Some(10),
+            },
+        );
+        assert_eq!(
+            best_move(&make_obs(BattleKind::Wild, tied, tied_foe, 1)),
+            Some(1)
+        );
+
+        // Full state transition test: exactly 2 Smokescreens against Croconaw,
+        // then Ember; resets to 0 on a new tough opponent.
+        let mut state = BattleState::default();
+        let menu = make_obs(BattleKind::Trainer, quilava.clone(), croconaw.clone(), 3);
+        let mut text = menu.clone();
+        text.screen_text = Some(vec!["QUILAVA used SMOKESCREEN!".into()]);
+        text.menu = None;
+        for expected in [1u8, 2] {
+            state.observe(&menu);
+            assert_eq!(
+                choose_move(&menu, &BattlePlan::SMOKESCREEN, &state),
+                Some(2)
+            );
+            assert_eq!(
+                battle_input_with_plan(&menu, &BattlePlan::SMOKESCREEN, &mut state)[0].keys,
+                A
+            );
+            state.observe(&text);
+            assert_eq!(state.drops_used(), expected);
+        }
+        state.observe(&menu);
+        assert_eq!(
+            choose_move(&menu, &BattlePlan::SMOKESCREEN, &state),
+            Some(1)
+        );
+        // Switching to a different tough opponent (different DVs) resets the counter.
+        let mut other_foe = croconaw.clone();
+        other_foe.dvs = Dvs::from_packed([0x99, 0x99]);
+        let next_menu = make_obs(BattleKind::Trainer, quilava, other_foe, 3);
+        state.observe(&next_menu);
+        assert_eq!(state.drops_used(), 0);
+        assert_eq!(
+            choose_move(&next_menu, &BattlePlan::SMOKESCREEN, &state),
+            Some(2)
+        );
+
+        // `BattlePlan` round-trips through JSON and rejects unknown fields.
+        let json = serde_json::to_string(&BattlePlan::SMOKESCREEN).unwrap();
+        let parsed: BattlePlan = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, BattlePlan::SMOKESCREEN);
+        assert!(
+            serde_json::from_str::<BattlePlan>(
+                r#"{"move_policy":"expected_damage","max_accuracy_drops":2,"setup_min_turns":4,"bogus":1}"#
+            )
+            .is_err()
+        );
+
+        // `fight_with_plan` runs end-to-end and never loops on Smokescreen.
+        let mut ended = overworld(vec![], 0);
+        ended.game_id = Game::Crystal.id().into();
+        let mut script = Script::new(
+            vec![
+                menu.clone(),
+                text.clone(),
+                menu.clone(),
+                text.clone(),
+                menu.clone(),
+            ],
+            ended,
+        );
+        let (_, outcome) =
+            fight_with_plan(&mut script, 5000, Returns::NEVER, BattlePlan::SMOKESCREEN).unwrap();
+        assert_eq!(outcome, BattleOutcome::Ended);
+        // Third menu frame chooses Ember (slot 1), so cursor moves UP from slot 3 (index 2).
+        assert_eq!(script.presses[4], UP);
     }
 }

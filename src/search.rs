@@ -2621,6 +2621,7 @@ mod tests {
                 defense: 0,
                 speed: 0,
                 special: 0,
+                special_defense: None,
             },
             experience: None,
             shiny: None,
