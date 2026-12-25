@@ -1957,6 +1957,7 @@ pub(crate) mod tests {
                 defense: 10,
                 speed: 10,
                 special: 10,
+                special_defense: None,
             },
             experience: None,
             shiny: Some(gen2_shiny(&spread)),

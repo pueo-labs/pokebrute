@@ -427,6 +427,7 @@ fn stats(record: &[u8], offset: usize) -> Stats {
         defense: word(2),
         speed: word(4),
         special: word(6),
+        special_defense: None,
     }
 }
 

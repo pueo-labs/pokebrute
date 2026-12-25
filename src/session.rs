@@ -518,7 +518,7 @@ impl std::fmt::Display for InUse {
 
 impl std::error::Error for InUse {}
 
-const LOCK_RETRY_BUDGET: Duration = Duration::from_millis(100);
+const LOCK_RETRY_BUDGET: Duration = Duration::from_millis(250);
 const LOCK_RETRY_STEP: Duration = Duration::from_millis(2);
 
 /// Releases the lock explicitly on drop so a child forked in another thread
@@ -537,8 +537,19 @@ impl Drop for WriterLock {
 }
 
 /// Open and acquire a session's writer lock, retrying briefly when a transient
-/// holder releases it within the retry budget.
+/// holder releases it within `LOCK_RETRY_BUDGET`.
 fn acquire_writer_lock(path: &Path) -> std::result::Result<WriterLock, TryLockError> {
+    acquire_writer_lock_with_budget(path, LOCK_RETRY_BUDGET, |_| {}).map(|(lock, _)| lock)
+}
+
+/// Acquire a writer lock within `budget`, invoking `on_would_block` with the
+/// 1-based retry count on each transient contention and returning total retries.
+/// Shared by `Session::open`, `claim`, and retry tests.
+fn acquire_writer_lock_with_budget(
+    path: &Path,
+    budget: Duration,
+    mut on_would_block: impl FnMut(usize),
+) -> std::result::Result<(WriterLock, usize), TryLockError> {
     let lock = OpenOptions::new()
         .read(true)
         .write(true)
@@ -546,20 +557,26 @@ fn acquire_writer_lock(path: &Path) -> std::result::Result<WriterLock, TryLockEr
         .truncate(false)
         .open(path)
         .map_err(TryLockError::Error)?;
-    let deadline = Instant::now() + LOCK_RETRY_BUDGET;
+    let deadline = Instant::now() + budget;
+    let mut retries = 0usize;
     loop {
         match lock.try_lock() {
             Ok(()) => {
-                return Ok(WriterLock {
-                    file: lock,
-                    locked: true,
-                });
+                return Ok((
+                    WriterLock {
+                        file: lock,
+                        locked: true,
+                    },
+                    retries,
+                ));
             }
             Err(TryLockError::WouldBlock) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     return Err(TryLockError::WouldBlock);
                 }
+                retries += 1;
+                on_would_block(retries);
                 thread::sleep(remaining.min(LOCK_RETRY_STEP));
             }
             Err(error) => return Err(error),
@@ -2072,7 +2089,8 @@ pub(crate) mod tests {
         assert!(err.is::<InUse>(), "{err}");
         drop(claimed);
 
-        // Brief holder released within the retry window lets open succeed.
+        // Hold the lock until the waiter actually observes WouldBlock, then
+        // wake the releaser via channel (no timers, no race in either direction).
         let lock_path = dir.join("writer.lock");
         let file = OpenOptions::new()
             .read(true)
@@ -2082,27 +2100,25 @@ pub(crate) mod tests {
             .open(&lock_path)
             .unwrap();
         file.try_lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
         let releaser = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(20));
+            let _ = rx.recv();
+            let _ = file.unlock();
             drop(file);
         });
-        drop(Session::open(&dir).unwrap());
+        let (writer_lock, retries) =
+            acquire_writer_lock_with_budget(&lock_path, Duration::from_secs(5), |retry| {
+                if retry == 1 {
+                    tx.send(()).unwrap();
+                }
+            })
+            .unwrap();
+        assert!(retries >= 1, "expected at least one WouldBlock retry");
+        drop(writer_lock);
         releaser.join().unwrap();
 
-        // Brief holder released within the retry window lets claim succeed.
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)
-            .unwrap();
-        file.try_lock().unwrap();
-        let releaser = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(20));
-            drop(file);
-        });
+        // Both Session::open and claim succeed immediately once released.
+        drop(Session::open(&dir).unwrap());
         drop(super::claim(&dir).unwrap());
-        releaser.join().unwrap();
     }
 }

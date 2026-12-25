@@ -889,6 +889,188 @@ const UNHELPFUL: [&str; 9] = [
     "EFFECT_FALSE_SWIPE",
 ];
 
+/// Expected single-turn damage estimate for a damaging move against a target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MoveEstimate {
+    /// Minimum damage on a hit (lowest random roll, 217/255), in HP.
+    pub min_damage: u32,
+    /// Average damage on a hit (mean random roll, 236/255), in HP.
+    pub average_damage: u32,
+    /// Scaled expected damage per turn (average roll times accuracy, x100),
+    /// preserving fractional differences when comparing close moves.
+    pub expected_score: u32,
+    /// Accuracy percentage from the game's move table.
+    pub accuracy: u8,
+    /// Maximum base PP from the game's move table (for conserving low-PP moves).
+    pub max_pp: u8,
+    /// True when the move takes a charge or recharge turn (two turns total).
+    pub two_turn: bool,
+}
+
+/// In Gen 1 and Gen 2, Fire, Water, Grass, Electric, Psychic, Ice, Dragon,
+/// and Dark (type ids 20..=27) are Special; Normal, Fighting, Flying, Poison,
+/// Ground, Rock, Bug, Ghost, and Steel (0..=9) are Physical.
+pub fn is_special_type(kind: u8) -> bool {
+    matches!(kind, 20..=27)
+}
+
+/// True for non-damaging moves that lower the opponent's accuracy stage
+/// (Smokescreen, Sand-Attack, Flash, Kinesis).
+pub fn is_accuracy_drop_move(game: Game, id: u8) -> bool {
+    move_data(game, id).is_some_and(|data| {
+        matches!(
+            data.effect,
+            "ACCURACY_DOWN1_EFFECT" | "EFFECT_ACCURACY_DOWN"
+        )
+    })
+}
+
+fn type_multipliers(game: Game, kind: u8, defender: [u8; 2]) -> (u32, Option<u32>) {
+    let chart: &[(u8, u8, u8)] = match game {
+        Game::Yellow | Game::Blue | Game::Red => &tables::TYPE_MATCHUPS,
+        Game::Crystal => &battle_tables::CRYSTAL_TYPE_MATCHUPS,
+        Game::LeafGreen | Game::Emerald => &[],
+    };
+    let one = |target: u8| {
+        chart
+            .iter()
+            .find(|(attacker, defending, _)| *attacker == kind && *defending == target)
+            .map_or(10, |(_, _, multiplier)| u32::from(*multiplier))
+    };
+    let first = one(defender[0]);
+    if defender[1] == defender[0] {
+        (first, None)
+    } else {
+        (first, Some(one(defender[1])))
+    }
+}
+
+/// Estimate damage for a move using Gen 1/2 attacker level, Physical vs
+/// Special stats (falling back to `special` when `special_defense` is absent
+/// in Gen 1), STAB, sequential type effectiveness, and accuracy.
+/// Returns None for status, immune, or unhelpful moves.
+pub fn estimate_move(
+    game: Game,
+    id: u8,
+    attacker: &crate::observation::Pokemon,
+    defender: &crate::observation::Pokemon,
+) -> Option<MoveEstimate> {
+    let data = move_data(game, id)?;
+    if UNHELPFUL.contains(&data.effect) || data.effect == "EFFECT_SNORE" {
+        return None;
+    }
+    let attacker_types = species_types(game, attacker.species_index)?;
+    let defender_types = species_types(game, defender.species_index)?;
+    let (m0, m1) = type_multipliers(game, data.kind, defender_types);
+    if m0 == 0 || m1 == Some(0) {
+        return None;
+    }
+    let fixed_damage = match data.name {
+        "SEISMIC_TOSS" | "NIGHT_SHADE" => Some(u32::from(attacker.level).max(1)),
+        "SONICBOOM" => Some(20),
+        "DRAGON_RAGE" => Some(40),
+        "SUPER_FANG" => Some((u32::from(defender.hp) / 2).max(1)),
+        _ => None,
+    };
+    if let Some(damage) = fixed_damage {
+        return Some(MoveEstimate {
+            min_damage: damage,
+            average_damage: damage,
+            expected_score: damage.saturating_mul(u32::from(data.accuracy)),
+            accuracy: data.accuracy,
+            max_pp: data.pp,
+            two_turn: false,
+        });
+    }
+    if data.power == 0 {
+        return None;
+    }
+    let variable = matches!(
+        data.effect,
+        "SPECIAL_DAMAGE_EFFECT" | "EFFECT_STATIC_DAMAGE" | "EFFECT_LEVEL_DAMAGE" | "EFFECT_PSYWAVE"
+    ) || (game == Game::Crystal && data.power == 1);
+    let power = if variable { 40 } else { u64::from(data.power) };
+    let (atk, def) = if is_special_type(data.kind) {
+        (
+            u64::from(attacker.stats.special).max(1),
+            u64::from(
+                defender
+                    .stats
+                    .special_defense
+                    .unwrap_or(defender.stats.special),
+            )
+            .max(1),
+        )
+    } else {
+        (
+            u64::from(attacker.stats.attack).max(1),
+            u64::from(defender.stats.defense).max(1),
+        )
+    };
+    let level_factor = 2 * u64::from(attacker.level) / 5 + 2;
+    let base = (level_factor * power * atk / def / 50).min(997) + 2;
+    let stab = attacker_types.contains(&data.kind);
+    let mut single_max = if stab { base + base / 2 } else { base };
+    single_max = single_max * u64::from(m0) / 10;
+    if let Some(m) = m1 {
+        single_max = single_max * u64::from(m) / 10;
+    }
+    single_max = single_max.max(1);
+    let single_min = (single_max * 217 / 255).max(1);
+    let single_avg = (single_max * 236 / 255).max(1);
+
+    let base_x100 = (level_factor * power * atk * 100 / def / 50).min(997 * 100) + 200;
+    let mut single_x100 = if stab {
+        base_x100 + base_x100 / 2
+    } else {
+        base_x100
+    };
+    single_x100 = single_x100 * u64::from(m0) / 10;
+    if let Some(m) = m1 {
+        single_x100 = single_x100 * u64::from(m) / 10;
+    }
+    single_x100 = (single_x100 * 236 / 255).max(100);
+
+    let (min_hits, avg_hits) = match data.effect {
+        "EFFECT_DOUBLE_HIT"
+        | "ATTACK_TWICE_EFFECT"
+        | "EFFECT_POISON_MULTI_HIT"
+        | "TWINEEDLE_EFFECT" => (2, 2),
+        "EFFECT_MULTI_HIT" | "TWO_TO_FIVE_ATTACKS_EFFECT" => (2, 3),
+        _ => (1, 1),
+    };
+    let charges_turn_one = matches!(
+        data.effect,
+        "EFFECT_RAZOR_WIND"
+            | "EFFECT_SOLARBEAM"
+            | "EFFECT_SKULL_BASH"
+            | "EFFECT_SKY_ATTACK"
+            | "CHARGE_EFFECT"
+            | "EFFECT_FLY"
+    );
+    let recharges = matches!(data.effect, "EFFECT_HYPER_BEAM" | "HYPER_BEAM_EFFECT");
+    let two_turn = charges_turn_one || recharges;
+    let expected =
+        single_x100 * avg_hits * u64::from(data.accuracy) / 100 / if two_turn { 2 } else { 1 };
+    let clamp = |value: u64| value.min(u64::from(u32::MAX)) as u32;
+    Some(MoveEstimate {
+        min_damage: if charges_turn_one {
+            0
+        } else {
+            clamp(single_min * min_hits)
+        },
+        average_damage: if charges_turn_one {
+            0
+        } else {
+            clamp(single_avg * avg_hits)
+        },
+        expected_score: clamp(expected),
+        accuracy: data.accuracy,
+        max_pp: data.pp,
+        two_turn,
+    })
+}
+
 /// Expected-damage preference for choosing a move, in arbitrary units:
 /// power times accuracy, 1.5x for a type the attacker shares, times type
 /// effectiveness. Status moves, self-destructing moves, one-hit KO moves,
@@ -1189,6 +1371,210 @@ pub(crate) mod tests {
         assert!(score(NIGHT_SHADE, gastly, quilava) > 0);
         // The same number is another species in Yellow's own order.
         assert_ne!(species_types(Game::Yellow, 92), Some(gastly));
+    }
+
+    #[test]
+    fn estimate_move_uses_gen12_split_stats_and_special_cases() {
+        use crate::observation::{Moves, Pokemon, Stats};
+        let mon = |species_index, level, hp, stats| Pokemon {
+            species_index,
+            species: None,
+            nickname: None,
+            level,
+            hp,
+            max_hp: hp.max(1),
+            status: 0,
+            dvs: Dvs::from_packed([0x88, 0x88]),
+            moves: Moves {
+                ids: [0; 4],
+                pp: [0; 4],
+            },
+            stats,
+            experience: None,
+            shiny: None,
+            held_item: None,
+            egg: false,
+        };
+        // Physical vs Special type classification.
+        for kind in 0..=9 {
+            assert!(!is_special_type(kind), "type {kind} should be physical");
+        }
+        for kind in 20..=27 {
+            assert!(is_special_type(kind), "type {kind} should be special");
+        }
+        // Quilava (156, Lv 22) vs Croconaw (159, Lv 20) from the Azalea rival fight:
+        // Ember beats Tackle once Attack/Defense vs SpAtk/SpDef are used, even
+        // though the legacy type-only score rates Tackle higher.
+        const TACKLE: u8 = 33;
+        const EMBER: u8 = 52;
+        const SMOKESCREEN: u8 = 108;
+        const SAND_ATTACK: u8 = 28;
+        let quilava = mon(
+            156,
+            22,
+            56,
+            Stats {
+                attack: 36,
+                defense: 34,
+                speed: 44,
+                special: 43,
+                special_defense: Some(36),
+            },
+        );
+        let croconaw = mon(
+            159,
+            20,
+            54,
+            Stats {
+                attack: 40,
+                defense: 40,
+                speed: 31,
+                special: 32,
+                special_defense: Some(33),
+            },
+        );
+        assert!(
+            move_score(Game::Crystal, TACKLE, [20, 20], [21, 21])
+                > move_score(Game::Crystal, EMBER, [20, 20], [21, 21])
+        );
+        let tackle = estimate_move(Game::Crystal, TACKLE, &quilava, &croconaw).unwrap();
+        let ember = estimate_move(Game::Crystal, EMBER, &quilava, &croconaw).unwrap();
+        assert!(
+            ember.expected_score > tackle.expected_score,
+            "ember {ember:?} should beat tackle {tackle:?}"
+        );
+        assert_eq!(
+            estimate_move(Game::Crystal, SMOKESCREEN, &quilava, &croconaw),
+            None
+        );
+        assert!(is_accuracy_drop_move(Game::Crystal, SMOKESCREEN));
+        assert!(is_accuracy_drop_move(Game::Crystal, SAND_ATTACK));
+        assert!(!is_accuracy_drop_move(Game::Crystal, TACKLE));
+        assert!(is_accuracy_drop_move(Game::Yellow, SMOKESCREEN));
+
+        // Gen 1 fallback uses `special` when `special_defense` is None.
+        let pikachu = mon(
+            0x54,
+            15,
+            35,
+            Stats {
+                attack: 25,
+                defense: 20,
+                speed: 35,
+                special: 28,
+                special_defense: None,
+            },
+        );
+        let soft_special = mon(
+            0x66,
+            15,
+            40,
+            Stats {
+                attack: 25,
+                defense: 50,
+                speed: 20,
+                special: 15,
+                special_defense: None,
+            },
+        );
+        let thundershock = estimate_move(Game::Yellow, 84, &pikachu, &soft_special).unwrap();
+        let slam_like = estimate_move(Game::Yellow, 33, &pikachu, &soft_special).unwrap();
+        assert!(thundershock.expected_score > slam_like.expected_score);
+
+        // Sequential 0.25x resistance: Razor Leaf (Grass) vs Scyther (Bug/Flying).
+        const RAZOR_LEAF: u8 = 75;
+        let bayleef = mon(
+            153,
+            18,
+            50,
+            Stats {
+                attack: 30,
+                defense: 36,
+                speed: 29,
+                special: 30,
+                special_defense: Some(36),
+            },
+        );
+        let scyther = mon(
+            123,
+            16,
+            47,
+            Stats {
+                attack: 42,
+                defense: 33,
+                speed: 41,
+                special: 25,
+                special_defense: Some(33),
+            },
+        );
+        let razor = estimate_move(Game::Crystal, RAZOR_LEAF, &bayleef, &scyther).unwrap();
+        let bayleef_tackle = estimate_move(Game::Crystal, TACKLE, &bayleef, &scyther).unwrap();
+        assert!(bayleef_tackle.expected_score > razor.expected_score);
+
+        // Fixed damage moves work in both generations and still respect immunity.
+        const NIGHT_SHADE: u8 = 101;
+        const SONICBOOM: u8 = 49;
+        const DRAGON_RAGE: u8 = 82;
+        const SUPER_FANG: u8 = 162;
+        assert_eq!(
+            estimate_move(
+                Game::Crystal,
+                NIGHT_SHADE,
+                &quilava,
+                &mon(19, 10, 25, croconaw.stats)
+            ),
+            None
+        );
+        assert_eq!(
+            estimate_move(Game::Crystal, NIGHT_SHADE, &quilava, &croconaw)
+                .unwrap()
+                .min_damage,
+            22
+        );
+        assert_eq!(
+            estimate_move(Game::Yellow, NIGHT_SHADE, &pikachu, &soft_special),
+            None
+        );
+        assert_eq!(
+            estimate_move(
+                Game::Yellow,
+                NIGHT_SHADE,
+                &pikachu,
+                &mon(0x54, 10, 30, pikachu.stats)
+            )
+            .unwrap()
+            .min_damage,
+            15
+        );
+        assert_eq!(
+            estimate_move(Game::Crystal, SONICBOOM, &quilava, &croconaw)
+                .unwrap()
+                .min_damage,
+            20
+        );
+        assert_eq!(
+            estimate_move(Game::Crystal, DRAGON_RAGE, &quilava, &croconaw)
+                .unwrap()
+                .min_damage,
+            40
+        );
+        assert_eq!(
+            estimate_move(Game::Crystal, SUPER_FANG, &quilava, &croconaw)
+                .unwrap()
+                .min_damage,
+            27
+        );
+
+        // Multi-hit and two-turn charge moves.
+        const DOUBLE_KICK: u8 = 24;
+        const SOLARBEAM: u8 = 76;
+        let single_kick = estimate_move(Game::Crystal, 64, &quilava, &croconaw).unwrap();
+        let double_kick = estimate_move(Game::Crystal, DOUBLE_KICK, &quilava, &croconaw).unwrap();
+        assert!(double_kick.average_damage > single_kick.average_damage);
+        let solar = estimate_move(Game::Crystal, SOLARBEAM, &bayleef, &croconaw).unwrap();
+        assert!(solar.two_turn);
+        assert_eq!(solar.min_damage, 0);
+        assert_eq!(solar.average_damage, 0);
     }
 
     #[test]

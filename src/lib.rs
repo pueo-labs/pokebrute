@@ -29,6 +29,7 @@ pub mod rod;
 pub mod routine;
 pub mod search;
 pub mod session;
+pub mod skill;
 pub mod stats;
 pub mod story;
 #[cfg(test)]
@@ -37,5 +38,6 @@ pub mod tree;
 pub mod walk;
 pub mod wall;
 pub mod wild;
+pub mod world;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
