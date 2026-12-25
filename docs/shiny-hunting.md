@@ -58,7 +58,7 @@ Each attempt is cheaper than a player's because a worker does not reboot the gam
 
 Yellow from a new game, 12 workers, target `shiny:15,10,10,10`: 51,576 attempts in 3,132 s (16.5 per second, slower than Crystal because Oak's Pikachu scene runs about 1,840 frames before the DVs are set). Four Pikachu had Gen 2 shiny DVs, at attempts 82 (10/10/10/10), 25,408 (2/10/10/10), 33,844 (14/10/10/10), and 51,559 (15/10/10/10, the target). That last one is shiny with the best possible Attack once traded to Gold, Silver, or Crystal. Expected for that many attempts: 6.3 shinies and 0.8 at Attack 15.
 
-Yellow's dice look even: 35,681 distinct combinations, 15,895 repeats against 15,873 for fair dice (z 0.3), every DV's chi-square under the 5 percent line (13.5, 16.6, 17.7, 20.9), and no neighboring delays alike. Unlike Crystal, there is no sign of favored combinations here.
+Yellow's dice look even: 35,681 distinct combinations, 15,895 repeats against 15,873 for fair dice (z 0.3), every DV's chi-square under the 5 percent line (13.5, 16.6, 17.7, 20.9), and no neighboring delays alike. The one uneven thing is which bytes follow each other, and it favors no shiny and no perfect roll ([the mathematics](mathematics.md)).
 
 ## Are the dice fair?
 
@@ -74,9 +74,11 @@ The hunt only finds what the game rolls, so the rolls themselves are worth check
 | Chikorita | 19.9 | 8.6 | 9.4 | 11.0 | 119 (94) | 2.7 | 0 |
 | Totodile | 23.7 | 14.8 | 33.1 | 17.3 | 2,019 (1,949) | 1.9 | 0 |
 
-No two neighboring delays matched in 29,954 attempts. Eleven of the twelve per-DV tests pass at 5 percent; Totodile's Speed, at 33.1, is past the 1 percent line, which twelve fair tests give less than one time in eight. Repeats run above fair dice in all three hunts: some combinations come up more often than others. That fits how the game rolls DVs. Crystal takes two consecutive random bytes, Attack and Defense from one, Speed and Special from the next, and its generator adds and subtracts the hardware divider into a two-byte state, so consecutive bytes are not independent. Fitting the repeat counts, the Cyndaquil run behaves like about 60,000 equally likely combinations rather than 65,536.
+No two neighboring delays matched in 29,954 attempts. Eleven of the twelve per-DV tests pass at 5 percent; Totodile's Speed, at 33.1, is past the 1 percent line, which twelve fair tests give less than one time in eight. Repeats run above fair dice in all three hunts, because attempts met the same moment again: this search pressed a button every 16 frames, and the game's clock comes back to the same point of a frame every 4,096 frames. Hunts from different saves share no favorites.
 
-So the observed shiny rate need not be exactly 1 in 8,192, in either direction. This is a property of the cartridge's code: a player resetting by hand rolls the same dice. Measuring which combinations are favored, and whether shinies are among them, needs more attempts than these hunts ran, and is open work.
+Crystal does have one favor. Its two stat bytes come up equal 1.73 times as often as even dice give, measured on 2,097,152 new rolls whose number and pass marks were fixed in advance. That makes 10/10/10/10 about 1 in 37,800 and any shiny about 1 in 7,530. The strongest shiny, 15/10/10/10, gains nothing. A player resetting by hand rolls the same dice. [The mathematics](mathematics.md) explains the cause, the test, and its limits.
+
+**The odds are over saves.** From one save, each wait always gives the same Pokemon, so searching it again is a replay and not a second chance.
 
 ## Reproduce
 

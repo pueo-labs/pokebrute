@@ -11,7 +11,9 @@ use crate::search::Report;
 
 /// Frames per second of the Game Boy's display.
 pub const FRAMES_PER_SECOND: f64 = 4_194_304.0 / 70_224.0;
-/// Gen 2 shiny odds: 1 in 8,192 DV combinations.
+/// Gen 2 shiny odds: 1 in 8,192 DV combinations. Crystal's dice are not quite
+/// even and give about 1 in 7,530 (see docs/mathematics.md); this is the usual
+/// figure, for even dice.
 pub const SHINY_ODDS: f64 = 1.0 / 8192.0;
 /// Odds of the strongest shiny, Attack 15: 1 in 65,536.
 pub const STRONGEST_SHINY_ODDS: f64 = 1.0 / 65_536.0;
@@ -80,10 +82,25 @@ pub struct Fairness {
     /// Duplicates fair dice would give for this many attempts, and how far
     /// the observed count is from that in standard deviations.
     pub expected_duplicates: f64,
+    /// That takes the attempts as independent. Waits of one start are not, so
+    /// a large value shows repeated moments and not favored combinations.
     pub duplicate_z: f64,
     /// Neighboring delays (n and n + 1) that rolled the same DVs. Fair dice
     /// give about one in 65,536 neighbors.
     pub neighbor_repeats: usize,
+    /// Pairs of attempts with the same DVs at 1 to 64 delays apart, where
+    /// another button rhythm can meet the same moment again.
+    pub near_repeats: Pairs,
+    /// The same at 4,096 delays apart and its multiples, where the hardware
+    /// clock is back at the same point of a frame.
+    pub clock_repeats: Pairs,
+}
+
+/// Pairs with equal DVs, and how many fair dice give.
+#[derive(Debug, Clone, Serialize)]
+pub struct Pairs {
+    pub seen: usize,
+    pub expected: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -215,6 +232,8 @@ fn fairness(rolled: &[(u32, u32, Dvs)]) -> Fairness {
         .map(|(_, delay, dvs)| (*delay, key(dvs)))
         .collect();
     by_delay.sort_unstable();
+    let last = by_delay.last().map_or(0, |(delay, _)| *delay)
+        - by_delay.first().map_or(0, |(delay, _)| *delay);
     let neighbor_repeats = by_delay
         .windows(2)
         .filter(|pair| pair[1].0 == pair[0].0 + 1 && pair[1].1 == pair[0].1)
@@ -237,6 +256,34 @@ fn fairness(rolled: &[(u32, u32, Dvs)]) -> Fairness {
             0.0
         },
         neighbor_repeats,
+        near_repeats: equal_pairs(&by_delay, 1..=64),
+        clock_repeats: equal_pairs(
+            &by_delay,
+            (1..=last / CLOCK_FRAMES).map(|n| n * CLOCK_FRAMES),
+        ),
+    }
+}
+
+/// Frames until the divider, a 16-bit counter of clock cycles, is at the same
+/// point of a frame again: a frame is 70,224 cycles, and gcd(70224, 65536) is
+/// 16, so 65,536 / 16.
+const CLOCK_FRAMES: u32 = 4096;
+
+/// Pairs of attempts whose delays differ by one of `lags`.
+fn equal_pairs(by_delay: &[(u32, u32)], lags: impl Iterator<Item = u32>) -> Pairs {
+    let at: std::collections::HashMap<u32, u32> = by_delay.iter().copied().collect();
+    let (mut seen, mut pairs) = (0, 0usize);
+    for lag in lags {
+        for (delay, dvs) in &at {
+            if let Some(later) = delay.checked_add(lag).and_then(|later| at.get(&later)) {
+                pairs += 1;
+                seen += usize::from(later == dvs);
+            }
+        }
+    }
+    Pairs {
+        seen,
+        expected: pairs as f64 / COMBINATIONS,
     }
 }
 
@@ -308,6 +355,26 @@ mod tests {
         assert_eq!(stuck.fairness.duplicate_outcomes, 255);
         assert_eq!(stuck.fairness.neighbor_repeats, 255);
         assert!(stuck.fairness.duplicate_z > 100.0);
+    }
+
+    #[test]
+    fn repeats_are_found_where_the_same_moment_returns() {
+        // A different outcome for every delay, except that one comes back
+        // after 16 delays and one after 4,096.
+        let mut rolled: Vec<Dvs> = (0..5000u32)
+            .map(|i| Dvs::from_packed((i as u16).to_be_bytes()))
+            .collect();
+        let fresh = analyze(&report(rolled.clone())).fairness;
+        assert_eq!((fresh.near_repeats.seen, fresh.clock_repeats.seen), (0, 0));
+        rolled[116] = rolled[100];
+        rolled[4300] = rolled[204];
+        let found = analyze(&report(rolled)).fairness;
+        assert_eq!((found.near_repeats.seen, found.clock_repeats.seen), (1, 1));
+        assert_eq!(found.neighbor_repeats, 0);
+        // 64 lags lose 1 to 64 of their 5,000 pairs; one lag of 4,096 fits.
+        let near = (64 * 5000 - 64 * 65 / 2) as f64 / 65_536.0;
+        assert!((found.near_repeats.expected - near).abs() < 1e-9);
+        assert!((found.clock_repeats.expected - 904.0 / 65_536.0).abs() < 1e-9);
     }
 
     #[test]

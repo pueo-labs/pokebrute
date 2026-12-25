@@ -98,6 +98,7 @@ The [roadmap](ROADMAP.md) has the order and the completion criteria.
 | [Development guide](docs/development.md) | Building, every command, what works now, and the evidence for it |
 | [Shiny hunting](docs/shiny-hunting.md) | How a hunt works, the odds, and why it is the same as hunting by hand |
 | [Hunt analysis](docs/hunt-analysis.md) | Every hunt so far, with charts |
+| [The mathematics](docs/mathematics.md) | How even the dice are, what a hunt proves, and what wins the early fights |
 | [Save protection](docs/save-safety.md) | How saves and cartridges are kept safe, and the limits |
 | [Product design](DESIGN.md) | The experience, the hunting principle, and who owns which decision |
 | [Let's Play plan](docs/lets-play.md) and [roads](docs/roads.md) | The next big goal, not built yet: the app plays a whole game by brute force, and you watch |

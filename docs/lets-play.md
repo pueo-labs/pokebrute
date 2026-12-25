@@ -23,7 +23,7 @@ The first target is Episode 1: Crystal from the starter to the second badge. The
 
 1. **Code plays, a chooser chooses.** Walking, menus, and battles are code. At perhaps 10 to 20 moments in Episode 1 (estimate), code offers two to eight options that are possible now, and a script, a player, or later a model picks one.
 2. **Every ability is a skill.** It has typed inputs, a check that runs first, a success check on a fresh reading, and a cost. "Perfect", "shiny", and "no faints" are targets on ordinary skills.
-3. **Fan out before the risk.** Copies start at the gym door, healed, not at the last badge. They start where runs are lost, not at every gym: 96 of 96 copies beat Falkner at level 14, so the first real fan-out is Bugsy. Each copy has its own wait and settings, written down before it plays.
+3. **Fan out before the risk.** Copies start at the gym door, healed, not at the last badge. They start where this starter wins its first try less than about 80 percent of the time, not at every gym. In 30 recorded runs that is Falkner and Bugsy for Chikorita, the first rival and the rival in Azalea for Cyndaquil, and Bugsy and the rival in Azalea for Totodile ([the mathematics](mathematics.md#5-the-early-walls)). Each copy has its own wait and settings, written down before it plays.
 4. **Compare at a safe point.** After a heal, standing still, at a fact the game records and does not take back: a badge, an event flag, a key item.
 5. **Rank finished runs by** no losses, then rare finds, then strong stats, then time.
 6. **Keep a mix, not only the top.** The proposal is eight places: three by rank, two best prepared for the next gym, the fastest without a loss, the best from another starting run, and one drawn by a number fixed in advance. Runs with a rare find are held outside the eight. Dropped means no more copies, not deleted.
@@ -53,8 +53,8 @@ These come first because each can change what is built.
 | Does a run joined from pieces replay? | [#142](https://github.com/pueo-labs/pokebrute/issues/142) 20 of 20 replays match | Runs must be played in one piece, so no tree |
 | Do copies really differ? | [#143](https://github.com/pueo-labs/pokebrute/issues/143) 95 of 96 battles differ at Falkner | Copies need more than a different wait |
 | Can a perfect starter be found without a long wait? | [#144](https://github.com/pueo-labs/pokebrute/issues/144) 95 percent of fair variety from short waits | The recording starts with about 18 minutes of standing still, or skips it with a label |
-| Is a tree better than whole runs? | [#145](https://github.com/pueo-labs/pokebrute/issues/145) Twice the clean runs, or 10 percent shorter, at equal cost | Episode 1 ships as the best of 48 whole runs |
-| Does a better battle script help? | [#149](https://github.com/pueo-labs/pokebrute/issues/149) 25 points more wins against Bugsy | Fix the move choice directly and train more |
+| Is a tree better than whole runs? | [#145](https://github.com/pueo-labs/pokebrute/issues/145) Eight contests of one champion each, at equal cost, fixed in advance. The tree must win seven ([why not count clean runs](mathematics.md#4-the-best-of-many-runs)) | Episode 1 ships as the best of 48 whole runs |
+| Does a better battle script help? | [#149](https://github.com/pueo-labs/pokebrute/issues/149) 25 points more wins, first against the rival in Azalea, where the model expects the most | Fix the move choice directly and train more |
 | Does a model add anything? | [#168](https://github.com/pueo-labs/pokebrute/issues/168), [#170](https://github.com/pueo-labs/pokebrute/issues/170) It beats random plans by 10 points | No model in play. Commentary may stay |
 
 ### Measured so far
@@ -62,7 +62,7 @@ These come first because each can change what is built.
 On 2026-12-24, with the real Crystal ROM on one laptop. The tests are not in the repository yet, so all three issues stay open.
 
 - **Joined runs (#142): 20 of 20 match.** Each was played in three pieces by three processes, joined, and replayed from power-on. The engine state and save were equal byte for byte at all 60 joints. The runs were 24 to 33 minutes long. A run's session taking over a checkpoint from a branch is still to build.
-- **Copies (#143): no two of 96 were the same, but the bar as written was missed.** 92 had a different order of hits, and the bar was 95. The four pairs that matched differed in length. The bar should compare both, and be tried again at Bugsy. All 96 won, with 9 to 38 HP left.
+- **Copies (#143): no two of 96 were the same, but the bar as written was missed.** 92 had a different order of hits, and the bar was 95. The four pairs that matched differed in length. The bar should compare both, and be tried again at Bugsy. All 96 won, with 9 to 38 HP left, which counts 2 HP gained from the last level. They are copies of one Quilava, so they say nothing about another starter.
 - **Short waits (#144): passes when the wait is early.** Waits of up to about one second in the bedroom and up to one more before the roll gave 3,969 different starters out of 4,096. Fair dice give about 3,971. Waits near the roll alone gave 1,829 or fewer, because equal totals meet the same dice. A perfect starter takes about 65,000 tries, so its waits would be longer than two seconds. Up to 256 frames at each place would be 8.5 seconds in all (estimate), and the search does not do this yet.
 
 ## The work
@@ -86,7 +86,7 @@ Prove the parts, then one episode.
 | [#146](https://github.com/pueo-labs/pokebrute/issues/146) | Fan out, keep the best few, and never lose a run worth keeping | L | #145 |
 | [#147](https://github.com/pueo-labs/pokebrute/issues/147) | Give a finished run one proof, checked at every milestone | M | #142 |
 | [#148](https://github.com/pueo-labs/pokebrute/issues/148) | Hold a shiny met on the road instead of ending the run | M | #146 |
-| [#149](https://github.com/pueo-labs/pokebrute/issues/149) | Teach the co-player to fight, and measure it against Bugsy | M | #140, #143 |
+| [#149](https://github.com/pueo-labs/pokebrute/issues/149) | Teach the co-player to fight, and measure it against the rival in Azalea and Bugsy | M | #140, #143 |
 | [#150](https://github.com/pueo-labs/pokebrute/issues/150) | Notice when a run is stuck, and get it out | M | #141 |
 
 ### The Let's Play screen
@@ -211,7 +211,7 @@ The plan assumes the answer given here until the owner says otherwise.
 - More copies as the cure for a weak team. If one copy in twenty is clean, 96 copies give eight clean ones about one time in ten. Train more.
 - Longer hand-written roads. The credits need a walker that can plan across maps.
 - Sixteen live hunt workers on screen as the show. Video costs a worker 20 to 33 percent of its speed, and the pictures are near-identical text boxes.
-- Counting on a wild shiny in Episode 1. By estimate one episode in nine would meet one.
+- Counting on a wild shiny in Episode 1. One run meets 50 to 190 wild Pokemon up to the second badge, so 0.6 to 2.3 percent of runs would meet one.
 - A run that goes on across an engine update. Saved states open only in the exact build, so a side save is kept at each badge.
 
 ## Where the ideas come from
