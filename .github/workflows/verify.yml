@@ -49,7 +49,7 @@ jobs:
                 while IFS= read -r file; do
                   [ -n "$file" ] || continue
                   case "$file" in
-                    *.md|docs/*|LICENSE|NOTICE|legal/*|WIP/*)
+                    *.md|docs/*|LICENSE|NOTICE|legal/*)
                       ;;
                     *)
                       non_docs=1

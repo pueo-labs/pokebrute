@@ -12,17 +12,20 @@ Do not copy GPL or unlicensed source code into the repository.
 
 ## No ROMs, saves, or copyrighted assets
 
+Pokebrute is an unofficial, non-commercial hobby project with no monetization.
 Never commit, attach, or paste any of the following in commits, issues, pull
-requests, or comments:
+requests, or comments (no ROM requests or links to ROM sites are tolerated, and
+offending posts will be removed):
 
 - ROMs, BIOSes, firmware, or decryption keys.
 - Personal save files, cartridge dumps, or session directories.
-- Copyrighted game assets, sprites, audio, or disassembly dumps.
+- Copyrighted game assets, sprites, audio, game screenshots, or disassembly dumps.
+- Links to ROM sites, pirated files, or DRM circumvention instructions.
 - Credentials, tokens, or local evidence under `.local/`.
 
 Tests that require real games must be marked `#[ignore]` and read from local
-paths that are never committed. Screenshots of desktop changes must omit
-commercial game views; use offscreen rendering tests with sample data (such as
+paths that are never committed. All public or committed screenshots must omit
+copyrighted game frames and use synthetic or sample data only (such as
 `render_panels_offscreen`).
 
 ## Clean-room factual references only

@@ -4,7 +4,7 @@ Reviewed: 2026-09-20. Scope: source, configuration, existing logs, and syntax/co
 
 ## What exists
 
-The root [crystal_brute.py](../crystal_brute.py) attempts to launch mGBA instances, execute a key sequence, inspect screenshots, log results, and stop after detecting a shiny. Configuration selects Totodile, perfect mode, and a single emulator in test mode. Earlier experiments remain in [WIP](../WIP/README.md).
+The early root `crystal_brute.py` prototype (since removed from the tree and preserved in git history after being superseded by the Rust app) attempted to launch mGBA instances, execute a key sequence, inspect screenshots, log results, and stop after detecting a shiny. Configuration selected Totodile, perfect mode, and a single emulator in test mode. Earlier experiments under `WIP/` were likewise removed from the tree and preserved in git history.
 
 The original intent matches two planned modes: starter selection and shiny hunting. It does not yet implement the proposed co-player, portable native application, local decision making, optional local inference, or reliable cartridge export.
 

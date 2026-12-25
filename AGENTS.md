@@ -21,8 +21,8 @@ dependency order, `docs/specification.md` for acceptance requirements, and
   background supervisor. Never hold a UI mutex during IPC, native execution,
   inference, or network waits.
 - Sources of truth: `src/`, tests, manifests, lockfiles, and git history outrank
-  prose. The Crystal Python scripts and `WIP/` are historical references, not
-  the app.
+  prose. `docs/legacy-review.md` is a historical reference, not the app (no
+  legacy Python scripts remain in the tree).
 - Agent scratch directory: `.local/` (gitignored; never store credentials).
 
 <!-- agent-baseline v1. Shared across repositories. Edit the canonical copy, not this block. -->
