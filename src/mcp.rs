@@ -616,7 +616,10 @@ const EXPORT_FIELDS: [&str; 10] = [
 /// Longer than any text the application writes in a record it shows.
 const RECORD_TEXT: usize = 120;
 
-/// Refuse a record with long text in it. A session made by someone else can
+/// Larger than any record it shows, as JSON.
+const RECORD_SHOWN: usize = 4096;
+
+/// Refuse a record with long text in it, or with much of it. A session made by someone else can
 /// hold any words, and an agent would read them.
 fn brief(value: Value) -> Result<Value> {
     fn short(value: &Value) -> bool {
@@ -629,24 +632,16 @@ fn brief(value: Value) -> Result<Value> {
             _ => true,
         }
     }
-    if short(&value) {
+    if short(&value) && value.to_string().len() <= RECORD_SHOWN {
         Ok(value)
     } else {
         Err("The record holds text the application does not write".into())
     }
 }
 
-/// The error does not quote the file.
-fn unreadable(error: serde_json::Error) -> String {
-    format!(
-        "Not a record the application writes (line {}, column {})",
-        error.line(),
-        error.column()
-    )
-}
-
 fn keep_record(bytes: &[u8]) -> Result<Value> {
-    let mut record: KeepRecord = serde_json::from_slice(bytes).map_err(unreadable)?;
+    let mut record: KeepRecord =
+        serde_json::from_slice(bytes).map_err(|error| game::json_error(&error))?;
     record.note.clear();
     let mut shown = brief(serde_json::to_value(record)?)?;
     shown["note"] = keep::NOTE.into();
@@ -656,7 +651,8 @@ fn keep_record(bytes: &[u8]) -> Result<Value> {
 /// An export receipt has had more than one shape, so only the fields it is
 /// known to have are passed on.
 fn export_record(bytes: &[u8]) -> Result<Value> {
-    let mut fields: Map<String, Value> = serde_json::from_slice(bytes).map_err(unreadable)?;
+    let mut fields: Map<String, Value> =
+        serde_json::from_slice(bytes).map_err(|error| game::json_error(&error))?;
     fields.retain(|name, _| EXPORT_FIELDS.contains(&name.as_str()));
     brief(Value::Object(fields))
 }
@@ -1878,6 +1874,18 @@ mod tests {
             let refused = confine(given.as_object().unwrap(), &root).unwrap_err();
             assert!(refused.contains("ends in a dot"), "{refused}");
         }
+    }
+
+    #[test]
+    fn records_show_neither_much_text_nor_what_does_not_belong() {
+        let export = |clock: Value| {
+            let record = json!({ "kind": "save", "clock": clock });
+            export_record(record.to_string().as_bytes())
+        };
+        assert!(export("There is no clock footer in this file.".into()).is_ok());
+        assert!(export(vec!["a few words"; 1000].into()).is_err());
+        let error = keep_record(br#"{"revision": "hidden words"}"#).unwrap_err();
+        assert!(!error.to_string().contains("hidden"), "{error}");
     }
 
     #[test]
