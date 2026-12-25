@@ -1354,6 +1354,11 @@ mod tests {
         // It never has its own name before it is whole.
         let branch = started(&session, &plan, 0);
         assert!(branch.join("session.json").is_file() && !folder.exists());
+        // It records no import, so an earlier build reads it too.
+        assert_eq!(
+            crate::session::manifest_at(&branch).unwrap().schema_version,
+            3
+        );
         assert!(branch_revision(&session, &plan.seats[0].branch, 0).is_err());
         assert!(branch_revision(&session, "crystal-branch-x", 0).is_err());
     }

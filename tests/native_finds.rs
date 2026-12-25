@@ -375,7 +375,11 @@ fn on_disk(sessions: &Path) -> BTreeSet<String> {
                 continue;
             };
             let receipt: Value = serde_json::from_slice(&receipt).unwrap();
-            labels.insert(receipt["label"].as_str().unwrap().to_owned());
+            let label = receipt["label"].as_str().unwrap();
+            // The way here ended with a checkpoint of its own.
+            if !label.starts_with("reach ") {
+                labels.insert(label.to_owned());
+            }
         }
     }
     labels

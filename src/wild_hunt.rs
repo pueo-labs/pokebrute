@@ -197,6 +197,20 @@ pub fn tell_once(directory: &Path, report: &Value) -> Result<()> {
 }
 
 impl Standing {
+    /// Why nothing may be played from here, if something did change. What was
+    /// found out and could not be written looks like a change on disk.
+    fn changed(&self, now: &[Entry], head: u64) -> Option<String> {
+        if self.still(now, head) {
+            return None;
+        }
+        Some(match &self.unwritten {
+            Some(error) if head == self.head => format!(
+                "What became of this session's finds could not be written to disk: {error}. Nothing was pressed. Make the session's folders writable, and run the command again."
+            ),
+            _ => "Another hunt or game used this session in the meantime. Nothing was pressed. Run the command again.".into(),
+        })
+    }
+
     /// Nothing new waits for a decision, and no save was made.
     fn still(&self, now: &[Entry], head: u64) -> bool {
         let known = |entry: &Entry| {
@@ -1191,16 +1205,11 @@ pub fn first_wait(
 /// Whether the session is still as `standing` had it, once a worker holds it.
 /// Another hunt may have run between the look and that.
 pub fn unchanged(directory: &Path, standing: &Standing) -> Result<()> {
-    if !standing.still(
-        &finds::list(directory)?,
-        session::newest_revision(directory)?,
-    ) {
-        return Err(
-            "Another hunt or game used this session in the meantime. Nothing was pressed. Run the command again."
-                .into(),
-        );
+    let entries = finds::list(directory)?;
+    match standing.changed(&entries, session::newest_revision(directory)?) {
+        Some(why) => Err(why.into()),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// The ledger's name for the trials after one wait.
@@ -1444,8 +1453,15 @@ mod tests {
         assert!(!before.still(&[caught.clone(), open.clone()], 4));
         let new = entry("checkpoint-1-2-5", State::Undecided);
         assert!(!before.still(&[caught.clone(), open.clone(), new], 3));
-        let again = entry("checkpoint-1-2-3", State::Undecided);
-        assert!(!before.still(&[again, open], 3));
+        let again = [entry("checkpoint-1-2-3", State::Undecided), open];
+        assert!(!before.still(&again, 3));
+        // A catch that could not be noted is no other hunt's doing.
+        let mut unwritten = before;
+        let said = |standing: &Standing, head| standing.changed(&again, head).unwrap();
+        assert!(said(&unwritten, 3).contains("Another hunt"));
+        unwritten.unwritten = Some("Permission denied".into());
+        assert!(said(&unwritten, 3).contains("written to disk: Permission denied"));
+        assert!(said(&unwritten, 4).contains("Another hunt"));
     }
 
     /// The command that meets something again names the save it was met on

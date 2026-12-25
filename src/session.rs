@@ -373,7 +373,7 @@ pub fn branch_revision(parent: &Session, name: &str, from: u64) -> Result<PathBu
     write_new(&directory.join("game.gb"), &parent.rom)?;
     write_new(&directory.join("working.sav"), &save)?;
     let manifest = Manifest {
-        schema_version: SCHEMA_VERSION,
+        schema_version: PLAIN_SCHEMA,
         session_id: name.into(),
         game_id: parent.game.id().into(),
         rom_sha256: parent.game.rom_sha256().into(),
@@ -447,7 +447,7 @@ pub fn search_copy(session: &Path, recorded: &str) -> Result<(PathBuf, String)> 
 }
 
 /// The folders of a session that are written to.
-const FOLDERS: [&str; 9] = [
+const FOLDERS: [&str; 10] = [
     "checkpoints",
     "exports",
     "finds",
@@ -456,6 +456,7 @@ const FOLDERS: [&str; 9] = [
     "ledger",
     "proofs",
     "revisions",
+    "roads",
     "routes",
 ];
 
@@ -542,13 +543,14 @@ fn claim(folder: &Path) -> Result<Claimed> {
 }
 
 impl Claimed {
-    /// An export, a keep, or a proof may be the only copy of a result. A
+    /// An export, a keep, a proof, or a recording may be the only copy. A
     /// branch with one stays until someone removes it.
     fn nothing_kept(&self) -> Result<()> {
         for (folder, what) in [
             ("exports", "an export"),
             ("keeps", "a keep"),
             ("proofs", "a proof"),
+            ("roads", "a recording"),
         ] {
             self.nothing_in(folder, what)?;
         }

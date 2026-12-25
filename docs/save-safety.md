@@ -153,7 +153,7 @@ it took, so everything about it is on disk before anything goes on:
 links, and a write through one would land anywhere. So a session does not open,
 and a branch is not settled or removed, when its `writer.lock`, a folder it
 writes to (`checkpoints`, `exports`, `finds`, `hunts`, `keeps`, `ledger`,
-`proofs`, `revisions`, `routes`), or an entry of one is a symbolic link. On
+`proofs`, `revisions`, `roads`, `routes`), or an entry of one is a symbolic link. On
 Windows junctions and all other reparse points count as links. The session's own
 folder may still be reached through a link. The search copy that a recorded
 starter names is only used, and later removed, when it is a folder beside the
