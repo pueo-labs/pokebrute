@@ -321,7 +321,9 @@ mod tests {
 
     #[test]
     fn a_worker_that_stops_answering_is_not_alive_while_its_process_remains() {
-        let worker = stand_in("silent", "exec >&-\nsleep 1");
+        // Close stdout and stay alive until stdin closes on drop, avoiding a
+        // race with a fixed sleep under parallel test load.
+        let worker = stand_in("silent", "exec >&-\nexec cat >/dev/null");
         // Another test's fork can hold the file open for writing a moment.
         let mut client = (0..50)
             .find_map(|_| {

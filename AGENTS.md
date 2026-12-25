@@ -21,8 +21,8 @@ dependency order, `docs/specification.md` for acceptance requirements, and
   background supervisor. Never hold a UI mutex during IPC, native execution,
   inference, or network waits.
 - Sources of truth: `src/`, tests, manifests, lockfiles, and git history outrank
-  prose. The Crystal Python scripts and `WIP/` are historical references, not
-  the app.
+  prose. `docs/legacy-review.md` is a historical reference, not the app (no
+  legacy Python scripts remain in the tree).
 - Agent scratch directory: `.local/` (gitignored; never store credentials).
 
 <!-- agent-baseline v1. Shared across repositories. Edit the canonical copy, not this block. -->
@@ -80,9 +80,10 @@ tests or storage locks as real gameplay or concurrent hunts.
 
 ## Repository gates
 
-- **Hosting and privacy:** Keep GitHub hosting private unless the owner changes
-  that instruction. Keep ROMs, saves, credentials, private fixtures, and local
-  evidence out of Git. Never modify the owner's original game library.
+- **Hosting and privacy:** GitHub hosting is public as of 2026-12-25. CI runs
+  only on GitHub-hosted runners and never on self-hosted runners. Keep ROMs,
+  saves, credentials, private fixtures, and local evidence out of Git, issues,
+  and pull requests. Never modify the owner's original game library.
 - **No bots authoring commits:** Do not use bots or services that author commits
   or pull requests (such as Dependabot); make dependency updates as ordinary
   commits under the repository's configured git identity.

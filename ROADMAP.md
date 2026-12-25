@@ -47,7 +47,7 @@ PokéBrute incurs no paid cloud spend: no paid APIs or model providers, no code-
 
 ### Open-source distribution
 
-PokéBrute is developed in a private repository and planned as open source when published, not a published store application. Distribution means building from source on each platform, with optional unsigned release archives later. Code signing, notarization, and installer-store work are out of scope. Dependencies stay current through ordinary commits informed by the read-only Freshness workflow; no bot authors commits or pull requests.
+PokéBrute is developed in a public open-source repository, not a published store application. Distribution means building from source on each platform, with optional unsigned release archives later. Code signing, notarization, and installer-store work are out of scope. Dependencies stay current through ordinary commits informed by the read-only Freshness workflow; no bot authors commits or pull requests.
 
 ### Played hunts and proof, recorded 2026-12-16
 

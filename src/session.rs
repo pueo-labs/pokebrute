@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
     path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
 };
 
 pub mod checkpoint;
@@ -516,24 +518,67 @@ impl std::fmt::Display for InUse {
 
 impl std::error::Error for InUse {}
 
+const LOCK_RETRY_BUDGET: Duration = Duration::from_millis(100);
+const LOCK_RETRY_STEP: Duration = Duration::from_millis(2);
+
+/// Releases the lock explicitly on drop so a child forked in another thread
+/// holding a pre-exec copy of the descriptor does not keep the session locked.
+struct WriterLock {
+    file: File,
+    locked: bool,
+}
+
+impl Drop for WriterLock {
+    fn drop(&mut self) {
+        if self.locked {
+            let _ = self.file.unlock();
+        }
+    }
+}
+
+/// Open and acquire a session's writer lock, retrying briefly when a transient
+/// holder releases it within the retry budget.
+fn acquire_writer_lock(path: &Path) -> std::result::Result<WriterLock, TryLockError> {
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(TryLockError::Error)?;
+    let deadline = Instant::now() + LOCK_RETRY_BUDGET;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => {
+                return Ok(WriterLock {
+                    file: lock,
+                    locked: true,
+                });
+            }
+            Err(TryLockError::WouldBlock) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(TryLockError::WouldBlock);
+                }
+                thread::sleep(remaining.min(LOCK_RETRY_STEP));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// A branch no worker can open: its writer lock is held here.
 struct Claimed {
     folder: PathBuf,
-    lock: File,
+    lock: WriterLock,
 }
 
 /// Take a branch's writer lock before anything in it is looked at. A worker
 /// that is still there has it.
 fn claim(folder: &Path) -> Result<Claimed> {
     no_links(folder)?;
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(folder.join("writer.lock"))?;
-    match lock.try_lock() {
-        Ok(()) => Ok(Claimed {
+    match acquire_writer_lock(&folder.join("writer.lock")) {
+        Ok(lock) => Ok(Claimed {
             folder: folder.into(),
             lock,
         }),
@@ -746,7 +791,7 @@ pub struct Session {
     pub rom: Vec<u8>,
     pub save: Vec<u8>,
     store: store::Store,
-    _lock: File,
+    _lock: WriterLock,
 }
 
 /// A directory is a session only when `session.json` is already there.
@@ -817,20 +862,14 @@ impl Session {
         let game = manifest_game(&manifest)?;
         no_links(&directory)?;
         // The manifest is valid. Only then take the writer lock.
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(directory.join("writer.lock"))
-            .map_err(|error| game::named(&directory.join("writer.lock"), error))?;
-        match lock.try_lock() {
-            Ok(()) => {}
+        let lock_path = directory.join("writer.lock");
+        let lock = match acquire_writer_lock(&lock_path) {
+            Ok(lock) => lock,
             Err(TryLockError::WouldBlock) => {
                 return Err("Session is already owned by another worker".into());
             }
-            Err(TryLockError::Error(error)) => return Err(error.into()),
-        }
+            Err(TryLockError::Error(error)) => return Err(game::named(&lock_path, error).into()),
+        };
         let rom = game::read_bounded(&directory.join("game.gb"), game::MAX_ROM_SIZE, "ROM")?;
         if Game::identify(&rom)? != game {
             return Err("Session ROM differs from its manifest".into());
@@ -1185,7 +1224,10 @@ impl Session {
             rom: vec![0; 32768],
             save: vec![0; game::SAVE_SIZE],
             store,
-            _lock: lock,
+            _lock: WriterLock {
+                file: lock,
+                locked: false,
+            },
         })
     }
 }
@@ -1928,5 +1970,139 @@ pub(crate) mod tests {
             assert!(!said.contains("os error"), "{said}");
         }
         fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opening_and_claiming_survive_concurrent_process_spawns() {
+        use std::{
+            process::Command,
+            sync::{
+                Arc,
+                atomic::{AtomicBool, AtomicUsize, Ordering},
+            },
+        };
+
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "pokebrute-lock-spawn-{}-{}",
+            std::process::id(),
+            store::unique_name().unwrap()
+        ));
+        fs::create_dir(&root).unwrap();
+        let _scratch = Scratch(root.clone());
+        let rom = root.join("rom.gb");
+        let save = root.join("save.sav");
+        fs::write(&rom, game::tests::SYNTHETIC_CRYSTAL).unwrap();
+        fs::write(&save, crystal_save(&[])).unwrap();
+        let dir = prepare(&rom, Some(&save), &root.join("sessions")).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let spawned = Arc::new(AtomicUsize::new(0));
+        let stop_child = Arc::clone(&stop);
+        let spawned_child = Arc::clone(&spawned);
+        let spawner = thread::spawn(move || {
+            while !stop_child.load(Ordering::Relaxed) {
+                let status = Command::new("true").status().unwrap();
+                assert!(status.success());
+                spawned_child.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+
+        let mut cycles = 0usize;
+        while (cycles < 500 || spawned.load(Ordering::Relaxed) < 500) && cycles < 5_000 {
+            drop(Session::open(&dir).unwrap());
+            drop(super::claim(&dir).unwrap());
+            cycles += 1;
+        }
+        stop.store(true, Ordering::Relaxed);
+        spawner.join().unwrap();
+        assert!(spawned.load(Ordering::Relaxed) >= 500);
+    }
+
+    #[test]
+    fn lock_retries_brief_holder_and_refuses_active_owner() {
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "pokebrute-lock-retry-{}-{}",
+            std::process::id(),
+            store::unique_name().unwrap()
+        ));
+        fs::create_dir(&root).unwrap();
+        let _scratch = Scratch(root.clone());
+        let rom = root.join("rom.gb");
+        let save = root.join("save.sav");
+        fs::write(&rom, game::tests::SYNTHETIC_CRYSTAL).unwrap();
+        fs::write(&save, crystal_save(&[])).unwrap();
+        let dir = prepare(&rom, Some(&save), &root.join("sessions")).unwrap();
+
+        // Held Session refuses both open and claim.
+        let held = Session::open(&dir).unwrap();
+        let err = Session::open(&dir).err().unwrap();
+        assert!(
+            err.to_string()
+                .contains("Session is already owned by another worker"),
+            "{err}"
+        );
+        let err = super::claim(&dir).err().unwrap();
+        assert!(err.is::<InUse>(), "{err}");
+        drop(held);
+
+        // Held Claimed refuses both open and claim.
+        let claimed = super::claim(&dir).unwrap();
+        let err = Session::open(&dir).err().unwrap();
+        assert!(
+            err.to_string()
+                .contains("Session is already owned by another worker"),
+            "{err}"
+        );
+        let err = super::claim(&dir).err().unwrap();
+        assert!(err.is::<InUse>(), "{err}");
+        drop(claimed);
+
+        // Brief holder released within the retry window lets open succeed.
+        let lock_path = dir.join("writer.lock");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        file.try_lock().unwrap();
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            drop(file);
+        });
+        drop(Session::open(&dir).unwrap());
+        releaser.join().unwrap();
+
+        // Brief holder released within the retry window lets claim succeed.
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        file.try_lock().unwrap();
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            drop(file);
+        });
+        drop(super::claim(&dir).unwrap());
+        releaser.join().unwrap();
     }
 }
