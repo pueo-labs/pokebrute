@@ -916,6 +916,110 @@ pub fn is_special_type(kind: u8) -> bool {
     matches!(kind, 20..=27)
 }
 
+/// Look up a move id by its display name (normalizing spaces and underscores,
+/// case-insensitively). Returns `None` when the name is unknown or ambiguous.
+pub fn find_move_id(game: Game, name: &str) -> Option<u8> {
+    let normalize = |raw: &str| {
+        raw.trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_uppercase())
+            .collect::<String>()
+    };
+    let needle = normalize(name);
+    if needle.is_empty() {
+        return None;
+    }
+    let table: &[Option<tables::MoveRow>] = match game {
+        Game::Yellow | Game::Blue | Game::Red => &tables::MOVES,
+        Game::Crystal => &battle_tables::CRYSTAL_MOVES,
+        Game::LeafGreen | Game::Emerald => &[],
+    };
+    let mut found = None;
+    for (index, row) in table.iter().enumerate() {
+        if let Some((move_name, ..)) = row
+            && normalize(move_name) == needle
+        {
+            if found.is_some() {
+                return None;
+            }
+            found = u8::try_from(index).ok();
+        }
+    }
+    found
+}
+
+/// Relative value of keeping `id` on `learner` when deciding whether to learn
+/// a newly offered level-up move. Uses the learner's own types and Physical
+/// vs Special offensive stat, STAB, accuracy, multi-hit, and two-turn cost.
+/// Accuracy-drop moves keep a small positive floor above plain stat-drop moves.
+pub fn move_keep_score(game: Game, id: u8, learner: &crate::observation::Pokemon) -> u32 {
+    let Some(data) = move_data(game, id) else {
+        return 0;
+    };
+    if UNHELPFUL.contains(&data.effect) || data.effect == "EFFECT_SNORE" {
+        return 0;
+    }
+    if matches!(
+        data.effect,
+        "ACCURACY_DOWN1_EFFECT" | "EFFECT_ACCURACY_DOWN"
+    ) {
+        return 500;
+    }
+    let power = match data.name {
+        "SEISMIC_TOSS" | "NIGHT_SHADE" => u64::from(learner.level).max(1),
+        "SONICBOOM" => 20,
+        "DRAGON_RAGE" => 40,
+        _ if data.power == 0 => return 0,
+        _ if (game == Game::Crystal && data.power == 1)
+            || matches!(
+                data.effect,
+                "SPECIAL_DAMAGE_EFFECT"
+                    | "EFFECT_STATIC_DAMAGE"
+                    | "EFFECT_LEVEL_DAMAGE"
+                    | "EFFECT_PSYWAVE"
+            ) =>
+        {
+            40
+        }
+        _ => u64::from(data.power),
+    };
+    let hits = match data.effect {
+        "EFFECT_DOUBLE_HIT"
+        | "ATTACK_TWICE_EFFECT"
+        | "EFFECT_POISON_MULTI_HIT"
+        | "TWINEEDLE_EFFECT" => 2u64,
+        "EFFECT_MULTI_HIT" | "TWO_TO_FIVE_ATTACKS_EFFECT" => 3u64,
+        _ => 1u64,
+    };
+    let two_turn = matches!(
+        data.effect,
+        "EFFECT_RAZOR_WIND"
+            | "EFFECT_SOLARBEAM"
+            | "EFFECT_SKULL_BASH"
+            | "EFFECT_SKY_ATTACK"
+            | "EFFECT_HYPER_BEAM"
+            | "CHARGE_EFFECT"
+            | "HYPER_BEAM_EFFECT"
+            | "EFFECT_FLY"
+    );
+    let attacker_types = species_types(game, learner.species_index);
+    let stab = if attacker_types.is_some_and(|types| types.contains(&data.kind)) {
+        15u64
+    } else {
+        10u64
+    };
+    let best_stat = u64::from(learner.stats.attack.max(learner.stats.special)).max(1);
+    let own_stat = if is_special_type(data.kind) {
+        u64::from(learner.stats.special).max(1)
+    } else {
+        u64::from(learner.stats.attack).max(1)
+    };
+    let score = power * hits * u64::from(data.accuracy) * stab * own_stat
+        / (best_stat * if two_turn { 20 } else { 10 });
+    score.min(u64::from(u32::MAX)) as u32
+}
+
 /// True for non-damaging moves that lower the opponent's accuracy stage
 /// (Smokescreen, Sand-Attack, Flash, Kinesis).
 pub fn is_accuracy_drop_move(game: Game, id: u8) -> bool {
@@ -1577,6 +1681,21 @@ pub(crate) mod tests {
         assert!(solar.two_turn);
         assert_eq!(solar.min_damage, 0);
         assert_eq!(solar.average_damage, 0);
+
+        // Move name lookup and learner move value scoring (#163).
+        assert_eq!(find_move_id(Game::Crystal, "FLAME WHEEL"), Some(172));
+        assert_eq!(find_move_id(Game::Crystal, "flame_wheel"), Some(172));
+        assert_eq!(find_move_id(Game::Crystal, "NOT_A_MOVE"), None);
+        assert_eq!(find_move_id(Game::Crystal, ""), None);
+        let leer_val = move_keep_score(Game::Crystal, 43, &quilava);
+        let smoke_val = move_keep_score(Game::Crystal, SMOKESCREEN, &quilava);
+        let tackle_val = move_keep_score(Game::Crystal, TACKLE, &quilava);
+        let ember_val = move_keep_score(Game::Crystal, EMBER, &quilava);
+        let flame_wheel_val = move_keep_score(Game::Crystal, 172, &quilava);
+        assert!(leer_val < smoke_val);
+        assert!(smoke_val < tackle_val);
+        assert!(tackle_val < ember_val);
+        assert!(ember_val < flame_wheel_val);
     }
 
     #[test]
