@@ -52,7 +52,7 @@ pokebrute starter-search --session DIRECTORY [--backend LIBRARY] [--attempts N] 
 pokebrute grind --session DIRECTORY [--backend LIBRARY] --target-level N [--heal-below PERCENT] [--heal-at auto|home|center] [--wild fight|flee|catch] [--max-battles N] [--save]
 pokebrute travel --session DIRECTORY [--backend LIBRARY] --to viridian-city|center|route-1 [--wild fight|flee|catch] [--save] [--trace]
 pokebrute hunt --session DIRECTORY [--map NAME] [--backend LIBRARY] [--method grass|fish|headbutt|odd-egg] [--target perfect|shiny|perfect-dvs|species:N|item:N] [--frames N] [--catch] [--checkpoint ID] [--pass-shinies] [--fresh] [--trace]
-pokebrute reach --session DIRECTORY [--backend LIBRARY] [--starter cyndaquil|totodile|chikorita] [--until grass|poke-balls|old-rod|headbutt|day-care] [--trace]
+pokebrute reach --session DIRECTORY [--backend LIBRARY] [--starter cyndaquil|totodile|chikorita] [--until grass|poke-balls|old-rod|headbutt|day-care] [--gym-level N] [--heal-below PERCENT] [--checkpoint ID] [--trace]
 pokebrute play [--session DIRECTORY | --sessions DIRECTORY] [--backend LIBRARY]
 pokebrute export --session DIRECTORY
 pokebrute recover --session DIRECTORY [--acknowledge]
@@ -90,10 +90,11 @@ cargo test --release --locked --test native_leafgreen -- --ignored
 cargo test --locked --release --no-default-features --test native_starter -- --ignored
 cargo test --locked --release --no-default-features --test native_hunt -- --ignored
 cargo test --locked --release --no-default-features --test native_journey -- --ignored
+cargo test --locked --release --no-default-features --test native_roads -- --ignored --nocapture
 cargo test --locked --release --no-default-features --test bench_throughput -- --ignored --nocapture
 ```
 
-`native_gba` requires only `.local/fixtures/{leafgreen,emerald}/`, each with `NAME.gba` and `progress.sav`. `native_leafgreen` requires only `.local/fixtures/leafgreen/leafgreen.gba`: it starts from blank flash. The other portable Rust tests require user-owned `.local/fixtures/yellow/{yellow.gb,progress.sav,early.sav}`. `native_hunt` requires only `.local/fixtures/crystal/crystal.gbc`: it starts from blank SRAM. `native_journey` and the `native_starter` grind test require only `.local/fixtures/yellow/yellow.gb` for the same reason. The native recovery test additionally requires the built bridge at the platform path above, or an explicit `POKEBRUTE_BACKEND` environment override. The storage test covers sixteen independent session directories, writer exclusion, latest-save reopen, exports, lock release, and unchanged fixtures. It does not run sixteen emulators or establish hunt throughput.
+`native_gba` requires only `.local/fixtures/{leafgreen,emerald}/`, each with `NAME.gba` and `progress.sav`. `native_leafgreen` requires only `.local/fixtures/leafgreen/leafgreen.gba`: it starts from blank flash. The other portable Rust tests require user-owned `.local/fixtures/yellow/{yellow.gb,progress.sav,early.sav}`. `native_hunt` and `native_roads` require only `.local/fixtures/crystal/crystal.gbc`: they start from blank SRAM. `native_journey` and the `native_starter` grind test require only `.local/fixtures/yellow/yellow.gb` for the same reason. The native recovery test additionally requires the built bridge at the platform path above, or an explicit `POKEBRUTE_BACKEND` environment override. The storage test covers sixteen independent session directories, writer exclusion, latest-save reopen, exports, lock release, and unchanged fixtures. It does not run sixteen emulators or establish hunt throughput.
 
 The native recovery test forces a publication failure, checks pause and stale-control rejection, verifies that failed shutdown keeps the worker usable, retries successfully, terminates/reopens a worker, corrupts a revision outside the main checksum, and verifies explicit recovery plus source protection. All modifications occur in a newly created temporary session. No physical cartridge or original library file is written.
 
@@ -460,6 +461,28 @@ Evidence on 2026-12-18 (Windows, release build, commercial Crystal ROM):
 
 Limits: the road does not buy items or use a Potion. Leaving the forest to heal when the lead is below half its HP is written and was not needed in any run. A save past Azalea Town without the Old Rod, or one that knows Headbutt outside Ilex Forest, stops with an error. Scripted tests cover the two plans, the facing table against the pret script, the teaching screens with rows the ROM showed, the refusals, the blackout rule, the people memory, the trainer's challenge, the Crystal move scores, and that Yellow's scores are unchanged. A Yellow session is refused on a sample that presses nothing. No scripted test drives a whole hop.
 
+### Roads in pieces
+
+Added on 2026-12-24 for [issue 139](https://github.com/pueo-labs/pokebrute/issues/139) (`src/road.rs`). The roads above are the same buttons as before. What is new is around them.
+
+- **A stop after each hop.** Each road has a second form (`reach_day_care_with` and the like) that takes a `Trip`. Its callback runs after each hop, once the player has the controls again, and gets the driver, so it can make a checkpoint there. When it says stop, the road returns `Went::Stopped`, not an error. Training on one route is one hop, and so is a walk across a map, whatever happens on it.
+- **Losses.** `Run` wraps the worker, reads every observation, and counts faints, lost battles, and blackouts, each with its frame and place. A battle is lost when nobody who can fight has HP left while it is open. It is also a blackout when the player is then found poorer or in another place. The first rival battle heals the party where it stands, so it counts as lost and not as a blackout. A party that falls to poison on a walk is a blackout with no lost battle.
+- **Settings.** `--gym-level` is the level the lead trains to for Falkner (default 14), and `--heal-below` is the share of HP below which it goes back to heal (default 50). The level a loss asks for is still two above the level of that loss.
+- **Memory.** The part of the road the run is on, the nurses visited, the losses the training level depends on, and the hops used are kept with a checkpoint (`Run::keep`), in `roads/` and `routes/` of the session. A restore brings all of it back, and the count and the recording with it. A checkpoint without them is refused.
+- **One recording.** `reach` records from power-on through its in-game save and names the recording in its report. `reach --checkpoint ID` goes on from there on the same recording. It says `from_blank_cartridge` only when the console was switched on with blank save memory.
+
+A road can be gone on with from any hop. Without a memory it reads the game, as before, and a game in the middle of the Mystery Egg errand now goes on with the errand, also from Cherrygrove City, Route 30, or Mr. Pokemon's house. `fetch_old_rod` alone refuses such a game, where it used to walk back into Route 30 and give up. A stop that lies behind the run is refused before any frame.
+
+Evidence on 2026-12-24 and 2026-12-25 (Linux, release build, commercial Crystal ROM, six workers at once):
+
+- Ten waits before the first press, written down before any run (0 to 117 frames in steps of 13), for each starter, from a blank cartridge to Headbutt: 30 of 30 arrived, and 15 of 15 for the first five waits. The main branch before the change arrived in the same 30, and all 30 input recordings are byte for byte the same on both. So the medians are equal too: 481,602 frames for Cyndaquil, 501,431 for Totodile, and 808,648 for Chikorita over the first five waits.
+- Losses against the screen: the 30 recordings were replayed, and a separate reader decoded the text on screen every four frames. It found 162 faints of the player's Pokemon and 152 blackouts, and the counter found the same ones in the same order. All 10 first rival battles that were lost, by the rival's own words, are counted as lost with no blackout, and the 20 that were won are not. The first version counted 164 faints: a Pokemon has 0 HP for a moment as it comes out of its Egg. The final counter was checked by replaying the recordings with a reading at least every 24 frames, not by playing the 30 roads again. No text says that a battle is lost, so the other 143 lost battles have no reading of their own to compare with.
+- `a_run_joined_from_pieces_replays_from_power_on`: 20 runs of 3 pieces in 3 worker processes, with thrown-away play before each new piece. The engine state and the save are equal byte for byte at all 60 joints when the one recording is replayed from power-on. The runs were 72,665 to 185,432 frames long, so none of them reaches Headbutt.
+- `every_hop_to_the_day_care_can_be_gone_on_from`: one Totodile run to the Day-Care made a checkpoint at each of its 89 hops. Another worker went on for up to three hops from each of them, and from the middle of the errand to the end.
+- `reach` by command: to the Poke Balls, on to the Old Rod with `--gym-level 15 --heal-below 40`, and on to Headbutt with those settings kept, 434,533 frames on one recording. A stop behind the run, an unknown checkpoint, a checkpoint without its notes, and a level of 0 were refused.
+
+Limits: the callback is asked between hops, not inside one. A walk that loses to the rival in Azalea Town is put back on that same map and walks on, so several blackouts can pass in one hop: the count has each of them, but the road's own limit of eight and its training after a loss see one, as before. A stop and a new start wait a few dozen frames to read the game again, so a run in pieces is not the same buttons as one in a single piece. A loss that begins and ends between two readings would be missed. A road that ends in an error keeps nothing by itself: a caller that wants to go on makes its checkpoints in the callback. `verify` does not read these recordings yet.
+
 ### The Odd Egg, played
 
 The Day-Care Man on Route 34 hands the Odd Egg over once, to a party with room, and asks nothing first (pret `DayCareManScript_Inside`). Which of the fourteen eggs it is comes from one random word drawn at that moment (pret `_GiveOddEgg`). So the hunt has the starter search's shape and not the wild hunt's: it is a search from a checkpoint, not a played encounter that is fled.
@@ -770,6 +793,7 @@ Reproduce counts with `cargo tree --target x86_64-pc-windows-msvc --features des
 - `src/cart.rs` and `src/serial.rs`: GB Operator commands, two-read agreement, the save write with backup and read-back, and the POSIX serial transport.
 - `src/mcp.rs`: the local MCP server, its bounded tools, and session-folder confinement.
 - `src/walk.rs`: whole-map path planning and walking over `Observation::area`, with edge goals, refused tiles, and avoided tiles.
+- `src/road.rs`: what the Crystal roads share: settings, memory, the stop after each hop, the count of losses, and what is kept with a checkpoint.
 - `src/errand.rs`: the Crystal Mystery Egg errand, chosen hop by hop from the map and the bag.
 - `src/rod.rs`: the Crystal road from Route 29 to the Old Rod on SELECT and a stop facing water.
 - `src/tree.rs`: the Crystal road from Route 32 to a lead that knows Cut and Headbutt and a stop facing a headbutt tree.
