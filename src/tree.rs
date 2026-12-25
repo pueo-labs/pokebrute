@@ -1264,6 +1264,20 @@ mod tests {
     }
 
     #[test]
+    fn the_road_can_be_stopped_where_headbutt_is_learned() {
+        let mut taught = crystal("ILEX_FOREST", 5, 29);
+        taught.party.as_mut().unwrap()[0].moves.ids[1] = HEADBUTT;
+        taught.bag.as_mut().unwrap().key_items = vec![crate::rod::OLD_ROD];
+        let mut driver = Script::new([], taught.clone());
+        let mut trip = Trip::default().on_hop(|_: &mut Script, _| Ok(road::Next::Stop));
+        let starter = crate::search::CrystalStarter::Totodile;
+        let went = reach_ilex_forest_with_headbutt_with(&mut driver, starter, &mut trip).unwrap();
+        assert_eq!(went, Went::Stopped(taught));
+        assert_eq!(trip.memory.stage(), Stage::Tree);
+        assert!(driver.presses.is_empty());
+    }
+
+    #[test]
     fn each_hop_is_counted_and_a_blackout_is_remembered_before_the_callback() {
         // From Route 33 into Azalea Town, healed and with half the money.
         let mut route = crystal("ROUTE_33", 5, 5);
