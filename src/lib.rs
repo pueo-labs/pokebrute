@@ -3,6 +3,7 @@
 #[macro_use]
 mod say;
 
+pub mod care;
 pub mod cart;
 pub mod catch;
 pub mod charts;
