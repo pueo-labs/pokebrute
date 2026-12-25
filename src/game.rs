@@ -856,13 +856,15 @@ pub fn effectiveness(game: Game, kind: u8, defender: [u8; 2]) -> u32 {
 
 /// Effects whose move the policy never picks: it faints the user, rarely
 /// hits, or needs a state the policy does not set up.
-const UNHELPFUL: [&str; 8] = [
+const UNHELPFUL: [&str; 9] = [
     "EXPLODE_EFFECT",
     "OHKO_EFFECT",
     "EFFECT_SELFDESTRUCT",
     "EFFECT_OHKO",
     "EFFECT_COUNTER",
     "EFFECT_MIRROR_COAT",
+    // It fails unless the opponent sleeps.
+    "DREAM_EATER_EFFECT",
     "EFFECT_DREAM_EATER",
     // It leaves the opponent at 1 HP, so it can never end a battle.
     "EFFECT_FALSE_SWIPE",
@@ -1121,6 +1123,15 @@ pub(crate) mod tests {
     fn crystal_saves_need_check_values_checksum_and_party_structure() {
         let mut save = vec![0u8; SAVE_SIZE];
         let at = |address: usize| bank1(address);
+        // Dream Eater needs a sleeping opponent, in both generations.
+        const DREAM_EATER: u8 = 138;
+        for game in [Game::Red, Game::Blue, Game::Yellow, Game::Crystal] {
+            assert_eq!(
+                super::move_data(game, DREAM_EATER).unwrap().name,
+                "DREAM_EATER"
+            );
+            assert_eq!(super::move_score(game, DREAM_EATER, [24, 24], [0, 0]), 0);
+        }
         save[at(0xa008)] = 99;
         save[at(0xad0f)] = 127;
         let party = at(0xa865);
