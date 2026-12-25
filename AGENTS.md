@@ -80,9 +80,10 @@ tests or storage locks as real gameplay or concurrent hunts.
 
 ## Repository gates
 
-- **Hosting and privacy:** Keep GitHub hosting private unless the owner changes
-  that instruction. Keep ROMs, saves, credentials, private fixtures, and local
-  evidence out of Git. Never modify the owner's original game library.
+- **Hosting and privacy:** GitHub hosting is public as of 2026-12-25. CI runs
+  only on GitHub-hosted runners and never on self-hosted runners. Keep ROMs,
+  saves, credentials, private fixtures, and local evidence out of Git, issues,
+  and pull requests. Never modify the owner's original game library.
 - **No bots authoring commits:** Do not use bots or services that author commits
   or pull requests (such as Dependabot); make dependency updates as ordinary
   commits under the repository's configured git identity.

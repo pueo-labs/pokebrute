@@ -114,10 +114,10 @@ The [roadmap](ROADMAP.md) has the order and the completion criteria.
 | [Backend continuity](docs/backend-continuity.md) | The pinned mGBA engine and alternatives |
 | [Gen1Recomp](docs/gen1recomp.md) and [prototype review](docs/legacy-review.md) | A planned 3D picture, and a historical track |
 
-Engineering instructions for people and agents are in [AGENTS.md](AGENTS.md). Development is hosted in the [private repository](https://github.com/pueo-labs/pokebrute).
+Engineering instructions for people and agents are in [AGENTS.md](AGENTS.md). Contribution rules are in [CONTRIBUTING.md](CONTRIBUTING.md), and vulnerability reporting is in [SECURITY.md](SECURITY.md). Development is hosted in the [public repository](https://github.com/pueo-labs/pokebrute).
 
 ## License and scope
 
 PokéBrute's original code and documentation are licensed under [Apache 2.0](LICENSE). Dependencies keep their own licenses; see [third-party notices](THIRD_PARTY_NOTICES.md). PokéBrute is unofficial and is not affiliated with, endorsed by, or sponsored by Nintendo, The Pokémon Company, Game Freak, or Creatures. Pokémon and related names belong to their respective rights holders.
 
-No ROMs, firmware, game assets, or keys are included. Use game files you are authorized to use, and follow the law and license terms where you live; owning a cartridge does not by itself permit every kind of copying or distribution. The software is provided as is, without a warranty of save recovery, cartridge compatibility, or any gameplay result. Keep your own backups before importing, experimenting, or writing to a cartridge.
+No ROMs, BIOSes, firmware, game assets, keys, or personal saves are included, and none are accepted in issues, pull requests, or security reports (see [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md)). This README is not legal advice and promises no legal immunity. Users are solely responsible for using game files they are authorized to use and complying with the law and license terms where they live; owning a cartridge does not by itself permit every kind of copying or distribution. The software is provided as is, without a warranty of save recovery, cartridge compatibility, or any gameplay result. Keep your own backups before importing, experimenting, or writing to a cartridge.

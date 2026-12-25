@@ -21,4 +21,9 @@ Select and satisfy the applicable terms, include the required disclosure, and
 collect the complete resolved dependency notices before distributing a GUI
 package. This is a release gate, not permission to remove required notices.
 Rust crates retain their upstream licenses in the Cargo source cache.
-The current private development checkout has package publishing disabled.
+Cargo package publishing is disabled (`publish = false` in `Cargo.toml`).
+
+Game memory addresses, event flag numbers, ROM hashes, and gameplay tables
+used by PokéBrute are factual references checked against public
+documentation, including the pret disassembly repositories. No upstream
+disassembly source code or text is copied into this repository.
