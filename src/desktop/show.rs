@@ -646,9 +646,26 @@ impl DotMapCanvas {
     }
 
     pub fn set_theme(&mut self, theme: ThemeKind) {
-        let palette = ShowPalette::for_theme(theme);
-        if palette != self.palette {
-            self.palette = palette;
+        let next = ShowPalette::for_theme(theme);
+        if next != self.palette {
+            let old = self.palette;
+            let pairs = [
+                (old.background, next.background),
+                (old.plot_bg, next.plot_bg),
+                (old.grid, next.grid),
+                (old.axis, next.axis),
+                (old.target_guide, next.target_guide),
+                (old.regular_dot, next.regular_dot),
+            ];
+            for pixel in self.base_pixels.as_chunks_mut::<4>().0 {
+                for &(from, to) in &pairs {
+                    if *pixel == from {
+                        *pixel = to;
+                        break;
+                    }
+                }
+            }
+            self.palette = next;
             self.dirty = true;
         }
     }
@@ -1016,6 +1033,7 @@ pub struct HuntWall {
     palette: ShowPalette,
     buffer: WallBuffer,
     slots: Arc<TileSlots>,
+    generation: u64,
     populated_slots: Vec<bool>,
     populated: usize,
     next_slot: usize,
@@ -1036,6 +1054,7 @@ impl HuntWall {
             palette,
             buffer,
             slots,
+            generation: 0,
             populated_slots: vec![false; size.count()],
             populated: 0,
             next_slot: 0,
@@ -1049,6 +1068,10 @@ impl HuntWall {
 
     pub fn slots(&self) -> Arc<TileSlots> {
         Arc::clone(&self.slots)
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     #[cfg(test)]
@@ -1138,6 +1161,7 @@ impl HuntWall {
         self.size = size;
         self.buffer = buffer;
         self.slots = Arc::new(TileSlots::new(size.count()));
+        self.generation = self.generation.wrapping_add(1);
         self.populated_slots = populated_slots;
         self.populated = populated;
         self.next_slot %= size.count();
@@ -1181,8 +1205,10 @@ impl HuntWall {
 }
 
 /// Request sent to the single optional wall-sampler worker when Wall view is open.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone)]
 pub struct WallSample {
+    pub generation: u64,
+    pub slots: Arc<TileSlots>,
     pub slot: usize,
     pub delay: u32,
     pub dvs: Dvs,
@@ -1190,7 +1216,8 @@ pub struct WallSample {
 }
 
 /// Optional background video sampler that replays real completed attempts
-/// from `base` into `TileSlots` ONLY while the Wall view is visible.
+/// from `base` into each sample's target `TileSlots` ONLY while the Wall view
+/// is visible.
 pub struct WallSampler {
     stop: Arc<AtomicBool>,
     pending: Arc<Mutex<Option<WallSample>>>,
@@ -1198,15 +1225,13 @@ pub struct WallSampler {
 }
 
 impl WallSampler {
-    #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         executable: &Path,
         backend: &Path,
         parent: &Path,
         base: &str,
-        slots: Arc<TileSlots>,
         theme: ThemeKind,
-        on_filled: Arc<Mutex<Vec<(usize, DotKind)>>>,
+        on_filled: Arc<Mutex<Vec<(u64, usize, DotKind)>>>,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let pending: Arc<Mutex<Option<WallSample>>> = Arc::new(Mutex::new(None));
@@ -1254,11 +1279,16 @@ impl WallSampler {
                     sample.dvs,
                 ) {
                     epoch = new_epoch;
-                    slots.publish(sample.slot, pixels, Some(palette.border_for(sample.kind)));
-                    on_filled
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .push((sample.slot, sample.kind));
+                    sample.slots.publish(
+                        sample.slot,
+                        pixels,
+                        Some(palette.border_for(sample.kind)),
+                    );
+                    on_filled.lock().unwrap_or_else(|p| p.into_inner()).push((
+                        sample.generation,
+                        sample.slot,
+                        sample.kind,
+                    ));
                 }
             }
             let _ = client.stop();
@@ -1274,7 +1304,9 @@ impl WallSampler {
 
     pub fn submit(&self, sample: WallSample) {
         let mut slot = self.pending.lock().unwrap_or_else(|p| p.into_inner());
-        let replace = slot.is_none_or(|current| sample.kind >= current.kind);
+        let replace = slot
+            .as_ref()
+            .is_none_or(|current| sample.kind >= current.kind);
         if replace {
             *slot = Some(sample);
         }
@@ -1333,10 +1365,10 @@ fn capture_attempt_frame(
         }
         left -= step;
     }
-    // Play a short burst of the starter dialogue and capture the rendered frame,
-    // verifying the party holds the sampled attempt's DVs once it appears.
+    // Play the starter dialogue and capture the rendered frame, publishing
+    // ONLY once the party actually holds the sampled attempt's DVs.
     let mut last_pixels = None;
-    for step in 0..16 {
+    for step in 0..48 {
         let observe = step >= 8;
         let reply = client.request(Command::Run {
             segments: vec![
@@ -1369,7 +1401,7 @@ fn capture_attempt_frame(
             return Ok((*epoch, last_pixels));
         }
     }
-    Ok((*epoch, last_pixels))
+    Ok((*epoch, None))
 }
 
 /// Shared playback state for the 1x winning-attempt replay shown on hit.
@@ -1576,8 +1608,8 @@ pub struct ShowState {
     pub replay_paused: bool,
     /// Pending dots drained off `search::Progress` on the UI timer thread.
     scratch_dots: Vec<AttemptDot>,
-    /// Tiles pushed by the optional wall sampler.
-    pub wall_filled: Arc<Mutex<Vec<(usize, DotKind)>>>,
+    /// Tiles pushed by the optional wall sampler: `(generation, slot, kind)`.
+    pub wall_filled: Arc<Mutex<Vec<(u64, usize, DotKind)>>>,
     /// Optional newest real sample forwarded to the wall sampler by `tasks`.
     pub last_sample: Option<(u32, Dvs, DotKind)>,
 }
@@ -1622,17 +1654,22 @@ impl ShowState {
         count
     }
 
-    /// Drain finished wall tiles from `TileSlots` and track populated count.
+    /// Drain finished wall tiles from `TileSlots` and track populated count,
+    /// ignoring any stale notifications from before a resize.
     pub fn absorb_wall(&mut self) -> usize {
         let updated = self.wall.drain_slots();
+        let current_gen = self.wall.generation();
         let filled: Vec<_> = self
             .wall_filled
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .drain(..)
             .collect();
-        for (slot, _kind) in filled {
-            if slot < self.wall.populated_slots.len() && !self.wall.populated_slots[slot] {
+        for (generation, slot, _kind) in filled {
+            if generation == current_gen
+                && slot < self.wall.populated_slots.len()
+                && !self.wall.populated_slots[slot]
+            {
                 self.wall.populated_slots[slot] = true;
                 self.wall.populated += 1;
             }
@@ -1645,7 +1682,14 @@ impl ShowState {
     }
 
     pub fn set_wall_size(&mut self, size: WallSize) {
+        if size == self.wall.size() {
+            return;
+        }
         self.wall.resize(size);
+        self.wall_filled
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
     }
 
     pub fn set_theme(&mut self, theme: ThemeKind) {
@@ -1752,6 +1796,70 @@ mod tests {
         show.set_wall_size(WallSize::S12);
         assert_eq!(show.wall.layout().count, 12);
         assert_eq!(show.wall.populated(), 4);
+    }
+
+    #[test]
+    fn wall_resize_routes_new_samples_and_ignores_stale_generation() {
+        let mut show = ShowState::new(
+            Game::Crystal,
+            Some(search::Target::perfect(Game::Crystal)),
+            ThemeKind::Night,
+        );
+        let old_gen = show.wall.generation();
+        let old_slots = show.wall.slots();
+        let tile = vec![140u8; 160 * 144 * 4];
+
+        // Resize before an in-flight old-generation sample completes.
+        show.set_wall_size(WallSize::S12);
+        let new_gen = show.wall.generation();
+        assert_ne!(old_gen, new_gen);
+        old_slots.publish(0, tile.clone(), None);
+        show.wall_filled
+            .lock()
+            .unwrap()
+            .push((old_gen, 0, DotKind::Regular));
+        assert_eq!(show.absorb_wall(), 0);
+        assert_eq!(show.wall.populated(), 0);
+
+        // New-generation sample lands on the resized TileSlots and updates count.
+        show.wall.slots().publish(1, tile, None);
+        show.wall_filled
+            .lock()
+            .unwrap()
+            .push((new_gen, 1, DotKind::Best));
+        assert_eq!(show.absorb_wall(), 1);
+        assert_eq!(show.wall.populated(), 1);
+    }
+
+    #[test]
+    fn dot_map_set_theme_remaps_backdrop_and_existing_dots() {
+        let mut map = DotMapCanvas::new(Game::Crystal, None, ThemeKind::Night);
+        let dot = AttemptDot {
+            delay: 7,
+            dvs: dv(5, 5, 5, 5),
+            shiny: false,
+        };
+        map.plot(dot);
+        let (dx, dy) = map.dot_coords(&dot.dvs, dot.delay);
+        let dot_off = ((dy * DOT_WIDTH + dx) * 4) as usize;
+        assert_eq!(
+            &map.base_pixels[0..4],
+            &ShowPalette::for_theme(ThemeKind::Night).background
+        );
+        assert_eq!(
+            &map.base_pixels[dot_off..dot_off + 4],
+            &ShowPalette::for_theme(ThemeKind::Night).regular_dot
+        );
+
+        map.set_theme(ThemeKind::Light);
+        assert_eq!(
+            &map.base_pixels[0..4],
+            &ShowPalette::for_theme(ThemeKind::Light).background
+        );
+        assert_eq!(
+            &map.base_pixels[dot_off..dot_off + 4],
+            &ShowPalette::for_theme(ThemeKind::Light).regular_dot
+        );
     }
 
     #[test]

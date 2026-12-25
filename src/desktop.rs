@@ -671,6 +671,61 @@ fn answer(state: &mut State, choice: Choice) {
     }
 }
 
+/// Validate the editable Keep Card nickname before committing `Choice::Keep`,
+/// so an invalid edit leaves the Keep Card open instead of stopping the hunt.
+fn try_keep_result(state: &mut State, raw_nickname: &str) {
+    match show::sanitize_nickname(raw_nickname) {
+        Ok(clean) => {
+            state.hunt_nickname = clean;
+            state
+                .activity
+                .facts
+                .retain(|fact| !fact.starts_with("Invalid nickname:"));
+            answer(state, Choice::Keep);
+        }
+        Err(error) => {
+            let line = format!("Invalid nickname: {error}");
+            state
+                .activity
+                .facts
+                .retain(|fact| !fact.starts_with("Invalid nickname:"));
+            state.activity.facts.push(line);
+        }
+    }
+}
+
+fn handle_takeover_key(state: &mut State) {
+    state.bump_intent();
+    if state.task_running || state.hunting {
+        state.owner = Owner::Manual;
+    }
+}
+
+fn handle_key_input(state: &mut State, keys: i32, down: bool) {
+    // During the starter hunt show or result choice, stray game keys
+    // must never stop the hunt or dismiss a find. Only Stop search or
+    // pressing T takes control back.
+    if state.choosing || state.hunting {
+        return;
+    }
+    state.input_seen = true;
+    if down {
+        state.bump_intent();
+    }
+    if down && state.task_running {
+        // Any key takes the controller back immediately.
+        state.owner = Owner::Manual;
+    }
+    if state.failed || state.closed || state.owner != Owner::Manual {
+        return;
+    }
+    if down {
+        state.keys |= keys as u8;
+    } else {
+        state.keys &= !(keys as u8);
+    }
+}
+
 fn connect(app: &App, state: &Arc<Mutex<State>>, game: Game, session: &Path) {
     let shared = |f: fn(&mut State)| {
         let state = Arc::clone(state);
@@ -701,12 +756,7 @@ fn connect(app: &App, state: &Arc<Mutex<State>>, game: Game, session: &Path) {
             state.owner = Owner::Manual;
         }
     }));
-    app.on_takeover_key(shared(|state| {
-        state.bump_intent();
-        if state.task_running || state.hunting {
-            state.owner = Owner::Manual;
-        }
-    }));
+    app.on_takeover_key(shared(handle_takeover_key));
     {
         let state = Arc::clone(state);
         app.on_set_show_view(move |index| {
@@ -767,10 +817,11 @@ fn connect(app: &App, state: &Arc<Mutex<State>>, game: Game, session: &Path) {
         let weak = app.as_weak();
         app.on_keep_result(move || {
             let mut state = state.lock().unwrap();
-            if let Some(app) = weak.upgrade() {
-                state.hunt_nickname = app.get_hunt_nickname().to_string();
-            }
-            answer(&mut state, Choice::Keep);
+            let raw = weak
+                .upgrade()
+                .map(|app| app.get_hunt_nickname().to_string())
+                .unwrap_or_else(|| state.hunt_nickname.clone());
+            try_keep_result(&mut state, &raw);
         });
     }
     app.on_search_more(shared(|state| answer(state, Choice::More)));
@@ -798,29 +849,7 @@ fn connect(app: &App, state: &Arc<Mutex<State>>, game: Game, session: &Path) {
     {
         let state = Arc::clone(state);
         app.on_key_input(move |keys, down| {
-            let mut state = state.lock().unwrap();
-            // During the starter hunt show or result choice, stray game keys
-            // must never stop the hunt or dismiss a find. Only Stop search or
-            // pressing T takes control back.
-            if state.choosing || state.hunting {
-                return;
-            }
-            state.input_seen = true;
-            if down {
-                state.bump_intent();
-            }
-            if down && state.task_running {
-                // Any key takes the controller back immediately.
-                state.owner = Owner::Manual;
-            }
-            if state.failed || state.closed || state.owner != Owner::Manual {
-                return;
-            }
-            if down {
-                state.keys |= keys as u8;
-            } else {
-                state.keys &= !(keys as u8);
-            }
+            handle_key_input(&mut state.lock().unwrap(), keys, down);
         });
     }
     {
@@ -2388,26 +2417,72 @@ mod tests {
     }
 
     #[test]
+    fn keep_result_rejects_invalid_nickname_without_closing_keep_card() {
+        let mut state = State::new();
+        state.choosing = true;
+        state.panel = Some("result");
+        state.activity.facts = vec!["Proof ready".into()];
+
+        try_keep_result(&mut state, "Bad@Name");
+        assert!(state.choosing);
+        assert!(state.choice.is_none());
+        assert_eq!(state.panel, Some("result"));
+        assert!(
+            state
+                .activity
+                .facts
+                .iter()
+                .any(|fact| fact.starts_with("Invalid nickname:"))
+        );
+
+        try_keep_result(&mut state, "ABCDEFGHIJK");
+        assert!(state.choosing);
+        assert!(state.choice.is_none());
+        assert_eq!(
+            state
+                .activity
+                .facts
+                .iter()
+                .filter(|fact| fact.starts_with("Invalid nickname:"))
+                .count(),
+            1
+        );
+
+        try_keep_result(&mut state, "  Ember ");
+        assert_eq!(state.hunt_nickname, "Ember");
+        assert_eq!(state.choice, Some(Choice::Keep));
+        assert!(
+            !state
+                .activity
+                .facts
+                .iter()
+                .any(|fact| fact.starts_with("Invalid nickname:"))
+        );
+    }
+
+    #[test]
     fn key_input_does_not_cancel_hunt_while_takeover_key_does() {
-        let app = App::new().unwrap();
-        let state = Arc::new(Mutex::new(State::new()));
-        {
-            let mut guard = state.lock().unwrap();
-            guard.owner = Owner::Agent;
-            guard.task_running = true;
-            guard.hunting = true;
-        }
-        connect(&app, &state, Game::Crystal, Path::new("/tmp/nonexistent"));
-        // Game keys (A=1, B=2, Start=8, Up=64) must be ignored during a hunt.
+        let mut state = State::new();
+        state.owner = Owner::Agent;
+        state.task_running = true;
+        state.hunting = true;
+        // Game keys (A=1, B=2, Select=4, Start=8, D-pad) must be ignored during a hunt.
         for key in [1, 2, 4, 8, 16, 32, 64, 128] {
-            app.invoke_key_input(key, true);
-            app.invoke_key_input(key, false);
+            handle_key_input(&mut state, key, true);
+            handle_key_input(&mut state, key, false);
         }
-        assert_eq!(state.lock().unwrap().owner, Owner::Agent);
-        assert!(state.lock().unwrap().hunting);
-        // T takeover explicitly returns ownership to Manual.
-        app.invoke_takeover_key();
-        assert_eq!(state.lock().unwrap().owner, Owner::Manual);
+        assert_eq!(state.owner, Owner::Agent);
+        assert!(state.hunting);
+        assert_eq!(state.keys, 0);
+        // Non-hunt co-play still takes over on any game key.
+        state.hunting = false;
+        handle_key_input(&mut state, 1, true);
+        assert_eq!(state.owner, Owner::Manual);
+        // T takeover explicitly returns ownership to Manual during a hunt.
+        state.owner = Owner::Agent;
+        state.hunting = true;
+        handle_takeover_key(&mut state);
+        assert_eq!(state.owner, Owner::Manual);
     }
 
     /// Attempts that produced no readable DVs still count as finished. With

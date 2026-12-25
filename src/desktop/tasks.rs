@@ -1142,6 +1142,7 @@ fn run_hunt(
                     let wall_info = guard.show.as_mut().map(|show| {
                         let wants_wall = show.view == show::ShowView::Wall;
                         let sample = show.last_sample.take();
+                        let generation = show.wall.generation();
                         let slots = show.wall.slots();
                         let slot_idx = if wants_wall && sample.is_some() {
                             Some(show.wall.next_slot())
@@ -1149,18 +1150,17 @@ fn run_hunt(
                             None
                         };
                         let filled = Arc::clone(&show.wall_filled);
-                        (wants_wall, sample, slot_idx, slots, filled)
+                        (wants_wall, sample, generation, slot_idx, slots, filled)
                     });
                     (stop, wall_info)
                 };
-                if let Some((wants_wall, sample, slot_idx, slots, filled)) = wall_info {
+                if let Some((wants_wall, sample, generation, slot_idx, slots, filled)) = wall_info {
                     if wants_wall && wall_sampler.is_none() {
                         wall_sampler = Some(show::WallSampler::spawn(
                             files.program,
                             files.backend,
                             files.session,
                             &base,
-                            slots,
                             theme,
                             filled,
                         ));
@@ -1171,6 +1171,8 @@ fn run_hunt(
                         (wall_sampler.as_ref(), sample, slot_idx)
                     {
                         sampler.submit(show::WallSample {
+                            generation,
+                            slots,
                             slot,
                             delay,
                             dvs,
