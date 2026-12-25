@@ -3,6 +3,7 @@ mod gamepad;
 mod library;
 mod notify;
 pub(crate) mod replay;
+mod show;
 mod start;
 mod tasks;
 mod theme;
@@ -67,7 +68,7 @@ enum Choice {
 }
 
 /// What the player chose in the starter search form.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct HuntRequest {
     target: Option<search::Target>,
     starter: search::CrystalStarter,
@@ -75,6 +76,7 @@ struct HuntRequest {
     kanto: search::KantoStarter,
     attempts: u32,
     workers: usize,
+    nickname: String,
     generation: u64,
 }
 
@@ -144,6 +146,18 @@ struct State {
     choosing: bool,
     /// The result shown is an earlier one, opened from Hand over.
     reviewing: bool,
+    /// A starter search is active (live hunt, hit replay, or keep card).
+    /// Game keys and gamepad buttons must not stop the hunt accidentally;
+    /// only the explicit Stop button or pressing T takes control back.
+    hunting: bool,
+    /// Live starter-hunt show state (dot map, wall, replay caption, keep card).
+    show: Option<show::ShowState>,
+    /// Shared controls for the active 1x winning-attempt replay, when running.
+    replay_control: Option<Arc<Mutex<show::WinningReplayState>>>,
+    /// Active starter name shown on dot hover tooltips.
+    hunt_species: String,
+    /// Latest nickname typed in the pre-hunt setup or find keep-card.
+    hunt_nickname: String,
     /// Keep the recorded result (tagged with the intent generation).
     keep_requested: Option<u64>,
     events: VecDeque<(Instant, String)>,
@@ -217,6 +231,11 @@ impl State {
             choice: None,
             choosing: false,
             reviewing: false,
+            hunting: false,
+            show: None,
+            replay_control: None,
+            hunt_species: String::new(),
+            hunt_nickname: String::new(),
             keep_requested: None,
             events: VecDeque::new(),
             team: None,
@@ -500,6 +519,14 @@ fn play(session: &Path, backend: &Path, theme: ThemeKind, checkpoint: Option<&st
     app.set_tasks_supported(!game.gen3());
     app.set_choose_starter(matches!(game, Game::Crystal | Game::Blue | Game::Red));
     app.set_kanto_starters(game.red_or_blue());
+    app.set_nickname_note(
+        if game == Game::Crystal {
+            "Crystal: typed on the game's keyboard after the roll. Blank keeps the default name."
+        } else {
+            "Optional nickname field; blank keeps the game's default name."
+        }
+        .into(),
+    );
     let state = Arc::new(Mutex::new(State::new()));
     {
         let mut state = state.lock().unwrap();
@@ -644,6 +671,61 @@ fn answer(state: &mut State, choice: Choice) {
     }
 }
 
+/// Validate the editable Keep Card nickname before committing `Choice::Keep`,
+/// so an invalid edit leaves the Keep Card open instead of stopping the hunt.
+fn try_keep_result(state: &mut State, raw_nickname: &str) {
+    match show::sanitize_nickname(raw_nickname) {
+        Ok(clean) => {
+            state.hunt_nickname = clean;
+            state
+                .activity
+                .facts
+                .retain(|fact| !fact.starts_with("Invalid nickname:"));
+            answer(state, Choice::Keep);
+        }
+        Err(error) => {
+            let line = format!("Invalid nickname: {error}");
+            state
+                .activity
+                .facts
+                .retain(|fact| !fact.starts_with("Invalid nickname:"));
+            state.activity.facts.push(line);
+        }
+    }
+}
+
+fn handle_takeover_key(state: &mut State) {
+    state.bump_intent();
+    if state.task_running || state.hunting {
+        state.owner = Owner::Manual;
+    }
+}
+
+fn handle_key_input(state: &mut State, keys: i32, down: bool) {
+    // During the starter hunt show or result choice, stray game keys
+    // must never stop the hunt or dismiss a find. Only Stop search or
+    // pressing T takes control back.
+    if state.choosing || state.hunting {
+        return;
+    }
+    state.input_seen = true;
+    if down {
+        state.bump_intent();
+    }
+    if down && state.task_running {
+        // Any key takes the controller back immediately.
+        state.owner = Owner::Manual;
+    }
+    if state.failed || state.closed || state.owner != Owner::Manual {
+        return;
+    }
+    if down {
+        state.keys |= keys as u8;
+    } else {
+        state.keys &= !(keys as u8);
+    }
+}
+
 fn connect(app: &App, state: &Arc<Mutex<State>>, game: Game, session: &Path) {
     let shared = |f: fn(&mut State)| {
         let state = Arc::clone(state);
@@ -674,7 +756,74 @@ fn connect(app: &App, state: &Arc<Mutex<State>>, game: Game, session: &Path) {
             state.owner = Owner::Manual;
         }
     }));
-    app.on_keep_result(shared(|state| answer(state, Choice::Keep)));
+    app.on_takeover_key(shared(handle_takeover_key));
+    {
+        let state = Arc::clone(state);
+        app.on_set_show_view(move |index| {
+            let mut state = state.lock().unwrap();
+            if let Some(show) = state.show.as_mut() {
+                show.set_view(show::ShowView::from_index(index));
+            }
+        });
+    }
+    {
+        let state = Arc::clone(state);
+        app.on_set_show_wall_size(move |index| {
+            let mut state = state.lock().unwrap();
+            if let Some(show) = state.show.as_mut() {
+                show.set_wall_size(show::WallSize::from_index(index));
+            }
+        });
+    }
+    {
+        let state = Arc::clone(state);
+        app.on_show_inspect(move |nx, ny| {
+            let mut state = state.lock().unwrap();
+            let species = state.hunt_species.clone();
+            if let Some(show) = state.show.as_mut() {
+                show.hover_text = show
+                    .dot_map
+                    .inspect_at(nx, ny, &species)
+                    .unwrap_or_else(|| {
+                        "Point at any dot to see which starter and try it was.".into()
+                    });
+            }
+        });
+    }
+    {
+        let state = Arc::clone(state);
+        app.on_toggle_replay_pause(move || {
+            let control = state.lock().unwrap().replay_control.clone();
+            if let Some(control) = control {
+                let mut replay = control.lock().unwrap();
+                if !(replay.finished && replay.paused) {
+                    replay.paused = !replay.paused;
+                }
+            }
+        });
+    }
+    {
+        let state = Arc::clone(state);
+        app.on_cycle_replay_speed(move || {
+            let control = state.lock().unwrap().replay_control.clone();
+            if let Some(control) = control {
+                let mut replay = control.lock().unwrap();
+                replay.speed = replay.speed.cycle();
+            }
+        });
+    }
+    {
+        let state = Arc::clone(state);
+        let weak = app.as_weak();
+        app.on_keep_result(move || {
+            let mut state = state.lock().unwrap();
+            let raw = weak
+                .upgrade()
+                .map(|app| app.get_hunt_nickname().to_string())
+                .unwrap_or_else(|| state.hunt_nickname.clone());
+            try_keep_result(&mut state, &raw);
+        });
+    }
     app.on_search_more(shared(|state| answer(state, Choice::More)));
     app.on_later_result(shared(|state| answer(state, Choice::Later)));
     app.on_force_close(shared(|state| {
@@ -700,26 +849,7 @@ fn connect(app: &App, state: &Arc<Mutex<State>>, game: Game, session: &Path) {
     {
         let state = Arc::clone(state);
         app.on_key_input(move |keys, down| {
-            let mut state = state.lock().unwrap();
-            if state.choosing {
-                return;
-            }
-            state.input_seen = true;
-            if down {
-                state.bump_intent();
-            }
-            if down && state.task_running {
-                // Any key takes the controller back immediately.
-                state.owner = Owner::Manual;
-            }
-            if state.failed || state.closed || state.owner != Owner::Manual {
-                return;
-            }
-            if down {
-                state.keys |= keys as u8;
-            } else {
-                state.keys &= !(keys as u8);
-            }
+            handle_key_input(&mut state.lock().unwrap(), keys, down);
         });
     }
     {
@@ -730,8 +860,12 @@ fn connect(app: &App, state: &Arc<Mutex<State>>, game: Game, session: &Path) {
                 return;
             };
             let mut state = state.lock().unwrap();
-            state.theme = state.theme.next();
-            theme::apply(&app, state.theme);
+            let theme = state.theme.next();
+            state.theme = theme;
+            if let Some(show) = state.show.as_mut() {
+                show.set_theme(theme);
+            }
+            theme::apply(&app, theme);
         });
     }
     {
@@ -829,15 +963,24 @@ fn connect(app: &App, state: &Arc<Mutex<State>>, game: Game, session: &Path) {
                 .and_then(|index| BUDGETS.get(index).copied())
                 .unwrap_or(BUDGETS[1]);
             let workers = usize::try_from(app.get_hunt_workers().clamp(1, 16)).unwrap_or(1);
+            let nickname = app.get_hunt_nickname().trim().to_owned();
+            if let Err(error) = show::sanitize_nickname(&nickname) {
+                let mut state = state.lock().unwrap();
+                state.activity = Activity::idle("Check the nickname", &error.to_string());
+                state.panel = Some("search-setup");
+                return;
+            }
             let mut state = state.lock().unwrap();
             if !state.task_running && !state.failed && !state.recovering && !state.closed {
                 let generation = state.intent_generation;
+                state.hunt_nickname = nickname.clone();
                 state.hunt_requested = Some(HuntRequest {
                     target,
                     starter,
                     kanto,
                     attempts,
                     workers,
+                    nickname,
                     generation,
                 });
             }
@@ -896,22 +1039,31 @@ fn search_activity(hunt: &HuntView, title: &str) -> Activity {
         hunt.workers
     )];
     if hunt.shiny {
-        let (odds, label, what) = if hunt.perfect_shiny {
-            (65_536.0f64, "65,536", "the perfect shiny")
+        let target = if hunt.perfect_shiny {
+            Some(search::Target::perfect(Game::Crystal))
         } else {
-            (8_192.0f64, "8,192", "a shiny")
+            Some(search::Target {
+                attack: 0,
+                defense: 0,
+                speed: 0,
+                special: 0,
+                shiny: true,
+            })
         };
-        if total_readable > 0 {
-            let chance = 1.0 - (1.0 - 1.0 / odds).powf(f64::from(total_readable));
-            facts.push(format!(
-                "Game-rule baseline: 1 in {label} per attempt. Assuming independent uniform trials, {} readable attempts would find {what} in {:.0}% of searches; timings may not be independent.",
-                thousands(u64::from(total_readable)),
-                100.0 * chance
-            ));
-        } else {
-            facts.push(format!(
-                "Game-rule baseline: 1 in {label} per attempt. Unreadable attempts are not confirmed non-shinies."
-            ));
+        if let Some((odds, what)) = show::odds_denominator(target, Game::Crystal) {
+            let label = thousands(odds);
+            if total_readable > 0 {
+                let chance = show::cumulative_odds(u64::from(total_readable), odds);
+                facts.push(format!(
+                    "Game-rule baseline: 1 in {label} per attempt. Assuming independent uniform trials, {} readable attempts would find {what} in {:.0}% of searches; timings may not be independent.",
+                    thousands(u64::from(total_readable)),
+                    100.0 * chance
+                ));
+            } else {
+                facts.push(format!(
+                    "Game-rule baseline: 1 in {label} per attempt. Unreadable attempts are not confirmed non-shinies."
+                ));
+            }
         }
     }
     if total_unreadable > 0 {
@@ -976,7 +1128,7 @@ fn search_activity(hunt: &HuntView, title: &str) -> Activity {
     };
     Activity {
         title: title.to_owned(),
-        text: "Background copies of your game are trying different timings. Any key or Stop search ends it.".into(),
+        text: "Background copies of your game are trying different timings. Press Stop search or T to end it; game keys do not stop the hunt.".into(),
         progress: Some((progress_fraction, progress_label)),
         facts,
         stats,
@@ -991,6 +1143,125 @@ fn render(app: &App, state: &mut State, game: Game, shown: &mut Shown) {
         let buffer =
             SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&pixels, width as u32, height as u32);
         app.set_game_image(Image::from_rgba8(buffer));
+    }
+    if let Some(hunt) = state.hunt.as_ref() {
+        let progress = Arc::clone(&hunt.progress);
+        if let Some(show) = state.show.as_mut() {
+            show.absorb_dots(&progress);
+            show.absorb_wall();
+        }
+    }
+    let total_tries = state
+        .hunt
+        .as_ref()
+        .map(|hunt| u64::from(hunt.prior_finished + hunt.progress.finished.load(Ordering::Relaxed)))
+        .or_else(|| state.show.as_ref().map(|show| show.dot_map.total_plotted))
+        .unwrap_or(0);
+    if let Some(replay_control) = state.replay_control.clone() {
+        let mut replay = replay_control.lock().unwrap();
+        let pixels = replay.pixels.take();
+        let caption = replay.caption();
+        let badge = replay.mode_badge();
+        let paused = replay.paused;
+        let speed = replay.speed;
+        drop(replay);
+        if let Some(pixels) = pixels {
+            let (width, height) = game.platform().screen();
+            let buffer = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
+                &pixels,
+                width as u32,
+                height as u32,
+            );
+            app.set_game_image(Image::from_rgba8_premultiplied(buffer));
+        }
+        if let Some(show) = state.show.as_mut() {
+            show.replay_caption = caption;
+            show.replay_badge = badge;
+            show.replay_paused = paused;
+            show.replay_speed = speed;
+        }
+    }
+    if let Some(show) = state.show.as_mut() {
+        app.set_show_active(show.active);
+        app.set_show_view(show.view.index());
+        app.set_show_wall_size(show.wall.size().index());
+        let phase_code = match show.phase {
+            show::ShowPhase::Idle => 0,
+            show::ShowPhase::Hunting => 1,
+            show::ShowPhase::Replay => 2,
+            show::ShowPhase::KeepCard => 3,
+        };
+        app.set_show_phase(phase_code);
+        app.set_show_hover_text(show.hover_text.clone().into());
+        app.set_show_wall_label(show.wall_label(total_tries).into());
+        app.set_show_replay_badge(show.replay_badge.into());
+        app.set_show_replay_caption(show.replay_caption.clone().into());
+        app.set_show_replay_paused(show.replay_paused);
+        app.set_show_replay_speed(show.replay_speed.label().into());
+        if let Some(card) = &show.keep_card {
+            let title = if card.shiny {
+                format!("A shiny {}!", card.species)
+            } else if card.target_met {
+                format!("{} found!", card.species)
+            } else {
+                format!("Best {} found", card.species)
+            };
+            app.set_show_celebration_title(title.into());
+            app.set_show_celebration_subtitle(
+                format!(
+                    "{}  |  {} tries  |  {}  |  {}",
+                    card.rarity,
+                    thousands(card.tries),
+                    show::format_duration(card.elapsed),
+                    card.hand_estimate
+                )
+                .into(),
+            );
+        }
+        let misses: Vec<String> = show
+            .dot_map
+            .near_misses
+            .iter()
+            .map(|miss| {
+                format!(
+                    "#{}: {}/{}/{}/{} - {}",
+                    thousands(u64::from(miss.delay)),
+                    miss.dvs.attack,
+                    miss.dvs.defense,
+                    miss.dvs.speed,
+                    miss.dvs.special,
+                    miss.reason
+                )
+            })
+            .collect();
+        app.set_show_near_misses(strings(&misses));
+        if show.phase == show::ShowPhase::Hunting {
+            match show.view {
+                show::ShowView::DotMap => {
+                    let w = show.dot_map.width();
+                    let h = show.dot_map.height();
+                    if let Some(pixels) = show.dot_map.pixels_if_dirty() {
+                        let buffer =
+                            SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(pixels, w, h);
+                        app.set_show_dot_image(Image::from_rgba8(buffer));
+                    }
+                }
+                show::ShowView::Wall => {
+                    if show.wall.take_dirty() {
+                        let layout = show.wall.layout();
+                        let buffer = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
+                            show.wall.pixels(),
+                            layout.width,
+                            layout.height,
+                        );
+                        app.set_show_wall_image(Image::from_rgba8_premultiplied(buffer));
+                    }
+                }
+            }
+        }
+    } else {
+        app.set_show_active(false);
+        app.set_show_phase(0);
     }
     if let Some(panel) = state.panel.take() {
         app.set_panel(panel.into());
@@ -1957,6 +2228,261 @@ mod tests {
         click(678.0, 115.0);
         assert!(!app.get_library_open(), "Close shuts the library");
         assert_eq!(asked.get(), 1);
+    }
+
+    /// Render the three starter-hunt show screens offscreen with synthetic
+    /// sample frames only (no copyrighted game frames or sprites).
+    #[test]
+    #[ignore = "Writes offscreen show renders for visual inspection"]
+    fn render_show_offscreen() {
+        use slint::platform::{
+            Platform, WindowAdapter,
+            software_renderer::{MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType},
+        };
+        use std::rc::Rc;
+        struct Offscreen(Rc<MinimalSoftwareWindow>);
+        impl Platform for Offscreen {
+            fn create_window_adapter(
+                &self,
+            ) -> std::result::Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+                Ok(self.0.clone())
+            }
+        }
+        let (width, height) = (1120u32, 700u32);
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        slint::platform::set_platform(Box::new(Offscreen(window.clone()))).unwrap();
+        let app = App::new().unwrap();
+        window
+            .window()
+            .set_size(slint::PhysicalSize::new(width, height));
+        app.show().unwrap();
+        let out = std::env::var_os("POKEBRUTE_RENDER_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join(".local/renders"));
+        std::fs::create_dir_all(&out).unwrap();
+
+        let target = Some(search::Target::perfect(Game::Crystal));
+        let mut show = show::ShowState::new(Game::Crystal, target, ThemeKind::Night);
+        let progress = Arc::new({
+            let mut p = search::Progress::default();
+            p.enable_dots();
+            p
+        });
+        for i in 0..4_000u32 {
+            let h = i.wrapping_mul(2_654_435_761);
+            let a = ((h >> 28) & 0x0f) as u8;
+            let d = ((h >> 20) & 0x0f) as u8;
+            let s = ((h >> 12) & 0x0f) as u8;
+            let sp = ((h >> 4) & 0x0f) as u8;
+            progress.offer(
+                target,
+                i,
+                pokebrute::game::Dvs::from_packed([(a << 4) | d, (s << 4) | sp]),
+            );
+        }
+        // Add clear near-miss and best-so-far sample points.
+        let near = pokebrute::game::Dvs::from_packed([0xea, 0xaa]);
+        let parity_miss = pokebrute::game::Dvs::from_packed([0xda, 0xaa]);
+        progress.offer(target, 12_044, parity_miss);
+        progress.offer(target, 16_090, near);
+        show.absorb_dots(&progress);
+        show.hover_text = "Try #16,090: Cyndaquil, DVs 14/10/10/10 (shiny)".into();
+
+        // Fill 4 synthetic tiles for the wall view (pure geometric gradient).
+        let synth_tile = |seed: u8| -> Vec<u8> {
+            let mut px = Vec::with_capacity(160 * 144 * 4);
+            for y in 0..144u32 {
+                for x in 0..160u32 {
+                    let stripe = ((x / 16) + (y / 16)) % 2 == 0;
+                    let r = seed.wrapping_add((x / 2) as u8);
+                    let g = if stripe {
+                        90u8.wrapping_add((y / 3) as u8)
+                    } else {
+                        54
+                    };
+                    let b = 80u8.wrapping_add(seed / 2);
+                    px.extend_from_slice(&[r, g, b, 255]);
+                }
+            }
+            px
+        };
+        show.wall
+            .put_tile(0, synth_tile(20), show::DotKind::Regular);
+        show.wall
+            .put_tile(1, synth_tile(60), show::DotKind::Regular);
+        show.wall
+            .put_tile(2, synth_tile(110), show::DotKind::NearMiss);
+        show.wall.put_tile(3, synth_tile(180), show::DotKind::Best);
+
+        let write_ppm = |name: &str, app: &App, window: &MinimalSoftwareWindow| {
+            let _ = app;
+            slint::platform::update_timers_and_animations();
+            std::thread::sleep(Duration::from_millis(200));
+            slint::platform::update_timers_and_animations();
+            window.request_redraw();
+            let mut buffer = vec![PremultipliedRgbaColor::default(); (width * height) as usize];
+            window.draw_if_needed(|renderer| {
+                renderer.render(&mut buffer, width as usize);
+            });
+            let mut ppm = format!("P6\n{width} {height}\n255\n").into_bytes();
+            ppm.extend(buffer.iter().flat_map(|p| [p.red, p.green, p.blue]));
+            std::fs::write(out.join(name), ppm).unwrap();
+        };
+
+        // 1. Dot-map view.
+        progress.finished.store(43_118, Ordering::Relaxed);
+        progress.readable.store(43_118, Ordering::Relaxed);
+        progress.workers.store(12, Ordering::Relaxed);
+        progress.offer(target, 16_090, near);
+        let mut state = State::new();
+        state.theme = ThemeKind::Night;
+        state.owner = Owner::Agent;
+        state.task_running = true;
+        state.hunting = true;
+        state.panel = Some("task");
+        state.player = Some("SAMPLE".into());
+        state.location = Some("Lab".into());
+        state.hunt_species = "Cyndaquil".into();
+        state.activity.title = "Searching for Cyndaquil".into();
+        state.show = Some(show);
+        state.hunt = Some(HuntView {
+            progress,
+            started: Instant::now() - Duration::from_secs(65),
+            prior_time: Duration::ZERO,
+            attempts: 60_000,
+            shiny: true,
+            perfect_shiny: true,
+            workers: 12,
+            prior_finished: 0,
+            prior_readable: 0,
+            prior_unreadable: 0,
+            batch: 1,
+        });
+        theme::apply(&app, ThemeKind::Night);
+        app.set_shiny_supported(true);
+        app.set_choose_starter(true);
+        render(&app, &mut state, Game::Crystal, &mut Shown::default());
+        write_ppm("show-dot-map.ppm", &app, &window);
+
+        // 2. Wall view (24 tiles, labelled "4 of 43,118 tries").
+        state.show.as_mut().unwrap().set_view(show::ShowView::Wall);
+        state
+            .show
+            .as_mut()
+            .unwrap()
+            .wall
+            .resize(show::WallSize::S24);
+        render(&app, &mut state, Game::Crystal, &mut Shown::default());
+        write_ppm("show-wall-24.ppm", &app, &window);
+
+        // 3. Hit celebration / Keep card with 1x replay badge and editable nickname.
+        let perfect_shiny = pokebrute::game::Dvs::from_packed([0xfa, 0xaa]);
+        state.hunt = None;
+        state.panel = Some("result");
+        state.pixels = Some(synth_tile(145));
+        state.activity = Activity {
+            title: "A shiny Cyndaquil".into(),
+            text: "1 in 65,536 (perfect shiny, max Attack). Found after 43,118 tries (delay 43,190) in 00:40. ~22.5 days by hand (est., 45 s/try).".into(),
+            stats: tasks::stat_bars(&perfect_shiny),
+            stats_title: "DVS, 15 IS THE MAXIMUM".into(),
+            facts: vec![
+                "Ledger updated; verifiable proof will be written when kept.".into(),
+                "Keep it replays this attempt, enters any nickname, and saves it in your game.".into(),
+            ],
+            ..Activity::default()
+        };
+        if let Some(show) = state.show.as_mut() {
+            show.phase = show::ShowPhase::Replay;
+            show.replay_badge = "REPLAY";
+            show.replay_speed = pokebrute::replay::ReplaySpeed::X1;
+            show.replay_caption =
+                "REPLAY  |  Game time 04:05 / 04:12  |  Skipped 04:01 of game time".into();
+            show.keep_card = Some(show::KeepCard {
+                species: "Cyndaquil".into(),
+                nickname: "Ember".into(),
+                dvs: perfect_shiny,
+                shiny: true,
+                target_met: true,
+                tries: 43_118,
+                delay: 43_190,
+                elapsed: Duration::from_secs(40),
+                hand_estimate: show::format_hand_estimate(43_118),
+                rarity: show::rarity_label(&perfect_shiny, Game::Crystal),
+                proof_status: "Proof ready".into(),
+            });
+        }
+        app.set_hunt_nickname("Ember".into());
+        render(&app, &mut state, Game::Crystal, &mut Shown::default());
+        write_ppm("show-hit-keep.ppm", &app, &window);
+    }
+
+    #[test]
+    fn keep_result_rejects_invalid_nickname_without_closing_keep_card() {
+        let mut state = State::new();
+        state.choosing = true;
+        state.panel = Some("result");
+        state.activity.facts = vec!["Proof ready".into()];
+
+        try_keep_result(&mut state, "Bad@Name");
+        assert!(state.choosing);
+        assert!(state.choice.is_none());
+        assert_eq!(state.panel, Some("result"));
+        assert!(
+            state
+                .activity
+                .facts
+                .iter()
+                .any(|fact| fact.starts_with("Invalid nickname:"))
+        );
+
+        try_keep_result(&mut state, "ABCDEFGHIJK");
+        assert!(state.choosing);
+        assert!(state.choice.is_none());
+        assert_eq!(
+            state
+                .activity
+                .facts
+                .iter()
+                .filter(|fact| fact.starts_with("Invalid nickname:"))
+                .count(),
+            1
+        );
+
+        try_keep_result(&mut state, "  Ember ");
+        assert_eq!(state.hunt_nickname, "Ember");
+        assert_eq!(state.choice, Some(Choice::Keep));
+        assert!(
+            !state
+                .activity
+                .facts
+                .iter()
+                .any(|fact| fact.starts_with("Invalid nickname:"))
+        );
+    }
+
+    #[test]
+    fn key_input_does_not_cancel_hunt_while_takeover_key_does() {
+        let mut state = State::new();
+        state.owner = Owner::Agent;
+        state.task_running = true;
+        state.hunting = true;
+        // Game keys (A=1, B=2, Select=4, Start=8, D-pad) must be ignored during a hunt.
+        for key in [1, 2, 4, 8, 16, 32, 64, 128] {
+            handle_key_input(&mut state, key, true);
+            handle_key_input(&mut state, key, false);
+        }
+        assert_eq!(state.owner, Owner::Agent);
+        assert!(state.hunting);
+        assert_eq!(state.keys, 0);
+        // Non-hunt co-play still takes over on any game key.
+        state.hunting = false;
+        handle_key_input(&mut state, 1, true);
+        assert_eq!(state.owner, Owner::Manual);
+        // T takeover explicitly returns ownership to Manual during a hunt.
+        state.owner = Owner::Agent;
+        state.hunting = true;
+        handle_takeover_key(&mut state);
+        assert_eq!(state.owner, Owner::Manual);
     }
 
     /// Attempts that produced no readable DVs still count as finished. With

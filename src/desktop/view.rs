@@ -129,8 +129,30 @@ slint::slint! {
         in-out property <int> hunt-starter: 0;
         in-out property <int> hunt-budget: 3;
         in-out property <int> hunt-workers: 8;
+        in-out property <string> hunt-nickname;
+
+        in property <bool> show-active: false;
+        // 0 dot map (first), 1 wall of games
+        in-out property <int> show-view: 0;
+        // 0 = 12 tiles, 1 = 24 tiles (default), 2 = 48 tiles
+        in-out property <int> show-wall-size: 1;
+        // 0 idle, 1 hunting, 2 hit/replay, 3 keep card
+        in property <int> show-phase: 0;
+        in property <image> show-dot-image;
+        in property <image> show-wall-image;
+        in property <string> show-wall-label;
+        in property <string> show-hover-text: "Point at any dot to see which starter and try it was.";
+        in property <string> show-replay-badge: "REPLAY";
+        in property <string> show-replay-caption;
+        in property <bool> show-replay-paused: false;
+        in property <string> show-replay-speed: "1x";
+        in property <string> show-celebration-title;
+        in property <string> show-celebration-subtitle;
+        in property <[string]> show-near-misses;
+        in property <string> nickname-note: "Leave blank to keep the game's default name.";
 
         callback key-input(int, bool);
+        callback takeover-key();
         callback release-keys();
         callback focus-game();
         callback toggle-pause();
@@ -145,6 +167,11 @@ slint::slint! {
         callback keep-result();
         callback search-more();
         callback later-result();
+        callback set-show-view(int);
+        callback set-show-wall-size(int);
+        callback show-inspect(float, float);
+        callback toggle-replay-pause();
+        callback cycle-replay-speed();
 
         focus-game => { game-input.focus(); }
         init => { Palette.color-scheme = root.theme-dark ? ColorScheme.dark : ColorScheme.light; }
@@ -230,10 +257,11 @@ slint::slint! {
                         border-width: 1px; border-color: Theme.line;
                         game-input := FocusScope {
                             accessible-role: groupbox;
-                            accessible-label: "Game screen. Arrow keys move, Z is A, X is B, Enter is Start, Space is Select.";
+                            accessible-label: "Game screen. Arrow keys move, Z is A, X is B, Enter is Start, Space is Select. During a hunt, only T or Stop search ends it.";
                             property <int> game-scale: max(1, min(floor((self.width - 16px) / 160px), floor((self.height - 16px) / 144px)));
                             key-pressed(event) => {
                                 if event.modifiers.control || event.modifiers.alt || event.modifiers.meta { return reject; }
+                                if event.text == "t" || event.text == "T" { root.takeover-key(); return accept; }
                                 let code = root.key-code(event.text);
                                 if code != 0 { root.key-input(code, true); return accept; }
                                 return reject;
@@ -244,12 +272,154 @@ slint::slint! {
                                 return reject;
                             }
                             focus-lost => { root.release-keys(); }
-                            Image {
+                            if !root.show-active: Image {
                                 width: parent.game-scale * 160px;
                                 height: parent.game-scale * 144px;
                                 x: (parent.width - self.width) / 2;
                                 y: (parent.height - self.height) / 2;
                                 source: root.game-image; image-fit: contain; image-rendering: pixelated;
+                            }
+                        }
+                        if root.show-active && !root.help-open && !root.library-open: Rectangle {
+                            background: Theme.screen-bg; border-radius: 10px;
+                            border-width: root.show-phase >= 2 ? 3px : 1px;
+                            border-color: root.show-phase >= 2 ? Theme.accent : Theme.line;
+                            VerticalLayout {
+                                padding: 12px; spacing: 10px;
+
+                                if root.show-phase == 1: HorizontalLayout {
+                                    spacing: 8px;
+                                    Button {
+                                        text: "Dot map"; primary: root.show-view == 0;
+                                        height: 32px;
+                                        clicked => { root.show-view = 0; root.set-show-view(0); root.focus-game(); }
+                                    }
+                                    Button {
+                                        text: "Wall of games"; primary: root.show-view == 1;
+                                        height: 32px;
+                                        clicked => { root.show-view = 1; root.set-show-view(1); root.focus-game(); }
+                                    }
+                                    if root.show-view == 1: HorizontalLayout {
+                                        spacing: 4px;
+                                        Button {
+                                            text: "12"; width: 44px; height: 32px; primary: root.show-wall-size == 0;
+                                            clicked => { root.show-wall-size = 0; root.set-show-wall-size(0); root.focus-game(); }
+                                        }
+                                        Button {
+                                            text: "24"; width: 44px; height: 32px; primary: root.show-wall-size == 1;
+                                            clicked => { root.show-wall-size = 1; root.set-show-wall-size(1); root.focus-game(); }
+                                        }
+                                        Button {
+                                            text: "48"; width: 44px; height: 32px; primary: root.show-wall-size == 2;
+                                            clicked => { root.show-wall-size = 2; root.set-show-wall-size(2); root.focus-game(); }
+                                        }
+                                    }
+                                    Rectangle { horizontal-stretch: 1; }
+                                    if root.show-view == 1 && root.show-wall-label != "": Text {
+                                        text: root.show-wall-label; color: Theme.text-body;
+                                        font-size: 12px; vertical-alignment: center;
+                                    }
+                                }
+
+                                if root.show-phase >= 2: HorizontalLayout {
+                                    spacing: 8px;
+                                    Rectangle {
+                                        width: 84px; height: 28px; border-radius: 14px;
+                                        background: Theme.accent-dim; border-width: 1px; border-color: Theme.accent;
+                                        Text {
+                                            text: "FOUND"; color: Theme.accent-bright;
+                                            font-size: 12px; font-weight: 700; letter-spacing: 1px;
+                                            horizontal-alignment: center; vertical-alignment: center;
+                                        }
+                                    }
+                                    Rectangle {
+                                        width: 84px; height: 28px; border-radius: 14px;
+                                        background: Theme.info-dim; border-width: 1px; border-color: Theme.info;
+                                        Text {
+                                            text: root.show-replay-badge; color: Theme.info-bright;
+                                            font-size: 12px; font-weight: 700; letter-spacing: 1px;
+                                            horizontal-alignment: center; vertical-alignment: center;
+                                        }
+                                    }
+                                    Text {
+                                        text: root.show-replay-caption; color: Theme.text-body;
+                                        font-size: 12px; vertical-alignment: center; horizontal-stretch: 1; overflow: elide;
+                                    }
+                                    Button {
+                                        text: root.show-replay-paused ? "Resume" : "Pause"; width: 78px; height: 28px;
+                                        clicked => { root.toggle-replay-pause(); }
+                                    }
+                                    Button {
+                                        text: root.show-replay-speed; width: 52px; height: 28px;
+                                        clicked => { root.cycle-replay-speed(); }
+                                    }
+                                }
+
+                                if root.show-phase == 1 && root.show-view == 0: VerticalLayout {
+                                    vertical-stretch: 1; spacing: 6px;
+                                    Rectangle {
+                                        vertical-stretch: 1; background: Theme.background; border-radius: 8px;
+                                        border-width: 1px; border-color: Theme.line;
+                                        dot-area := TouchArea {
+                                            moved => {
+                                                root.show-inspect(
+                                                    self.mouse-x / max(1px, self.width),
+                                                    self.mouse-y / max(1px, self.height)
+                                                );
+                                            }
+                                            Image {
+                                                width: parent.width; height: parent.height;
+                                                source: root.show-dot-image; image-fit: contain;
+                                            }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 12px;
+                                        Text { text: "Y: Attack DV (0-15)   X: DEF+SPD+SPC (0-45; green band = 10/10/10)"; color: Theme.text-dim; font-size: 11px; horizontal-stretch: 1; }
+                                        Text { text: "Blue: try   Gold: best   Green: hit"; color: Theme.text-dim; font-size: 11px; }
+                                    }
+                                }
+
+                                if root.show-phase == 1 && root.show-view == 1: Rectangle {
+                                    vertical-stretch: 1; background: Theme.screen-bg;
+                                    Image {
+                                        width: parent.width; height: parent.height;
+                                        source: root.show-wall-image; image-fit: contain; image-rendering: pixelated;
+                                    }
+                                }
+
+                                if root.show-phase >= 2: Rectangle {
+                                    vertical-stretch: 1; background: Theme.background; border-radius: 8px;
+                                    border-width: 2px; border-color: Theme.accent-dim;
+                                    property <int> replay-scale: max(1, min(floor((self.width - 16px) / 160px), floor((self.height - 16px) / 144px)));
+                                    Image {
+                                        width: parent.replay-scale * 160px;
+                                        height: parent.replay-scale * 144px;
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
+                                        source: root.game-image; image-fit: contain; image-rendering: pixelated;
+                                    }
+                                }
+
+                                if root.show-phase == 1 && root.show-view == 0: Text {
+                                    text: root.show-hover-text; color: Theme.text-body;
+                                    font-size: 12px; horizontal-alignment: center; overflow: elide;
+                                }
+                                if root.show-phase == 1 && root.show-view == 1: Text {
+                                    text: "Sampled games (" + root.show-wall-label + "). Each tile replays a real attempt from the search checkpoint.";
+                                    color: Theme.text-dim; font-size: 12px; horizontal-alignment: center; overflow: elide;
+                                }
+                                if root.show-phase >= 2: VerticalLayout {
+                                    spacing: 2px;
+                                    Text {
+                                        text: root.show-celebration-title; color: Theme.accent-bright;
+                                        font-size: 16px; font-weight: 600; horizontal-alignment: center;
+                                    }
+                                    Text {
+                                        text: root.show-celebration-subtitle; color: Theme.text-body;
+                                        font-size: 12px; horizontal-alignment: center; overflow: elide;
+                                    }
+                                }
                             }
                         }
                         if root.help-open: Rectangle {
@@ -303,7 +473,7 @@ slint::slint! {
                             }
                         }
                     }
-                    if root.show-hint && !root.help-open && !root.library-open: Text {
+                    if root.show-hint && !root.help-open && !root.library-open && !root.show-active: Text {
                         text: "Arrow keys move. Z is A, X is B, Enter is Start, Space is Select. Click the game to play.";
                         color: Theme.text-muted; font-size: 12px; horizontal-alignment: center;
                     }
@@ -355,6 +525,13 @@ slint::slint! {
                                     Caption { text: root.stats-title; }
                                     for stat in root.stats: StatRow { label: stat.label; value: stat.value; maximum: stat.maximum; }
                                 }
+                                if root.show-active && root.show-near-misses.length > 0: VerticalLayout {
+                                    spacing: 3px;
+                                    Caption { text: "NEAR MISSES"; }
+                                    for miss in root.show-near-misses: Text {
+                                        text: miss; color: Theme.info-bright; font-size: 11px; overflow: elide;
+                                    }
+                                }
                             }
 
                             if root.panel == "tasks": VerticalLayout {
@@ -387,22 +564,38 @@ slint::slint! {
                                     SpinBox { minimum: 1; maximum: 16; value <=> root.hunt-workers; }
                                     Text { text: "at once"; color: Theme.text-body; vertical-alignment: center; }
                                 }
+                                Caption { text: "STARTER NICKNAME"; }
+                                LineEdit {
+                                    text <=> root.hunt-nickname;
+                                    placeholder-text: "Optional (blank uses default name)";
+                                    accessible-label: "Starter nickname, optional. Leave blank to keep the default game name.";
+                                }
                                 Body {
                                     font-size: 12px; color: Theme.text-dim;
-                                    text: "The co-player walks to the starter, then background copies of your game try different timings. Your save changes only if you keep a result.";
+                                    text: root.nickname-note;
+                                }
+                                Body {
+                                    font-size: 12px; color: Theme.text-dim;
+                                    text: "The co-player walks to the starter, then background copies try different timings. Press Stop search or T to end the hunt. Your save changes only if you keep a result.";
                                 }
                             }
 
                             if root.panel == "result": VerticalLayout {
                                 alignment: start;
                                 spacing: 8px;
-                                Caption { text: "RESULT"; }
+                                Caption { text: "KEEP CARD"; }
                                 Text { text: root.activity-title; color: Theme.text; font-size: 20px; font-weight: 600; wrap: word-wrap; }
                                 Body { text: root.activity-text; }
                                 if root.stats.length > 0: VerticalLayout {
                                     spacing: 5px;
                                     Caption { text: root.stats-title; }
                                     for stat in root.stats: StatRow { label: stat.label; value: stat.value; maximum: stat.maximum; }
+                                }
+                                Caption { text: "STARTER NICKNAME"; }
+                                LineEdit {
+                                    text <=> root.hunt-nickname;
+                                    placeholder-text: "Blank uses default name";
+                                    accessible-label: "Editable starter nickname before keeping.";
                                 }
                                 for fact in root.facts: Body { text: fact; font-size: 12px; color: Theme.text-body; }
                             }

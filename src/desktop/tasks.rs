@@ -3,18 +3,23 @@
 //! controller epoch; any user input revokes it and the task stops.
 
 use super::{
-    Activity, Choice, HuntRequest, HuntView, State, audio, gamepad::GamepadBackend, notify,
+    Activity, Choice, HuntRequest, HuntView, State, audio, gamepad::GamepadBackend, notify, show,
     thousands,
 };
 use pokebrute::{
     Result,
     client::Client,
     control::Owner,
-    game::{Dvs, Game},
+    game::{self, Dvs, Game},
+    ledger::{Journal, Ledger},
     observation::Observation,
+    proof::{Place, Recorder, Taken},
     protocol::{Command, MAX_RUN_FRAMES, Reply, Segment},
     search,
-    session::starter_result,
+    session::{
+        evidence::{self, Way},
+        starter_result,
+    },
 };
 use std::{
     path::Path,
@@ -57,6 +62,10 @@ pub struct UiDriver<'a> {
     pub activity: &'static str,
     /// Play as fast as the worker allows instead of at the chosen speed.
     pub rush: bool,
+    /// Shared rush override used while a `proof::Recorder` borrows `self`.
+    pub rush_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Raw memory samples from the last observed run, for `proof::Recorder`.
+    pub samples: Vec<u8>,
 }
 
 impl UiDriver<'_> {
@@ -67,8 +76,8 @@ impl UiDriver<'_> {
             let fresh = pad_keys & !self.held_pad_mask;
             if fresh != 0 {
                 let mut state = self.state.lock().unwrap();
-                if state.choosing {
-                    // Held now, so it is not a new press after the answer.
+                if state.choosing || state.hunting {
+                    // Held now, so it is not a new press after the hunt or answer.
                     self.held_pad_mask |= fresh;
                     return;
                 }
@@ -126,7 +135,12 @@ impl pokebrute::routine::Driver for UiDriver<'_> {
                 usize::from(segment.frames),
             ));
         }
-        let speed = if self.rush {
+        let rush = self.rush
+            || self
+                .rush_flag
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Relaxed));
+        let speed = if rush {
             // Still short enough that a key press stops it at once.
             120
         } else {
@@ -167,8 +181,10 @@ impl pokebrute::routine::Driver for UiDriver<'_> {
             }
             self.frames += chunk.len() as u64;
             let current = if last {
+                self.samples.clone_from(&reply.memory);
                 Some(pokebrute::routine::WorkerDriver::decode(&reply, self.rom)?)
             } else {
+                self.samples.clear();
                 None
             };
             {
@@ -189,7 +205,7 @@ impl pokebrute::routine::Driver for UiDriver<'_> {
             }
             observation = current.or(observation);
             let period = Duration::from_nanos(16_742_706 * chunk.len() as u64 / speed as u64);
-            if !self.rush {
+            if !rush {
                 thread::sleep(period.saturating_sub(started.elapsed()));
             }
         }
@@ -207,6 +223,7 @@ impl search::SearchDriver for UiDriver<'_> {
     }
 
     fn restore(&mut self, checkpoint: &str) -> Result<()> {
+        self.samples.clear();
         let command = Command::Restore {
             checkpoint: checkpoint.into(),
             epoch: self.epoch,
@@ -214,6 +231,10 @@ impl search::SearchDriver for UiDriver<'_> {
             instead_of: None,
         };
         self.agent_request(command).map(drop)
+    }
+
+    fn memory(&self) -> &[u8] {
+        &self.samples[self.samples.len() / 2..]
     }
 
     fn mark(&mut self) -> Result<()> {
@@ -370,7 +391,10 @@ fn restore_owner_after_cancelled_begin(state: &Arc<Mutex<State>>) -> Owner {
 fn finish(state: &Arc<Mutex<State>>, title: &str, text: String) {
     let mut state = state.lock().unwrap();
     state.task_running = false;
+    state.hunting = false;
     state.hunt = None;
+    state.show = None;
+    state.replay_control = None;
     state.choice = None;
     state.phrase = None;
     state.coplay = false;
@@ -422,6 +446,8 @@ pub fn co_play(
         rom,
         activity: "Grinding on Route 1",
         rush: false,
+        rush_flag: None,
+        samples: Vec::new(),
     };
     let result = (|| -> Result<pokebrute::grind::Report> {
         let mut start = pokebrute::routine::settle(&mut driver, 2000)?;
@@ -580,13 +606,19 @@ pub fn hunt(
         state,
         request.generation,
         "Co-player: finding a starter",
-        "Walking to the starter. Press any key to take the controller.",
+        "Walking to the starter. Press Stop search or T to end the hunt.",
     )?
     else {
         let owner = restore_owner_after_cancelled_begin(state);
         let reply = client.request(Command::Control { owner })?;
         return Ok((reply.header.owner, reply.header.epoch));
     };
+    {
+        let mut guard = state.lock().unwrap();
+        guard.hunting = true;
+        guard.hunt_species = species(game, &request).to_owned();
+        guard.hunt_nickname = request.nickname.clone();
+    }
     let mut driver = UiDriver {
         client: Some(client),
         state,
@@ -601,6 +633,8 @@ pub fn hunt(
         rom: files.rom,
         activity: "Walking to the starter",
         rush: false,
+        rush_flag: None,
+        samples: Vec::new(),
     };
     let result = run_hunt(&mut driver, files, request);
     let epoch = driver.epoch;
@@ -655,8 +689,10 @@ fn choose(driver: &mut UiDriver<'_>) -> Choice {
 }
 
 /// Receive a found starter in the player's own game: replay its attempt from
-/// `base`, save in the game, check the published save, and only then remove
-/// the search copy at `copy`.
+/// `base`, optionally enter a Crystal nickname through button presses, save in
+/// the game, check the published save, publish a verifiable proof when the
+/// power-on route is known, and only then remove the search copy at `copy`.
+#[allow(clippy::too_many_arguments)]
 fn keep(
     driver: &mut UiDriver,
     files: &SessionFiles,
@@ -665,25 +701,43 @@ fn keep(
     delay: u32,
     found: Dvs,
     copy: Option<&str>,
+    nickname: &str,
+    way: Option<&Way>,
 ) -> Result<(String, String)> {
     let game = driver.game;
     let state = driver.state;
+    let clean_nick = show::sanitize_nickname(nickname)?;
     // The branch worker's result is reproduced here through
     // ordinary play: the same delay from the same checkpoint gives
     // the same DVs.
     driver.activity = "Receiving the starter";
-    let dvs = search::search_one(driver, base, delay)?;
-    if dvs != found {
-        return Err(format!(
-            "replaying attempt {} gave {} instead; the found starter stays in {}",
-            delay,
-            describe(&dvs, game),
-            copy.unwrap_or("its search copy")
-        )
-        .into());
-    }
-    driver.activity = "Saving in the game";
-    search::save_in_game(driver)?;
+    let (dvs, found_taken, end_taken) = {
+        let mut recorder = Recorder::new(&mut *driver);
+        if let Some(way) = way {
+            recorder.know(base, way.inputs.clone());
+        }
+        let dvs = search::search_one(&mut recorder, base, delay)?;
+        if dvs != found {
+            return Err(format!(
+                "replaying attempt {} gave {} instead; the found starter stays in {}",
+                delay,
+                describe(&dvs, game),
+                copy.unwrap_or("its search copy")
+            )
+            .into());
+        }
+        let found_taken = search::SearchDriver::recorded(&recorder);
+        if game == Game::Crystal && !clean_nick.is_empty() {
+            state.lock().unwrap().phrase = Some("Entering nickname".into());
+            show::type_crystal_nickname(&mut recorder, &clean_nick)?;
+        }
+        state.lock().unwrap().phrase = Some("Saving in the game".into());
+        search::save_in_game(&mut recorder)?;
+        state.lock().unwrap().phrase = None;
+        let end_taken = search::SearchDriver::recorded(&recorder);
+        (dvs, found_taken, end_taken)
+    };
+    let _ = dvs;
     // The search copy may hold the only other copy of this
     // starter. It is removed only once the game's save is
     // published and an export of it holds these exact DVs.
@@ -692,8 +746,8 @@ fn keep(
     let export = reply.header.export.ok_or_else(|| {
         format!("the save was not confirmed, so the found starter stays in {kept_copy}")
     })?;
-    let saved = pokebrute::game::read_bounded(Path::new(&export), game.save_bytes(), "export")
-        .and_then(|bytes| game.inspect_save(&bytes));
+    let export_bytes = game::read_bounded(Path::new(&export), game.save_bytes(), "export")?;
+    let saved = game.inspect_save(&export_bytes);
     let confirmed = saved
         .as_ref()
         // The starter is the first member, as the command line checks.
@@ -705,6 +759,38 @@ fn keep(
         )
         .into());
     }
+    let species_index = saved
+        .as_ref()
+        .ok()
+        .and_then(|saved| saved.party.first().map(|member| member.species_index))
+        .unwrap_or(0);
+    let sram_sha256 = game::sha256(&export_bytes);
+    let proof_note = match publish_hunt_proof(
+        files,
+        game,
+        base,
+        species_index,
+        found,
+        way,
+        found_taken.as_ref(),
+        end_taken.as_ref(),
+        sram_sha256,
+    ) {
+        Ok(path) => {
+            state
+                .lock()
+                .unwrap()
+                .event(&format!("Proof written to {}", path.display()));
+            format!(" Proof written to {}.", path.display())
+        }
+        Err(error) => {
+            state
+                .lock()
+                .unwrap()
+                .event(&format!("No proof written: {error}"));
+            format!(" (No proof written: {error}.)")
+        }
+    };
     if let Ok(Some(mut receipt)) = starter_result::load(files.session) {
         receipt.kept = true;
         let _ = starter_result::save(files.session, &receipt);
@@ -718,13 +804,47 @@ fn keep(
             .unwrap()
             .event(&format!("The search copy was kept: {error}"));
     }
+    let display_name = if game == Game::Crystal && !clean_nick.is_empty() {
+        format!("{clean_nick} ({name})")
+    } else {
+        name.to_owned()
+    };
     Ok((
-        format!("{name} is yours"),
+        format!("{display_name} is yours"),
         format!(
-            "Kept {} and saved it in the game; the save was checked. A copy is in {export}. You have the controller.",
+            "Kept {} and saved it in the game; the save was checked. A copy is in {export}.{proof_note} You have the controller.",
             describe(&found, game)
         ),
     ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_hunt_proof(
+    files: &SessionFiles,
+    game: Game,
+    base: &str,
+    species_index: u8,
+    dvs: Dvs,
+    way: Option<&Way>,
+    found_taken: Option<&Taken>,
+    end_taken: Option<&Taken>,
+    sram_sha256: String,
+) -> Result<std::path::PathBuf> {
+    let way = way.ok_or("the power-on route to the starter checkpoint is unknown")?;
+    let bridge = crate::find::Bridge::read(files.backend)?;
+    let start = crate::find::receipt(files.session, base)?;
+    crate::find::Evidence {
+        session: files.session,
+        bridge: &bridge,
+        game,
+        model: start.model,
+        method: "starter".into(),
+        start: Some(way.start.as_slice()),
+        place: Place::Party,
+        species_index,
+        values: dvs.into(),
+    }
+    .publish(found_taken, Some((end_taken, sram_sha256)))
 }
 
 /// Keep the result an earlier search recorded in this session. The attempt is
@@ -765,12 +885,16 @@ pub fn keep_recorded(
         rom: files.rom,
         activity: "Receiving the starter",
         rush: false,
+        rush_flag: None,
+        samples: Vec::new(),
     };
     let result = (|| -> Result<(String, String)> {
         let receipt = starter_result::load(files.session)?
             .filter(|receipt| !receipt.kept)
             .ok_or("no unkept result is recorded in this session")?;
         let (copy, base) = receipt.copy(files.session)?;
+        let way = evidence::load_route(files.session, &base).ok();
+        let nickname = driver.state.lock().unwrap().hunt_nickname.clone();
         keep(
             &mut driver,
             files,
@@ -779,6 +903,8 @@ pub fn keep_recorded(
             receipt.delay,
             receipt.dvs,
             copy.to_str(),
+            &nickname,
+            way.as_ref(),
         )
     })();
     let (epoch, worker_owner) = (driver.epoch, driver.worker_owner);
@@ -829,10 +955,11 @@ impl Batches {
     /// Counters for the next batch. They know what came before, so the best
     /// and the distinct outcomes shown are those of the whole search.
     fn progress(&self, target: Option<search::Target>) -> search::Progress {
-        let progress = search::Progress::default();
+        let mut progress = search::Progress::default();
         for (delay, dvs) in &self.outcomes {
             progress.offer(target, *delay, *dvs);
         }
+        progress.enable_dots();
         progress
     }
 
@@ -886,35 +1013,96 @@ fn record(
     Ok(())
 }
 
+fn open_hunt_ledger(files: &SessionFiles, game: Game, base: &str) -> Result<Ledger<Dvs>> {
+    let bridge = crate::find::Bridge::read(files.backend)?;
+    let start = crate::find::receipt(files.session, base)?;
+    let key = bridge.key(
+        game,
+        start.save_sha256,
+        Some(start.state_sha256),
+        "starter".into(),
+    );
+    Ledger::open(files.session, &key)
+}
+
 fn run_hunt(
     driver: &mut UiDriver,
     files: &SessionFiles,
     request: HuntRequest,
 ) -> Result<(String, String)> {
-    use search::SearchDriver;
     let game = driver.game;
     let name = species(game, &request);
-    match game {
-        Game::Yellow => search::route_to_starter(driver)?,
-        Game::Crystal => search::route_to_crystal_starter(driver, request.starter)?,
-        Game::Red | Game::Blue => search::route_to_kanto_starter(driver, request.kanto)?,
-        Game::LeafGreen | Game::Emerald => return Err(pokebrute::game::unread(game)),
+    // Read the published save without acquiring writer.lock, which the live
+    // worker already holds.
+    let power_on = pokebrute::game::read_bounded(
+        &files.session.join("working.sav"),
+        game.save_bytes(),
+        "working save",
+    )?;
+    let rush_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    driver.rush_flag = Some(Arc::clone(&rush_flag));
+    let (base, way) = {
+        let mut recorder = Recorder::new(&mut *driver);
+        match game {
+            Game::Yellow => search::route_to_starter(&mut recorder)?,
+            Game::Crystal => search::route_to_crystal_starter(&mut recorder, request.starter)?,
+            Game::Red | Game::Blue => search::route_to_kanto_starter(&mut recorder, request.kanto)?,
+            Game::LeafGreen | Game::Emerald => return Err(pokebrute::game::unread(game)),
+        };
+        // Finding the point to search from plays the dialogue a few times.
+        rush_flag.store(true, Ordering::Relaxed);
+        let approached = search::approach_roll(&mut recorder);
+        rush_flag.store(false, Ordering::Relaxed);
+        approached?;
+        let base = search::SearchDriver::checkpoint(&mut recorder, search::BASE_LABEL)?;
+        let way = search::SearchDriver::way_to(&recorder, &base).map(|inputs| Way {
+            start: power_on.clone(),
+            inputs,
+        });
+        (base, way)
     };
-    // Finding the point to search from plays the dialogue a few times.
-    driver.rush = true;
-    let approached = search::approach_roll(driver);
-    driver.rush = false;
-    approached?;
-    let base = driver.checkpoint(search::BASE_LABEL)?;
+    driver.rush_flag = None;
+    let mut unproven = None;
+    if let Some(way) = &way
+        && let Err(error) = evidence::save_route(files.session, &base, way)
+    {
+        unproven = Some(format!("the route was not saved: {error}"));
+    }
     let state = driver.state;
-    let mut first_delay = 0;
+    let theme = state.lock().unwrap().theme;
+    {
+        let mut guard = state.lock().unwrap();
+        guard.show = Some(show::ShowState::new(game, request.target, theme));
+        guard.replay_control = None;
+        guard.hunting = true;
+    }
     let mut batches = Batches::default();
+    let mut first_delay = open_hunt_ledger(files, game, &base)
+        .map(|ledger| ledger.played().span(0, 1).start)
+        .unwrap_or(0);
     loop {
-        let progress = Arc::new(batches.progress(request.target));
+        let mut progress = batches.progress(request.target);
+        match open_hunt_ledger(files, game, &base) {
+            Ok(ledger) => {
+                progress.skip = ledger.played();
+                progress.trainers = Mutex::new(ledger.trainers());
+                progress.journal = Some(Journal::new(ledger));
+            }
+            Err(error) => {
+                state
+                    .lock()
+                    .unwrap()
+                    .event(&format!("Ledger unavailable: {error}"));
+            }
+        }
+        let progress = Arc::new(progress);
         let started = Instant::now();
         {
             let mut state = state.lock().unwrap();
             state.activity.title = format!("Searching for {name}");
+            if let Some(show) = state.show.as_mut() {
+                show.phase = show::ShowPhase::Hunting;
+            }
             state.hunt = Some(HuntView {
                 progress: Arc::clone(&progress),
                 started,
@@ -943,25 +1131,88 @@ fn run_hunt(
             target: request.target,
             memory: Some(crate::hostmem::sample),
         };
+        let mut wall_sampler: Option<show::WallSampler> = None;
         let report = thread::scope(|scope| {
             let search = scope.spawn(|| search::search_parallel(&options, &progress));
             while !search.is_finished() {
                 driver.poll_takeover();
-                let stop = {
-                    let state = state.lock().unwrap();
-                    state.owner != Owner::Agent || state.closed
+                let (stop, wall_info) = {
+                    let mut guard = state.lock().unwrap();
+                    let stop = guard.owner != Owner::Agent || guard.closed;
+                    let wall_info = guard.show.as_mut().map(|show| {
+                        let wants_wall = show.view == show::ShowView::Wall;
+                        let sample = show.last_sample.take();
+                        let generation = show.wall.generation();
+                        let slots = show.wall.slots();
+                        let slot_idx = if wants_wall && sample.is_some() {
+                            Some(show.wall.next_slot())
+                        } else {
+                            None
+                        };
+                        let filled = Arc::clone(&show.wall_filled);
+                        (wants_wall, sample, generation, slot_idx, slots, filled)
+                    });
+                    (stop, wall_info)
                 };
+                if let Some((wants_wall, sample, generation, slot_idx, slots, filled)) = wall_info {
+                    if wants_wall && wall_sampler.is_none() {
+                        wall_sampler = Some(show::WallSampler::spawn(
+                            files.program,
+                            files.backend,
+                            files.session,
+                            &base,
+                            theme,
+                            filled,
+                        ));
+                    } else if !wants_wall && let Some(sampler) = wall_sampler.take() {
+                        sampler.stop();
+                    }
+                    if let (Some(sampler), Some((delay, dvs, kind)), Some(slot)) =
+                        (wall_sampler.as_ref(), sample, slot_idx)
+                    {
+                        sampler.submit(show::WallSample {
+                            generation,
+                            slots,
+                            slot,
+                            delay,
+                            dvs,
+                            kind,
+                        });
+                    }
+                }
                 if stop {
                     progress.cancel.store(true, Ordering::Release);
                 }
                 thread::sleep(Duration::from_millis(50));
             }
+            if let Some(sampler) = wall_sampler.take() {
+                sampler.stop();
+            }
             search
                 .join()
                 .unwrap_or_else(|_| Err("the search thread panicked".into()))
         });
-        state.lock().unwrap().hunt = None;
-        let report = report?;
+        let ledger_summary = match &report {
+            Ok(report) => progress
+                .journal
+                .as_ref()
+                .map(|journal| journal.finish(&report.stop_reason, request.target)),
+            Err(error) => progress
+                .journal
+                .as_ref()
+                .map(|journal| journal.finish(&error.to_string(), request.target)),
+        };
+        // Absorb any remaining attempt dots before clearing `hunt`.
+        {
+            let mut guard = state.lock().unwrap();
+            if let Some(show) = guard.show.as_mut() {
+                show.absorb_dots(&progress);
+                show.absorb_wall();
+            }
+            guard.hunt = None;
+        }
+        let mut report = report?;
+        report.ledger = ledger_summary;
         let beaten_copy = batches.add(request.target, &report, started.elapsed());
         first_delay = search::next_untried_delay(first_delay, &batches.delays);
         let searched = batches.finished();
@@ -1018,9 +1269,59 @@ fn run_hunt(
             .count();
         let shiny = game == Game::Crystal && pokebrute::game::gen2_shiny(&best.dvs);
         let wanted = request.target.is_none_or(|target| target.met(&best.dvs));
+        let rarity = show::rarity_label(&best.dvs, game);
+        let hand_estimate = show::format_hand_estimate(u64::from(searched));
+        let proof_status = match (&way, &unproven) {
+            (Some(_), None) => "Ledger updated; verifiable proof will be written when kept.".into(),
+            (_, Some(why)) => format!("Ledger updated; proof unavailable ({why})."),
+            (None, None) => "Ledger updated; power-on route not recorded.".into(),
+        };
+        let keep_card = show::KeepCard {
+            species: name.to_owned(),
+            nickname: state.lock().unwrap().hunt_nickname.clone(),
+            dvs: best.dvs,
+            shiny,
+            target_met: wanted,
+            tries: u64::from(searched),
+            delay: best.delay,
+            elapsed: batches.time,
+            hand_estimate: hand_estimate.clone(),
+            rarity: rarity.clone(),
+            proof_status: proof_status.clone(),
+        };
+        // Launch 1x winning-attempt replay using `pokebrute::replay::ReplaySession`
+        // when the full power-on input stream and ROM bytes are available.
+        let winning_replay = best
+            .replay
+            .as_ref()
+            .and_then(|taken| taken.log.whole(way.as_ref().map(|w| &w.inputs)))
+            .zip(files.rom)
+            .map(|(inputs, rom)| {
+                let start_frame = way.as_ref().map_or(0, |w| w.inputs.frames());
+                show::WinningReplay::spawn(
+                    files.backend,
+                    game,
+                    rom.to_vec(),
+                    power_on.clone(),
+                    inputs,
+                    start_frame,
+                    driver.audio.cloned(),
+                )
+            });
         {
             let mut state = state.lock().unwrap();
             state.panel = Some("result");
+            if let Some(show) = state.show.as_mut() {
+                show.phase = if winning_replay.is_some() {
+                    show::ShowPhase::Replay
+                } else {
+                    show::ShowPhase::KeepCard
+                };
+                show.keep_card = Some(keep_card);
+            }
+            state.replay_control = winning_replay
+                .as_ref()
+                .map(|replay| Arc::clone(&replay.state));
             state.event(&format!("Search found {}", describe(&best.dvs, game)));
             state.activity = Activity {
                 title: if shiny {
@@ -1030,26 +1331,22 @@ fn run_hunt(
                 } else {
                     not_yet(request.target, name)
                 },
-                text: if shiny {
-                    format!(
-                        "Found after {} attempts (timing {}). A shiny appears about once in 8,192 attempts.",
-                        thousands(searched as u64),
-                        thousands(u64::from(best.delay))
-                    )
-                } else {
-                    format!(
-                        "Found after {} attempts (timing {}). Better than {:.1}% of them.",
-                        thousands(searched as u64),
-                        thousands(u64::from(best.delay)),
-                        // Round down so the best of all never reads as 100%.
-                        (1000.0 * beaten as f64 / batches.outcomes.len().max(1) as f64).floor() / 10.0
-                    )
-                },
+                text: format!(
+                    "{rarity}. Found after {} tries (delay {}) in {}. {hand_estimate}.",
+                    thousands(u64::from(searched)),
+                    thousands(u64::from(best.delay)),
+                    show::format_duration(batches.time),
+                ),
                 stats: stat_bars(&best.dvs),
                 stats_title: "DVS, 15 IS THE MAXIMUM".into(),
                 facts: [
                     shiny.then(|| "Shiny because Defense, Speed, and Special are 10 and Attack is 2, 3, 6, 7, 10, 11, 14, or 15.".to_owned()),
-                    Some("Keep it replays this attempt and saves it in your game.".to_owned()),
+                    (!wanted).then(|| format!(
+                        "Better than {:.1}% of readable attempts in this search.",
+                        (1000.0 * beaten as f64 / batches.outcomes.len().max(1) as f64).floor() / 10.0
+                    )),
+                    Some(proof_status),
+                    Some("Keep it replays this attempt, enters any nickname, and saves it in your game.".to_owned()),
                     Some("Not now leaves your game just before the starter. This result stays recorded; open it from Hand over.".to_owned()),
                 ]
                 .into_iter()
@@ -1063,7 +1360,12 @@ fn run_hunt(
         } else {
             format!("The {name} search finished. The result waits for you.")
         });
-        match choose(driver) {
+        let choice = choose(driver);
+        if let Some(replay) = winning_replay {
+            replay.stop();
+        }
+        state.lock().unwrap().replay_control = None;
+        match choice {
             Choice::More => {
                 if first_delay >= search::MAX_ATTEMPTS {
                     let msg = if batches.finished() >= search::MAX_ATTEMPTS {
@@ -1077,7 +1379,11 @@ fn run_hunt(
                     };
                     return Ok(("Search limit reached".into(), msg));
                 }
-                state.lock().unwrap().panel = Some("task");
+                let mut guard = state.lock().unwrap();
+                guard.panel = Some("task");
+                if let Some(show) = guard.show.as_mut() {
+                    show.phase = show::ShowPhase::Hunting;
+                }
                 continue;
             }
             Choice::Later => {
@@ -1091,7 +1397,7 @@ fn run_hunt(
                 ));
             }
             Choice::Keep => {
-                {
+                let nickname = {
                     let mut state = state.lock().unwrap();
                     state.panel = Some("task");
                     state.activity = Activity {
@@ -1100,7 +1406,8 @@ fn run_hunt(
                         primary: "Take control".into(),
                         ..Activity::default()
                     };
-                }
+                    state.hunt_nickname.clone()
+                };
                 return keep(
                     driver,
                     files,
@@ -1109,6 +1416,8 @@ fn run_hunt(
                     best.delay,
                     best.dvs,
                     best.session.as_deref(),
+                    &nickname,
+                    way.as_ref(),
                 );
             }
         }
@@ -1140,7 +1449,58 @@ mod tests {
             rom: None,
             activity: "Testing",
             rush: false,
+            rush_flag: None,
+            samples: Vec::new(),
         }
+    }
+
+    #[test]
+    fn game_keys_and_pad_presses_do_not_stop_an_active_hunt() {
+        let state = Arc::new(Mutex::new(State::new()));
+        {
+            let mut guard = state.lock().unwrap();
+            guard.owner = Owner::Agent;
+            guard.task_running = true;
+            guard.hunting = true;
+        }
+        let (mut pad, pad_keys) = TestPad::new();
+        let mut driver = test_driver(&state, &mut pad, 0);
+
+        pad_keys.store(A, Ordering::Relaxed);
+        driver.poll_takeover();
+        assert_eq!(state.lock().unwrap().owner, Owner::Agent);
+        assert!(driver.still_agent().is_ok());
+
+        // Only explicit Stop or T takeover switches owner to Manual.
+        {
+            let mut guard = state.lock().unwrap();
+            guard.owner = Owner::Manual;
+            guard.bump_intent();
+        }
+        assert!(driver.still_agent().is_err());
+    }
+
+    #[test]
+    fn publish_hunt_proof_requires_known_route() {
+        let files = SessionFiles {
+            session: Path::new("missing-session"),
+            backend: Path::new("missing-backend"),
+            rom: None,
+            program: Path::new("missing-program"),
+        };
+        let err = publish_hunt_proof(
+            &files,
+            Game::Crystal,
+            "checkpoint-1",
+            155,
+            Dvs::from_packed([0xaa, 0xaa]),
+            None,
+            None,
+            None,
+            "deadbeef".into(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("power-on route"), "{err}");
     }
 
     #[test]
@@ -1596,6 +1956,7 @@ mod tests {
             kanto: search::KantoStarter::Squirtle,
             attempts: 12,
             workers: 2,
+            nickname: String::new(),
             generation: state.lock().unwrap().intent_generation,
         };
         let answer = {
@@ -1646,6 +2007,222 @@ mod tests {
                 .is_empty()
         );
         drop(reopened);
+        std::fs::remove_dir_all(scratch).unwrap();
+    }
+
+    /// Real Crystal 1.1 smoke test for nickname typing and verifiable proof
+    /// creation during `keep`. Uses the fixture strictly read-only.
+    #[test]
+    #[ignore = "Requires the private Crystal fixture, native bridge, and built pokebrute"]
+    fn crystal_nickname_and_proof_round_trip() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let fixtures = std::env::var_os("POKEBRUTE_CRYSTAL_FIXTURE")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| root.join(".local/fixtures/crystal"));
+        let built = |name: &str, fallback: &str| {
+            std::env::var_os(name).map_or_else(|| root.join(fallback), std::path::PathBuf::from)
+        };
+        let backend = built("POKEBRUTE_BACKEND", "build/native/libpokebrute_runtime.so");
+        let program = built("POKEBRUTE_PROGRAM", "target/release/pokebrute");
+        let scratch = std::env::temp_dir().join(format!("pokebrute-nick-{}", std::process::id()));
+        let session = pokebrute::session::prepare(
+            &fixtures.join("crystal.gbc"),
+            Some(&fixtures.join("progress.sav")),
+            &scratch,
+        )
+        .unwrap();
+        let rom = std::fs::read(session.join("game.gb")).unwrap();
+        let files = SessionFiles {
+            session: &session,
+            backend: &backend,
+            rom: Some(&rom),
+            program: &program,
+        };
+        let state = Arc::new(Mutex::new(State::new()));
+        state.lock().unwrap().speed = 120;
+        let mut client = Client::spawn(&program, &session, &backend).unwrap();
+        let (mut pad, _pad_keys) = TestPad::new();
+        let request = HuntRequest {
+            target: None,
+            starter: search::CrystalStarter::Cyndaquil,
+            kanto: search::KantoStarter::Charmander,
+            attempts: 4,
+            workers: 2,
+            nickname: "EMBER".into(),
+            generation: state.lock().unwrap().intent_generation,
+        };
+        let answer = {
+            let state = Arc::clone(&state);
+            thread::spawn(move || {
+                loop {
+                    let mut guard = state.lock().unwrap();
+                    if guard.choosing {
+                        guard.choice = Some(Choice::Keep);
+                        break;
+                    }
+                    if guard.panel == Some("play") {
+                        break;
+                    }
+                    drop(guard);
+                    thread::sleep(Duration::from_millis(20));
+                }
+            })
+        };
+        state.lock().unwrap().panel = None;
+        let (_, _) = hunt(&mut client, &state, &mut pad, None, 0, &files, request).unwrap();
+        answer.join().unwrap();
+        let activity = state.lock().unwrap().activity.clone();
+        // Verify the nickname directly from live Crystal memory after keeping.
+        let mut reader = pokebrute::routine::WorkerDriver::start(&mut client).unwrap();
+        let obs = pokebrute::routine::settle(&mut reader, 2000).unwrap();
+        assert_eq!(
+            obs.party
+                .as_ref()
+                .and_then(|party| party.first())
+                .and_then(|member| member.nickname.as_deref()),
+            Some("EMBER"),
+            "activity: {} - {}",
+            activity.title,
+            activity.text
+        );
+        client.stop().unwrap();
+        let proofs: Vec<_> = std::fs::read_dir(session.join("proofs"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(proofs.len(), 1, "expected one published proof directory");
+        std::fs::remove_dir_all(scratch).unwrap();
+    }
+
+    /// Paired release throughput benchmark on the real Crystal 1.1 fixture:
+    /// runs fixed-attempt searches with show OFF vs show ON (dot telemetry +
+    /// 16 ms dot-map absorption and RGBA redraw) at 8 and 12 workers, printing
+    /// per-pair rates and median delta.
+    #[test]
+    #[ignore = "Requires the private Crystal fixture, native bridge, and release pokebrute"]
+    fn paired_show_throughput_crystal() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let fixtures = std::env::var_os("POKEBRUTE_CRYSTAL_FIXTURE")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| root.join(".local/fixtures/crystal"));
+        let built = |name: &str, fallback: &str| {
+            std::env::var_os(name).map_or_else(|| root.join(fallback), std::path::PathBuf::from)
+        };
+        let backend = built("POKEBRUTE_BACKEND", "build/native/libpokebrute_runtime.so");
+        let program = built("POKEBRUTE_PROGRAM", "target/release/pokebrute");
+        let attempts: u32 = std::env::var("POKEBRUTE_BENCH_ATTEMPTS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(60_000);
+        let pairs: usize = std::env::var("POKEBRUTE_BENCH_PAIRS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(5);
+        let worker_counts: Vec<usize> = std::env::var("POKEBRUTE_BENCH_WORKERS")
+            .ok()
+            .map(|s| s.split(',').filter_map(|p| p.trim().parse().ok()).collect())
+            .filter(|v: &Vec<usize>| !v.is_empty())
+            .unwrap_or_else(|| vec![8, 12]);
+
+        let scratch = std::env::temp_dir().join(format!("pokebrute-bench-{}", std::process::id()));
+        let session = pokebrute::session::prepare(
+            &fixtures.join("crystal.gbc"),
+            Some(&fixtures.join("progress.sav")),
+            &scratch,
+        )
+        .unwrap();
+        let base = {
+            let mut client = Client::spawn_headless(&program, &session, &backend).unwrap();
+            let mut driver = pokebrute::routine::WorkerDriver::start(&mut client).unwrap();
+            search::route_to_crystal_starter(&mut driver, search::CrystalStarter::Cyndaquil)
+                .unwrap();
+            search::approach_roll(&mut driver).unwrap();
+            let base = driver.checkpoint(search::BASE_LABEL).unwrap();
+            client.stop().unwrap();
+            base
+        };
+
+        let median = |mut vals: Vec<f64>| -> f64 {
+            vals.sort_by(|a, b| a.total_cmp(b));
+            let mid = vals.len() / 2;
+            if vals.len().is_multiple_of(2) {
+                (vals[mid - 1] + vals[mid]) / 2.0
+            } else {
+                vals[mid]
+            }
+        };
+
+        for workers in worker_counts {
+            let mut off_rates = Vec::new();
+            let mut on_rates = Vec::new();
+            for pair in 0..pairs {
+                for show_on in [false, true] {
+                    let mut progress = search::Progress::default();
+                    if show_on {
+                        progress.enable_dots();
+                    }
+                    let progress = Arc::new(progress);
+                    let options = search::Parallel {
+                        executable: &program,
+                        backend: &backend,
+                        parent: &session,
+                        base: &base,
+                        workers,
+                        admission: search::Admission::Fixed,
+                        first_delay: (pair as u32) * attempts,
+                        attempts,
+                        target: None,
+                        memory: None,
+                    };
+                    let mut show_state = show_on.then(|| {
+                        show::ShowState::new(
+                            Game::Crystal,
+                            Some(search::Target::perfect(Game::Crystal)),
+                            crate::desktop::theme::ThemeKind::Night,
+                        )
+                    });
+                    let started = Instant::now();
+                    let report = thread::scope(|scope| {
+                        let run = scope.spawn(|| search::search_parallel(&options, &progress));
+                        while !run.is_finished() {
+                            if let Some(show) = show_state.as_mut() {
+                                show.absorb_dots(&progress);
+                                let _ = show.dot_map.pixels_if_dirty();
+                            }
+                            thread::sleep(Duration::from_millis(16));
+                        }
+                        run.join().unwrap().unwrap()
+                    });
+                    if let Some(show) = show_state.as_mut() {
+                        show.absorb_dots(&progress);
+                    }
+                    let elapsed = started.elapsed().as_secs_f64();
+                    let rate = f64::from(report.completed) / elapsed.max(0.001);
+                    println!(
+                        "workers={workers} pair={} show={} completed={} elapsed={elapsed:.3}s rate={rate:.1}/s dots={}",
+                        pair + 1,
+                        if show_on { "on" } else { "off" },
+                        report.completed,
+                        show_state.as_ref().map_or(0, |s| s.dot_map.total_plotted),
+                    );
+                    if show_on {
+                        on_rates.push(rate);
+                    } else {
+                        off_rates.push(rate);
+                    }
+                }
+            }
+            let med_off = median(off_rates);
+            let med_on = median(on_rates);
+            let drop_pct = (med_off - med_on) / med_off.max(0.001) * 100.0;
+            println!(
+                "SUMMARY workers={workers} attempts={attempts} pairs={pairs} median_off={med_off:.1}/s median_on={med_on:.1}/s drop={drop_pct:.2}%"
+            );
+            assert!(
+                drop_pct <= 10.0,
+                "median rate dropped by {drop_pct:.2}% (> 10% limit) at {workers} workers"
+            );
+        }
         std::fs::remove_dir_all(scratch).unwrap();
     }
 }
