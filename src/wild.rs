@@ -410,6 +410,8 @@ struct Shared<'a> {
     /// What each worker read last, with its frame. It is out of the worker's
     /// hands, so that it is known also when its thread ends in the middle.
     read: Vec<Mutex<Option<(u64, Reading)>>>,
+    /// What each worker could not write down, kept here for the same reason.
+    trouble: Vec<Mutex<Option<Lost>>>,
     /// More workers may still be started.
     staffing: AtomicBool,
     /// Workers that still look for encounters.
@@ -652,6 +654,7 @@ fn run_with<S: Stage>(
         trials: Mutex::default(),
         stop: AtomicBool::new(false),
         read: (0..workers).map(|_| Mutex::default()).collect(),
+        trouble: (0..workers).map(|_| Mutex::default()).collect(),
         staffing: AtomicBool::new(true),
         playing: AtomicU32::new(0),
         finds: Mutex::default(),
@@ -714,11 +717,12 @@ fn run_with<S: Stage>(
             Err(error) => {
                 // It says nothing any more. What it had read says enough.
                 let error = error.to_string();
+                let trouble = lock(&shared.trouble[worker]).take();
                 let read = lock(&shared.read[worker]).take();
                 let read = read
                     .filter(|&(_, read)| stops_for(hunt.target, plan.pass_shinies, read))
                     .map(|read| Lost::read(plan, worker, read, &error));
-                report.lost.extend(read);
+                report.lost.extend(trouble.or(read));
                 report.seats.push(empty_seat(plan, worker, error));
             }
         }
@@ -823,7 +827,6 @@ fn play_seat<S: Stage>(
     };
     let mut held: Option<Held> = None;
     let mut kept = None;
-    let mut trouble: Option<Lost> = None;
     let mut tries = 0;
     let branch =
         session::branch_revision(hunt.session, &plan.seats[worker].branch, plan.base_revision);
@@ -846,7 +849,7 @@ fn play_seat<S: Stage>(
                     match keep(&mut driver, hunt, shared, worker, &follow, held, &branch) {
                         Ok(done) => kept = Some(done),
                         Err(error) => {
-                            fails(hunt, &mut trouble, worker, held, &follow, &*error);
+                            fails(hunt, shared, worker, held, &follow, &*error);
                             tries += 1;
                             if gives_up(hunt, shared, tries) {
                                 break;
@@ -870,7 +873,7 @@ fn play_seat<S: Stage>(
             });
             match again.and_then(|again| again) {
                 Ok(done) => kept = Some(done),
-                Err(error) => fails(hunt, &mut trouble, worker, held, &follow, &*error),
+                Err(error) => fails(hunt, shared, worker, held, &follow, &*error),
             }
         }
         Ok(played)
@@ -881,7 +884,7 @@ fn play_seat<S: Stage>(
             shared.found(kept);
             None
         }
-        (Some(held), None) => Some(trouble.unwrap_or_else(|| {
+        (Some(held), None) => Some(lock(&shared.trouble[worker]).take().unwrap_or_else(|| {
             Lost::new(plan, worker, &held.played, &follow, "it was not written")
         })),
         (None, _) => None,
@@ -917,21 +920,24 @@ fn play_seat<S: Stage>(
 /// Writing a find down failed. The first time, somebody is told at once.
 fn fails(
     hunt: &Hunt,
-    trouble: &mut Option<Lost>,
+    shared: &Shared,
     worker: usize,
     held: &Held,
     follow: &Follow,
     error: &dyn std::error::Error,
 ) {
     let error = error.to_string();
-    match trouble {
-        Some(lost) => lost.error = error,
-        None => {
-            let lost = Lost::new(hunt.plan, worker, &held.played, follow, &error);
-            // On record first: whatever comes of telling it, it is lost.
-            (hunt.trouble)(trouble.insert(lost));
-        }
+    let mut trouble = lock(&shared.trouble[worker]);
+    if let Some(lost) = &mut *trouble {
+        lost.error = error;
+        return;
     }
+    let lost = Lost::new(hunt.plan, worker, &held.played, follow, &error);
+    // On record first, where it outlives this thread: whatever comes of
+    // telling it, it is lost, and why is known.
+    *trouble = Some(lost.clone());
+    drop(trouble);
+    (hunt.trouble)(&lost);
 }
 
 /// Wait before the next try, or say that there is none: the player asked to
@@ -1454,6 +1460,26 @@ mod tests {
             .collect()
     }
 
+    /// Something a worker waits for in an encounter, so that it cannot play
+    /// all its trials before the test has done its part, however busy the host
+    /// is. It lets everybody go when the hunt hung.
+    #[derive(Clone, Default)]
+    struct Gate(Arc<AtomicBool>);
+
+    impl Gate {
+        fn open(&self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+
+        fn pass(&self) {
+            let since = Instant::now();
+            while !self.0.load(Ordering::SeqCst) {
+                assert!(since.elapsed() < Duration::from_secs(120), "never opened");
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
     fn trials(team: &Team, worker: usize) -> u32 {
         team.slots[worker].finished.load(Ordering::Relaxed)
     }
@@ -1475,7 +1501,16 @@ mod tests {
             // The second worker stands in this battle until it was asked.
             let (at, asked) = (mpsc::channel(), mpsc::channel::<()>());
             let gate = Mutex::new((at.0, asked.1));
+            // The first one has trials left when the second one rests.
+            let resting = Gate::default();
+            if asked_at != Some(5) {
+                resting.open();
+            }
+            let rests = resting.clone();
             script.met = Some(Box::new(move |worker, trial| {
+                if (worker, trial) == (0, 5) {
+                    rests.pass();
+                }
                 if worker == 1 && Some(trial) == asked_at {
                     let gate = lock(&gate);
                     gate.0.send(()).unwrap();
@@ -1501,6 +1536,7 @@ mod tests {
                 let rested = trials(team, 1);
                 assert_eq!(rested as usize, asked_at + 1, "the open trial is played");
                 let others = trials(team, 0);
+                resting.open();
                 bench.until(team, "20 trials of the other worker", |team| {
                     trials(team, 0) >= others + 20
                 });
@@ -1527,6 +1563,13 @@ mod tests {
         let mut script = streams([many(0, 4000), many(1, 4000)]);
         script.budget = Some(4_000_000);
         script.marked = true;
+        let asked = Gate::default();
+        let pass = asked.clone();
+        script.met = Some(Box::new(move |worker, trial| {
+            if (worker, trial) == (0, 50) {
+                pass.pass();
+            }
+        }));
         let mut stopped = [0; 2];
         let (report, _) = bench.run_with(script, &[0, 1], |team| {
             let report = admission::staff(team, Admission::Fixed, 2);
@@ -1537,6 +1580,7 @@ mod tests {
             bench.until(team, "the rest", |team| team.resting(1));
             bench.interrupt.store(true, Ordering::SeqCst);
             stopped = [trials(team, 0), trials(team, 1)];
+            asked.open();
             bench.until(team, "the end of both", |team| {
                 team.ended(0) && team.ended(1)
             });
@@ -1563,6 +1607,10 @@ mod tests {
         script.marked = true;
         let clock = Arc::new(AtomicU64::new(0));
         let (progress, passes) = (bench.progress.clone(), clock.clone());
+        // The workers do not run far ahead of an admission that is slow to
+        // look, for as long as it looks at all.
+        let (played, allowed) = (AtomicU64::new(0), Arc::new(AtomicU64::new(40)));
+        let more = allowed.clone();
         script.met = Some(Box::new(move |_, _| {
             let took = match progress.workers.load(Ordering::Relaxed) {
                 0 | 1 => 12_500,
@@ -1570,12 +1618,23 @@ mod tests {
                 _ => 50_000,
             };
             passes.fetch_add(took, Ordering::Relaxed);
-            // Admission looks every 50 ms and should not miss too much.
-            thread::sleep(Duration::from_millis(1));
+            let trial = played.fetch_add(1, Ordering::SeqCst);
+            let since = Instant::now();
+            while trial > allowed.load(Ordering::SeqCst)
+                && since.elapsed() < Duration::from_millis(200)
+            {
+                thread::sleep(Duration::from_millis(1));
+            }
         }));
         let (report, _) = bench.run_with(script, &[0, 1, 2, 3], |team| {
-            team.clock = Box::new(move || Duration::from_micros(clock.load(Ordering::Relaxed)));
-            admission::staff_within(team, Admission::Measured, 4, 15)
+            let looks = more.clone();
+            team.clock = Box::new(move || {
+                looks.fetch_add(20, Ordering::SeqCst);
+                Duration::from_micros(clock.load(Ordering::Relaxed))
+            });
+            let report = admission::staff_within(team, Admission::Measured, 4, 15);
+            more.store(u64::MAX / 2, Ordering::SeqCst);
+            report
         });
         assert!(report.admission.steps.len() > 3, "nobody rested");
         assert_eq!((report.lost.len(), report.lost[0].wait), (1, 2));
@@ -1734,25 +1793,32 @@ mod tests {
         let blocked = bench.parent().join("finds");
         fs::write(&blocked, b"in the way").unwrap();
         let mut script = streams([vec![BEST], ordinary(1, 200)]);
+        let told = Gate::default();
+        let stopped = told.clone();
+        let list = bench.parent().to_owned();
         script.met = Some(Box::new(move |worker, trial| {
             if (worker, trial) == (1, 20) {
                 fs::remove_file(&blocked).unwrap();
             }
-            // It is on disk before anybody is told, however slow the disk is.
-            while trial == 21
-                && !fs::read_dir(&blocked).is_ok_and(|mut found| found.next().is_some())
-            {
-                thread::sleep(Duration::from_millis(1));
-            }
-            if trial > 21 {
-                thread::sleep(Duration::from_millis(5));
+            if (worker, trial) == (1, 22) {
+                stopped.pass();
+                // It was on disk before anybody was told.
+                assert_eq!(fs::read_dir(list.join("finds")).unwrap().count(), 1);
             }
         }));
-        let (report, _) = bench.run(script, &[0, 1]);
+        let (report, _) = bench.run_with(script, &[0, 1], |team| {
+            let report = admission::staff(team, Admission::Fixed, 2);
+            bench.until(team, "the others were told", |team| {
+                team.shared.stop.load(Ordering::SeqCst)
+            });
+            told.open();
+            report
+        });
         assert_eq!(report.finds.len(), 1);
         assert_eq!(report.seats[0].stop, "match");
         assert_eq!(report.seats[1].stop, FOUND_ELSEWHERE);
-        assert!((20..200).contains(&report.seats[1].trials));
+        // It played on, and only the open encounter to its end once told.
+        assert!((21..=23).contains(&report.seats[1].trials));
         assert_eq!(bench.folders(), 1);
     }
 
@@ -1884,6 +1950,8 @@ mod tests {
             assert_eq!((lost.worker, lost.wait), (0, 3));
             assert_eq!(lost.dvs, Some(dvs(BEST)));
             assert!(report.seats[0].failure.is_some());
+            // The disk's error, not that of the thread that told of it.
+            assert_eq!(lost.error.contains("panicked"), !telling, "{}", lost.error);
             assert_eq!(report.seats[1].trials, 100);
             let recovered = hunts::recover(bench.session.as_ref().unwrap()).unwrap();
             assert_eq!(recovered.hunts, std::slice::from_ref(&plan), "{telling}");
@@ -1972,10 +2040,19 @@ mod tests {
             method: word("grass/ROUTE_29"),
         };
         bench.ledger = Some(key.clone());
-        let (report, _) = bench.run_with(streams([many(0, 300)]), &[0], |team| {
+        let mut script = streams([many(0, 300)]);
+        let asked = Gate::default();
+        let pass = asked.clone();
+        script.met = Some(Box::new(move |_, trial| {
+            if trial == 100 {
+                pass.pass();
+            }
+        }));
+        let (report, _) = bench.run_with(script, &[0], |team| {
             team.start(1);
             bench.until(team, "a few trials", |team| team.finished() > 3);
             team.rest(0..1, true);
+            asked.open();
             bench.until(team, "the rest", |team| team.resting(0));
             let written = Ledger::<Dvs>::open(bench.parent(), &key).unwrap();
             assert_eq!(written.trials().len(), team.finished() as usize);
@@ -1992,15 +2069,22 @@ mod tests {
         let bench = Bench::new("wild-retired");
         let mut script = streams([many(0, 400), many(1, 4000)]);
         script.marked = true;
-        script.met = Some(Box::new(|_, _| thread::sleep(Duration::from_micros(200))));
+        let retired = Gate::default();
+        let pass = retired.clone();
+        script.met = Some(Box::new(move |worker, trial| {
+            if (worker, trial) == (1, 100) {
+                pass.pass();
+            }
+        }));
         let (report, _) = bench.run_with(script, &[0, 1], |team| {
             team.start(2);
             bench.until(team, "both played", |team| team.played(0) && team.played(1));
             team.retire(1..2);
+            retired.open();
             admission::staff(team, Admission::Fixed, 0)
         });
         assert_eq!(report.seats[1].stop, RETIRED);
-        assert!(report.seats[1].trials < 4000);
+        assert!(report.seats[1].trials <= 101);
         assert_eq!(
             (report.seats[0].trials, &*report.seats[0].stop),
             (400, PLAYED)
@@ -2055,33 +2139,19 @@ mod tests {
     #[test]
     fn an_interrupt_waits_for_the_encounter_that_is_open() {
         let bench = Bench::new("wild-interrupt");
-        let bench = &bench;
-        let flag = std::sync::Arc::new(AtomicBool::new(false));
-        let raise = flag.clone();
+        let interrupt = Gate(bench.interrupt.clone());
         let mut script = streams([vec![[1, 1], BEST], ordinary(2, 200)]);
-        script.met = Some(Box::new(move |worker, trial| {
-            if worker == 0 && trial == 1 {
-                raise.store(true, Ordering::SeqCst);
-            }
+        script.met = Some(Box::new(move |worker, trial| match (worker, trial) {
+            // It comes while this encounter is open.
+            (0, 1) => interrupt.open(),
+            // The other worker has not played everything by then.
+            (1, 50) => interrupt.pass(),
+            _ => {}
         }));
-        // The bench's own flag follows the script's.
-        let (report, _) = std::thread::scope(|scope| {
-            let done = std::sync::Arc::new(AtomicBool::new(false));
-            let over = done.clone();
-            scope.spawn(move || {
-                while !over.load(Ordering::SeqCst) {
-                    if flag.load(Ordering::SeqCst) {
-                        bench.interrupt.store(true, Ordering::SeqCst);
-                    }
-                    std::thread::yield_now();
-                }
-            });
-            let run = bench.run(script, &[0, 1]);
-            done.store(true, Ordering::SeqCst);
-            run
-        });
+        let (report, _) = bench.run(script, &[0, 1]);
         assert_eq!(report.finds.len(), 1);
-        assert!([INTERRUPTED, FOUND_ELSEWHERE].contains(&report.seats[1].stop.as_str()));
+        assert_eq!(report.seats[1].stop, INTERRUPTED);
+        assert!(report.seats[1].trials <= 51);
         assert_eq!(finds::list(bench.parent()).unwrap().len(), 1);
     }
 
