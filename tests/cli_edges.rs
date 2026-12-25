@@ -396,3 +396,22 @@ fn unknown_command_exits_2_and_points_to_help() {
     assert!(err.contains("Unknown command 'bogus'"), "{err}");
     assert!(err.contains("Run pokebrute --help"), "{err}");
 }
+
+/// Arguments are kept as text, so another one is refused by name. It used to
+/// end the program with a panic.
+#[cfg(unix)]
+#[test]
+fn an_argument_that_is_not_utf8_is_named() {
+    use std::os::unix::ffi::OsStrExt;
+    let output = bin()
+        .args(["library", "--sessions"])
+        .arg(std::ffi::OsStr::from_bytes(b"/nowhere/\xff"))
+        .output()
+        .unwrap();
+    let error = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{error}");
+    assert!(
+        error.contains(r#""/nowhere/\xFF" is not valid UTF-8"#),
+        "{error}"
+    );
+}

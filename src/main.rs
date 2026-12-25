@@ -16,7 +16,22 @@ mod serial;
 mod worker;
 
 fn main() {
-    let mut args = std::env::args().skip(1);
+    // Options are kept as text, so an argument that is not is refused here
+    // by name. A path like that has to be renamed or reached another way.
+    let args: std::result::Result<Vec<String>, _> = std::env::args_os()
+        .skip(1)
+        .map(std::ffi::OsString::into_string)
+        .collect();
+    let mut args = match args {
+        Ok(args) => args.into_iter(),
+        Err(argument) => {
+            // Debug escapes what the terminal could take for a command.
+            eprintln!(
+                "PokéBrute: the argument {argument:?} is not valid UTF-8, so it cannot be used. Rename the file or folder, or give a path without it."
+            );
+            std::process::exit(2);
+        }
+    };
     let command = args.next().unwrap_or_else(|| "help".into());
     if command == "--help" || command == "help" || command == "-h" {
         println!("{}", top_help());
@@ -197,7 +212,7 @@ fn run(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
                 );
             }
             let path = session.export(&session.save)?;
-            let receipt: serde_json::Value = serde_json::from_slice(&game::read_bounded(
+            let receipt: serde_json::Value = game::read_json(
                 &path.with_file_name("receipt.json"),
                 65536,
                 "export receipt",
@@ -549,7 +564,7 @@ this engine, which says nothing about the proof.",
     },
     CommandSpec {
         name: "smoke",
-        usage: "Usage: pokebrute smoke --session DIRECTORY [--backend LIBRARY]\nExercise basic title, menu, and save cycles in a worker.",
+        usage: "Usage: pokebrute smoke --session DIRECTORY [--backend LIBRARY]\nExercise basic title, menu, and save cycles in a worker.\nThe session needs a save: one prepared with a save file, or a new game that\nwas saved in the game. A new game without one fails at the export.",
         options: &[
             value("--session"),
             value("--backend"),
@@ -737,8 +752,7 @@ fn cart_write(file: &Path, backup: &Path, options: &BTreeMap<String, String>) ->
     // backup names its own hash.
     let receipt_path = file.with_file_name("receipt.json");
     let receipt: Option<serde_json::Value> = if receipt_path.exists() {
-        let text = game::read_bounded(&receipt_path, 1 << 20, "receipt")?;
-        Some(serde_json::from_slice(&text)?)
+        Some(game::read_json(&receipt_path, 1 << 20, "receipt")?)
     } else {
         None
     };
@@ -1090,7 +1104,7 @@ fn publish_dump(out: &Path, files: &[(&str, &[u8])]) -> Result<()> {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let staging = parent.join(format!(".{name}.partial-{}", std::process::id()));
-    std::fs::create_dir(&staging)?;
+    std::fs::create_dir(&staging).map_err(|error| game::named(&staging, error))?;
     let written = files
         .iter()
         .try_for_each(|(file, bytes)| session::write_new(&staging.join(file), bytes))
@@ -1616,6 +1630,9 @@ fn search_starters<V: pokebrute::search::Roll>(
         Some(_) => return Err("--admission accepts measured or fixed".into()),
     };
     let delay = get("--delay").map(str::parse::<u32>).transpose()?;
+    if delay.is_some_and(|delay| delay >= search::MAX_ATTEMPTS) {
+        return Err(format!("--delay must be below {}", search::MAX_ATTEMPTS).into());
+    }
     if delay.is_some()
         && (get("--checkpoint").is_none() || get("--attempts").is_some() || workers != 1)
     {
@@ -1718,10 +1735,12 @@ fn search_starters<V: pokebrute::search::Roll>(
             .workers
             .store(1, std::sync::atomic::Ordering::Relaxed);
     }
-    let done = std::sync::atomic::AtomicBool::new(false);
+    let done = &std::sync::atomic::AtomicBool::new(false);
     let searched = std::thread::scope(|scope| {
         let watch = interrupt::watch();
-        scope.spawn(|| report_progress(progress, &done, attempts));
+        // The frames each worker plays before its first attempt.
+        let wait = delay.unwrap_or(first_delay) % V::GAME_DELAYS;
+        scope.spawn(move || report_progress(progress, done, attempts, wait));
         let mut played = || -> Result<search::Report<V>> {
             let again = known
                 .map(|known| {
@@ -1796,6 +1815,21 @@ fn search_starters<V: pokebrute::search::Roll>(
             .as_ref()
             .is_none_or(|best| !best.dvs.met(target))
     });
+    // The best starter of a miss is played again by its delay, from the
+    // checkpoint in this session. Its copy of the session is of no more use,
+    // and would be left behind by every run. A search the user stopped keeps
+    // its copy, because the moment itself was all there was time for.
+    if missed.is_some()
+        && !progress.cancel.load(std::sync::atomic::Ordering::Acquire)
+        && let Some(best) = &mut report.best
+        && let Some(copy) = best.session.take()
+    {
+        if session::remove_branch(Path::new(&copy)).is_ok() {
+            best.checkpoint.clone_from(&report.base_checkpoint);
+        } else {
+            best.session = Some(copy);
+        }
+    }
     if let Some(best) = &mut report.best {
         // From power-on instead of from the branch's checkpoint.
         best.replay = best.replay.take().and_then(|taken| {
@@ -2023,6 +2057,7 @@ fn report_progress<V: pokebrute::search::Roll>(
     progress: &pokebrute::search::Progress<V>,
     done: &std::sync::atomic::AtomicBool,
     attempts: u32,
+    wait: u32,
 ) {
     use std::sync::atomic::Ordering;
     let started = std::time::Instant::now();
@@ -2049,7 +2084,25 @@ fn report_progress<V: pokebrute::search::Roll>(
             f64::from(finished) / started.elapsed().as_secs_f64(),
             progress.workers.load(Ordering::Relaxed)
         );
+        if finished == 0
+            && let Some(why) = first_wait(wait)
+        {
+            eprintln!("{why}");
+        }
     }
+}
+
+/// Why no attempt has finished yet, when the first one waits long: a delay is
+/// a number of frames the game really plays.
+fn first_wait(frames: u32) -> Option<String> {
+    // A minute of the game, which a worker plays in about a second.
+    const LONG: u32 = 3_600;
+    (frames >= LONG).then(|| {
+        format!(
+            "Each worker first plays the {frames} frames before its first attempt, {:.0} minutes of the game.",
+            f64::from(frames) / pokebrute::stats::FRAMES_PER_SECOND / 60.0
+        )
+    })
 }
 
 /// Save the chosen candidate in game from the session that holds it, export it,
@@ -2314,11 +2367,8 @@ fn travel(options: &BTreeMap<String, String>) -> Result<()> {
 
 fn session_game(session: &Path) -> Result<game::Game> {
     session::require_session(session)?;
-    let manifest: session::Manifest = serde_json::from_slice(&game::read_bounded(
-        &session.join("session.json"),
-        16384,
-        "session manifest",
-    )?)?;
+    let manifest: session::Manifest =
+        game::read_json(&session.join("session.json"), 16384, "session manifest")?;
     game::Game::from_id(&manifest.game_id).ok_or_else(|| "Unsupported session game".into())
 }
 
@@ -3345,6 +3395,8 @@ mod tests {
     fn reach_options_name_a_crystal_session_and_a_starter() {
         let options = parse_options(
             "reach",
+        let unknown = hunt_map("NOWHERE").unwrap_err().to_string();
+        assert!(unknown.contains("NOWHERE"), "{unknown}");
             ["--session", "s", "--starter", "totodile"]
                 .into_iter()
                 .map(str::to_string),
@@ -3476,3 +3528,61 @@ mod tests {
         assert!(kept.contains("--another") && !kept.contains("--from-delay"));
     }
 }
+    #[test]
+    fn a_report_list_allows_a_comma_in_a_file_name() {
+        let list = |text: &str, files: &[&str]| {
+            report_list(text, |file| files.contains(&file))
+                .map(|pairs| {
+                    let pair = |(label, file)| format!("{label}>{file}");
+                    pairs.into_iter().map(pair).collect::<Vec<_>>()
+                })
+                .map_err(|error| error.to_string())
+        };
+        let two = Ok(vec!["Red>a.json".to_owned(), "Blue>b.json".to_owned()]);
+        assert_eq!(list("Red=a.json, Blue=b.json,", &["a.json", "b.json"]), two);
+        assert_eq!(list("Red=a.json,Blue=b.json", &[]), two);
+        let comma = Ok(vec![
+            "Red>a,b.json".to_owned(),
+            "Blue>c=d,,e.json".to_owned(),
+        ]);
+        assert_eq!(
+            list(
+                "Red=a,b.json,Blue=c=d,,e.json",
+                &["a,b.json", "c=d,,e.json"]
+            ),
+            comma
+        );
+        let equals = Ok(vec!["Red>a,b=c.json".to_owned()]);
+        assert_eq!(list("Red=a,b=c.json", &["a,b=c.json"]), equals);
+        // What follows a file and is neither is named.
+        let wrong = list("Red=a.json,b.json", &["a.json"]).unwrap_err();
+        assert!(wrong.contains("'b.json' is not LABEL=FILE"), "{wrong}");
+        assert!(list("a.json", &["a.json"]).is_err());
+        assert_eq!(list("", &[]), Ok(vec![]));
+    }
+
+    #[test]
+    fn a_long_wait_for_the_first_attempt_is_explained() {
+        assert_eq!(first_wait(0), None);
+        assert_eq!(first_wait(3_599), None);
+        let why = first_wait(4_000_000).unwrap();
+        assert!(why.contains("4000000 frames"), "{why}");
+        assert!(why.contains("1116 minutes"), "{why}");
+    }
+
+    #[test]
+    fn a_run_that_handed_the_controller_back_is_never_saved() {
+        for why in ["the lead fainted", "a new move is offered"] {
+            let kept = save_after_play(true, Some(why), || panic!("saved after a handback"));
+            assert!(!kept.saved && kept.error.is_none());
+            assert!(kept.not_saved.unwrap().ends_with(why));
+        }
+        assert!(!save_after_play(false, None, || panic!("saved without --save")).saved);
+        let kept = save_after_play(true, None, || Ok(()));
+        assert!(kept.saved && kept.not_saved.is_none() && kept.error.is_none());
+        // A failed save still leaves a report to print, and then an error.
+        let kept = save_after_play(true, None, || Err("disk full".into()));
+        assert!(!kept.saved && kept.error.is_some());
+        assert!(kept.not_saved.unwrap().contains("disk full"));
+    }
+
