@@ -539,8 +539,11 @@ fn check(rom_path: &Path, save_path: Option<&Path>) -> Result<Checked> {
                 })?;
             let damaged =
                 game::cartridge_sram(&bytes).is_ok_and(|save| game::gen3::damaged_slot(game, save));
+            let other = game::cartridge_sram(&bytes)
+                .ok()
+                .and_then(|save| game::other_version(game, save));
             format!(
-                "Save: {}. {}.{}",
+                "Save: {}. {}.{}{}",
                 if who.is_empty() {
                     "read".to_owned()
                 } else {
@@ -555,7 +558,8 @@ fn check(rom_path: &Path, save_path: Option<&Path>) -> Result<Checked> {
                     format!(" {}", super::library::DAMAGED_SLOT)
                 } else {
                     String::new()
-                }
+                },
+                other.map(|text| format!(" {text}")).unwrap_or_default()
             )
         }
     };

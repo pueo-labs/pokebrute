@@ -88,15 +88,25 @@ fn run(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
             }
             println!("{}", serde_json::to_string_pretty(&output)?);
         }
-        "prepare" => println!(
-            "{}",
-            session::prepare(
+        "prepare" => {
+            let directory = session::prepare(
                 Path::new(option("--rom")?),
                 options.get("--save").map(Path::new),
-                Path::new(option("--sessions")?)
-            )?
-            .display()
-        ),
+                Path::new(option("--sessions")?),
+            )?;
+            println!("{}", directory.display());
+            let start = directory.join("working.sav");
+            if let Some(warning) = session_game(&directory)
+                .and_then(|game| Ok((game, game::read_bounded(&start, game.save_bytes(), "save")?)))
+                .ok()
+                .and_then(|(game, save)| game::other_version(game, &save))
+            {
+                eprintln!("Warning: {warning}");
+            }
+        }
+            if let Some(warning) = game::other_version(game, save) {
+                output["warning"] = serde_json::json!(warning);
+            }
         "worker" => {
             let video = video_option(&options)?;
             interrupt::leave_to_supervisor();

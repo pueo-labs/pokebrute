@@ -902,6 +902,26 @@ pub fn move_score(game: Game, id: u8, attacker: [u8; 2], defender: [u8; 2]) -> u
     power * u32::from(data.accuracy) * stab * effectiveness(game, data.kind, defender) / 100
 }
 
+/// What to tell a player whose Gen 1 save was probably made by another
+/// version. All three lay their saves out alike, so such a save reads as
+/// valid. The one sound sign is the starter the save recorded: Yellow gives
+/// only Pikachu, Red and Blue never do. None before the starter is chosen,
+/// and Red and Blue cannot be told apart.
+pub fn other_version(game: Game, sram: &[u8]) -> Option<&'static str> {
+    const PLAYER_STARTER: usize = 0x29c3;
+    const PIKACHU: u8 = 0x54;
+    const KANTO: [u8; 3] = [0xb0, 0xb1, 0x99];
+    match (game, sram.get(PLAYER_STARTER)?) {
+        (Game::Yellow, starter) if KANTO.contains(starter) => Some(
+            "This save looks like one from Red or Blue: its first Pokemon was not Pikachu. Yellow may not play it as it was. Check that the ROM and the save belong together.",
+        ),
+        (Game::Red | Game::Blue, &PIKACHU) => Some(
+            "This save looks like one from Yellow: its first Pokemon was Pikachu. Red and Blue may not play it as it was. Check that the ROM and the save belong together.",
+        ),
+        _ => None,
+    }
+}
+
 /// Construct a valid 32 KiB Yellow save with one party Pokemon for tests and validation.
 #[doc(hidden)]
 pub fn make_valid_yellow_save() -> Vec<u8> {
@@ -930,6 +950,30 @@ pub(crate) mod tests {
     /// Stands in for a Crystal ROM in unit tests of the session store. Not
     /// game data, and not accepted outside this crate's unit tests.
     pub(crate) const SYNTHETIC_CRYSTAL: &[u8] = b"synthetic stand-in, not a ROM";
+
+    #[test]
+    fn a_save_of_another_gen_1_version_is_told_by_its_starter() {
+        let with = |starter| {
+            let mut save = make_valid_yellow_save();
+            save[0x29c3] = starter;
+            save
+        };
+        for starter in [0xb0, 0xb1, 0x99] {
+            assert!(other_version(Game::Yellow, &with(starter)).is_some());
+            assert_eq!(other_version(Game::Red, &with(starter)), None);
+            assert_eq!(other_version(Game::Blue, &with(starter)), None);
+        }
+        assert_eq!(other_version(Game::Yellow, &with(0x54)), None);
+        assert!(other_version(Game::Red, &with(0x54)).is_some());
+        assert!(other_version(Game::Blue, &with(0x54)).is_some());
+        // No starter yet, another byte, and another generation say nothing.
+        for game in [Game::Yellow, Game::Red, Game::Crystal] {
+            assert_eq!(other_version(game, &with(0)), None);
+            assert_eq!(other_version(game, &with(0x24)), None);
+        }
+        assert_eq!(other_version(Game::Crystal, &with(0x54)), None);
+        assert_eq!(other_version(Game::Yellow, &[]), None);
+    }
 
     #[test]
     fn synthetic_valid_yellow_save_passes_inspection() {
@@ -1079,6 +1123,15 @@ pub(crate) mod tests {
         assert_eq!(move_data(COUNTER).unwrap().power, 1);
         assert!(move_score(COUNTER, pikachu, eevee) * 10 < move_score(TACKLE, pikachu, eevee));
         assert!(move_score(TACKLE, pikachu, geodude) > 0);
+        // Dream Eater needs a sleeping opponent, in both generations.
+        const DREAM_EATER: u8 = 138;
+        for game in [Game::Red, Game::Blue, Game::Yellow, Game::Crystal] {
+            assert_eq!(
+                super::move_data(game, DREAM_EATER).unwrap().name,
+                "DREAM_EATER"
+            );
+            assert_eq!(super::move_score(game, DREAM_EATER, [24, 24], [0, 0]), 0);
+        }
     }
 
     #[test]
@@ -1123,15 +1176,6 @@ pub(crate) mod tests {
     fn crystal_saves_need_check_values_checksum_and_party_structure() {
         let mut save = vec![0u8; SAVE_SIZE];
         let at = |address: usize| bank1(address);
-        // Dream Eater needs a sleeping opponent, in both generations.
-        const DREAM_EATER: u8 = 138;
-        for game in [Game::Red, Game::Blue, Game::Yellow, Game::Crystal] {
-            assert_eq!(
-                super::move_data(game, DREAM_EATER).unwrap().name,
-                "DREAM_EATER"
-            );
-            assert_eq!(super::move_score(game, DREAM_EATER, [24, 24], [0, 0]), 0);
-        }
         save[at(0xa008)] = 99;
         save[at(0xad0f)] = 127;
         let party = at(0xa865);
