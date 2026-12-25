@@ -3,6 +3,7 @@
 #[macro_use]
 mod say;
 
+pub mod campaign;
 pub mod care;
 pub mod cart;
 pub mod catch;
