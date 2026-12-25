@@ -228,6 +228,14 @@ pub struct MemorySample {
     pub worker_resident: u64,
 }
 
+/// One readable attempt captured for live display (such as the dot map).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttemptDot<V = Dvs> {
+    pub delay: u32,
+    pub dvs: V,
+    pub shiny: bool,
+}
+
 /// Live state of a search, shared by its workers and whoever displays it.
 #[derive(Debug)]
 pub struct Progress<V: Roll = Dvs> {
@@ -250,6 +258,9 @@ pub struct Progress<V: Roll = Dvs> {
     ever_returned: Mutex<BTreeSet<u32>>,
     best: Mutex<Option<(u32, V)>>,
     distinct: Mutex<BTreeSet<V>>,
+    /// Optional buffer of every readable attempt for live visualization.
+    /// `None` keeps headless searches free of allocation and lock overhead.
+    dots: Option<Mutex<Vec<AttemptDot<V>>>>,
     /// Where finished attempts are kept for later runs.
     pub journal: Option<Journal<V>>,
     /// Delays an earlier run played, which a search passes over.
@@ -274,6 +285,7 @@ impl<V: Roll> Default for Progress<V> {
             ever_returned: Mutex::default(),
             best: Mutex::default(),
             distinct: Mutex::default(),
+            dots: None,
             journal: None,
             skip: Played::default(),
             trainers: Mutex::default(),
@@ -325,20 +337,48 @@ impl<V: Roll> Progress<V> {
             .len()
     }
 
+    /// Enable recording every readable attempt for live dot-map display.
+    pub fn enable_dots(&mut self) {
+        self.dots = Some(Mutex::new(Vec::new()));
+    }
+
+    /// Whether attempt-dot recording is enabled.
+    pub fn dots_enabled(&self) -> bool {
+        self.dots.is_some()
+    }
+
+    /// Move any queued attempt dots into `out`, reusing the internal buffer.
+    pub fn drain_dots(&self, out: &mut Vec<AttemptDot<V>>) {
+        if let Some(dots) = &self.dots {
+            out.append(&mut *lock(dots));
+        }
+    }
+
     /// Record a finished attempt's outcome, keeping the best by the target's
     /// ranking and then the earliest delay.
     pub fn offer(&self, target: Option<V::Target>, delay: u32, dvs: V) {
-        self.distinct
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(dvs);
-        let mut best = self.best.lock().unwrap_or_else(PoisonError::into_inner);
-        let better = best.is_none_or(|(known, current)| {
-            (dvs.rank(target), std::cmp::Reverse(delay))
-                > (current.rank(target), std::cmp::Reverse(known))
-        });
-        if better {
-            *best = Some((delay, dvs));
+        {
+            self.distinct
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(dvs);
+        }
+        {
+            let mut best = self.best.lock().unwrap_or_else(PoisonError::into_inner);
+            let better = best.is_none_or(|(known, current)| {
+                (dvs.rank(target), std::cmp::Reverse(delay))
+                    > (current.rank(target), std::cmp::Reverse(known))
+            });
+            if better {
+                *best = Some((delay, dvs));
+            }
+        }
+        if let Some(dots) = &self.dots {
+            lock(dots).push(AttemptDot {
+                delay,
+                dvs,
+                shiny: dvs.is_shiny(),
+            });
         }
     }
 }
