@@ -1273,10 +1273,17 @@ pub(crate) mod tests {
     #[test]
     fn a_search_copy_is_only_a_branch_beside_its_session() {
         let session = crystal_session("copies", &crystal_save(&[]));
-        let root = session.directory.with_extension("root");
+        let directory = session.directory.clone();
+        let id = &session.manifest.session_id.clone();
+        let manifest = serde_json::to_vec(&session.manifest).unwrap();
+        fs::write(directory.join("session.json"), manifest).unwrap();
+        // Windows does not move a folder with an open file in it, and the
+        // session holds its lock.
+        drop(session);
+        let root = directory.with_extension("root");
         let own = root.join("own");
         fs::create_dir(&root).unwrap();
-        fs::rename(&session.directory, &own).unwrap();
+        fs::rename(&directory, &own).unwrap();
         let write = |folder: &Path, id: &str, parent: &str| {
             fs::create_dir_all(folder.join("photos")).unwrap();
             let mut manifest = read_manifest(&own).unwrap();
@@ -1290,12 +1297,6 @@ pub(crate) mod tests {
             let manifest = serde_json::to_vec(&manifest).unwrap();
             fs::write(folder.join("session.json"), manifest).unwrap();
         };
-        fs::write(
-            own.join("session.json"),
-            serde_json::to_vec(&session.manifest).unwrap(),
-        )
-        .unwrap();
-        let id = &session.manifest.session_id;
         let copy = |recorded: &Path| search_copy(&own, recorded.to_str().unwrap());
         // Far away, and whole.
         let far = root.join("far").join("branch-1");
