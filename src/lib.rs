@@ -19,6 +19,7 @@ pub mod ledger;
 pub mod observation;
 pub mod printable;
 pub mod probe;
+pub mod prompt;
 pub mod proof;
 pub mod protocol;
 pub mod reach;
@@ -28,12 +29,15 @@ pub mod rod;
 pub mod routine;
 pub mod search;
 pub mod session;
+pub mod skill;
 pub mod stats;
+pub mod story;
 #[cfg(test)]
 mod testkit;
 pub mod tree;
 pub mod walk;
 pub mod wall;
 pub mod wild;
+pub mod world;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
