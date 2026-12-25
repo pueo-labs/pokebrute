@@ -63,28 +63,14 @@ impl Store {
         // here, so it is made durable first, along with the store's own name.
         sync_directory(&root)?;
         durable::sync_parent(&root)?;
-        let mut entries = BTreeMap::new();
-        let mut skipped = Vec::new();
-        for entry in fs::read_dir(&root)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let name = name.to_str().ok_or("Non-UTF8 entry in revision store")?;
-            if name.starts_with(".pending-") {
-                skipped.push(Skipped {
-                    entry: name.into(),
-                    reason: UNFINISHED.into(),
-                });
-                continue;
-            }
-            let sequence: u64 = name
-                .strip_prefix("revision-")
-                .ok_or("Unrecognized entry in revision store")?
-                .parse()?;
-            if sequence == 0 || name != format!("revision-{sequence:020}") {
-                return Err("Invalid revision directory name".into());
-            }
-            entries.insert(sequence, entry.path());
-        }
+        let (entries, unfinished) = scan(&root, fs::read_dir(&root))?;
+        let skipped = unfinished
+            .into_iter()
+            .map(|entry| Skipped {
+                entry,
+                reason: UNFINISHED.into(),
+            })
+            .collect();
         let next = entries.last_key_value().map_or(Ok(1), |(sequence, _)| {
             sequence.checked_add(1).ok_or("Save revision limit reached")
         })?;
@@ -266,33 +252,71 @@ pub(super) type Published = (Vec<(u64, PathBuf)>, Vec<String>);
 /// names of the unfinished publications beside them. Reads only: a missing
 /// directory is an empty store, and nothing is created.
 pub(super) fn published(root: &Path) -> Result<Published> {
-    let mut entries = BTreeMap::new();
-    let mut unfinished = Vec::new();
     let listing = match fs::read_dir(root) {
-        Ok(listing) => listing,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok((Vec::new(), Vec::new()));
         }
-        Err(error) => return Err(error.into()),
+        listing => listing,
     };
-    for entry in listing {
-        let entry = entry?;
+    let (entries, unfinished) = scan(root, listing)?;
+    Ok((entries.into_iter().collect(), unfinished))
+}
+
+/// Sort a revision store's entries into revisions and unfinished
+/// publications. An entry that is neither is refused by its name, because
+/// play may not go on beside something that is not understood. A file the
+/// desktop left there says nothing about the store and is passed over.
+fn scan(
+    root: &Path,
+    listing: std::io::Result<fs::ReadDir>,
+) -> Result<(BTreeMap<u64, PathBuf>, Vec<String>)> {
+    let named = |error| game::named(root, error);
+    let mut entries = BTreeMap::new();
+    let mut unfinished = Vec::new();
+    for entry in listing.map_err(named)? {
+        let entry = entry.map_err(named)?;
+        if is_system_file(&entry) {
+            continue;
+        }
+        let refused = |what: &str| {
+            format!(
+                "{what} in the revision store: {}. Move it out of the session to open it",
+                entry.path().display()
+            )
+        };
         let name = entry.file_name();
-        let name = name.to_str().ok_or("Non-UTF8 entry in revision store")?;
+        let name = name
+            .to_str()
+            .ok_or_else(|| refused("A name that is not UTF-8"))?;
         if name.starts_with(".pending-") {
             unfinished.push(name.to_owned());
             continue;
         }
-        let sequence: u64 = name
+        let sequence = name
             .strip_prefix("revision-")
-            .ok_or("Unrecognized entry in revision store")?
-            .parse()?;
+            .ok_or_else(|| refused("Unrecognized entry"))?;
+        let sequence: u64 = sequence
+            .parse()
+            .map_err(|_| refused("Invalid revision directory name"))?;
         if sequence == 0 || name != format!("revision-{sequence:020}") {
-            return Err("Invalid revision directory name".into());
+            return Err(refused("Invalid revision directory name").into());
         }
         entries.insert(sequence, entry.path());
     }
-    Ok((entries.into_iter().collect(), unfinished))
+    Ok((entries, unfinished))
+}
+
+/// A file that macOS or Windows puts into any folder it shows: Finder's
+/// `.DS_Store`, the `._` companions macOS writes on other file systems, and
+/// Explorer's `Thumbs.db` and `desktop.ini`. No store writes such a name.
+pub(super) fn is_system_file(entry: &fs::DirEntry) -> bool {
+    let name = entry.file_name();
+    let name = name.to_string_lossy();
+    let known = name == ".DS_Store"
+        || name.starts_with("._")
+        || name.eq_ignore_ascii_case("Thumbs.db")
+        || name.eq_ignore_ascii_case("desktop.ini");
+    known && entry.file_type().is_ok_and(|kind| kind.is_file())
 }
 
 pub(super) fn read_revision(
@@ -309,11 +333,8 @@ pub(super) fn read_revision(
             return Err("Revision files must be regular files".into());
         }
     }
-    let revision: Revision = serde_json::from_slice(&game::read_bounded(
-        &path.join("receipt.json"),
-        16384,
-        "revision receipt",
-    )?)?;
+    let revision: Revision =
+        game::read_json(&path.join("receipt.json"), 16384, "revision receipt")?;
     if revision.schema_version != 1
         || revision.session_id != session_id
         || revision.rom_sha256 != game.rom_sha256()
@@ -380,7 +401,10 @@ pub(super) fn publish(root: &Path, name: &str, files: &[(&str, &[u8])]) -> Resul
 /// Whether `directory` holds exactly these files with exactly these bytes.
 fn holds(directory: &Path, files: &[(&str, &[u8])]) -> bool {
     let entries = match fs::read_dir(directory) {
-        Ok(entries) => entries.count(),
+        // An entry that cannot be read is counted, so it is not passed over.
+        Ok(entries) => entries
+            .filter(|entry| !entry.as_ref().is_ok_and(is_system_file))
+            .count(),
         Err(_) => return false,
     };
     entries == files.len()
@@ -570,5 +594,44 @@ mod tests {
         let path = publish(&scratch.0, "export", &files(&original)).unwrap();
         assert!(publish(&scratch.0, "export", &files(&changed)).is_err());
         assert_eq!(fs::read(path.join("save.sav")).unwrap(), original);
+    }
+
+    #[test]
+    fn files_the_desktop_leaves_are_passed_over_and_nothing_else_is() {
+        let scratch = Scratch::new();
+        let open = || Store::open(scratch.0.clone(), "test", Game::Yellow, baseline());
+        let mut store = open().unwrap();
+        let mut save = baseline();
+        save[PROGRESS] ^= 1;
+        assert_eq!(store.persist(&save).unwrap(), 1);
+        drop(store);
+        let folder = scratch.0.join(format!("revision-{:020}", 1));
+        for name in [".DS_Store", "._revision-1", "Thumbs.db", "Desktop.ini"] {
+            fs::write(scratch.0.join(name), b"desktop").unwrap();
+            fs::write(folder.join(name), b"desktop").unwrap();
+        }
+        let store = open().unwrap();
+        assert_eq!((store.sequence(), store.recovery()), (1, None));
+        assert_eq!(published(&scratch.0).unwrap().0.len(), 1);
+        // The revision itself still reads as what was published.
+        let receipt = fs::read(folder.join("receipt.json")).unwrap();
+        assert!(holds(
+            &folder,
+            &[("save.sav", &save), ("receipt.json", &receipt)]
+        ));
+        drop(store);
+
+        // Anything else is refused by name, also under a known file's name
+        // when it is a folder.
+        for name in ["notes.txt", ".DS_Store2", "revision-1", "revision-x"] {
+            fs::write(scratch.0.join(name), b"?").unwrap();
+            let refused = published(&scratch.0).unwrap_err().to_string();
+            assert!(refused.contains(name), "{refused}");
+            assert!(open().err().unwrap().to_string().contains(name));
+            fs::remove_file(scratch.0.join(name)).unwrap();
+        }
+        fs::remove_file(scratch.0.join("Thumbs.db")).unwrap();
+        fs::create_dir(scratch.0.join("Thumbs.db")).unwrap();
+        assert!(published(&scratch.0).is_err());
     }
 }

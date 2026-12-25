@@ -425,6 +425,23 @@ pub fn read_bounded(path: &Path, limit: usize, role: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// The same error with the path it is about: "Permission denied" alone says
+/// nothing about what to do. Its kind stays as it was.
+pub fn named(path: &Path, error: std::io::Error) -> std::io::Error {
+    let text = io_text(&error);
+    std::io::Error::new(error.kind(), format!("{}: {text}", path.display()))
+}
+
+/// Read a JSON file. What is wrong with it is said with its path.
+pub fn read_json<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    limit: usize,
+    role: &str,
+) -> Result<T> {
+    serde_json::from_slice(&read_bounded(path, limit, role)?)
+        .map_err(|error| format!("Cannot read {role} {}: {error}", path.display()).into())
+}
+
 /// Write a file, replacing an earlier one, without following a symlink at
 /// `path`: a planted link must not redirect the write to another file.
 pub fn write_no_follow(path: &Path, bytes: &[u8]) -> Result<()> {

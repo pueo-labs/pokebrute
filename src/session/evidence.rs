@@ -65,11 +65,11 @@ pub fn save_route(session: &Path, checkpoint: &str, way: &Way) -> Result<PathBuf
 /// replay would not match.
 pub fn load_route(session: &Path, checkpoint: &str) -> Result<Way> {
     let directory = session.join("routes").join(checkpoint_name(checkpoint)?);
-    let route: Route = serde_json::from_slice(&game::read_bounded(
+    let route: Route = game::read_json(
         &directory.join("route.json"),
         proof::MAX_BYTES,
         "checkpoint route",
-    )?)?;
+    )?;
     let start = game::read_bounded(&directory.join(START), game::MAX_SAVE_SIZE, "starting save")?;
     if route.schema_version != ROUTE_SCHEMA
         || route.checkpoint != checkpoint
