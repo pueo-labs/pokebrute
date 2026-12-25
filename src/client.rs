@@ -163,9 +163,17 @@ impl Client {
         *self.pending.lock().unwrap() = Some((Instant::now(), limit));
         let result = (|| {
             let input = self.input.as_mut().ok_or("Worker input is closed")?;
-            serde_json::to_writer(&mut *input, &command)?;
-            input.write_all(b"\n")?;
-            input.flush()?;
+            let sent = serde_json::to_vec(&command)
+                .map_err(std::io::Error::from)
+                .and_then(|line| input.write_all(&[&line, &b"\n"[..]].concat()))
+                .and_then(|()| input.flush());
+            // A worker that ended closed its input, and its reason can still
+            // be there to read.
+            if let Err(error) = sent
+                && error.kind() != std::io::ErrorKind::BrokenPipe
+            {
+                return Err(error.into());
+            }
             let pending = &self.pending;
             read_reply_with(
                 self.output.as_mut().ok_or("Worker output is closed")?,
@@ -177,9 +185,34 @@ impl Client {
             )
         })();
         *self.pending.lock().unwrap() = None;
-        self.opened |= result.is_ok();
         self.broken |= result.is_err();
+        let result = result.map_err(|error| self.ended(error));
+        self.opened |= result.is_ok();
         result
+    }
+
+    /// What to say of a request that got no reply. A worker that could say
+    /// why it ended has. Of any other, its closed pipe says nothing useful.
+    fn ended(
+        &self,
+        error: Box<dyn std::error::Error + Send + Sync>,
+    ) -> Box<dyn std::error::Error + Send + Sync> {
+        if error.downcast_ref::<std::io::Error>().is_none() {
+            return error;
+        }
+        let when = if self.opened {
+            "before it answered"
+        } else {
+            "before its first answer"
+        };
+        // The process can take a moment longer than its output.
+        for _ in 0..50 {
+            if let Ok(Some(status)) = self.child.lock().unwrap().try_wait() {
+                return format!("The game worker ended {when} ({status})").into();
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        format!("The game worker closed its output {when}").into()
     }
 
     /// Whether the worker still answers. A request that got no reply settles
@@ -266,11 +299,45 @@ mod tests {
         let control = Command::Control {
             owner: crate::control::Owner::Agent,
         };
-        assert!(client.request(control).is_err());
+        let error = client.request(control).err().unwrap().to_string();
+        assert!(
+            error.contains("closed its output before its first"),
+            "{error}"
+        );
         let running = client.child.lock().unwrap().try_wait().unwrap().is_none();
         assert!(running, "the process outlives its closed output");
         assert!(!client.alive());
         drop(client);
         std::fs::remove_file(worker).unwrap();
+    }
+
+    #[test]
+    fn a_worker_that_ends_first_is_reported_in_its_own_words() {
+        // The frame `protocol::write_ended` writes, and nothing at all. The
+        // pause lets the process end before it is asked anything.
+        let told = r"printf '\377\377\377\377\007\000\000\000no disk'; exit 1";
+        for (name, script, said) in [
+            ("told", told, "no disk"),
+            (
+                "mute",
+                "exit 3",
+                "The game worker ended before its first answer (exit status: 3)",
+            ),
+        ] {
+            let worker = stand_in(name, script);
+            let mut client = (0..50)
+                .find_map(|_| {
+                    Client::spawn_probe(&worker, Path::new("none"), false)
+                        .inspect_err(|_| thread::sleep(Duration::from_millis(20)))
+                        .ok()
+                })
+                .unwrap();
+            thread::sleep(Duration::from_millis(100));
+            let error = client.request(Command::Flush).err().unwrap().to_string();
+            assert_eq!(error, said);
+            assert!(!client.alive());
+            drop(client);
+            std::fs::remove_file(worker).unwrap();
+        }
     }
 }

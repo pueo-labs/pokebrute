@@ -172,6 +172,36 @@ pub fn write_publishing(writer: &mut impl Write) -> Result<()> {
     Ok(())
 }
 
+/// Stands where a reply's metadata length would be when the worker ends
+/// instead of answering. The length of its reason follows, then the reason.
+const ENDED: [u8; 4] = u32::MAX.to_le_bytes();
+
+/// Why a worker ended without a reply, in its own words.
+#[derive(Debug)]
+pub struct Ended(pub String);
+
+impl std::fmt::Display for Ended {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Ended {}
+
+/// Say why the worker ends. The client reads it in place of the next reply,
+/// so it is known also where nobody sees the worker's standard error.
+pub fn write_ended(writer: &mut impl Write, reason: &str) -> Result<()> {
+    let mut end = reason.len().min(MAX_METADATA);
+    while !reason.is_char_boundary(end) {
+        end -= 1;
+    }
+    writer.write_all(&ENDED)?;
+    writer.write_all(&(end as u32).to_le_bytes())?;
+    writer.write_all(&reason.as_bytes()[..end])?;
+    writer.flush()?;
+    Ok(())
+}
+
 pub fn read_reply(reader: &mut impl Read) -> Result<Reply> {
     read_reply_with(reader, || {})
 }
@@ -184,6 +214,13 @@ pub fn read_reply_with(reader: &mut impl Read, publishing: impl FnOnce()) -> Res
     if length == [0; 4] {
         publishing();
         reader.read_exact(&mut length)?;
+    }
+    if length == ENDED {
+        reader.read_exact(&mut length)?;
+        let length = u32::from_le_bytes(length) as usize;
+        let mut reason = vec![0; length.min(MAX_METADATA)];
+        reader.read_exact(&mut reason)?;
+        return Err(Ended(String::from_utf8_lossy(&reason).into_owned()).into());
     }
     let length = u32::from_le_bytes(length) as usize;
     if length == 0 || length > MAX_METADATA {
@@ -313,6 +350,25 @@ mod tests {
         let mut mismatched = reply;
         mismatched.header.audio_frames = 3;
         assert!(write_reply(&mut Vec::new(), &mismatched).is_err());
+    }
+
+    #[test]
+    fn a_worker_that_ends_says_why_in_place_of_a_reply() {
+        let read = |bytes: &[u8]| read_reply(&mut &bytes[..]).err().unwrap();
+        for publishing in [false, true] {
+            let mut bytes = Vec::new();
+            if publishing {
+                write_publishing(&mut bytes).unwrap();
+            }
+            write_ended(&mut bytes, "Session is already owned").unwrap();
+            let error = read(&bytes);
+            assert!(error.downcast_ref::<Ended>().is_some());
+            assert_eq!(error.to_string(), "Session is already owned");
+        }
+        // A long reason is cut between characters.
+        let mut bytes = Vec::new();
+        write_ended(&mut bytes, &"\u{e9}".repeat(MAX_METADATA)).unwrap();
+        assert_eq!(read(&bytes).to_string(), "\u{e9}".repeat(MAX_METADATA / 2));
     }
 
     #[test]
