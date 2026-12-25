@@ -105,6 +105,9 @@ pub struct Stats {
     pub defense: u16,
     pub speed: u16,
     pub special: u16,
+    /// Gen 2 Special Defense; absent in Gen 1 where Special is one stat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub special_defense: Option<u16>,
 }
 
 /// A menu with a visible cursor.

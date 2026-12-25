@@ -64,6 +64,11 @@ impl Inputs {
         self.0.iter().map(|&(_, frames)| u64::from(frames)).sum()
     }
 
+    /// Run-length encoded `(keys, frames)` segments.
+    pub fn runs(&self) -> &[(u8, u32)] {
+        &self.0
+    }
+
     /// `KEYS:FRAMES` pairs, such as `0:120 1:4`. KEYS is the sum of A 1, B 2,
     /// Select 4, Start 8, Right 16, Left 32, Up 64, and Down 128.
     pub fn encode(&self) -> String {
@@ -477,6 +482,40 @@ pub struct Replayed {
     end: Vec<u8>,
     sram: Vec<u8>,
     model: u8,
+}
+
+impl Replayed {
+    pub fn from_parts(
+        before: Vec<u8>,
+        found: Vec<u8>,
+        end: Vec<u8>,
+        sram: Vec<u8>,
+        model: u8,
+    ) -> Self {
+        Self {
+            before,
+            found,
+            end,
+            sram,
+            model,
+        }
+    }
+
+    pub fn found_memory(&self) -> &[u8] {
+        &self.found
+    }
+
+    pub fn end_memory(&self) -> &[u8] {
+        &self.end
+    }
+
+    pub fn sram(&self) -> &[u8] {
+        &self.sram
+    }
+
+    pub fn model(&self) -> u8 {
+        self.model
+    }
 }
 
 fn play(

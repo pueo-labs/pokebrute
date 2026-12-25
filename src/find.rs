@@ -7,6 +7,7 @@ use pokebrute::{
     game::{self, Game},
     ledger,
     proof::{self, Check, Found, Machine, Place, Proof, Saved, Taken, Values},
+    replay::ReplayMachine,
     session::{
         checkpoint::{self, Receipt},
         evidence,
@@ -184,6 +185,82 @@ impl Machine for Runtime {
     }
 }
 
+impl ReplayMachine for Runtime {
+    fn run_frames(&mut self, keys: &[u8], video: bool) -> Result<Option<Vec<u8>>> {
+        Runtime::run(self, keys, video)
+    }
+
+    fn configure_audio(&mut self, rate: u32) -> Result<()> {
+        Runtime::configure_audio(self, rate)
+    }
+
+    fn read_audio(&mut self, max_frames: usize) -> Vec<i16> {
+        Runtime::read_audio(self, max_frames)
+    }
+
+    fn read_memory(&mut self) -> Result<Vec<u8>> {
+        Runtime::read_memory(self)
+    }
+
+    fn read_sram(&mut self) -> Result<Vec<u8>> {
+        self.save()
+    }
+
+    fn save_state(&mut self) -> Result<Vec<u8>> {
+        Runtime::save_state(self)
+    }
+
+    fn load_state(&mut self, state: &[u8], save: &[u8]) -> Result<()> {
+        Runtime::load_state(self, state, save)
+    }
+
+    fn model(&mut self) -> Result<u8> {
+        Ok(checkpoint::state_header(self.platform(), &self.save_state()?)?.1)
+    }
+}
+
+/// Replay a proof with video enabled and compare its hashes against `verify`.
+/// Returns the checks, total frames played, and measured frames per second.
+#[cfg(test)]
+pub fn replay_check_video(
+    directory: &Path,
+    rom: &Path,
+    backend: &Path,
+    batch_frames: usize,
+) -> Result<(Vec<Check>, u64, f64)> {
+    use pokebrute::replay::ReplaySession;
+    let (proof, start) = evidence::load_proof(directory)?;
+    let rom = game::read_bounded(rom, game::MAX_ROM_SIZE, "ROM")?;
+    let mut checks = vec![
+        Check::new("ROM", &proof.rom_sha256, game::sha256(&rom)),
+        Check::new("starting save", &proof.start_sha256, game::sha256(&start)),
+    ];
+    if checks.iter().any(|check| !check.ok) {
+        return Ok((checks, proof.frames, 0.0));
+    }
+    let game = Game::identify(&rom)?;
+    checks.push(Check::new("game", &proof.game_id, game.id()));
+    let inputs = proof.schedule()?;
+    let bridge = Bridge::read(backend)?;
+    let same = [
+        Check::new("engine", &proof.engine, &bridge.engine),
+        Check::new("bridge ABI", proof.bridge_abi, bridge.abi),
+        Check::new("clock", proof.clock_epoch_ms, proof::CLOCK_EPOCH_MS),
+    ];
+    if same.iter().any(|check| !check.ok) {
+        return Ok((same.to_vec(), proof.frames, 0.0));
+    }
+    let machine = Runtime::open(backend, game.platform(), &rom, &start, false)?;
+    let markers = pokebrute::replay::markers_for_proof(&proof);
+    let mut session = ReplaySession::new(machine, &inputs, markers)?;
+    let started = std::time::Instant::now();
+    let replayed = session.replay_proof_with_video(proof.found.frame, batch_frames)?;
+    let elapsed = started.elapsed().as_secs_f64().max(1e-9);
+    let fps = proof.frames as f64 / elapsed;
+    checks.extend(proof::compare(&proof, game, &rom, &start, &replayed)?);
+    Ok((checks, proof.frames, fps))
+}
+
 /// Play the proof in `directory` again and print what matched. Returns the
 /// exit code: 0 verified, 1 failed, 3 when this engine is not the proof's.
 pub fn verify(directory: &Path, rom: &Path, backend: &Path) -> Result<i32> {
@@ -302,5 +379,130 @@ mod tests {
         // A Runtime is a console that has just been switched on.
         let info = Bridge::read(&backend).unwrap();
         assert!(!info.engine.is_empty() && info.sha256.len() == 64);
+    }
+
+    #[test]
+    fn replay_with_video_on_matches_verify_and_jumps_markers() {
+        let Ok(backend) = crate::backend(&Default::default()) else {
+            eprintln!("skipping test because native bridge is not built");
+            return;
+        };
+        let inputs = Inputs::decode("0:7300 1:4 0:16 2:3").unwrap();
+        let found = 7323;
+        let start = game::blank_save();
+        let mut headless = Runtime::open(
+            &backend,
+            game::Platform::GameBoy,
+            probe::rom(),
+            &start,
+            true,
+        )
+        .unwrap();
+        let expected = proof::replay(&mut headless, &inputs, found).unwrap();
+
+        let video = Runtime::open(
+            &backend,
+            game::Platform::GameBoy,
+            probe::rom(),
+            &start,
+            false,
+        )
+        .unwrap();
+        let markers = vec![
+            pokebrute::replay::Marker {
+                label: "Middle".into(),
+                frame: 3000,
+            },
+            pokebrute::replay::Marker {
+                label: "End".into(),
+                frame: found,
+            },
+        ];
+        let mut session = pokebrute::replay::ReplaySession::new(video, &inputs, markers).unwrap();
+        let actual = session.replay_proof_with_video(found, 60).unwrap();
+        assert_eq!(actual.found_memory(), expected.found_memory());
+        assert_eq!(actual.end_memory(), expected.end_memory());
+        assert_eq!(actual.sram(), expected.sram());
+        assert_eq!(actual.model(), expected.model());
+
+        session.jump_to(3000).unwrap();
+        session.jump_to(0).unwrap();
+        session.jump_to(found).unwrap();
+        assert_eq!(
+            session.machine_mut().read_memory().unwrap(),
+            expected.end_memory()
+        );
+        assert_eq!(session.machine_mut().read_sram().unwrap(), expected.sram());
+    }
+
+    #[test]
+    #[ignore = "Requires the private Crystal ROM and built native bridge; run in --release for #152"]
+    fn crystal_proof_replays_with_video_on_at_1000_fps_matching_verify() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let rom = root.join(".local/fixtures/crystal/crystal.gbc");
+        let backend = crate::backend(&Default::default()).unwrap();
+
+        let scratch = std::env::temp_dir().join(format!(
+            "pokebrute-replay-bench-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&scratch).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(scratch.clone());
+
+        let proof_dir = match std::env::var_os("POKEBRUTE_PROOF") {
+            Some(path) => PathBuf::from(path),
+            None => {
+                let exe = root.join("target/release/pokebrute");
+                let session = pokebrute::session::prepare(&rom, None, &scratch).unwrap();
+                let output = std::process::Command::new(&exe)
+                    .args([
+                        "starter-search",
+                        "--session",
+                        session.to_str().unwrap(),
+                        "--target",
+                        "best",
+                        "--save",
+                        "best",
+                        "--attempts",
+                        "2",
+                        "--backend",
+                        backend.to_str().unwrap(),
+                    ])
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "starter-search failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                PathBuf::from(report["proof"]["directory"].as_str().unwrap())
+            }
+        };
+
+        assert_eq!(verify(&proof_dir, &rom, &backend).unwrap(), 0);
+        for batch in [1usize, 8, 60] {
+            let (checks, frames, fps) =
+                replay_check_video(&proof_dir, &rom, &backend, batch).unwrap();
+            let failed: Vec<_> = checks.iter().filter(|c| !c.ok).collect();
+            assert!(failed.is_empty(), "batch={batch} failed checks: {failed:?}");
+            println!("Crystal video-on replay (batch={batch}): {frames} frames at {fps:.1} fps");
+            if batch == 60 {
+                assert!(
+                    fps >= 1000.0,
+                    "Crystal video-on replay fps {fps:.1} below 1000 fps target"
+                );
+            }
+        }
     }
 }

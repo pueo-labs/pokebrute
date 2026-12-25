@@ -33,6 +33,7 @@ pub(crate) fn mon(species_index: u8, packed: [u8; 2], hp: u16) -> Pokemon {
             defense: 6,
             speed: 6,
             special: 6,
+            special_defense: None,
         },
         experience: None,
         shiny: None,

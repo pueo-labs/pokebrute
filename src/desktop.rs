@@ -2,6 +2,7 @@ mod audio;
 mod gamepad;
 mod library;
 mod notify;
+pub(crate) mod replay;
 mod start;
 mod tasks;
 mod theme;
@@ -464,6 +465,12 @@ pub fn start(root: &Path, backend: &Path) -> Result<()> {
         Some((session, theme)) => play(&session, backend, theme, None),
         None => Ok(()),
     }
+}
+
+/// Open the replay window for a verified proof recording.
+pub fn replay(proof: &Path, rom: &Path, backend: &Path) -> Result<()> {
+    select_renderer()?;
+    replay::run(proof, rom, backend)
 }
 
 fn select_renderer() -> Result<()> {

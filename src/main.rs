@@ -61,9 +61,9 @@ fn main() {
         | "hunt-stats" | "hunt-charts" | "cart-info" | "cart-dump" | "cart-verify"
         | "cart-write" => {}
         #[cfg(feature = "desktop")]
-        "play" => {}
+        "play" | "replay" => {}
         #[cfg(not(feature = "desktop"))]
-        "play" => {
+        "play" | "replay" => {
             eprintln!(
                 "This build has no desktop window. Rebuild with `cargo build --features desktop`."
             );
@@ -102,7 +102,8 @@ fn out(text: std::fmt::Arguments) {
 fn run(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
     let mut args = args.peekable();
     // The proof may be named without its option.
-    let named = command == "verify" && args.peek().is_some_and(|first| !first.starts_with('-'));
+    let named = matches!(command, "verify" | "replay")
+        && args.peek().is_some_and(|first| !first.starts_with('-'));
     let args = named.then(|| "--proof".to_owned()).into_iter().chain(args);
     let options = parse_options(command, args)?;
     if options.contains_key("--help") || options.contains_key("-h") {
@@ -183,6 +184,12 @@ fn run(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
                 std::process::exit(code);
             }
         }
+        #[cfg(feature = "desktop")]
+        "replay" => desktop::replay(
+            Path::new(option("--proof")?),
+            Path::new(option("--rom")?),
+            &backend(&options)?,
+        )?,
         "grind" => grind(&options, &std::env::current_exe()?)?,
         "hunt" => hunt(&options)?,
         "reach" => reach(&options)?,
@@ -302,9 +309,11 @@ fn run(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
 
 #[cfg(feature = "desktop")]
 const PLAY_SUMMARY: &str =
-    "  play            Live desktop window with game view and controller handoff";
+    "  play            Live desktop window with game view and controller handoff
+  replay          Play back a proof recording with video, audio, and markers";
 #[cfg(not(feature = "desktop"))]
-const PLAY_SUMMARY: &str = "  play            Desktop window; rebuild with --features desktop";
+const PLAY_SUMMARY: &str = "  play            Desktop window; rebuild with --features desktop
+  replay          Replay window; rebuild with --features desktop";
 
 fn top_help() -> String {
     format!(
@@ -379,6 +388,20 @@ const fn value(name: &'static str) -> OptionSpec {
 /// Accepted options for each command. `--help` reads `usage`; the parser
 /// rejects any key that is not in `options`.
 const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        name: "replay",
+        usage: "Usage: pokebrute replay PROOF_DIR --rom FILE [--backend LIBRARY]
+Play a proof recording in a window with picture, sound at 1x, pause, speed
+control (1x to 8x), and marker jumps. --proof PROOF_DIR is accepted too.
+The window always shows REPLAY mode and never forwards game keys.",
+        options: &[
+            value("--proof"),
+            value("--rom"),
+            value("--backend"),
+            flag("--help"),
+            flag("-h"),
+        ],
+    },
     CommandSpec {
         name: "verify",
         usage: "Usage: pokebrute verify PROOF_DIR --rom FILE [--backend LIBRARY]
