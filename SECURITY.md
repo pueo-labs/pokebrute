@@ -47,7 +47,7 @@ Security reports are most relevant for these boundaries:
   or inject raw buttons.
 
 Issues in upstream dependencies such as mGBA or Slint should generally be
-reported upstream as well; report them here if Pokebrute's integration or
+reported upstream as well; report them here if PokéBrute's integration or
 pinning exposes the risk.
 
 Expected design behavior, such as read-only observation of the user's own
@@ -55,7 +55,7 @@ running game session, is not a vulnerability.
 
 ## Supported versions
 
-Pokebrute is a source-only development preview (`main` branch and current
+PokéBrute is a source-only development preview (`main` branch and current
 version tag). There are no binary releases or supported production packages.
 Security fixes are applied to `main` as ordinary commits and noted in release
 tags when cut.

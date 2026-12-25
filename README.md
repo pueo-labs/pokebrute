@@ -53,6 +53,8 @@ The [hunt analysis](docs/hunt-analysis.md) has every hunt, the odds, luck, speed
 
 ## Quick start
 
+If you do not already own these classics, please buy legitimate copies. A cartridge reader/writer such as an Epilogue GB Operator (or alternatives like a GBxCart RW or Joey Jr.) lets you back up your own physical cartridges, run PokéBrute on your real saves, and write earned-by-play progress back. PokéBrute is not affiliated with or sponsored by Epilogue or any hardware or game maker. Direct hardware support today is for the GB Operator; other dumpers work through exported `.sav` files. Always follow local copyright law.
+
 You need Rust, CMake, and a C/C++ toolchain. The [development guide](docs/development.md#build-on-windows-macos-and-linux) lists everything for Windows, macOS, and Linux.
 
 ```sh
