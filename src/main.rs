@@ -2014,13 +2014,39 @@ fn found_before(delay: u32, saved_here: bool) -> String {
 
 /// `text` as one word of a printed command, quoted when it needs to be.
 fn shell_word(text: &str) -> String {
-    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+:,@%=".contains(c);
     if cfg!(windows) {
-        if !text.is_empty() && text.chars().all(|c| plain(c) || c == '\\') {
-            return text.into();
-        }
-        return format!("\"{text}\"");
+        windows_word(text)
+    } else {
+        unix_word(text)
     }
+}
+
+/// What stands in a printed command for a text that no quotes make safe in
+/// both shells of Windows. A command with it fails, because `?` is in no path
+/// and no name.
+const UNPRINTABLE: &str = "\"? this name has characters that a shell acts on ?\"";
+
+/// Between double quotes, cmd still replaces `%` and `!`, and PowerShell `$`
+/// and the backtick. PowerShell also ends the quotes at a typographic one, and
+/// `^` differs between them.
+fn windows_word(text: &str) -> String {
+    let acts =
+        |c: char| c.is_control() || "\"%^!$`".contains(c) || ('\u{201c}'..='\u{201f}').contains(&c);
+    if text.chars().any(acts) {
+        return UNPRINTABLE.into();
+    }
+    // A comma or an at sign means something to PowerShell without quotes.
+    let plain = |c: char| c.is_ascii_alphanumeric() || r"/._-+:=\".contains(c);
+    if !text.is_empty() && text.chars().all(plain) {
+        return text.into();
+    }
+    // A backslash before the closing quote would take it away.
+    let end = if text.ends_with('\\') { "\\" } else { "" };
+    format!("\"{text}{end}\"")
+}
+
+fn unix_word(text: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+:,@%=".contains(c);
     if !text.is_empty() && text.chars().all(plain) {
         return text.into();
     }
@@ -3697,6 +3723,24 @@ mod tests {
             assert_eq!(String::from_utf8(printed.stdout).unwrap(), path);
         }
         assert_eq!(shell_word("sessions/one"), "sessions/one");
+        // What Windows gets, checked on every system.
+        for (text, word) in [
+            (r"C:\games\one", r"C:\games\one"),
+            ("species:16", "species:16"),
+            (r"C:\my games\it's", r#""C:\my games\it's""#),
+            (r"C:\my games\", r#""C:\my games\\""#),
+            ("a,b", r#""a,b""#),
+            ("a & b | c ; d > e", r#""a & b | c ; d > e""#),
+            ("", r#""""#),
+        ] {
+            assert_eq!(windows_word(text), word);
+        }
+        for acts in [
+            "\"", "%", "^", "!", "$", "`", "\n", "\0", "\u{201c}", "\u{201d}",
+        ] {
+            let text = format!("ROUTE_29{acts}PATH{acts}");
+            assert_eq!(windows_word(&text), UNPRINTABLE, "{acts:?}");
+        }
     }
 
     #[test]

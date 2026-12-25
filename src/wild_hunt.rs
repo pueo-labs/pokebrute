@@ -420,7 +420,7 @@ impl Standing {
         for (plan, folder) in &recovered.missing {
             let mut told = self.unfinished(
                 plan,
-                "This hunt was cut short, and folders of its workers are not accounted for. If they still exist, put them back in folders_were_in and run --finds: what they hold is brought here. Otherwise again plays the same encounters from the same save. Nothing is caught from that save until then, or until set_aside lets it go.",
+                "This hunt was cut short, and folders of its workers are not accounted for. If they still exist in folders_were_in, put them beside this session's folder and run --finds: what they hold is brought here. Otherwise again plays the same encounters from the same save. Nothing is caught from that save until then, or until set_aside lets it go.",
             );
             told["folders_were_in"] = json!(folder.display().to_string());
             unfinished.push(told);
@@ -1458,9 +1458,10 @@ mod tests {
         let told = &report["unfinished_hunts"][0];
         assert_eq!(
             told["again"],
-            json!([
-                "pokebrute hunt --session 'my session' --method grass --map ROUTE_29 --target species:16 --frames 60000 --wait 5 --from-revision 1"
-            ])
+            json!([format!(
+                "pokebrute hunt --session {} --method grass --map ROUTE_29 --target species:16 --frames 60000 --wait 5 --from-revision 1",
+                shell_word("my session")
+            )])
         );
         let find = entry("checkpoint-1-2-3", State::SetAside).find;
         let again = lost.meet_again(&find).unwrap();
