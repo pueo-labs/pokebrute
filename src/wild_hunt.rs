@@ -944,6 +944,8 @@ pub fn many(
         base_revision,
     )?;
     let waits: Vec<u32> = (first..).take(many.workers).collect();
+    // From before the plan is on disk, so that every hunt with one reports.
+    let watch = interrupt::watch();
     let plan =
         Plan::new(&session, &engine, many.asked, &waits, base_revision)?.publish(&session)?;
     let start = plan.base_save_sha256.clone();
@@ -958,7 +960,6 @@ pub fn many(
     let progress = Progress::default();
     let done = AtomicBool::new(false);
     let hunted = std::thread::scope(|scope| {
-        let watch = interrupt::watch();
         scope.spawn(|| report_progress(&progress, &done));
         let hunted = wild::run(
             &Workers {

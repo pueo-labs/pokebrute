@@ -409,7 +409,9 @@ fn logged(session: &Path) -> usize {
     let files = fs::read_dir(session.join("ledger")).into_iter();
     let files = files.flatten().flatten();
     files
-        .map(|file| fs::read_to_string(file.path()).map_or(0, |lines| lines.lines().count()))
+        .map(|file| {
+            fs::read_to_string(file.path()).map_or(0, |lines| lines.matches("\"trial\":").count())
+        })
         .sum()
 }
 
@@ -838,6 +840,35 @@ fn a_hunt_that_was_cut_short_is_not_forgotten() {
     assert_eq!(report["stop"], "interrupted");
     let list = well("hunt", &session, &["--finds"]);
     assert!(list.get("unfinished_hunts").is_none(), "{list}");
+}
+
+/// Ctrl-C while the workers are still starting ends a hunt with a report too.
+#[test]
+#[ignore = "Requires the private Crystal ROM and built native bridge; see docs/development.md"]
+fn a_hunt_that_is_stopped_before_it_plays_is_not_cut_short() {
+    let scratch = Scratch::new();
+    let session = on_route_29(&scratch);
+    for workers in ["1", "2"] {
+        let _ = fs::remove_dir_all(session.join("hunts"));
+        let hunt = [
+            "--map",
+            "ROUTE_29",
+            "--frames",
+            "3000",
+            "--workers",
+            workers,
+        ];
+        let mut child = start(&session, &hunt);
+        until("its plan", &mut child, |_| planned(&session));
+        signal(child.id(), "-INT");
+        let ended = child.wait_with_output().unwrap();
+        assert!(ended.status.success(), "{workers}: {}", ended.status);
+        let report: Value = serde_json::from_slice(&ended.stdout).unwrap();
+        assert_eq!(report["stop"], "interrupted", "{report}");
+        let list = well("hunt", &session, &["--finds"]);
+        assert!(list.get("unfinished_hunts").is_none(), "{list}");
+        assert!(others(&session).is_empty());
+    }
 }
 
 /// No other hunt can find something between the look at what is undecided and

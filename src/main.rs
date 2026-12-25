@@ -3263,6 +3263,11 @@ fn hunt_report(options: &BTreeMap<String, String>) -> Result<(serde_json::Value,
         };
         return wild_hunt::many(&many, open, &standing, &method_label);
     }
+    let planned = !odd_egg && from.is_none();
+    // The first Ctrl-C ends a walk between two encounters. A catch goes on.
+    // From before the plan is on disk: a hunt that is ended in between without
+    // a report would be named as one that was cut short.
+    let _watch = planned.then(interrupt::watch);
     // Read the published head before the worker takes the writer lock.
     // `before` is the save from before any encounter this command plays: the
     // head, or the older one a kept encounter continues.
@@ -3293,7 +3298,6 @@ fn hunt_report(options: &BTreeMap<String, String>) -> Result<(serde_json::Value,
         (open.revision(), open.save.clone(), before, plan)
     };
     drop(open);
-    let planned = !odd_egg && from.is_none();
     // A hunt that fails before it plays met nothing.
     let mut unplayed = planned.then(|| Unplayed(directory, &plan));
     let mut client = Client::spawn_headless(&std::env::current_exe()?, directory, &backend)?;
@@ -3357,8 +3361,6 @@ fn hunt_report(options: &BTreeMap<String, String>) -> Result<(serde_json::Value,
     // A find that is opened on purpose is not one to run from.
     let decided = from.map_or_else(|| standing.decided(), |_| Vec::new());
     let mut follow = pokebrute::wild::Follow::alone(None, &decided, &plan.base_save_sha256);
-    // The first Ctrl-C ends a walk between two encounters. A catch goes on.
-    let _watch = planned.then(interrupt::watch);
     follow.interrupted = planned.then_some(&interrupt::requested);
     let mut eggs = None;
     if let Some(unplayed) = unplayed.take() {
