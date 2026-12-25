@@ -349,6 +349,14 @@ pub struct Observation {
     /// Story flags the road to Headbutt decides from. Crystal only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub story: Option<Story>,
+    /// Expanded named story facts, both badge bytes, Pokegear flags, Indigo
+    /// fly unlock, and weekday (#160). Absent means unread, never false/0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub story_facts: Option<crate::story::StoryFacts>,
+    /// All four bag pockets read independently (#160). Any pocket that is
+    /// `None` was unread or failed validation, never empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pockets: Option<crate::story::Pockets>,
     /// Bag pockets when both frames agreed. Absence is unread, not empty.
     /// Crystal only.
     #[serde(default)]

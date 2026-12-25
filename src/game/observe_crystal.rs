@@ -678,6 +678,41 @@ pub fn observe(
     );
     let facing = stable(&mut unknown, "facing", facing(previous), facing(current));
     let story = stable(&mut unknown, "story", story(previous), story(current));
+    let story_facts = super::crystal_facts::read_story_facts(previous, current);
+    if story_facts.johto_badges.is_none() {
+        unknown.insert(
+            "story_facts.johto_badges".into(),
+            "changed between frames".into(),
+        );
+    }
+    if story_facts.kanto_badges.is_none() {
+        unknown.insert(
+            "story_facts.kanto_badges".into(),
+            "changed between frames".into(),
+        );
+    }
+    if story_facts.weekday.is_none() {
+        unknown.insert(
+            "story_facts.weekday".into(),
+            "invalid or changed weekday".into(),
+        );
+    }
+    let pockets = super::crystal_facts::read_pockets(previous, current);
+    for (name, present) in [
+        ("pockets.items", pockets.items.is_some()),
+        ("pockets.key_items", pockets.key_items.is_some()),
+        ("pockets.balls", pockets.balls.is_some()),
+        ("pockets.tm_hms", pockets.tm_hms.is_some()),
+    ] {
+        if !present {
+            unknown.insert(
+                name.into(),
+                "pocket failed checks or changed between frames".into(),
+            );
+        }
+    }
+    let story_facts = Some(story_facts);
+    let pockets = Some(pockets);
     let area = match (scene, rom) {
         (Scene::Overworld, Some(rom)) => area(current, rom),
         _ => None,
@@ -718,6 +753,8 @@ pub fn observe(
         fish_swarm,
         facing,
         story,
+        story_facts,
+        pockets,
     }
 }
 

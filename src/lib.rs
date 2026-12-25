@@ -19,6 +19,7 @@ pub mod ledger;
 pub mod observation;
 pub mod printable;
 pub mod probe;
+pub mod prompt;
 pub mod proof;
 pub mod protocol;
 pub mod reach;
@@ -29,6 +30,7 @@ pub mod routine;
 pub mod search;
 pub mod session;
 pub mod stats;
+pub mod story;
 #[cfg(test)]
 mod testkit;
 pub mod tree;

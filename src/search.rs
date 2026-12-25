@@ -2655,6 +2655,8 @@ mod tests {
             fish_swarm: None,
             facing: None,
             story: None,
+            story_facts: None,
+            pockets: None,
         }
     }
 
@@ -3479,6 +3481,8 @@ mod tests {
                 fish_swarm: None,
                 facing: None,
                 story: None,
+                story_facts: None,
+                pockets: None,
             }
         }
 
