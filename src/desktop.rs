@@ -81,6 +81,8 @@ struct HuntRequest {
 struct HuntView {
     progress: Arc<search::Progress>,
     started: Instant,
+    /// How long the batches before this one searched.
+    prior_time: Duration,
     attempts: u32,
     shiny: bool,
     /// Only the best shiny, Attack 15: one in 65,536 instead of 8,192.
@@ -150,10 +152,10 @@ struct State {
     location: Option<String>,
     /// When and where the game last saved during this window.
     saved: Option<(Instant, Option<String>)>,
-    /// The player has pressed a game key; the controls hint can go.
-    input_seen: bool,
     /// The session holds no in-game save yet: a new game nobody saved in.
     unsaved: bool,
+    /// The player has pressed a game key; the controls hint can go.
+    input_seen: bool,
     /// The session's game, for game-specific readings such as growth curves.
     game: Option<Game>,
     /// What the running task is doing now, when it differs from its default.
@@ -220,9 +222,9 @@ impl State {
             player: None,
             location: None,
             saved: None,
+            unsaved: false,
             input_seen: false,
             game: None,
-            unsaved: false,
             phrase: None,
             level_progress: None,
             coplay: false,
@@ -311,9 +313,9 @@ impl State {
             && known != revision
         {
             self.saved = Some((Instant::now(), self.location.clone()));
+            self.unsaved = false;
             let text = match &self.location {
                 Some(place) => format!("Saved in game at {place}"),
-            self.unsaved = false;
                 None => "Saved in game".to_owned(),
             };
             self.event(&text);
@@ -497,12 +499,12 @@ fn play(session: &Path, backend: &Path, theme: ThemeKind, checkpoint: Option<&st
         state.game = Some(game);
         state.activity = playing(state.game);
         state.theme = theme;
-    }
-    // The stream stays on this thread; the supervisor only feeds its queue.
         // Unread, the worker says why the session does not open.
         state.unsaved =
             pokebrute::game::read_bounded(&session.join("working.sav"), game.save_bytes(), "save")
                 .is_ok_and(|save| game.inspect_save(&save).is_err());
+    }
+    // The stream stays on this thread; the supervisor only feeds its queue.
     let (_output, sink) = match audio::Output::start() {
         Ok((output, sink)) => {
             state.lock().unwrap().audio = format!("Audio {} Hz", output.rate);
@@ -879,7 +881,8 @@ fn search_activity(hunt: &HuntView, title: &str) -> Activity {
     let total_unreadable = hunt.prior_unreadable + unreadable_batch;
     let distinct = hunt.progress.distinct_outcomes();
 
-    let rate = f64::from(total_finished) / hunt.started.elapsed().as_secs_f64().max(0.001);
+    let time = hunt.prior_time + hunt.started.elapsed();
+    let rate = f64::from(total_finished) / time.as_secs_f64().max(0.001);
     let mut facts = vec![format!(
         "{rate:.1} attempts per second with {} background copies (up to {}).",
         hunt.progress.workers.load(Ordering::Relaxed),
@@ -942,7 +945,8 @@ fn search_activity(hunt: &HuntView, title: &str) -> Activity {
         ),
         None => (Vec::new(), String::new()),
     };
-    let total_budget = hunt.batch.max(1) * hunt.attempts;
+    // A batch can end early, when it meets the target.
+    let total_budget = hunt.prior_finished.saturating_add(hunt.attempts);
     let (progress_fraction, progress_label) = if hunt.batch > 1 {
         (
             total_finished as f32 / total_budget.max(1) as f32,
@@ -1019,15 +1023,15 @@ fn render(app: &App, state: &mut State, game: Game, shown: &mut Shown) {
                 stale && state.owner == Owner::Manual,
             )
         }
-        None => (
-            "Playing from your last in-game save. Save inside the game to keep new progress."
-                .to_owned(),
-            false,
         None if state.unsaved => (
             "This game has not been saved yet. Save inside the game to keep your progress."
                 .to_owned(),
             false,
         ),
+        None => (
+            "Playing from your last in-game save. Save inside the game to keep new progress."
+                .to_owned(),
+            false,
         ),
     };
     app.set_save_line(save_line.into());
@@ -1617,10 +1621,6 @@ mod tests {
         assert_eq!(tasks::stat_bars(&dvs)[0], ("ATK".into(), 10, 15));
     }
 
-    /// Render each companion panel offscreen with the software renderer and
-    /// write PPM images to `.local/renders` for inspection. Needs no display.
-    #[test]
-    #[ignore = "Writes offscreen renders to .local/renders for visual inspection"]
     #[test]
     fn a_new_game_does_not_claim_a_save_a_place_or_another_trainer() {
         let seen = |scene: &str, name: &str, map: &str| {
@@ -1656,6 +1656,10 @@ mod tests {
         assert!(!state.unsaved);
     }
 
+    /// Render each companion panel offscreen with the software renderer and
+    /// write PPM images to `.local/renders` for inspection. Needs no display.
+    #[test]
+    #[ignore = "Writes offscreen renders to .local/renders for visual inspection"]
     fn render_panels_offscreen() {
         use slint::platform::{
             Platform, WindowAdapter,
@@ -1798,6 +1802,7 @@ mod tests {
                     state.hunt = Some(HuntView {
                         progress,
                         started: Instant::now() - Duration::from_secs(131),
+                        prior_time: Duration::from_secs(0),
                         attempts: 50_000,
                         shiny: true,
                         perfect_shiny: false,
@@ -1957,6 +1962,7 @@ mod tests {
         let hunt = HuntView {
             progress,
             started: Instant::now() - Duration::from_secs(100),
+            prior_time: Duration::from_secs(0),
             attempts: 50_000,
             shiny: true,
             perfect_shiny: false,
@@ -1991,6 +1997,7 @@ mod tests {
         let hunt = HuntView {
             progress,
             started: Instant::now() - Duration::from_secs(10),
+            prior_time: Duration::from_secs(0),
             attempts: 1000,
             shiny: true,
             perfect_shiny: false,
@@ -2033,6 +2040,7 @@ mod tests {
         let hunt = HuntView {
             progress,
             started: Instant::now() - Duration::from_secs(5),
+            prior_time: Duration::from_secs(25),
             attempts: 100,
             shiny: false,
             perfect_shiny: false,
@@ -2060,5 +2068,12 @@ mod tests {
             "missing multi-batch progress fact: {:?}",
             activity.facts
         );
+        // 15 attempts in 25 + 5 seconds, not in this batch's 5.
+        assert!(
+            activity.facts[0].starts_with("0.5 attempts per second"),
+            "{:?}",
+            activity.facts
+        );
+        assert_eq!(activity.progress.unwrap().1, "15 of 110 attempts (batch 2)");
     }
 }
