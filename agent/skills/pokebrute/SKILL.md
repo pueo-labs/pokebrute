@@ -51,7 +51,11 @@ exists only on the server.
   Tell the user first that it changes the lead's moves for good. For Cut
   and then for Headbutt the lead forgets a move: its first with no power,
   or else its weakest damaging move. The game does not let Cut be
-  forgotten.
+  forgotten. The report's `losses` counts faints, lost battles, and
+  blackouts since this power-on, not over the life of an older save: tell
+  the user about them, and that null means the count is not known.
+  `recording` names every input of the run, kept in the session.
+  `replayed` is false: call it a recording, not a proof.
 - `hunt` (Crystal): walks grass on the map the save is already on and
   returns one entry per encounter in `trials`. A match stops before any
   further button. `method: "fish"` casts the rod registered on SELECT at

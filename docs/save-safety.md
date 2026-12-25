@@ -20,6 +20,7 @@ it does not preserve the current battle or every frame of unsaved play.
 | `ledger/KEY.jsonl` | What hunts from one start have played: delays or frames with the DVs met. Append-only, and not a save: losing it costs only replays (see [the hunt ledger](development.md#the-hunt-ledger)) |
 | `proofs/proof-ID/` | Immutable proof of a find: every input from power-on and the starting save, which can hold the player's name (see [proofs of a find](development.md#proofs-of-a-find)). A branch that holds one is not removed |
 | `routes/CHECKPOINT/` | How a checkpoint was reached from power-on: the starting save and the inputs, so that a find made from it later can be proven |
+| `roads/CHECKPOINT.json` | What a Crystal road remembered at that checkpoint: its settings, the part it was on, the losses so far, and hashes of itself and of the route's inputs, which catch damage and not forgery. Written after the in-game save and the route, and a road goes on only from a checkpoint that has both undamaged (see [roads in pieces](development.md#roads-in-pieces)) |
 
 A branch session (`GAME-branch-ID`, session schema 3) starts from another
 session's checkpoint. Its manifest records the parent session, checkpoint, and

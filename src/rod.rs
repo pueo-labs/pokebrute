@@ -15,24 +15,25 @@ use crate::{
     game::{Game, methods},
     observation::{AREA_BORDER, AREA_WATER, Observation, Scene},
     protocol::Segment,
+    road::{self, Careful, Settings, Stage, Trip, Went, arrive, hopped},
     routine::{A, B, DOWN, Driver, LEFT, RIGHT, START, UP},
     walk::{self, Goal, MapKey},
 };
+use serde::{Deserialize, Serialize};
 
 /// pret `OLD_ROD` in `constants/item_constants.asm`. A key item.
 pub const OLD_ROD: u8 = 0x3a;
 /// pret `ZEPHYRBADGE` is bit 0 of `wJohtoBadges`.
 const ZEPHYR_BADGE: u8 = 1;
-/// The lead challenges Falkner at this level. Cyndaquil has Ember from 12.
-const GYM_LEVEL: u8 = 14;
-/// Below this share of its HP after a battle, the lead goes back to heal.
-const HEAL_BELOW_PERCENT: u32 = 50;
 /// Blackouts in the gym before the road stops. Each one costs half the
 /// player's money.
 const GYM_TRIES: u8 = 5;
 /// Hops before the road gives up. The straight road is about twenty, and
 /// every training trip adds four.
 const HOP_LIMIT: u32 = 400;
+/// Frames of training with no experience gained before the road gives up.
+/// One won battle takes a few thousand.
+const IDLE_TRAINING: u64 = 120_000;
 
 pub(crate) fn key(name: &str) -> Result<MapKey> {
     methods::map_key(name)
@@ -109,9 +110,11 @@ pub(crate) fn hurt(observation: &Observation) -> bool {
     lead(observation).is_none_or(|lead| lead.hp < lead.max_hp)
 }
 
-pub(crate) fn worn(observation: &Observation) -> bool {
-    lead(observation)
-        .is_none_or(|lead| u32::from(lead.hp) * 100 < u32::from(lead.max_hp) * HEAL_BELOW_PERCENT)
+/// The lead is below the share of its HP at which it goes back to heal.
+pub(crate) fn worn(observation: &Observation, settings: &Settings) -> bool {
+    lead(observation).is_none_or(|lead| {
+        u32::from(lead.hp) * 100 < u32::from(lead.max_hp) * u32::from(settings.heal_below_percent)
+    })
 }
 
 pub(crate) fn at(observation: &Observation) -> Option<(i32, i32)> {
@@ -228,6 +231,9 @@ pub(crate) fn train(
     };
     let mut observation = current;
     let mut blocked = 0u8;
+    let experience = |observation: &Observation| lead(observation).and_then(|lead| lead.experience);
+    let mut most = experience(&observation);
+    let mut gained_at = driver.frames();
     for step in 0..2000u32 {
         if walk::map_key(&observation) != Some(map) || !wanted(&observation) {
             return Ok(observation);
@@ -251,20 +257,34 @@ pub(crate) fn train(
         if observation.scene != Scene::Overworld || observation.party.is_none() {
             observation = clear(driver, SCENE_BUDGET)?;
         }
+        let now = experience(&observation);
+        if now > most {
+            most = now;
+            gained_at = driver.frames();
+        } else if driver.frames() - gained_at > IDLE_TRAINING {
+            return Err(format!(
+                "The lead trained for {IDLE_TRAINING} frames and gained no experience. The road stops here: {}",
+                describe(&observation)
+            )
+            .into());
+        }
     }
     Ok(observation)
 }
 
 /// Before the badge, a lead below `level` trains while it is fit.
-fn wants_training(observation: &Observation, level: u8) -> bool {
+fn wants_training(observation: &Observation, level: u8, settings: &Settings) -> bool {
     has_badge(observation) == Some(false)
         && lead_level(observation).is_some_and(|lead| lead < level)
-        && !worn(observation)
+        && !worn(observation, settings)
 }
 
 /// What this run has already done that the game does not show on every map.
-#[derive(Default)]
-struct Road {
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Road {
+    /// Hops on this road so far.
+    hops: u32,
     /// The Violet nurse was visited, so a blackout returns to Violet.
     healed: bool,
     /// The Violet Center was entered with the badge, where the aide's egg
@@ -279,15 +299,15 @@ struct Road {
 impl Road {
     /// The level the lead trains to before the next try at the gym: two
     /// above the level it last lost at.
-    fn gym_level(&self) -> u8 {
+    fn gym_level(&self, settings: &Settings) -> u8 {
         if self.losses == 0 {
-            GYM_LEVEL
+            settings.gym_level
         } else {
-            GYM_LEVEL.max(self.lost_at.saturating_add(2))
+            settings.gym_level.max(self.lost_at.saturating_add(2))
         }
     }
 
-    fn lost(&mut self, after: &Observation) -> Result<()> {
+    pub(crate) fn lost(&mut self, after: &Observation) -> Result<()> {
         self.losses += 1;
         self.lost_at = self.lost_at.max(lead_level(after).unwrap_or(0));
         if self.losses > GYM_TRIES {
@@ -334,9 +354,10 @@ fn hop(
     here: MapKey,
     current: Observation,
     road: &mut Road,
+    settings: &Settings,
 ) -> Result<Observation> {
     let badge = has_badge(&current).ok_or("The badges were not read on the road")?;
-    let ready = lead_level(&current).is_some_and(|level| level >= road.gym_level());
+    let ready = lead_level(&current).is_some_and(|level| level >= road.gym_level(settings));
     if here == maps.players_house_1f || here == maps.players_house_2f {
         crate::search::leave_players_house(driver, current)?;
         return clear(driver, SCENE_BUDGET);
@@ -354,10 +375,10 @@ fn hop(
         return leg(driver, here, Goal::Edge(UP), &[]);
     }
     if here == maps.route_31 {
-        if wants_training(&current, road.gym_level()) {
-            let level = road.gym_level();
+        let level = road.gym_level(settings);
+        if wants_training(&current, level, settings) {
             return train(driver, here, current, |observation| {
-                wants_training(observation, level)
+                wants_training(observation, level, settings)
             });
         }
         // The gate's doors are at (4, 6) and (4, 7), entered from the east.
@@ -368,7 +389,7 @@ fn hop(
         return through(driver, here, LEFT);
     }
     if here == maps.gate {
-        if wants_training(&current, road.gym_level()) && road.healed {
+        if wants_training(&current, road.gym_level(settings), settings) && road.healed {
             // East mats at (9, 4) and (9, 5) lead back to Route 31.
             let mat = leg(driver, here, Goal::Tile(9, 4), &[])?;
             if walk::map_key(&mat) != Some(here) {
@@ -492,13 +513,20 @@ fn aide_stands(observation: &Observation) -> bool {
 /// until the Old Rod is in the bag. The party needs a Pokemon. Ends in the
 /// Route 32 Pokemon Center.
 pub fn fetch_old_rod(driver: &mut impl Driver) -> Result<Observation> {
+    fetch_old_rod_with(driver, &mut Trip::default()).map(road::arrived)
+}
+
+/// `fetch_old_rod` with settings, a memory, and a stop after each hop. A
+/// game whose Mystery Egg errand is not finished is refused: Route 30 stays
+/// closed until then.
+pub fn fetch_old_rod_with<D: Driver>(driver: &mut D, trip: &mut Trip<'_, D>) -> Result<Went> {
     let maps = Maps::new()?;
     // The game is checked on a sample that presses nothing.
     let first = driver.run(&[Segment { keys: 0, frames: 2 }])?;
     if first.game_id != Game::Crystal.id() {
         return Err("The road to the Old Rod is English Crystal 1.1 only".into());
     }
-    let mut observation = clear(driver, SCENE_BUDGET)?;
+    let mut observation = clear(&mut Careful::new(driver, &trip.settings), SCENE_BUDGET)?;
     if observation
         .party
         .as_ref()
@@ -512,26 +540,46 @@ pub fn fetch_old_rod(driver: &mut impl Driver) -> Result<Observation> {
                 .into(),
         );
     }
-    let mut road = Road::default();
-    for _ in 0..HOP_LIMIT {
+    if has_rod(&observation) == Some(false) && crate::errand::unfinished(&observation) {
+        return Err(format!(
+            "The Mystery Egg has not reached Elm, and the road past Route 30 stays closed until \
+             then. Play to the poke-balls stop first: {}",
+            describe(&observation)
+        )
+        .into());
+    }
+    trip.memory.stage = Stage::Rod;
+    loop {
         match has_rod(&observation) {
-            Some(true) => return Ok(observation),
+            Some(true) => return Ok(Went::Arrived(observation)),
             Some(false) => {}
             None => return Err("The bag was not read on the road".into()),
         }
         let Some(here) = walk::map_key(&observation) else {
             return Err(format!("No place on the road: {}", describe(&observation)).into());
         };
-        observation = hop(driver, &maps, here, observation, &mut road)?;
+        let road = &mut trip.memory.rod;
+        if road.hops >= HOP_LIMIT {
+            return Err(format!("The road did not finish: {}", describe(&observation)).into());
+        }
+        road.hops += 1;
+        observation = hop(
+            &mut Careful::new(driver, &trip.settings),
+            &maps,
+            here,
+            observation,
+            road,
+            &trip.settings,
+        )?;
         if observation.scene != Scene::Overworld
             || observation.bag.is_none()
             || observation.player.is_none()
             || observation.party.is_none()
         {
-            observation = clear(driver, SCENE_BUDGET)?;
+            observation = clear(&mut Careful::new(driver, &trip.settings), SCENE_BUDGET)?;
         }
+        hopped!(trip, driver, observation);
     }
-    Err(format!("The road did not finish: {}", describe(&observation)).into())
 }
 
 /// What one sample of the start menu or the pack asks for.
@@ -713,7 +761,8 @@ pub(crate) fn face_mark(driver: &mut impl Driver, map: MapKey, wanted: u8) -> Re
 
 /// The Mystery Egg errand is still ahead: there is no Pokemon yet, or the
 /// player is on one of the errand's own first maps and the game's flag for
-/// the egg given to Elm is clear. An empty Balls pocket is no sign of it.
+/// the egg given to Elm is clear, or in the middle of it past Route 29. An
+/// empty Balls pocket is no sign of it.
 fn needs_errand(maps: &Maps, observation: &Observation) -> bool {
     if observation
         .party
@@ -732,10 +781,7 @@ fn needs_errand(maps: &Maps, observation: &Observation) -> bool {
         ]
         .contains(&here)
     });
-    early
-        && observation
-            .story
-            .is_some_and(|story| !story.gave_mystery_egg)
+    (early && crate::errand::unfinished(observation)) || crate::errand::underway(observation)
 }
 
 /// The whole road: the rod, the rod on SELECT, and the player on Route 32
@@ -746,30 +792,56 @@ pub fn reach_route_32_with_rod(
     driver: &mut impl Driver,
     starter: crate::search::CrystalStarter,
 ) -> Result<Observation> {
+    reach_route_32_with_rod_with(driver, starter, &mut Trip::default()).map(road::arrived)
+}
+
+/// `reach_route_32_with_rod` with settings, a memory, and a stop after each
+/// hop. A trip that has a memory goes on with the part it was on.
+pub fn reach_route_32_with_rod_with<D: Driver>(
+    driver: &mut D,
+    starter: crate::search::CrystalStarter,
+    trip: &mut Trip<'_, D>,
+) -> Result<Went> {
+    trip.memory.not_past(Stage::Water, "old-rod")?;
     let maps = Maps::new()?;
-    let current = crate::routine::continue_saved_game(driver, 8000)?;
-    if needs_errand(&maps, &current) {
-        crate::errand::reach_route_29_with_poke_balls(driver, starter)?;
+    if trip.memory.stage == Stage::Start {
+        let current = crate::routine::continue_saved_game(driver, 8000)?;
+        if !needs_errand(&maps, &current) {
+            trip.memory.stage = Stage::Rod;
+        }
     }
-    fetch_old_rod(driver)?;
+    if trip.memory.stage < Stage::Rod {
+        let observation = arrive!(crate::errand::reach_route_29_with_poke_balls_with(
+            driver, starter, trip
+        )?);
+        hopped!(trip, driver, observation);
+    }
+    if trip.memory.stage == Stage::Rod {
+        arrive!(fetch_old_rod_with(driver, trip)?);
+        trip.memory.stage = Stage::Water;
+    }
     let mut observation = register_rod(driver)?;
+    hopped!(trip, driver, observation);
     if walk::map_key(&observation) == Some(maps.route_32_center) {
         if hurt(&observation) {
             heal(driver, maps.route_32_center)?;
         }
         observation = leave_center(driver, maps.route_32_center)?;
+        hopped!(trip, driver, observation);
     }
     if walk::map_key(&observation) != Some(maps.route_32) {
         return Err(format!("Expected Route 32 with the rod: {}", describe(&observation)).into());
     }
-    face_water(driver, maps.route_32)
+    let observation = face_water(driver, maps.route_32)?;
+    trip.memory.stage = Stage::Headbutt;
+    Ok(Went::Arrived(observation))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::observation::{Facing, Location, Menu, Player, Story};
-    use crate::testkit::{Script, mon, overworld};
+    use crate::testkit::{Script, battle, mon, overworld};
 
     /// A Crystal overworld on `map` at (x, y) with a level 10 lead.
     fn crystal(map: &str, x: u8, y: u8) -> Observation {
@@ -919,14 +991,15 @@ mod tests {
     #[test]
     fn training_is_wanted_only_before_the_badge_below_the_level_and_while_fit() {
         let fresh = crystal("ROUTE_31", 10, 10);
-        let wants_training = |observation: &Observation| wants_training(observation, GYM_LEVEL);
+        let settings = Settings::default();
+        let wants_training = |observation: &Observation| wants_training(observation, 14, &settings);
         assert!(wants_training(&fresh));
         let mut strong = fresh.clone();
-        strong.party.as_mut().unwrap()[0].level = GYM_LEVEL;
+        strong.party.as_mut().unwrap()[0].level = 14;
         assert!(!wants_training(&strong));
         let mut worn_out = fresh.clone();
         worn_out.party.as_mut().unwrap()[0].hp = 1;
-        assert!(worn(&worn_out) && !wants_training(&worn_out));
+        assert!(worn(&worn_out, &settings) && !wants_training(&worn_out));
         let mut badged = fresh.clone();
         badged.player.as_mut().unwrap().badges = ZEPHYR_BADGE;
         assert!(!wants_training(&badged));
@@ -963,21 +1036,139 @@ mod tests {
         assert_eq!(violet_plan(&road, true, true, false), Violet::Center);
         road.aide_asked = true;
         assert_eq!(violet_plan(&road, true, true, false), Violet::Route32);
+        // The level that was set is where the first try is made, and the
+        // least for every later one.
+        let set = Settings {
+            gym_level: 18,
+            ..Settings::default()
+        };
+        assert_eq!(road.gym_level(&set), 18);
         // A loss raises the next try to two levels above the lead's level
         // at that loss, which the gym's own trainers may have raised.
-        assert_eq!(road.gym_level(), GYM_LEVEL);
+        let settings = Settings::default();
+        assert_eq!(road.gym_level(&settings), 14);
         let mut beaten = crystal("VIOLET_POKECENTER_1F", 3, 3);
         beaten.party.as_mut().unwrap()[0].level = 17;
         road.lost(&beaten).unwrap();
-        assert_eq!(road.gym_level(), 19);
+        assert_eq!(road.gym_level(&settings), 19);
         beaten.party.as_mut().unwrap()[0].level = 12;
         road.lost(&beaten).unwrap();
-        assert_eq!(road.gym_level(), 19);
+        assert_eq!(road.gym_level(&settings), 19);
         for _ in 0..GYM_TRIES - 2 {
             road.lost(&beaten).unwrap();
         }
         let error = road.lost(&beaten).unwrap_err();
         assert!(error.to_string().contains("lost 6 times"));
+        assert_eq!(road.gym_level(&set), 19);
+    }
+
+    #[test]
+    fn a_lead_between_the_healing_limit_and_the_usual_share_fights_on() {
+        let wild = |hp| {
+            let mut shown = battle(
+                &crystal("ROUTE_31", 1, 1),
+                mon(10, [0x11, 0x11], 9),
+                &["▶FIGHT  PKMN", " PACK   RUN"],
+            );
+            let open = shown.battle.as_mut().unwrap();
+            open.player.hp = hp;
+            open.opponent.shiny = Some(false);
+            shown
+        };
+        // 6 of 20 HP is 30 percent. RUN is reached with DOWN and RIGHT.
+        let runs = |heal_below_percent| {
+            let settings = Settings {
+                heal_below_percent,
+                ..Settings::default()
+            };
+            let mut script = Script::new(vec![wild(6); 6], crystal("ROUTE_31", 1, 1));
+            clear(&mut Careful::new(&mut script, &settings), 5000).unwrap();
+            script.presses.contains(&RIGHT) || script.presses.contains(&DOWN)
+        };
+        // The same in a hop of the road, on the way through Route 30.
+        let hop_runs = |heal_below_percent| {
+            let settings = Settings {
+                heal_below_percent,
+                ..Settings::default()
+            };
+            let mut shown = vec![crystal("ROUTE_30", 1, 1); 3];
+            let mut met = wild(6);
+            met.location.clone_from(&shown[0].location);
+            shown.extend(vec![met; 6]);
+            let mut script = Script::new(shown, crystal("ROUTE_31", 1, 1));
+            let mut trip = Trip::new(settings).on_hop(|_: &mut Script, _| Ok(road::Next::Stop));
+            let went = fetch_old_rod_with(&mut script, &mut trip).unwrap();
+            assert!(matches!(went, Went::Stopped(_)));
+            drop(trip);
+            assert!(script.next.is_empty());
+            script.presses.contains(&RIGHT) || script.presses.contains(&DOWN)
+        };
+        assert!(hop_runs(50));
+        assert!(!hop_runs(30));
+        assert!(runs(50));
+        assert!(runs(31));
+        assert!(!runs(30));
+        assert!(!runs(0));
+    }
+
+    #[test]
+    fn training_that_brings_no_experience_ends_with_an_error() {
+        // Each step takes as long as one with a battle that was run from.
+        struct Meadow {
+            frames: u64,
+            step: u8,
+            gains: bool,
+        }
+        impl Driver for Meadow {
+            fn run(&mut self, segments: &[Segment]) -> Result<Observation> {
+                for segment in segments {
+                    self.frames += 60 * u64::from(segment.frames);
+                    match segment.keys {
+                        RIGHT => self.step = 1,
+                        LEFT => self.step = 0,
+                        _ => {}
+                    }
+                }
+                let mut shown = crystal("ROUTE_31", self.step, 0);
+                shown.area = Some(area(&[",,", ".."]));
+                let lead = &mut shown.party.as_mut().unwrap()[0];
+                let gained = if self.gains { self.frames / 50_000 } else { 0 };
+                lead.experience = Some(100 + gained as u32);
+                if gained >= 5 {
+                    lead.level = 14;
+                }
+                Ok(shown)
+            }
+
+            fn frames(&self) -> u64 {
+                self.frames
+            }
+        }
+        let meadow = |gains| {
+            let mut driver = Meadow {
+                frames: 0,
+                step: 0,
+                gains,
+            };
+            let here = key("ROUTE_31").unwrap();
+            let current = driver.run(&[]).unwrap();
+            let settings = Settings::default();
+            let after = train(&mut driver, here, current, |observation| {
+                wants_training(observation, 14, &settings)
+            });
+            (after.map_err(|error| error.to_string()), driver.frames)
+        };
+        let (after, frames) = meadow(false);
+        let error = after.unwrap_err();
+        assert!(error.contains("gained no experience"), "{error}");
+        assert!(
+            (IDLE_TRAINING..IDLE_TRAINING + 20_000).contains(&frames),
+            "{frames}"
+        );
+        // Slow training is still training.
+        let (after, frames) = meadow(true);
+        assert!(after.is_ok(), "{after:?}");
+        assert!(frames > IDLE_TRAINING);
     }
 
     #[test]
@@ -1001,6 +1192,15 @@ mod tests {
         done.story = story(true);
         done.bag.as_mut().unwrap().balls.clear();
         assert!(!needs_errand(&maps, &done));
+        // In the middle of it, past Route 29, it goes on.
+        for map in ["CHERRYGROVE_CITY", "ROUTE_30", "MR_POKEMONS_HOUSE"] {
+            let mut middle = crystal(map, 5, 5);
+            assert!(!needs_errand(&maps, &middle), "{map}");
+            middle.story = story(true);
+            assert!(!needs_errand(&maps, &middle), "{map}");
+            middle.story = story(false);
+            assert!(needs_errand(&maps, &middle), "{map}");
+        }
         // Past those maps, or with the flag unread, nothing starts.
         for map in ["ROUTE_32", "VIOLET_CITY", "VIOLET_GYM"] {
             let mut later = crystal(map, 5, 5);

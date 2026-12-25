@@ -15,6 +15,7 @@ use crate::{
     game::{Game, move_data},
     observation::{AREA_CUT_TREE, AREA_HEADBUTT_TREE, Observation, Scene, Story},
     protocol::Segment,
+    road::{self, Careful, Settings, Stage, Trip, Went, arrive, hopped},
     rod::{
         at, beside, face_mark, heal, hurt, key, lead, lead_level, leave_center, marked_row, talk,
         train, worn,
@@ -22,6 +23,7 @@ use crate::{
     routine::{A, B, DOWN, Driver, LEFT, RIGHT, START, UP},
     walk::{self, Goal, MapKey},
 };
+use serde::{Deserialize, Serialize};
 
 /// pret `CUT` and `HEADBUTT` in `constants/move_constants.asm`.
 pub const CUT: u8 = 0x0f;
@@ -87,8 +89,11 @@ fn hive_badge(observation: &Observation) -> Option<bool> {
 }
 
 /// What this run has done that the game does not show on every map.
-#[derive(Default)]
-struct Road {
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Road {
+    /// Hops on this road so far.
+    hops: u32,
     /// The Azalea nurse was visited, so a blackout returns to Azalea.
     healed: bool,
     /// Blackouts on this run.
@@ -102,8 +107,9 @@ struct Road {
 }
 
 impl Road {
-    fn wants_training(&self, observation: &Observation) -> bool {
-        lead_level(observation).is_some_and(|level| level < self.train_to) && !worn(observation)
+    fn wants_training(&self, observation: &Observation, settings: &Settings) -> bool {
+        lead_level(observation).is_some_and(|level| level < self.train_to)
+            && !worn(observation, settings)
     }
 
     fn blacked_out(&mut self, after: &Observation) -> Result<()> {
@@ -619,12 +625,13 @@ fn hop(
     here: MapKey,
     current: Observation,
     road: &mut Road,
+    settings: &Settings,
 ) -> Result<Observation> {
     let story = current
         .story
         .ok_or("The story flags were not read on the road")?;
     let hive = hive_badge(&current).ok_or("The badges were not read on the road")?;
-    let training = road.wants_training(&current);
+    let training = road.wants_training(&current, settings);
     if here == maps.route_32_center || here == maps.azalea_center {
         let mut observation = current;
         if hurt(&observation) || !road.checked_in || (here == maps.azalea_center && !road.healed) {
@@ -642,10 +649,10 @@ fn hop(
     if here == maps.route_32 {
         if training {
             return train(driver, here, current, |observation| {
-                road.wants_training(observation)
+                road.wants_training(observation, settings)
             });
         }
-        if worn(&current) || !road.checked_in {
+        if worn(&current, settings) || !road.checked_in {
             // The Center's door is at (11, 73). The first visit makes it
             // the place a blackout in Union Cave returns to.
             return exit(driver, here, (11, 74), UP);
@@ -660,7 +667,7 @@ fn hop(
     if here == maps.route_33 {
         if training {
             return train(driver, here, current, |observation| {
-                road.wants_training(observation)
+                road.wants_training(observation, settings)
             });
         }
         // The cave mouth at (11, 9) is a warp, and the ground drawn above
@@ -709,13 +716,13 @@ fn hop(
     if here == maps.gate {
         // West mats at (0, 4) and (0, 5) lead into the forest, east mats
         // at (9, 4) and (9, 5) back to Azalea Town.
-        if hive && !training && !worn(&current) {
+        if hive && !training && !worn(&current, settings) {
             return exit(driver, here, (0, 4), LEFT);
         }
         return exit(driver, here, (9, 4), RIGHT);
     }
     if here == maps.forest {
-        if worn(&current) && knows(&current, HEADBUTT) != Some(true) {
+        if worn(&current, settings) && knows(&current, HEADBUTT) != Some(true) {
             // The gate back to Azalea Town is at (3, 42) and (3, 43).
             return exit(driver, here, (4, 42), LEFT);
         }
@@ -727,37 +734,54 @@ fn hop(
 /// Play from anywhere between Route 32 and Ilex Forest until the lead knows
 /// Headbutt. Ends in Ilex Forest.
 pub fn learn_headbutt(driver: &mut impl Driver) -> Result<Observation> {
+    learn_headbutt_with(driver, &mut Trip::default()).map(road::arrived)
+}
+
+/// `learn_headbutt` with settings, a memory, and a stop after each hop.
+pub fn learn_headbutt_with<D: Driver>(driver: &mut D, trip: &mut Trip<'_, D>) -> Result<Went> {
     let maps = Maps::new()?;
     // The game is checked on a sample that presses nothing.
     let first = driver.run(&[Segment { keys: 0, frames: 2 }])?;
     if first.game_id != Game::Crystal.id() {
         return Err("The road to Headbutt is English Crystal 1.1 only".into());
     }
-    let mut observation = clear(driver, SCENE_BUDGET)?;
-    let mut road = Road::default();
-    for _ in 0..HOP_LIMIT {
+    let mut observation = clear(&mut Careful::new(driver, &trip.settings), SCENE_BUDGET)?;
+    trip.memory.stage = Stage::Headbutt;
+    loop {
         match knows(&observation, HEADBUTT) {
-            Some(true) => return Ok(observation),
+            Some(true) => return Ok(Went::Arrived(observation)),
             Some(false) => {}
             None => return Err("The party was not read on the road".into()),
         }
         let Some(here) = walk::map_key(&observation) else {
             return Err(format!("No place on the road: {}", describe(&observation)).into());
         };
+        let road = &mut trip.memory.tree;
+        if road.hops >= HOP_LIMIT {
+            return Err(format!("The road did not finish: {}", describe(&observation)).into());
+        }
+        road.hops += 1;
         let money = observation.player.as_ref().map(|player| player.money);
-        observation = hop(driver, &maps, here, observation, &mut road)?;
+        observation = hop(
+            &mut Careful::new(driver, &trip.settings),
+            &maps,
+            here,
+            observation,
+            road,
+            &trip.settings,
+        )?;
         if observation.scene != Scene::Overworld
             || observation.story.is_none()
             || observation.player.is_none()
             || observation.party.is_none()
         {
-            observation = clear(driver, SCENE_BUDGET)?;
+            observation = clear(&mut Careful::new(driver, &trip.settings), SCENE_BUDGET)?;
         }
         if whited_out(&maps, here, money, &observation) {
             road.blacked_out(&observation)?;
         }
+        hopped!(trip, driver, observation);
     }
-    Err(format!("The road did not finish: {}", describe(&observation)).into())
 }
 
 /// The whole road: the Old Rod road first when the rod is not in the bag,
@@ -767,27 +791,52 @@ pub fn reach_ilex_forest_with_headbutt(
     driver: &mut impl Driver,
     starter: crate::search::CrystalStarter,
 ) -> Result<Observation> {
+    reach_ilex_forest_with_headbutt_with(driver, starter, &mut Trip::default()).map(road::arrived)
+}
+
+/// `reach_ilex_forest_with_headbutt` with settings, a memory, and a stop
+/// after each hop. A trip that has a memory goes on with the part it was on.
+pub fn reach_ilex_forest_with_headbutt_with<D: Driver>(
+    driver: &mut D,
+    starter: crate::search::CrystalStarter,
+    trip: &mut Trip<'_, D>,
+) -> Result<Went> {
+    trip.memory.not_past(Stage::Tree, "headbutt")?;
     let maps = Maps::new()?;
-    let current = crate::routine::continue_saved_game(driver, 8000)?;
-    if crate::rod::has_rod(&current) != Some(true) {
-        crate::rod::reach_route_32_with_rod(driver, starter)?;
+    if trip.memory.stage == Stage::Start {
+        let current = crate::routine::continue_saved_game(driver, 8000)?;
+        if crate::rod::has_rod(&current) == Some(true) {
+            trip.memory.stage = Stage::Headbutt;
+        }
     }
-    let observation = learn_headbutt(driver)?;
-    if walk::map_key(&observation) != Some(maps.forest) {
-        return Err(format!(
-            "Expected Ilex Forest with Headbutt: {}",
-            describe(&observation)
-        )
-        .into());
+    if trip.memory.stage < Stage::Headbutt {
+        let observation = arrive!(crate::rod::reach_route_32_with_rod_with(
+            driver, starter, trip
+        )?);
+        hopped!(trip, driver, observation);
     }
-    face_mark(driver, maps.forest, AREA_HEADBUTT_TREE)
+    if trip.memory.stage == Stage::Headbutt {
+        let observation = arrive!(learn_headbutt_with(driver, trip)?);
+        if walk::map_key(&observation) != Some(maps.forest) {
+            return Err(format!(
+                "Expected Ilex Forest with Headbutt: {}",
+                describe(&observation)
+            )
+            .into());
+        }
+        trip.memory.stage = Stage::Tree;
+        hopped!(trip, driver, observation);
+    }
+    let observation = face_mark(driver, maps.forest, AREA_HEADBUTT_TREE)?;
+    trip.memory.stage = Stage::DayCare;
+    Ok(Went::Arrived(observation))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::observation::{Location, Menu, Player};
-    use crate::testkit::{Script, mon, overworld};
+    use crate::testkit::{Script, battle, mon, overworld};
 
     const TACKLE: u8 = 33;
     const LEER: u8 = 43;
@@ -1191,20 +1240,95 @@ mod tests {
     #[test]
     fn a_blackout_raises_the_level_the_lead_trains_to() {
         let mut road = Road::default();
+        let settings = Settings::default();
         let lead = crystal("AZALEA_POKECENTER_1F", 3, 3);
-        assert!(!road.wants_training(&lead));
+        assert!(!road.wants_training(&lead, &settings));
         road.blacked_out(&lead).unwrap();
         assert_eq!(road.train_to, 22);
-        assert!(road.wants_training(&lead));
+        assert!(road.wants_training(&lead, &settings));
         // Not while it needs the nurse.
         let mut worn_out = lead.clone();
         worn_out.party.as_mut().unwrap()[0].hp = 1;
-        assert!(!road.wants_training(&worn_out));
+        assert!(!road.wants_training(&worn_out, &settings));
+        // Unless the healing limit that was set lets it go on.
+        let brave = Settings {
+            heal_below_percent: 0,
+            ..settings
+        };
+        assert!(road.wants_training(&worn_out, &brave));
         for _ in 1..BLACKOUTS {
             road.blacked_out(&lead).unwrap();
         }
         let error = road.blacked_out(&lead).unwrap_err();
         assert!(error.to_string().contains("blacked out 9 times"));
+    }
+
+    #[test]
+    fn a_hop_runs_from_battles_only_below_the_healing_limit() {
+        let runs = |heal_below_percent| {
+            let settings = Settings {
+                heal_below_percent,
+                ..Settings::default()
+            };
+            let route = crystal("ROUTE_33", 5, 5);
+            let mut met = battle(
+                &route,
+                mon(21, [0x11, 0x11], 9),
+                &["▶FIGHT  PKMN", " PACK   RUN"],
+            );
+            let open = met.battle.as_mut().unwrap();
+            // 30 percent.
+            (open.player.hp, open.player.max_hp) = (6, 20);
+            open.opponent.shiny = Some(false);
+            let mut shown = vec![route; 3];
+            shown.extend(vec![met; 6]);
+            let mut script = Script::new(shown, crystal("AZALEA_TOWN", 30, 9));
+            let mut trip = Trip::new(settings).on_hop(|_: &mut Script, _| Ok(road::Next::Stop));
+            let went = learn_headbutt_with(&mut script, &mut trip).unwrap();
+            assert!(matches!(went, Went::Stopped(_)));
+            drop(trip);
+            assert!(script.next.is_empty());
+            script.presses.contains(&RIGHT) || script.presses.contains(&DOWN)
+        };
+        assert!(runs(50));
+        assert!(!runs(30));
+    }
+
+    #[test]
+    fn the_road_can_be_stopped_where_headbutt_is_learned() {
+        let mut taught = crystal("ILEX_FOREST", 5, 29);
+        taught.party.as_mut().unwrap()[0].moves.ids[1] = HEADBUTT;
+        taught.bag.as_mut().unwrap().key_items = vec![crate::rod::OLD_ROD];
+        let mut driver = Script::new([], taught.clone());
+        let mut trip = Trip::default().on_hop(|_: &mut Script, _| Ok(road::Next::Stop));
+        let starter = crate::search::CrystalStarter::Totodile;
+        let went = reach_ilex_forest_with_headbutt_with(&mut driver, starter, &mut trip).unwrap();
+        assert_eq!(went, Went::Stopped(taught));
+        assert_eq!(trip.memory.stage(), Stage::Tree);
+        assert!(driver.presses.is_empty());
+    }
+
+    #[test]
+    fn each_hop_is_counted_and_a_blackout_is_remembered_before_the_callback() {
+        // From Route 33 into Azalea Town, healed and with half the money.
+        let mut route = crystal("ROUTE_33", 5, 5);
+        route.player.as_mut().unwrap().money = 1000;
+        let mut town = crystal("AZALEA_TOWN", 15, 10);
+        town.player.as_mut().unwrap().money = 500;
+        let mut told = Vec::new();
+        let mut trip = Trip::default().on_hop(|driver: &mut Script, hop: &road::Hop<'_>| {
+            told.push((driver.frames, hop.memory.tree.clone()));
+            Ok(road::Next::Stop)
+        });
+        let mut driver = Script::new(vec![route; 4], town.clone());
+        let went = learn_headbutt_with(&mut driver, &mut trip).unwrap();
+        assert_eq!(went, Went::Stopped(town));
+        let memory = trip.memory.clone();
+        drop(trip);
+        assert_eq!(told, [(driver.frames, memory.tree.clone())]);
+        assert_eq!(memory.stage(), Stage::Headbutt);
+        assert_eq!(memory.tree.hops, 1);
+        assert_eq!((memory.tree.blackouts, memory.tree.train_to), (1, 22));
     }
 
     #[test]

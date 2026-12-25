@@ -120,7 +120,7 @@ impl<R: CoreRuntime> Worker<R> {
     fn rollback(&mut self, save: &[u8], revision: u64, what: &str) -> Result<Option<String>> {
         if self.session.moved_past(save, revision) {
             return Ok(Some(format!(
-                "The game was saved after {what} (revision {} is newer than {revision}), so going back to it would roll that save back. Nothing was restored. Branch a new session from a checkpoint instead.",
+                "The game was saved after {what} (revision {} is newer than {revision}), so going back to it would roll that save back. Nothing was restored, and the newer save is kept. Start again without a checkpoint to play on from that save, or choose a checkpoint made after it.",
                 self.session.revision()
             )));
         }

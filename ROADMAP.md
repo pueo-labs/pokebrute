@@ -71,7 +71,7 @@ The product does not write stats, personality, or RNG, and it does not include a
 
 ## The goal: Let's Play
 
-Set by the owner on 2026-12-24. The app's main screen becomes a show: choose a game, press one button, and watch it brute-force the best starter, play on, fan out into parallel games at the hard parts, keep the best few, and go on to the credits, with one replayable recording from power-on at the end. The single tools move into a menu. None of this is built yet.
+Set by the owner on 2026-12-24. The app's main screen becomes a show: choose a game, press one button, and watch it brute-force the best starter, play on, fan out into parallel games at the hard parts, keep the best few, and go on to the credits, with one replayable recording from power-on at the end. The single tools move into a menu. The show is not built yet. Its first part is: on 2026-12-24 Crystal's roads learned to stop after each hop, count every loss, take their training level and healing limit as settings, go on from a checkpoint in another worker with what they remembered, and record from power-on ([issue 139](https://github.com/pueo-labs/pokebrute/issues/139), [development](docs/development.md#roads-in-pieces)).
 
 The [Let's Play plan](docs/lets-play.md) holds the design, the tests that could prove it wrong, the order of work, and the questions the owner still has to answer. The [roads](docs/roads.md) list every milestone from the second badge to the end of Crystal, LeafGreen, and Emerald. The work is filed under five GitHub milestones:
 
