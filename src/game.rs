@@ -425,6 +425,40 @@ pub fn read_bounded(path: &Path, limit: usize, role: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// The same error with the path it is about: "Permission denied" alone says
+/// nothing about what to do. Its kind stays as it was.
+pub fn named(path: &Path, error: std::io::Error) -> std::io::Error {
+    let text = io_text(&error);
+    std::io::Error::new(error.kind(), format!("{}: {text}", path.display()))
+}
+
+/// What is wrong with JSON the application should have written. A file can
+/// come from someone else and an agent can read the error, so the errors that
+/// quote the file, by a value or a field's name, only say where it is wrong.
+pub fn json_error(error: &serde_json::Error) -> String {
+    if error.is_data() {
+        format!(
+            "not what the application writes here (line {}, column {})",
+            error.line(),
+            error.column()
+        )
+    } else {
+        error.to_string()
+    }
+}
+
+/// Read a JSON file. What is wrong with it is said with its path.
+pub fn read_json<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    limit: usize,
+    role: &str,
+) -> Result<T> {
+    serde_json::from_slice(&read_bounded(path, limit, role)?).map_err(|error| {
+        let error = json_error(&error);
+        format!("Cannot read {role} {}: {error}", path.display()).into()
+    })
+}
+
 /// Write a file, replacing an earlier one, without following a symlink at
 /// `path`: a planted link must not redirect the write to another file.
 pub fn write_no_follow(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -839,13 +873,15 @@ pub fn effectiveness(game: Game, kind: u8, defender: [u8; 2]) -> u32 {
 
 /// Effects whose move the policy never picks: it faints the user, rarely
 /// hits, or needs a state the policy does not set up.
-const UNHELPFUL: [&str; 8] = [
+const UNHELPFUL: [&str; 9] = [
     "EXPLODE_EFFECT",
     "OHKO_EFFECT",
     "EFFECT_SELFDESTRUCT",
     "EFFECT_OHKO",
     "EFFECT_COUNTER",
     "EFFECT_MIRROR_COAT",
+    // It fails unless the opponent sleeps.
+    "DREAM_EATER_EFFECT",
     "EFFECT_DREAM_EATER",
     // It leaves the opponent at 1 HP, so it can never end a battle.
     "EFFECT_FALSE_SWIPE",
@@ -883,6 +919,26 @@ pub fn move_score(game: Game, id: u8, attacker: [u8; 2], defender: [u8; 2]) -> u
     power * u32::from(data.accuracy) * stab * effectiveness(game, data.kind, defender) / 100
 }
 
+/// What to tell a player whose Gen 1 save was probably made by another
+/// version. All three lay their saves out alike, so such a save reads as
+/// valid. The one sound sign is the starter the save recorded: Yellow gives
+/// only Pikachu, Red and Blue never do. None before the starter is chosen,
+/// and Red and Blue cannot be told apart.
+pub fn other_version(game: Game, sram: &[u8]) -> Option<&'static str> {
+    const PLAYER_STARTER: usize = 0x29c3;
+    const PIKACHU: u8 = 0x54;
+    const KANTO: [u8; 3] = [0xb0, 0xb1, 0x99];
+    match (game, sram.get(PLAYER_STARTER)?) {
+        (Game::Yellow, starter) if KANTO.contains(starter) => Some(
+            "This save looks like one from Red or Blue: its first Pokemon was not Pikachu. Yellow may not play it as it was. Check that the ROM and the save belong together.",
+        ),
+        (Game::Red | Game::Blue, &PIKACHU) => Some(
+            "This save looks like one from Yellow: its first Pokemon was Pikachu. Red and Blue may not play it as it was. Check that the ROM and the save belong together.",
+        ),
+        _ => None,
+    }
+}
+
 /// Construct a valid 32 KiB Yellow save with one party Pokemon for tests and validation.
 #[doc(hidden)]
 pub fn make_valid_yellow_save() -> Vec<u8> {
@@ -911,6 +967,30 @@ pub(crate) mod tests {
     /// Stands in for a Crystal ROM in unit tests of the session store. Not
     /// game data, and not accepted outside this crate's unit tests.
     pub(crate) const SYNTHETIC_CRYSTAL: &[u8] = b"synthetic stand-in, not a ROM";
+
+    #[test]
+    fn a_save_of_another_gen_1_version_is_told_by_its_starter() {
+        let with = |starter| {
+            let mut save = make_valid_yellow_save();
+            save[0x29c3] = starter;
+            save
+        };
+        for starter in [0xb0, 0xb1, 0x99] {
+            assert!(other_version(Game::Yellow, &with(starter)).is_some());
+            assert_eq!(other_version(Game::Red, &with(starter)), None);
+            assert_eq!(other_version(Game::Blue, &with(starter)), None);
+        }
+        assert_eq!(other_version(Game::Yellow, &with(0x54)), None);
+        assert!(other_version(Game::Red, &with(0x54)).is_some());
+        assert!(other_version(Game::Blue, &with(0x54)).is_some());
+        // No starter yet, another byte, and another generation say nothing.
+        for game in [Game::Yellow, Game::Red, Game::Crystal] {
+            assert_eq!(other_version(game, &with(0)), None);
+            assert_eq!(other_version(game, &with(0x24)), None);
+        }
+        assert_eq!(other_version(Game::Crystal, &with(0x54)), None);
+        assert_eq!(other_version(Game::Yellow, &[]), None);
+    }
 
     #[test]
     fn synthetic_valid_yellow_save_passes_inspection() {
@@ -1060,6 +1140,15 @@ pub(crate) mod tests {
         assert_eq!(move_data(COUNTER).unwrap().power, 1);
         assert!(move_score(COUNTER, pikachu, eevee) * 10 < move_score(TACKLE, pikachu, eevee));
         assert!(move_score(TACKLE, pikachu, geodude) > 0);
+        // Dream Eater needs a sleeping opponent, in both generations.
+        const DREAM_EATER: u8 = 138;
+        for game in [Game::Red, Game::Blue, Game::Yellow, Game::Crystal] {
+            assert_eq!(
+                super::move_data(game, DREAM_EATER).unwrap().name,
+                "DREAM_EATER"
+            );
+            assert_eq!(super::move_score(game, DREAM_EATER, [24, 24], [0, 0]), 0);
+        }
     }
 
     #[test]

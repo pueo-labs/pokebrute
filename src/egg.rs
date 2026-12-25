@@ -19,6 +19,7 @@ use crate::{
     hunt::{self, Method, Outcome, Played, Reading, Target, Trial, Verdict, WorkerLog},
     observation::{Observation, Scene},
     protocol::Segment,
+    road::{self, Stage, Trip, Went, arrive, hopped},
     rod::{at, key},
     routine::Driver,
     search::SearchDriver,
@@ -136,14 +137,34 @@ pub fn reach_day_care(
     driver: &mut impl Driver,
     starter: crate::search::CrystalStarter,
 ) -> Result<Observation> {
+    reach_day_care_with(driver, starter, &mut Trip::default()).map(road::arrived)
+}
+
+/// `reach_day_care` with settings, a memory, and a stop after each hop. A
+/// trip that has a memory goes on with the part it was on, so one that was
+/// stopped in Ilex Forest before Headbutt still learns it.
+pub fn reach_day_care_with<D: Driver>(
+    driver: &mut D,
+    starter: crate::search::CrystalStarter,
+    trip: &mut Trip<'_, D>,
+) -> Result<Went> {
     let maps = Maps::new()?;
     let first = driver.run(&[Segment { keys: 0, frames: 2 }])?;
     if first.game_id != Game::Crystal.id() {
         return Err("The road to the Day Care is English Crystal 1.1 only".into());
     }
-    let mut observation = crate::routine::continue_saved_game(driver, 8000)?;
-    if !maps.knows(walk::map_key(&observation)) {
-        observation = crate::tree::reach_ilex_forest_with_headbutt(driver, starter)?;
+    let mut observation = first;
+    if trip.memory.stage == Stage::Start {
+        observation = crate::routine::continue_saved_game(driver, 8000)?;
+        if maps.knows(walk::map_key(&observation)) {
+            trip.memory.stage = Stage::DayCare;
+        }
+    }
+    if trip.memory.stage < Stage::DayCare {
+        observation = arrive!(crate::tree::reach_ilex_forest_with_headbutt_with(
+            driver, starter, trip
+        )?);
+        hopped!(trip, driver, observation);
     }
     for _ in 0..40 {
         if observation.scene != Scene::Overworld || observation.location.is_none() {
@@ -153,7 +174,7 @@ pub fn reach_day_care(
             return Err(format!("No place on the road: {}", describe(&observation)).into());
         };
         if here == maps.day_care {
-            return face_the_man(driver, here);
+            return face_the_man(driver, here).map(Went::Arrived);
         }
         if !maps.knows(Some(here)) {
             return Err(format!(
@@ -163,6 +184,7 @@ pub fn reach_day_care(
             .into());
         }
         observation = hop(driver, &maps, here)?;
+        hopped!(trip, driver, observation);
     }
     Err(format!("The road did not finish: {}", describe(&observation)).into())
 }
@@ -432,7 +454,7 @@ pub fn finish_talk(driver: &mut impl Driver, egg: Reading) -> Result<Observation
 mod tests {
     use super::*;
     use crate::observation::{Facing, Location};
-    use crate::testkit::{mon, overworld};
+    use crate::testkit::{Script, mon, overworld};
 
     const PICHU: u8 = 172;
     const TOGEPI: u8 = 175;
@@ -456,6 +478,29 @@ mod tests {
         });
         observation.facing = Some(facing);
         observation
+    }
+
+    #[test]
+    fn a_save_past_ilex_forest_is_remembered_as_on_the_road_to_the_day_care() {
+        let at = |map: &str| {
+            let mut shown = day_care(vec![mon(156, [0x12, 0x34], 20)], Facing::Down);
+            let (group, number) = methods::map_key(map).unwrap();
+            shown.location = Some(Location {
+                map_group: Some(group),
+                map_id: number,
+                map: Some(map.into()),
+                x: 11,
+                y: 10,
+            });
+            shown
+        };
+        // Continued on Route 34, and stopped after one hop.
+        let mut driver = Script::new(vec![at("ROUTE_34"); 8], at("DAY_CARE"));
+        let mut trip = Trip::default().on_hop(|_: &mut Script, _| Ok(crate::road::Next::Stop));
+        let starter = crate::search::CrystalStarter::Totodile;
+        let went = reach_day_care_with(&mut driver, starter, &mut trip).unwrap();
+        assert!(matches!(went, Went::Stopped(_)));
+        assert_eq!(trip.memory.stage(), Stage::DayCare);
     }
 
     /// A driver that hands over the next scripted egg after two presses.

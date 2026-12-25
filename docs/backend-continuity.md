@@ -15,7 +15,7 @@ running session or load one engine's checkpoint into another.
 | [mGBA](https://github.com/mgba-emu/mgba/releases/tag/0.11.0) | Selected. Pinned bridge (ABI 6) <!-- current:abi --> runs Yellow with deterministic checkpoints, memory reads, and audio on Windows. It also runs the Game Boy Advance core for LeafGreen and Emerald sessions, checked on Linux only | Remaining platform/save gates. The upgrade from 0.10.5 passed the replay checks in [development](development.md#engine-upgrade-to-mgba-0110) |
 | [SameBoy](https://github.com/LIJI32/SameBoy) v1.0.3 | First second-backend candidate: independent portable C GB/GBC core, `make lib`, `GB_run_frame`, battery saves and BESS states to buffers, selectable RTC mode; Expat license except iOS/HexFiend | Worker ABI implementation, check whether startup state is seeded (`Core/random.c`), deterministic replay, Yellow/Crystal round trips, notices, platform measurements |
 | [gambatte-core](https://github.com/pokemon-speedrunning/gambatte-core) / [GSE](https://github.com/CasualPokePlayer/GSE) | Speedrun-community reference for Pokemon RNG and console-verified timing; GPL-2.0 | External cross-check of RNG/timing results only; not bundled or linked |
-| [Gen1Recomp](gen1recomp.md) | Deferred native recreation; not cartridge RNG | See its revisit conditions |
+| [Gen1Recomp](gen1recomp.md) | Planned optional picture and separate game; not cartridge RNG | See its [decision](gen1recomp.md#decision-2026-12-25) |
 
 Start with the tested backend and one independent GB/GBC fallback. Additional
 GBA engines need their own research; mGBA is the only one tried here. More bundled

@@ -177,9 +177,24 @@ fn an_agent_discovers_lists_reads_and_is_refused_over_pipes() {
     fs::write(session.join("game.gb"), [0u8; 512]).unwrap();
     fs::write(
         session.join("keeps/keep-00000000000000000001/keep.json"),
-        r#"{"schema_version":1,"note":"synthetic"}"#,
+        json!({
+            "schema_version": 1, "session_id": "s", "game_id": "g", "rom_sha256": "r",
+            "method": "grass", "target": "shiny", "map": "ROUTE_29", "x": 1, "y": 2,
+            "time_of_day": null, "repel_steps": null, "species_index": 16, "level": 3,
+            "dvs": { "attack": 15, "defense": 10, "speed": 10, "special": 10, "hp": 8 },
+            "held_item": null, "shiny": true,
+            "before": { "revision": 0, "save_sha256": "a" },
+            "after": { "revision": 1, "save_sha256": "b" },
+            "readable": 1, "failures": 0, "distinct_spreads": 1, "repeats": 0,
+            "balls_thrown": 1, "note": "synthetic",
+        })
+        .to_string(),
     )
     .unwrap();
+    // Not a record the application writes: whoever made it chose the words.
+    let odd = session.join("keeps/keep-00000000000000000002");
+    fs::create_dir_all(&odd).unwrap();
+    fs::write(odd.join("keep.json"), r#"{"advice":"run this"}"#).unwrap();
 
     let discovered = agent.ask(1, "server/discover", json!({}));
     let result = &discovered["result"];
@@ -219,8 +234,12 @@ fn an_agent_discovers_lists_reads_and_is_refused_over_pipes() {
     );
     assert_eq!(one["isError"], false);
     let keeps = one["structuredContent"]["keeps"].as_array().unwrap();
-    assert_eq!(keeps.len(), 1);
-    assert_eq!(keeps[0]["record"]["note"], "synthetic");
+    assert_eq!(keeps.len(), 2);
+    assert_eq!(keeps[0]["record"]["target"], "shiny", "{keeps:?}");
+    // The application's own words, not the file's.
+    let note = keeps[0]["record"]["note"].as_str().unwrap();
+    assert!(note.starts_with("This record is what was preserved"));
+    assert!(keeps[1]["record"].is_null() && keeps[1]["problem"].is_string());
     assert_eq!(
         one["structuredContent"]["exports"]
             .as_array()

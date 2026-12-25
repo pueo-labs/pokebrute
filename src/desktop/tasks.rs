@@ -311,11 +311,18 @@ where
     F: FnOnce(Owner) -> Result<pokebrute::protocol::Reply>,
 {
     {
-        let state = state.lock().unwrap();
-        if state.closed
-            || state.owner == Owner::Paused
-            || state.intent_generation != expected_generation
-        {
+        let mut state = state.lock().unwrap();
+        if state.closed || state.intent_generation != expected_generation {
+            return Ok(None);
+        }
+        // Asked for while the game was paused already. A pause after the
+        // request changes the generation, and then nothing needs saying.
+        if state.owner == Owner::Paused {
+            state.panel = Some("play");
+            state.activity = Activity::idle(
+                "The game is paused",
+                "Nothing was started. Choose Resume, then hand over again.",
+            );
             return Ok(None);
         }
     }
@@ -791,6 +798,94 @@ pub fn keep_recorded(
     Ok((worker_owner, epoch))
 }
 
+/// What the title says when the search ended and nothing met its target.
+fn not_yet(target: Option<search::Target>, name: &str) -> String {
+    match target {
+        Some(target) if target.shiny && target.attack < 15 => format!("No shiny {name} yet"),
+        Some(target) if target.shiny => format!("No perfect shiny {name} yet"),
+        _ => format!("No perfect {name} yet"),
+    }
+}
+
+/// What one search has found over all its batches: Search more adds one.
+#[derive(Default)]
+struct Batches {
+    count: u32,
+    /// Time spent searching, without the time a result waited for an answer.
+    time: Duration,
+    /// Every delay tried.
+    delays: std::collections::BTreeSet<u32>,
+    /// Every readable attempt's delay and DVs.
+    outcomes: Vec<(u32, Dvs)>,
+    readable: u32,
+    best: Option<search::Candidate>,
+}
+
+impl Batches {
+    fn finished(&self) -> u32 {
+        u32::try_from(self.delays.len()).unwrap_or(u32::MAX)
+    }
+
+    /// Counters for the next batch. They know what came before, so the best
+    /// and the distinct outcomes shown are those of the whole search.
+    fn progress(&self, target: Option<search::Target>) -> search::Progress {
+        let progress = search::Progress::default();
+        for (delay, dvs) in &self.outcomes {
+            progress.offer(target, *delay, *dvs);
+        }
+        progress
+    }
+
+    /// Add a finished batch. Returns the copy of the game that holds the
+    /// lesser of the two results, when there are two.
+    fn add(
+        &mut self,
+        target: Option<search::Target>,
+        report: &search::Report,
+        time: Duration,
+    ) -> Option<String> {
+        self.count += 1;
+        self.time += time;
+        self.delays
+            .extend(report.attempts.iter().map(|attempt| attempt.delay));
+        self.outcomes.extend(
+            report
+                .attempts
+                .iter()
+                .filter_map(|attempt| Some((attempt.delay, attempt.dvs?))),
+        );
+        self.readable += report.completed;
+        let found = report.best.clone()?;
+        let rank = |best: &search::Candidate| search::Target::rank(target, &best.dvs);
+        let lesser = match self.best.take() {
+            Some(known) if rank(&known) >= rank(&found) => {
+                self.best = Some(known);
+                Some(found)
+            }
+            known => {
+                self.best = Some(found);
+                known
+            }
+        };
+        lesser.and_then(|lesser| lesser.session)
+    }
+}
+
+/// Record a search's result. Then the better one is on record, so the other
+/// batch's copy of the game is of no more use, and goes. One that holds more
+/// than its result stays, and so does every copy when nothing was recorded.
+fn record(
+    session: &Path,
+    receipt: &starter_result::StarterResultReceipt,
+    beaten_copy: Option<&str>,
+) -> Result<()> {
+    starter_result::save(session, receipt)?;
+    if let Some(copy) = beaten_copy {
+        let _ = pokebrute::session::remove_branch(Path::new(copy));
+    }
+    Ok(())
+}
+
 fn run_hunt(
     driver: &mut UiDriver,
     files: &SessionFiles,
@@ -813,35 +908,27 @@ fn run_hunt(
     let base = driver.checkpoint(search::BASE_LABEL)?;
     let state = driver.state;
     let mut first_delay = 0;
-    let mut searched = 0;
-    let mut kept: Option<search::Candidate> = None;
-    let mut scores: Vec<(u32, u8)> = Vec::new();
-    let mut prior_finished = 0;
-    let mut prior_readable = 0;
-    let mut prior_unreadable = 0;
-    let mut batch = 1;
-    let mut tried_delays = std::collections::BTreeSet::<u32>::new();
+    let mut batches = Batches::default();
     loop {
-        let progress = Arc::new(search::Progress::default());
-        if let Some(best) = &kept {
-            progress.offer(request.target, best.delay, best.dvs);
-        }
+        let progress = Arc::new(batches.progress(request.target));
+        let started = Instant::now();
         {
             let mut state = state.lock().unwrap();
             state.activity.title = format!("Searching for {name}");
             state.hunt = Some(HuntView {
                 progress: Arc::clone(&progress),
-                started: Instant::now(),
+                started,
+                prior_time: batches.time,
                 attempts: request.attempts,
                 shiny: request.target.is_some_and(|target| target.shiny),
                 perfect_shiny: request
                     .target
                     .is_some_and(|target| target.shiny && target.attack == 15),
                 workers: request.workers,
-                prior_finished,
-                prior_readable,
-                prior_unreadable,
-                batch,
+                prior_finished: batches.finished(),
+                prior_readable: batches.readable,
+                prior_unreadable: batches.finished().saturating_sub(batches.readable),
+                batch: batches.count + 1,
             });
         }
         let options = search::Parallel {
@@ -875,32 +962,12 @@ fn run_hunt(
         });
         state.lock().unwrap().hunt = None;
         let report = report?;
-        searched += report.attempts.len();
-        prior_finished += report.attempts.len() as u32;
-        prior_readable += report.completed;
-        prior_unreadable += (report.attempts.len() as u32).saturating_sub(report.completed);
-        for attempt in &report.attempts {
-            tried_delays.insert(attempt.delay);
-        }
-        first_delay = search::next_untried_delay(first_delay, &tried_delays);
-        batch += 1;
-        scores.extend(
-            report
-                .attempts
-                .iter()
-                .filter_map(|attempt| attempt.dvs.as_ref().map(search::score)),
-        );
-        if let Some(best) = report.best.clone()
-            && kept.as_ref().is_none_or(|known| {
-                search::Target::rank(request.target, &best.dvs)
-                    > search::Target::rank(request.target, &known.dvs)
-            })
-        {
-            kept = Some(best);
-        }
+        let beaten_copy = batches.add(request.target, &report, started.elapsed());
+        first_delay = search::next_untried_delay(first_delay, &batches.delays);
+        let searched = batches.finished();
         // A takeover or close still records the best found so far first.
         let cancelled = progress.cancel.load(Ordering::Acquire);
-        let Some(best) = kept.clone() else {
+        let Some(best) = batches.best.clone() else {
             if cancelled {
                 return Err(TAKEN_OVER.into());
             }
@@ -928,24 +995,26 @@ fn run_hunt(
                 },
                 delay: best.delay,
                 dvs: best.dvs,
-                attempts: searched as u64,
-                readable_attempts: u64::from(progress.readable.load(Ordering::Relaxed)),
+                attempts: u64::from(searched),
+                readable_attempts: u64::from(batches.readable),
                 save_revision: driver.state.lock().unwrap().revision.unwrap_or(0),
             },
         );
-        if let Err(error) = starter_result::save(files.session, &receipt) {
-            state.lock().unwrap().event(&format!(
+        match record(files.session, &receipt, beaten_copy.as_deref()) {
+            Ok(()) => {}
+            Err(error) => state.lock().unwrap().event(&format!(
                 "The search result could not be recorded ({error}); the starter stays in {}",
                 best.session.as_deref().unwrap_or("its search copy")
-            ));
+            )),
         }
         driver.state.lock().unwrap().saved_starter = Some(receipt);
         if cancelled {
             return Err(TAKEN_OVER.into());
         }
-        let beaten = scores
+        let beaten = batches
+            .outcomes
             .iter()
-            .filter(|&&score| score < search::score(&best.dvs))
+            .filter(|(_, dvs)| search::score(dvs) < search::score(&best.dvs))
             .count();
         let shiny = game == Game::Crystal && pokebrute::game::gen2_shiny(&best.dvs);
         let wanted = request.target.is_none_or(|target| target.met(&best.dvs));
@@ -959,7 +1028,7 @@ fn run_hunt(
                 } else if wanted {
                     format!("Best {name} found")
                 } else {
-                    format!("No shiny {name} yet")
+                    not_yet(request.target, name)
                 },
                 text: if shiny {
                     format!(
@@ -973,7 +1042,7 @@ fn run_hunt(
                         thousands(searched as u64),
                         thousands(u64::from(best.delay)),
                         // Round down so the best of all never reads as 100%.
-                        (1000.0 * beaten as f64 / scores.len().max(1) as f64).floor() / 10.0
+                        (1000.0 * beaten as f64 / batches.outcomes.len().max(1) as f64).floor() / 10.0
                     )
                 },
                 stats: stat_bars(&best.dvs),
@@ -997,12 +1066,12 @@ fn run_hunt(
         match choose(driver) {
             Choice::More => {
                 if first_delay >= search::MAX_ATTEMPTS {
-                    let msg = if tried_delays.len() >= search::MAX_ATTEMPTS as usize {
+                    let msg = if batches.finished() >= search::MAX_ATTEMPTS {
                         format!("All {} timings were searched.", search::MAX_ATTEMPTS)
                     } else {
                         format!(
                             "Search limit reached ({} of {} timings were searched).",
-                            tried_delays.len(),
+                            batches.finished(),
                             search::MAX_ATTEMPTS
                         )
                     };
@@ -1298,6 +1367,156 @@ mod tests {
             drop(guard);
             assert_eq!(restore_owner_after_cancelled_begin(&state), Owner::Paused);
         }
+    }
+
+    /// A task, a search, and keeping a result all start here. Asked for while
+    /// the game is paused, they start nothing and say so on the play panel.
+    #[test]
+    fn a_task_asked_for_while_paused_says_why_nothing_starts() {
+        let state = Arc::new(Mutex::new(State::new()));
+        let generation = {
+            let mut state = state.lock().unwrap();
+            state.owner = Owner::Paused;
+            state.panel = Some("search-setup");
+            state.intent_generation
+        };
+        let ask = |_| panic!("the worker was asked for control");
+        let begun = begin_with(ask, &state, generation, "Finding a starter", "Starting.");
+        assert!(begun.unwrap().is_none());
+        {
+            let state = state.lock().unwrap();
+            assert_eq!(state.panel, Some("play"));
+            assert_eq!(state.activity.title, "The game is paused");
+            assert!(state.activity.text.contains("Resume"));
+            assert!(!state.task_running && state.owner == Owner::Paused);
+        }
+        // A request that a later pause made void has nothing to say.
+        state.lock().unwrap().activity = Activity::idle("Paused", "");
+        let begun = begin_with(ask, &state, generation + 1, "Finding a starter", "");
+        assert!(begun.unwrap().is_none());
+        assert_eq!(state.lock().unwrap().activity.title, "Paused");
+    }
+
+    #[test]
+    fn a_missed_target_is_named_after_what_was_asked_for() {
+        let title = |target| not_yet(Some(target), "Pikachu");
+        let perfect = search::Target::perfect(Game::Yellow);
+        assert_eq!(title(perfect), "No perfect Pikachu yet");
+        let shiny = search::Target::perfect(Game::Crystal);
+        assert_eq!(title(shiny), "No perfect shiny Pikachu yet");
+        let any = search::Target { attack: 0, ..shiny };
+        assert_eq!(title(any), "No shiny Pikachu yet");
+    }
+
+    #[test]
+    fn more_batches_add_up_and_leave_one_copy() {
+        let batch = |first: u32, packed: &[[u8; 2]], copy: &str| {
+            let dvs: Vec<_> = packed.iter().map(|dvs| Dvs::from_packed(*dvs)).collect();
+            let best = (0..dvs.len()).max_by_key(|&at| search::score(&dvs[at]));
+            let attempts: Vec<_> = (first..)
+                .zip(&dvs)
+                .map(|(delay, dvs)| search::Attempt {
+                    index: delay,
+                    delay,
+                    dvs: Some(*dvs),
+                    failure: None,
+                })
+                // One attempt more could not be read.
+                .chain([search::Attempt {
+                    index: first + dvs.len() as u32,
+                    delay: first + dvs.len() as u32,
+                    dvs: None,
+                    failure: Some("unread".into()),
+                }])
+                .collect();
+            search::Report {
+                schema_version: 1,
+                game_id: Game::Yellow.id().into(),
+                policy: String::new(),
+                base_checkpoint: String::new(),
+                target: None,
+                target_met: false,
+                stop_reason: String::new(),
+                workers: 1,
+                attempts,
+                completed: dvs.len() as u32,
+                distinct_outcomes: 0,
+                duplicate_outcomes: 0,
+                best: best.map(|at| search::Candidate {
+                    attempt: first + at as u32,
+                    delay: first + at as u32,
+                    dvs: dvs[at],
+                    checkpoint: "checkpoint-1".into(),
+                    session: Some(copy.into()),
+                    replay: None,
+                }),
+                frames: 0,
+                elapsed_ms: 0,
+                worker_failures: Vec::new(),
+                admission: None,
+                ledger: None,
+            }
+        };
+        let second = Duration::from_secs(1);
+        let mut batches = Batches::default();
+        let one = batch(0, &[[0x11, 0x11], [0x99, 0x99]], "one");
+        assert_eq!(batches.add(None, &one, second), None);
+        // Better: the first batch's copy is beaten. One outcome repeats.
+        let two = batch(3, &[[0x11, 0x11], [0xff, 0xf0]], "two");
+        assert_eq!(batches.add(None, &two, second).as_deref(), Some("one"));
+        // Worse: this batch's own copy goes, and so on a tie.
+        for copy in ["three", "four"] {
+            let first = batches.finished();
+            let next = batch(first, &[[0xff, 0xf0]], copy);
+            assert_eq!(batches.add(None, &next, second).as_deref(), Some(copy));
+        }
+        // Nothing readable changes nothing but the count.
+        let none = batch(batches.finished(), &[], "none");
+        assert_eq!(batches.add(None, &none, second), None);
+        assert_eq!((batches.count, batches.time), (5, 5 * second));
+        assert_eq!((batches.finished(), batches.readable), (11, 6));
+        assert_eq!(batches.best.as_ref().unwrap().delay, 4);
+        let next = batches.progress(None);
+        assert_eq!(next.distinct_outcomes(), 3);
+        assert_eq!(next.best().unwrap().0, 4);
+        // The next batch counts its own attempts from zero.
+        assert_eq!(next.finished.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_beaten_copy_stays_until_the_better_result_is_recorded() {
+        let root = std::env::temp_dir().join(format!("pokebrute-beaten-{}", std::process::id()));
+        let copy = root.join("copy");
+        std::fs::create_dir_all(&copy).unwrap();
+        let manifest = r#"{"schema_version":3,"session_id":"copy","game_id":"yellow-en-canonical","rom_sha256":"x","source_save":null,"parent":{"session_id":"p","checkpoint":"c","save_sha256":"s"}}"#;
+        std::fs::write(copy.join("session.json"), manifest).unwrap();
+        let receipt = starter_result::StarterResultReceipt::from_params(
+            starter_result::StarterCandidateParams {
+                session_id: "better",
+                parent_session: "",
+                candidate_checkpoint: "checkpoint-1",
+                branch_session: None,
+                game: Game::Yellow,
+                engine: "mGBA",
+                goal: "",
+                delay: 1,
+                dvs: Dvs::from_packed([0xff, 0xff]),
+                attempts: 1,
+                readable_attempts: 1,
+                save_revision: 0,
+            },
+        );
+        // A file where the session's folder should be stands in for a disk
+        // that takes no more.
+        let full = root.join("full");
+        std::fs::write(&full, b"").unwrap();
+        assert!(record(&full, &receipt, copy.to_str()).is_err());
+        assert!(copy.is_dir());
+        let session = root.join("session");
+        record(&session, &receipt, copy.to_str()).unwrap();
+        assert!(!copy.exists());
+        assert!(starter_result::load(&session).unwrap().is_some());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

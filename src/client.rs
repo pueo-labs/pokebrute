@@ -16,13 +16,27 @@ use std::{
 
 /// How long an ordinary request may take before the worker is ended.
 const REQUEST_LIMIT: Duration = Duration::from_secs(5);
-/// How long a request that publishes files may take.
+/// How long a request that publishes files may take. A checkpoint is one: on
+/// 2026-12-25 a disk busy with other work took more than 20 seconds to flush
+/// one, twice, and that limit ended every worker of the search.
 const PUBLISH_LIMIT: Duration = Duration::from_secs(60);
-/// How long a checkpoint may take: native state capture, then one publish.
-const CHECKPOINT_LIMIT: Duration = Duration::from_secs(20);
 /// How long a dropped client waits for the worker to save and exit: as long
 /// as a publish may take, so slow storage is not cut off partway.
 const EXIT_LIMIT: Duration = PUBLISH_LIMIT;
+
+/// Commands that publish files fsync; on slow storage they get longer before
+/// the watchdog ends the worker mid-publish. So does the first request, which
+/// waits for the worker to open its session: that flushes directories and
+/// hashes the ROM.
+fn limit(command: &Command, opened: bool) -> Duration {
+    match command {
+        Command::Stop | Command::Export | Command::Flush | Command::Checkpoint { .. } => {
+            PUBLISH_LIMIT
+        }
+        _ if !opened => PUBLISH_LIMIT,
+        _ => REQUEST_LIMIT,
+    }
+}
 
 pub struct Client {
     session: std::path::PathBuf,
@@ -38,6 +52,8 @@ pub struct Client {
     opened: bool,
     /// A request got no reply.
     broken: bool,
+    /// The session's newest revision as the last reply stated it.
+    revision: Option<u64>,
     watchdog: Option<thread::JoinHandle<()>>,
 }
 
@@ -139,6 +155,7 @@ impl Client {
             running,
             opened: false,
             broken: false,
+            revision: None,
             watchdog: Some(watchdog),
         })
     }
@@ -148,24 +165,29 @@ impl Client {
         &self.session
     }
 
+    /// The session's newest revision when the worker last replied, or None
+    /// when the last request got no reply. The worker holds the session's
+    /// writer lock, so no other writer's save is counted.
+    pub fn revision(&self) -> Option<u64> {
+        self.revision
+    }
+
     pub fn request(&mut self, command: Command) -> Result<Reply> {
-        // Commands that publish files fsync several times; on slow storage
-        // they get longer before the watchdog ends the worker mid-publish.
-        let limit = match command {
-            Command::Stop | Command::Export | Command::Flush => PUBLISH_LIMIT,
-            // Mostly native work, then one publish.
-            Command::Checkpoint { .. } => CHECKPOINT_LIMIT,
-            // The first request also waits for the worker to open its
-            // session, which flushes directories and hashes the ROM.
-            _ if !self.opened => PUBLISH_LIMIT,
-            _ => REQUEST_LIMIT,
-        };
+        let limit = limit(&command, self.opened);
         *self.pending.lock().unwrap() = Some((Instant::now(), limit));
         let result = (|| {
             let input = self.input.as_mut().ok_or("Worker input is closed")?;
-            serde_json::to_writer(&mut *input, &command)?;
-            input.write_all(b"\n")?;
-            input.flush()?;
+            let sent = serde_json::to_vec(&command)
+                .map_err(std::io::Error::from)
+                .and_then(|line| input.write_all(&[&line, &b"\n"[..]].concat()))
+                .and_then(|()| input.flush());
+            // A worker that ended closed its input, and its reason can still
+            // be there to read.
+            if let Err(error) = sent
+                && error.kind() != std::io::ErrorKind::BrokenPipe
+            {
+                return Err(error.into());
+            }
             let pending = &self.pending;
             read_reply_with(
                 self.output.as_mut().ok_or("Worker output is closed")?,
@@ -177,9 +199,35 @@ impl Client {
             )
         })();
         *self.pending.lock().unwrap() = None;
-        self.opened |= result.is_ok();
         self.broken |= result.is_err();
+        self.revision = result.as_ref().ok().map(|reply| reply.header.revision);
+        let result = result.map_err(|error| self.ended(error));
+        self.opened |= result.is_ok();
         result
+    }
+
+    /// What to say of a request that got no reply. A worker that could say
+    /// why it ended has. Of any other, its closed pipe says nothing useful.
+    fn ended(
+        &self,
+        error: Box<dyn std::error::Error + Send + Sync>,
+    ) -> Box<dyn std::error::Error + Send + Sync> {
+        if error.downcast_ref::<std::io::Error>().is_none() {
+            return error;
+        }
+        let when = if self.opened {
+            "before it answered"
+        } else {
+            "before its first answer"
+        };
+        // The process can take a moment longer than its output.
+        for _ in 0..50 {
+            if let Ok(Some(status)) = self.child.lock().unwrap().try_wait() {
+                return format!("The game worker ended {when} ({status})").into();
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        format!("The game worker closed its output {when}").into()
     }
 
     /// Whether the worker still answers. A request that got no reply settles
@@ -252,6 +300,26 @@ mod tests {
     }
 
     #[test]
+    fn a_checkpoint_gets_as_long_as_any_other_publish() {
+        let frames = Command::Run {
+            segments: vec![],
+            epoch: 1,
+            owner: crate::control::Owner::Agent,
+            video: false,
+            observe: false,
+        };
+        let checkpoint = Command::Checkpoint {
+            label: "x".into(),
+            epoch: 1,
+            owner: crate::control::Owner::Agent,
+        };
+        assert_eq!(limit(&checkpoint, true), PUBLISH_LIMIT);
+        assert_eq!(limit(&Command::Export, true), PUBLISH_LIMIT);
+        assert_eq!(limit(&frames, true), REQUEST_LIMIT);
+        assert_eq!(limit(&frames, false), PUBLISH_LIMIT);
+    }
+
+    #[test]
     fn a_worker_that_stops_answering_is_not_alive_while_its_process_remains() {
         let worker = stand_in("silent", "exec >&-\nsleep 1");
         // Another test's fork can hold the file open for writing a moment.
@@ -266,11 +334,45 @@ mod tests {
         let control = Command::Control {
             owner: crate::control::Owner::Agent,
         };
-        assert!(client.request(control).is_err());
+        let error = client.request(control).err().unwrap().to_string();
+        assert!(
+            error.contains("closed its output before its first"),
+            "{error}"
+        );
         let running = client.child.lock().unwrap().try_wait().unwrap().is_none();
         assert!(running, "the process outlives its closed output");
         assert!(!client.alive());
         drop(client);
         std::fs::remove_file(worker).unwrap();
+    }
+
+    #[test]
+    fn a_worker_that_ends_first_is_reported_in_its_own_words() {
+        // The frame `protocol::write_ended` writes, and nothing at all. The
+        // pause lets the process end before it is asked anything.
+        let told = r"printf '\377\377\377\377\007\000\000\000no disk'; exit 1";
+        for (name, script, said) in [
+            ("told", told, "no disk"),
+            (
+                "mute",
+                "exit 3",
+                "The game worker ended before its first answer (exit status: 3)",
+            ),
+        ] {
+            let worker = stand_in(name, script);
+            let mut client = (0..50)
+                .find_map(|_| {
+                    Client::spawn_probe(&worker, Path::new("none"), false)
+                        .inspect_err(|_| thread::sleep(Duration::from_millis(20)))
+                        .ok()
+                })
+                .unwrap();
+            thread::sleep(Duration::from_millis(100));
+            let error = client.request(Command::Flush).err().unwrap().to_string();
+            assert_eq!(error, said);
+            assert!(!client.alive());
+            drop(client);
+            std::fs::remove_file(worker).unwrap();
+        }
     }
 }

@@ -31,6 +31,10 @@ pub struct Manifest {
     pub game_id: String,
     pub rom_sha256: String,
     /// None for a new game started from blank SRAM (schema 2 and later).
+    /// In a branch, the save its line's first session imported (schema 4):
+    /// searching rewrites a checkpoint's SRAM, so the starting SRAM is not
+    /// what a cartridge holds. None in a line that began as a new game, and in
+    /// a branch whose line does not say.
     pub source_save: Option<SaveSummary>,
     /// Lineage of a session branched from another session's checkpoint
     /// (schema 3). Its starting SRAM is that checkpoint's SRAM.
@@ -46,41 +50,121 @@ pub struct Parent {
     pub save_sha256: String,
 }
 
-pub const SCHEMA_VERSION: u32 = 3;
+/// The newest session manifest this build reads.
+pub const SCHEMA_VERSION: u32 = 4;
+/// What a manifest is written as, unless it is a branch that records an
+/// import: earlier builds read this one, and refuse schema 4 as such.
+const PLAIN_SCHEMA: u32 = 3;
 /// Export receipt. Schema 1 named the session and the save summary.
 /// Schema 2 also names the game, the cartridge length, and clock handling.
 /// Schema 3 also names the SRAM the session started from.
 const EXPORT_RECEIPT_SCHEMA: u32 = 3;
 
-/// What happened to an emulator clock footer. The cartridge file is SRAM only.
-fn clock_note(directory: &Path) -> Result<&'static str> {
-    let path = directory.join("source.sav");
-    if !path.is_file() {
-        return Ok("No imported save. There is no clock footer on this export.");
+/// How many branches lie between a session and the first of its line, at
+/// most, when an older branch's import is looked up.
+const MAX_LINE: usize = 64;
+
+/// The save a session's progress goes back to: its own import, or for a
+/// branch the one the first session of its line had. None for a new game and
+/// its branches. A branch made before that was recorded is followed to its
+/// parent in the same folder; `Err` says that this did not lead to an answer.
+fn import_of(directory: &Path, manifest: &Manifest) -> Result<Option<SaveSummary>> {
+    let root = directory.parent().ok_or("The session has no folder")?;
+    let Some(mut above) = manifest.parent.clone() else {
+        return own_import(directory, manifest);
+    };
+    if manifest.source_save.is_some() {
+        return Ok(manifest.source_save.clone());
     }
-    let len = fs::metadata(&path)?.len();
+    for _ in 0..MAX_LINE {
+        // The name was read from a file, and leads to a folder beside this
+        // one or nowhere.
+        if above.session_id.contains(['/', '\\', ':']) || above.session_id.starts_with('.') {
+            return Err("The parent session has no usable name".into());
+        }
+        let directory = root.join(&above.session_id);
+        let manifest = manifest_at(&directory)?;
+        if manifest.session_id != above.session_id {
+            return Err("The parent session's folder holds another session".into());
+        }
+        above = match (manifest.parent.clone(), &manifest.source_save) {
+            (None, _) => return own_import(&directory, &manifest),
+            (Some(_), Some(recorded)) => return Ok(Some(recorded.clone())),
+            (Some(above), None) => above,
+        };
+    }
+    Err("The session has too many parents".into())
+}
+
+/// What a session that is not a branch imported. Its files must still say
+/// what its manifest says: another save put in place of `source.sav` would
+/// otherwise pass for the one the progress was made from.
+fn own_import(directory: &Path, manifest: &Manifest) -> Result<Option<SaveSummary>> {
+    let source = directory.join("source.sav");
+    let Some(summary) = &manifest.source_save else {
+        return match fs::symlink_metadata(&source) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            _ => Err("A new game has a source backup".into()),
+        };
+    };
+    let bytes = game::read_bounded(&source, game::MAX_IMPORTED_SAVE, "source save")?;
+    let found = manifest_game(manifest)?.inspect_save(game::cartridge_sram(&bytes)?)?;
+    if found != *summary {
+        return Err("Session source backup differs from its manifest".into());
+    }
+    Ok(Some(found))
+}
+
+/// What happened to an emulator clock footer. The cartridge file is SRAM
+/// only. `file` is the length of this session's own import. The words go into
+/// records that hold only short text, so each note is at most 110 characters.
+fn clock_note(
+    import: &Result<Option<SaveSummary>>,
+    branch: bool,
+    file: Option<u64>,
+) -> &'static str {
     const GB: u64 = game::SAVE_SIZE as u64;
     const GB_CLOCK: u64 = GB + game::RTC_FOOTER_SIZE as u64;
     const GBA: u64 = game::MAX_SAVE_SIZE as u64;
     const GBA_CLOCK: u64 = GBA + game::GBA_RTC_FOOTER_SIZE as u64;
-    match len {
-        GB => {
-            Ok("The imported save had no clock footer. This file is the 32768-byte cartridge SRAM.")
+    match (import, branch) {
+        (Ok(None), _) => "No imported save. There is no clock footer on this export.",
+        // A branch has no copy of the imported file, only what it held.
+        (Ok(Some(_)), true) => {
+            "Any clock footer of the save this copy goes back to is not in this file."
         }
-        GB_CLOCK => Ok(
-            "The imported save had a 48-byte clock footer. That footer stays on source.sav and is not in this file.",
-        ),
-        GBA => Ok(
-            "The imported save had no clock footer. This file is the 131072-byte cartridge flash.",
-        ),
-        GBA_CLOCK => Ok(
-            "The imported save had a 16-byte clock footer. That footer stays on source.sav and is not in this file.",
-        ),
-        _ => Err(
-            "Imported save length is not that of a cartridge save with or without a clock footer"
-                .into(),
-        ),
+        (Err(_), true) => {
+            "It is not known which save this copy goes back to. There is no clock footer in this file."
+        }
+        (Err(_), false) => {
+            "The imported save is missing or changed. There is no clock footer in this file."
+        }
+        (Ok(Some(_)), false) => match file {
+            Some(GB) => {
+                "The imported save had no clock footer. This file is the 32768-byte cartridge SRAM."
+            }
+            Some(GB_CLOCK) => {
+                "The imported save had a 48-byte clock footer. That footer stays on source.sav and is not in this file."
+            }
+            Some(GBA) => {
+                "The imported save had no clock footer. This file is the 131072-byte cartridge flash."
+            }
+            Some(GBA_CLOCK) => {
+                "The imported save had a 16-byte clock footer. That footer stays on source.sav and is not in this file."
+            }
+            _ => "There is no clock footer in this file.",
+        },
     }
+}
+
+/// Read a session's manifest. An error can reach an agent, so another file
+/// is not read in the manifest's place.
+fn manifest_at(directory: &Path) -> Result<Manifest> {
+    let path = directory.join("session.json");
+    if fs::symlink_metadata(&path).is_ok_and(|found| found.is_symlink()) {
+        return Err("session.json is a link, and links are not followed".into());
+    }
+    game::read_json(&path, 16384, "session manifest")
 }
 
 /// The game a manifest names, if its identity and ROM hash agree.
@@ -115,6 +199,21 @@ fn publish_manifest(directory: &Path, manifest: &Manifest) -> Result<()> {
     durable::sync_parent(directory)
 }
 
+/// Removes a session folder that was made here and could not be finished, on
+/// a full disk for example: a listing would not show it, and it holds copies
+/// only. A folder with a manifest is a session, and stays.
+struct Unfinished<'a>(&'a Path);
+
+impl Drop for Unfinished<'_> {
+    fn drop(&mut self) {
+        if fs::symlink_metadata(self.0.join("session.json"))
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
+            let _ = fs::remove_dir_all(self.0);
+        }
+    }
+}
+
 /// Create an isolated session. Without a save, the game starts from blank SRAM.
 pub fn prepare(rom_path: &Path, save_path: Option<&Path>, root: &Path) -> Result<PathBuf> {
     let rom = game::read_bounded(rom_path, game::MAX_ROM_SIZE, "ROM")?;
@@ -136,13 +235,14 @@ pub fn prepare(rom_path: &Path, save_path: Option<&Path>, root: &Path) -> Result
     let id = format!("{}-{}", prefix(game), store::unique_name()?);
     let directory = root.join(&id);
     durable::create_dir(&directory)?;
+    let _made = Unfinished(&directory);
     write_new(&directory.join("game.gb"), &rom)?;
     if let Some(source) = &source {
         write_new(&directory.join("source.sav"), source)?;
     }
     write_new(&directory.join("working.sav"), &save)?;
     let manifest = Manifest {
-        schema_version: SCHEMA_VERSION,
+        schema_version: PLAIN_SCHEMA,
         session_id: id,
         game_id: game.id().into(),
         rom_sha256: game.rom_sha256().into(),
@@ -151,7 +251,7 @@ pub fn prepare(rom_path: &Path, save_path: Option<&Path>, root: &Path) -> Result
     };
     // An interrupted import is not a usable session.
     publish_manifest(&directory, &manifest)?;
-    Ok(fs::canonicalize(directory)?)
+    Ok(fs::canonicalize(&directory)?)
 }
 
 /// Create a new session whose starting point is a verified checkpoint of an
@@ -159,11 +259,7 @@ pub fn prepare(rom_path: &Path, save_path: Option<&Path>, root: &Path) -> Result
 /// Returns the new session directory and its copy of the checkpoint.
 pub fn branch(parent: &Path, checkpoint_id: &str, root: &Path) -> Result<(PathBuf, String)> {
     let parent = fs::canonicalize(parent)?;
-    let parent_manifest: Manifest = serde_json::from_slice(&game::read_bounded(
-        &parent.join("session.json"),
-        16384,
-        "session manifest",
-    )?)?;
+    let parent_manifest = manifest_at(&parent)?;
     if !(1..=SCHEMA_VERSION).contains(&parent_manifest.schema_version) {
         return Err("Unsupported parent session schema".into());
     }
@@ -184,6 +280,7 @@ pub fn branch(parent: &Path, checkpoint_id: &str, root: &Path) -> Result<(PathBu
     let id = format!("{}-branch-{}", prefix(game), store::unique_name()?);
     let directory = root.join(&id);
     durable::create_dir(&directory)?;
+    let _made = Unfinished(&directory);
     write_new(&directory.join("game.gb"), &rom)?;
     write_new(&directory.join("working.sav"), &source.save)?;
     let copy = checkpoint::create(
@@ -203,12 +300,17 @@ pub fn branch(parent: &Path, checkpoint_id: &str, root: &Path) -> Result<(PathBu
             }),
         },
     )?;
+    // What cannot be found out is left out, and the branch is still made.
+    let import = import_of(&parent, &parent_manifest).unwrap_or_default();
     let manifest = Manifest {
-        schema_version: SCHEMA_VERSION,
+        schema_version: match import {
+            Some(_) => SCHEMA_VERSION,
+            None => PLAIN_SCHEMA,
+        },
         session_id: id,
         game_id: game.id().into(),
         rom_sha256: game.rom_sha256().into(),
-        source_save: None,
+        source_save: import,
         parent: Some(Parent {
             session_id: parent_manifest.session_id,
             checkpoint: checkpoint_id.into(),
@@ -217,7 +319,7 @@ pub fn branch(parent: &Path, checkpoint_id: &str, root: &Path) -> Result<(PathBu
     };
     // An interrupted branch is not a usable session.
     publish_manifest(&directory, &manifest)?;
-    Ok((fs::canonicalize(directory)?, copy))
+    Ok((fs::canonicalize(&directory)?, copy))
 }
 
 /// What a branch's parent names when it starts from a revision and not from
@@ -455,7 +557,10 @@ impl Claimed {
 
     fn nothing_in(&self, folder: &str, what: &str) -> Result<()> {
         let held = match fs::read_dir(self.folder.join(folder)) {
-            Ok(mut entries) => entries.next().is_some(),
+            // A file the desktop left in the folder is not a result.
+            Ok(mut entries) => {
+                !entries.all(|entry| entry.as_ref().is_ok_and(store::is_system_file))
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
             Err(error) => return Err(error.into()),
         };
@@ -553,11 +658,7 @@ pub fn branches_for(parent: &Path) -> Result<Vec<PathBuf>> {
     if !parent_manifest_path.is_file() {
         return Ok(Vec::new());
     }
-    let parent_manifest: Manifest = serde_json::from_slice(&game::read_bounded(
-        &parent_manifest_path,
-        16384,
-        "session manifest",
-    )?)?;
+    let parent_manifest = manifest_at(&parent_path)?;
     let root = match parent_path.parent() {
         Some(r) => r,
         None => return Ok(Vec::new()),
@@ -667,19 +768,47 @@ pub fn require_session(directory: &Path) -> Result<PathBuf> {
     })
 }
 
+/// Whether a session starts from the save its manifest says it does.
+fn check_start(directory: &Path, manifest: &Manifest, game: Game, save: &[u8]) -> Result<()> {
+    match (&manifest.source_save, &manifest.parent) {
+        (_, Some(parent)) => {
+            if directory.join("source.sav").exists() || game::sha256(save) != parent.save_sha256 {
+                return Err("Branch starting save differs from its parent checkpoint".into());
+            }
+        }
+        (Some(summary), None) => {
+            let source = game::read_bounded(
+                &directory.join("source.sav"),
+                game::MAX_IMPORTED_SAVE,
+                "save",
+            )?;
+            if &game.inspect_save(game::cartridge_sram(&source)?)? != summary {
+                return Err("Session source backup differs from its manifest".into());
+            }
+            if &game.inspect_save(save)? != summary {
+                return Err("Session starting save differs from its immutable import".into());
+            }
+        }
+        (None, None) => {
+            if directory.join("source.sav").exists() || save != game.blank_save() {
+                return Err("New-game session files differ from blank SRAM".into());
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Session {
     pub fn open(directory: &Path) -> Result<Self> {
         let directory = require_session(directory)?;
-        let manifest: Manifest = serde_json::from_slice(&game::read_bounded(
-            &directory.join("session.json"),
-            16384,
-            "session manifest",
-        )?)?;
+        let manifest = manifest_at(&directory)?;
         // Schema 1 predates new-game sessions and always recorded an import.
         if !(1..=SCHEMA_VERSION).contains(&manifest.schema_version)
             || (manifest.schema_version == 1 && manifest.source_save.is_none())
             || (manifest.schema_version < 3 && manifest.parent.is_some())
-            || (manifest.parent.is_some() && manifest.source_save.is_some())
+            || (manifest.schema_version < 4
+                && manifest.parent.is_some()
+                && manifest.source_save.is_some())
         {
             return Err("Unsupported session schema".into());
         }
@@ -691,7 +820,8 @@ impl Session {
             .write(true)
             .create(true)
             .truncate(false)
-            .open(directory.join("writer.lock"))?;
+            .open(directory.join("writer.lock"))
+            .map_err(|error| game::named(&directory.join("writer.lock"), error))?;
         match lock.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
@@ -704,33 +834,7 @@ impl Session {
             return Err("Session ROM differs from its manifest".into());
         }
         let save = game::read_bounded(&directory.join("working.sav"), game.save_bytes(), "save")?;
-        match (&manifest.source_save, &manifest.parent) {
-            (_, Some(parent)) => {
-                if directory.join("source.sav").exists()
-                    || game::sha256(&save) != parent.save_sha256
-                {
-                    return Err("Branch starting save differs from its parent checkpoint".into());
-                }
-            }
-            (Some(summary), None) => {
-                let source = game::read_bounded(
-                    &directory.join("source.sav"),
-                    game::MAX_IMPORTED_SAVE,
-                    "save",
-                )?;
-                if &game.inspect_save(game::cartridge_sram(&source)?)? != summary {
-                    return Err("Session source backup differs from its manifest".into());
-                }
-                if &game.inspect_save(&save)? != summary {
-                    return Err("Session starting save differs from its immutable import".into());
-                }
-            }
-            (None, None) => {
-                if directory.join("source.sav").exists() || save != game.blank_save() {
-                    return Err("New-game session files differ from blank SRAM".into());
-                }
-            }
-        }
+        check_start(&directory, &manifest, game, &save)?;
         let mut store = store::Store::open(
             directory.join("revisions"),
             &manifest.session_id,
@@ -882,20 +986,22 @@ impl Session {
 
     fn export_as(&self, save: &[u8], revision: u64) -> Result<PathBuf> {
         let summary = self.game.inspect_save(save)?;
-        // The SRAM this session started from: its imported save, or for a
-        // branch the parent checkpoint's. cart-write compares it with the
-        // cartridge, so progress made on hardware since is not replaced
-        // unnoticed. None for a new game.
-        let source = self.directory.join("source.sav");
-        let source_sram_sha256 = if source.is_file() {
-            let bytes = game::read_bounded(&source, game::MAX_IMPORTED_SAVE, "source save")?;
-            Some(game::sha256(game::cartridge_sram(&bytes)?))
-        } else {
-            self.manifest
-                .parent
-                .as_ref()
-                .map(|parent| parent.save_sha256.clone())
+        // The save this session's line began with: the imported one, also for
+        // a branch. cart-write compares it with the cartridge, so progress
+        // made on hardware since is not replaced unnoticed. A branch whose
+        // import is not known names its checkpoint's SRAM, and a session
+        // whose source backup changed the hash its manifest has, so that only
+        // a cartridge holding just that is written. None for a new game.
+        let import = import_of(&self.directory, &self.manifest);
+        let branch = self.manifest.parent.as_ref();
+        let recorded = self.manifest.source_save.as_ref();
+        let source_sram_sha256 = match (&import, branch) {
+            (Ok(Some(import)), _) => Some(import.sha256.as_str()),
+            (_, Some(parent)) => Some(parent.save_sha256.as_str()),
+            (_, None) => recorded.map(|summary| summary.sha256.as_str()),
         };
+        let file = fs::metadata(self.directory.join("source.sav"));
+        let file = file.ok().map(|file| file.len());
         let directory = self.directory.join("exports");
         let receipt = serde_json::to_vec_pretty(&serde_json::json!({
             "schema_version": EXPORT_RECEIPT_SCHEMA,
@@ -905,7 +1011,7 @@ impl Session {
             "revision": revision,
             "bytes": save.len(),
             "source_sram_sha256": source_sram_sha256,
-            "clock": clock_note(&self.directory)?,
+            "clock": clock_note(&import, branch.is_some(), file),
             "save": summary,
             "kind": "cartridge_sram",
             "note": "This file is cartridge SRAM. Exporting does not write a cartridge; pokebrute cart-write does, only when asked, after a backup.",
@@ -1447,6 +1553,10 @@ pub(crate) mod tests {
         assert!(branch.join("exports/only-copy").exists());
         fs::remove_dir_all(branch.join("exports")).unwrap();
         fs::create_dir_all(branch.join("revisions")).unwrap();
+        // Nor are the files a desktop leaves a result.
+        fs::write(branch.join("revisions/.DS_Store"), b"x").unwrap();
+        fs::create_dir_all(branch.join("exports")).unwrap();
+        fs::write(branch.join("exports/Thumbs.db"), b"x").unwrap();
 
         // An empty revisions folder holds nothing; the branch is removed.
         remove_branch(&branch).unwrap();
@@ -1480,7 +1590,7 @@ pub(crate) mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        let session = Session::mock(&directory).unwrap();
+        let mut session = Session::mock(&directory).unwrap();
         let save = game::make_valid_yellow_save();
         let exported = session.export(&save).unwrap();
         let receipt: serde_json::Value = serde_json::from_slice(
@@ -1500,7 +1610,8 @@ pub(crate) mod tests {
         assert!(!note.to_lowercase().contains("legal"));
         assert_eq!(fs::read(&exported).unwrap().len(), game::SAVE_SIZE);
 
-        fs::write(directory.join("source.sav"), vec![0u8; game::SAVE_SIZE]).unwrap();
+        fs::write(directory.join("source.sav"), &save).unwrap();
+        session.manifest.source_save = Some(Game::Yellow.inspect_save(&save).unwrap());
         let plain = session.export(&save).unwrap();
         let plain_receipt: serde_json::Value = serde_json::from_slice(
             &fs::read(plain.parent().unwrap().join("receipt.json")).unwrap(),
@@ -1511,10 +1622,11 @@ pub(crate) mod tests {
             "The imported save had no clock footer. This file is the 32768-byte cartridge SRAM."
         );
         assert_eq!(receipt["source_sram_sha256"], serde_json::Value::Null);
-        let blank = game::sha256(&vec![0u8; game::SAVE_SIZE]);
-        assert_eq!(plain_receipt["source_sram_sha256"], blank.as_str());
+        let sram = game::sha256(&save);
+        assert_eq!(plain_receipt["source_sram_sha256"], sram.as_str());
 
-        let mut imported = vec![0u8; game::SAVE_SIZE + game::RTC_FOOTER_SIZE];
+        let mut imported = save.clone();
+        imported.resize(game::SAVE_SIZE + game::RTC_FOOTER_SIZE, 0);
         imported[game::SAVE_SIZE] = 0xab;
         fs::write(directory.join("source.sav"), &imported).unwrap();
         let again = session.export(&save).unwrap();
@@ -1523,7 +1635,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         // The clock footer is not part of the SRAM the cartridge compares.
-        assert_eq!(labeled["source_sram_sha256"], blank.as_str());
+        assert_eq!(labeled["source_sram_sha256"], sram.as_str());
         assert_eq!(
             labeled["clock"],
             "The imported save had a 48-byte clock footer. That footer stays on source.sav and is not in this file."
@@ -1534,6 +1646,284 @@ pub(crate) mod tests {
             0xab
         );
         drop(session);
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// Every session of a line that began with an import names that import,
+    /// and not the SRAM a search left in a checkpoint.
+    #[test]
+    fn a_branch_exports_with_the_save_its_line_was_imported_from() {
+        let root = std::env::temp_dir().join(format!(
+            "pokebrute-line-{}-{}",
+            std::process::id(),
+            store::unique_name().unwrap()
+        ));
+        let imported = game::make_valid_yellow_save();
+        let summary = Game::Yellow.inspect_save(&imported).unwrap();
+        let sram = game::sha256(&imported);
+        let mut source = imported.clone();
+        source.extend_from_slice(&[7; game::RTC_FOOTER_SIZE]);
+        let session = |name: &str, import: Option<&SaveSummary>, parent: Option<&str>| {
+            let mut session = Session::mock(&root.join(name)).unwrap();
+            session.manifest.session_id = name.into();
+            session.manifest.source_save = import.cloned();
+            session.manifest.parent = parent.map(|parent| Parent {
+                session_id: parent.into(),
+                checkpoint: "checkpoint-1".into(),
+                save_sha256: "rewritten by the game".into(),
+            });
+            fs::write(
+                session.directory.join("session.json"),
+                serde_json::to_vec(&session.manifest).unwrap(),
+            )
+            .unwrap();
+            session
+        };
+        let receipt = |session: &Session| -> serde_json::Value {
+            let save = session.export(&imported).unwrap();
+            serde_json::from_slice(&fs::read(save.with_file_name("receipt.json")).unwrap()).unwrap()
+        };
+
+        let first = session("first", Some(&summary), None);
+        let backup = first.directory.join("source.sav");
+        fs::write(&backup, &source).unwrap();
+        // Recorded in the branch: the parent need not be there any more.
+        let recorded = session("recorded", Some(&summary), Some("removed"));
+        let below = session("below", None, Some("recorded"));
+        // Made before that was recorded, and a branch of such a branch.
+        let old = session("old", None, Some("first"));
+        let older = session("older", None, Some("old"));
+        for branch in [&recorded, &below, &old, &older] {
+            assert_eq!(receipt(branch)["source_sram_sha256"], sram.as_str());
+        }
+
+        // Without an answer the export keeps a hash no cartridge has, so
+        // that cart-write still refuses.
+        fs::create_dir(root.join("elsewhere")).unwrap();
+        for lost in ["removed", "../first", "elsewhere"] {
+            let lost = receipt(&session("lost", None, Some(lost)));
+            assert_eq!(lost["source_sram_sha256"], "rewritten by the game");
+            assert!(lost["clock"].as_str().unwrap().contains("is not known"));
+        }
+
+        // Another valid save in place of the first session's import, such as
+        // a later dump, is not what the progress was made from. Nor is a
+        // file that is gone or damaged.
+        let mut newer = imported.clone();
+        newer[0] ^= 1;
+        Game::Yellow.inspect_save(&newer).unwrap();
+        for changed in [Some(&newer[..]), Some(&newer[..9]), None] {
+            fs::remove_file(&backup).unwrap_or_default();
+            if let Some(changed) = changed {
+                fs::write(&backup, changed).unwrap();
+            }
+            for branch in [&old, &older] {
+                let receipt = receipt(branch);
+                assert_eq!(receipt["source_sram_sha256"], "rewritten by the game");
+            }
+            // The first session still knows what it imported.
+            let receipt = receipt(&first);
+            assert_eq!(receipt["source_sram_sha256"], sram.as_str());
+            let clock = receipt["clock"].as_str().unwrap();
+            assert!(clock.contains("missing or changed"), "{clock}");
+        }
+
+        let new_game = session("new-game", None, None);
+        assert!(receipt(&new_game)["source_sram_sha256"].is_null());
+        let branch = receipt(&session("new-branch", None, Some("new-game")));
+        assert_eq!(branch["source_sram_sha256"], "rewritten by the game");
+        assert!(branch["clock"].as_str().unwrap().starts_with("No imported"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn every_clock_note_is_short_and_a_branch_names_no_file_it_lacks() {
+        let save = game::make_valid_yellow_save();
+        let import = || Ok(Some(Game::Yellow.inspect_save(&save).unwrap()));
+        let gb = game::SAVE_SIZE as u64;
+        let gba = game::MAX_SAVE_SIZE as u64;
+        let lengths = [
+            None,
+            Some(gb),
+            Some(gb + game::RTC_FOOTER_SIZE as u64),
+            Some(gba),
+            Some(gba + game::GBA_RTC_FOOTER_SIZE as u64),
+            Some(1),
+        ];
+        let mut notes = std::collections::BTreeSet::new();
+        for file in lengths {
+            for import in [import(), Ok(None), Err("not known".into())] {
+                for branch in [false, true] {
+                    let note = clock_note(&import, branch, file);
+                    assert!(note.chars().count() <= 110, "{note}");
+                    assert!(!(branch && note.contains("source.sav")), "{note}");
+                    notes.insert(note);
+                }
+            }
+        }
+        assert_eq!(notes.len(), 9);
+    }
+
+    /// An imported session, and a checkpoint in it whose SRAM the game has
+    /// rewritten in its scratch memory.
+    #[cfg(unix)]
+    fn searched_session(root: &Path) -> (PathBuf, String, String) {
+        let rom = root.join("rom.gb");
+        fs::write(&rom, game::tests::SYNTHETIC_CRYSTAL).unwrap();
+        let import = crystal_save(&[(155, [0x12, 0x34])]);
+        let source = root.join("import.sav");
+        fs::write(&source, &import).unwrap();
+        let parent = prepare(&rom, Some(&source), &root.join("sessions")).unwrap();
+        let session = Session::open(&parent).unwrap();
+        let platform = game::platform::Platform::GameBoy;
+        let mut state = vec![7; platform.state_bytes()];
+        state[..4].copy_from_slice(&platform.state_magic().to_le_bytes());
+        state[8] = 0x80;
+        let mut sram = import.clone();
+        sram[0] ^= 1;
+        let checkpoint = session
+            .checkpoint("engine", 1, "base", &state, &sram)
+            .unwrap();
+        (parent, checkpoint, game::sha256(&import))
+    }
+
+    #[cfg(unix)]
+    fn unique_root(label: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "pokebrute-{label}-{}",
+            store::unique_name().unwrap()
+        ));
+        fs::create_dir(&root).unwrap();
+        root
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_branch_records_the_import_and_outlives_its_parent() {
+        let root = unique_root("records");
+        let (parent, checkpoint, import) = searched_session(&root);
+        let sessions = root.join("sessions");
+        // What an earlier build must read keeps the schema it knows.
+        assert_eq!(manifest_at(&parent).unwrap().schema_version, 3);
+        let (first, copy) = branch(&parent, &checkpoint, &sessions).unwrap();
+        let (second, _) = branch(&first, &copy, &sessions).unwrap();
+        fs::remove_dir_all(&parent).unwrap();
+        for directory in [&first, &second] {
+            let manifest = manifest_at(directory).unwrap();
+            assert_eq!(manifest.schema_version, 4);
+            // Only fields schema 3 has, so that an earlier build gets as far
+            // as the number and says that it does not support it.
+            let text = fs::read_to_string(directory.join("session.json")).unwrap();
+            assert!(!text.contains("\"import\""), "{text}");
+            let session = Session::open(directory).unwrap();
+            let save = session
+                .export(&crystal_save(&[(155, [0x12, 0x34])]))
+                .unwrap();
+            let receipt: serde_json::Value =
+                game::read_json(&save.with_file_name("receipt.json"), 1 << 20, "receipt").unwrap();
+            assert_eq!(receipt["source_sram_sha256"], import.as_str());
+            // It is not listed as the save the branch started from.
+            assert!(library::session(directory).imported.is_none());
+        }
+        // Schema 3 never had both, so one that does is not trusted.
+        let mut manifest = manifest_at(&first).unwrap();
+        manifest.schema_version = 3;
+        fs::write(
+            first.join("session.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        assert!(Session::open(&first).is_err());
+        // A line that began as a new game records nothing.
+        let new_game = prepare(&root.join("rom.gb"), None, &sessions).unwrap();
+        assert_eq!(manifest_at(&new_game).unwrap().schema_version, 3);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_disk_that_fills_up_leaves_no_half_made_session() {
+        let root = unique_root("full");
+        let (parent, checkpoint, _) = searched_session(&root);
+        let sessions = root.join("sessions");
+        let held = || {
+            let names = fs::read_dir(&sessions).unwrap();
+            let mut names: Vec<_> = names.map(|entry| entry.unwrap().file_name()).collect();
+            names.sort();
+            names
+        };
+        let before = held();
+        for file in ["game.gb", "working.sav", "state.bin"] {
+            durable::record::refuse(Some(file));
+            let error = branch(&parent, &checkpoint, &sessions).unwrap_err();
+            assert_eq!(held(), before, "{file}: {error}");
+            if file != "state.bin" {
+                prepare(&root.join("rom.gb"), None, &sessions).unwrap_err();
+                assert_eq!(held(), before, "{file}");
+            }
+        }
+        durable::record::refuse(None);
+        assert!(parent.join("source.sav").is_file());
+        branch(&parent, &checkpoint, &sessions).unwrap();
+        assert_eq!(held().len(), 2);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A session that could not be made leaves nothing that no list shows.
+    #[test]
+    fn a_failed_prepare_or_branch_removes_only_its_own_folder() {
+        let root = std::env::temp_dir().join(format!(
+            "pokebrute-unfinished-{}-{}",
+            std::process::id(),
+            store::unique_name().unwrap()
+        ));
+        fs::create_dir(&root).unwrap();
+        let rom = root.join("rom.gb");
+        fs::write(&rom, game::tests::SYNTHETIC_CRYSTAL).unwrap();
+        let sessions = root.join("sessions");
+        let folders = || fs::read_dir(&sessions).unwrap().count();
+
+        let kept = prepare(&rom, None, &sessions).unwrap();
+        let session = Session::open(&kept).unwrap();
+        let platform = game::platform::Platform::GameBoy;
+        let mut state = vec![7; platform.state_bytes()];
+        state[..4].copy_from_slice(&platform.state_magic().to_le_bytes());
+        state[8] = 0x80;
+        let checkpoint = session
+            .checkpoint("engine", 1, "base", &state, &session.save)
+            .unwrap();
+        drop(session);
+        branch(&kept, &checkpoint, &sessions).unwrap();
+        assert_eq!(folders(), 2);
+        // The guard both use: a folder that did not get its manifest goes,
+        // and a session stays.
+        let unfinished = sessions.join("crystal-unfinished");
+        fs::create_dir(&unfinished).unwrap();
+        fs::write(unfinished.join("game.gb"), b"half").unwrap();
+        drop(Unfinished(&unfinished));
+        drop(Unfinished(&kept));
+        assert_eq!(folders(), 2);
+        assert!(kept.join("session.json").is_file());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_or_closed_session_file_is_named() {
+        let directory =
+            std::env::temp_dir().join(format!("pokebrute-named-{}", store::unique_name().unwrap()));
+        fs::create_dir(&directory).unwrap();
+        fs::write(directory.join("session.json"), b"{").unwrap();
+        let said = Session::open(&directory).err().unwrap().to_string();
+        assert!(said.contains("session.json") && said.contains("EOF"));
+        let taken = directory.join("taken");
+        durable::create_dir(&taken).unwrap();
+        for said in [
+            durable::create_dir(&taken).unwrap_err().to_string(),
+            write_new(&taken, b"").unwrap_err().to_string(),
+        ] {
+            assert!(said.contains(&taken.display().to_string()), "{said}");
+            assert!(!said.contains("os error"), "{said}");
+        }
         fs::remove_dir_all(&directory).unwrap();
     }
 }

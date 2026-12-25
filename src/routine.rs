@@ -32,6 +32,11 @@ pub trait Driver {
     fn sampled(&self) -> &[u8] {
         &[]
     }
+
+    /// The share of its HP below which the lead runs from a wild Pokemon.
+    fn flee_below_percent(&self) -> u8 {
+        crate::errand::FLEE_BELOW_PERCENT
+    }
 }
 
 /// Drives an owned worker as the agent under the current control epoch.
@@ -216,10 +221,7 @@ impl<'a> WorkerDriver<'a> {
         let observation = crate::search::save_in_game(self)?;
         let after = self.flush()?;
         if after <= before {
-            return Err(format!(
-                "The game showed its save message, but no new save was published (still revision {before}); earlier saves are intact"
-            )
-            .into());
+            return Err(not_published(before).into());
         }
         Ok(observation)
     }
@@ -344,6 +346,13 @@ impl<D: Driver> Driver for Traced<'_, D> {
     fn sampled(&self) -> &[u8] {
         self.inner.sampled()
     }
+}
+
+/// The error for an in-game save after which the revision is still `before`.
+pub fn not_published(before: u64) -> String {
+    format!(
+        "The game showed its save message, but no new save was published (still revision {before}); earlier saves are intact"
+    )
 }
 
 fn press(keys: u8, hold: u16, wait: u16) -> Vec<Segment> {

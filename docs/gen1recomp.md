@@ -1,8 +1,33 @@
 # Gen1Recomp integration assessment
 
-Reviewed: 2026-09-24. Status: deferred optional presentation track, not a tested PokéBrute integration. Releases inspected: [v0.2.67](https://github.com/bryanthaboi/gen1recomp/releases/tag/v0.2.67) (commit `b9d2f97f4c9fc7e1ff059965f80b2282862bf93b`) and [v0.3.7](https://github.com/bryanthaboi/gen1recomp/releases/tag/v0.3.7) (commit `381f5bfa5d0c311446a500b5ddbbc32d271b5727`, 2026-09-24).
+Reviewed: 2026-09-24, and again on 2026-12-25. Status: planned as an optional picture for Let's Play and as a game of its own ([decision of 2026-12-25](#decision-2026-12-25)). Nothing is built or tested yet. Releases inspected: [v0.2.67](https://github.com/bryanthaboi/gen1recomp/releases/tag/v0.2.67) (commit `b9d2f97f4c9fc7e1ff059965f80b2282862bf93b`) and [v0.3.7](https://github.com/bryanthaboi/gen1recomp/releases/tag/v0.3.7) (commit `381f5bfa5d0c311446a500b5ddbbc32d271b5727`, 2026-09-24).
+
+## Decision (2026-12-25)
+
+The owner wants full support, above all because it looks better on a stream. Version [v0.4.20](https://github.com/bryanthaboi/gen1recomp/releases/tag/v0.4.20) was read, not run. What changed since September:
+
+| Reason to wait in September | At v0.4.20 |
+| --- | --- |
+| No control from outside | A mod with the `network` permission may open a socket. `input.step` lets a mod press buttons once per game tick, battles can be read and answered, and a mod can take and restore save points. [Mod API](https://github.com/bryanthaboi/gen1recomp/blob/dev/docs/modding.md) |
+| No stable mod API | API 3 is one interface for all three generations. Mods for API 1 and 2 keep working |
+| Only Red, Blue, Yellow, and an early Gen 2 | Eleven games. Gen 2 is still called under construction, and FireRed, LeafGreen, Ruby, Sapphire, and Emerald are in beta |
+| Dice that are not the cartridge's | Still so for Gen 1 and Gen 2 |
+| GPLv3 with extra terms, and a proprietary launcher | Unchanged |
+| No way to run without a window | None was found |
+| Releases every few days | Unchanged: six between 2026-12-16 and 2026-12-21 |
+
+So there are two uses, and they must not be confused:
+
+1. **A better picture of the real game.** The original ROM goes on playing in mGBA, with its own dice, saves, and proof. A small mod draws the same walk in the 3D world. Nothing the app claims depends on it. This comes first. Battles are the hard part: no way was found to hand in the result of a hit, so at first they show the real game's own screen.
+2. **A game of its own.** The co-player plays the recreation through the mod. Its results carry its own label, its odds are for even dice, and it has no replay proof. Hunting and the tree of runs stay on mGBA.
+
+The 3D look comes from a mod by others, with its own licence, which has not been read. True recompilations, such as [GB Recompiled](https://github.com/arcanite24/gb-recompiled) (MIT), run the original code and should show the original picture, so they add nothing for a stream.
+
+The app never bundles or downloads any of it. The player installs it, and without it the original screen is shown. The owner decides on the licence before a mod of ours ships. The work is [#187](https://github.com/pueo-labs/pokebrute/issues/187) to [#192](https://github.com/pueo-labs/pokebrute/issues/192), and the last of these compares it with a 3D view of our own.
 
 ## Decision (2026-09-24)
+
+Replaced in part by the decision above.
 
 Gen1Recomp is removed from the milestone 0 runtime gate. mGBA is the production original-ROM runtime (see the [roadmap decision](../ROADMAP.md#runtime-decision)). The reasons:
 
@@ -61,6 +86,6 @@ Original cartridges cannot represent arbitrary extra species, items, maps, or mo
 
 ## Roadmap placement
 
-Gen1Recomp is a later optional presentation track. If the revisit conditions above are met, it would first need session ownership and validated save conversion (milestone 1 contracts) before any decision provider drives it. Original-ROM behavior, starter search, ROM hacks, and cartridge verification stay on the emulator-backed runtime. Measure local 3D rendering and inference together before combining them with workers.
+Gen1Recomp is an optional part of [Let's Play](lets-play.md#a-better-looking-picture). As a picture it needs no save conversion, because the real game keeps the save. As a game of its own it first needs session ownership and validated save conversion (milestone 1 contracts). Original-ROM behavior, starter search, ROM hacks, and cartridge verification stay on the emulator-backed runtime. Measure local 3D rendering and inference together before combining them with workers.
 
 No Pokémon game depends on its engine. Its implementation must satisfy the shared [design](../DESIGN.md) and [specification](specification.md), with progress recorded in the [roadmap](../ROADMAP.md) and [compatibility rules](compatibility.md).

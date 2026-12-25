@@ -5,7 +5,8 @@ use pokebrute::{
     game::{self, observe::SNAPSHOT_BYTES},
     probe,
     protocol::{
-        Command, Header, MAX_AUDIO_FRAMES, Reply, Segment, VERSION, write_publishing, write_reply,
+        Command, Header, MAX_AUDIO_FRAMES, Reply, Segment, VERSION, write_ended, write_publishing,
+        write_reply,
     },
     session::{
         Session,
@@ -130,7 +131,7 @@ impl<R: CoreRuntime> Worker<R> {
         let told = instead_of == Some(self.session.revision());
         if self.session.moved_past(save, revision) && !told {
             return Ok(Some(format!(
-                "The game was saved after {what} (revision {} is newer than {revision}), so going back to it would roll that save back. Nothing was restored. Branch a new session from a checkpoint instead.",
+                "The game was saved after {what} (revision {} is newer than {revision}), so going back to it would roll that save back. Nothing was restored, and the newer save is kept. Start again without a checkpoint to play on from that save, or choose a checkpoint made after it.",
                 self.session.revision()
             )));
         }
@@ -428,11 +429,22 @@ impl<R: CoreRuntime> Worker<R> {
 }
 
 pub fn run(session_path: &Path, backend: &Path, video: bool) -> Result<()> {
-    let session = Session::open(session_path)?;
-    let platform = session.game.platform();
-    let runtime = Runtime::open(backend, platform, &session.rom, &session.save, !video)?;
-    let mut worker = Worker::new(session, runtime, video);
-    serve(&mut worker, io::stdin().lock(), io::stdout().lock())
+    let open = || -> Result<Worker> {
+        let session = Session::open(session_path)?;
+        let platform = session.game.platform();
+        let runtime = Runtime::open(backend, platform, &session.rom, &session.save, !video)?;
+        Ok(Worker::new(session, runtime, video))
+    };
+    open()
+        .and_then(|mut worker| serve(&mut worker, io::stdin().lock(), io::stdout().lock()))
+        .or_else(tell_client)
+}
+
+/// End on an error, with the reason sent to the client. It says it once, so
+/// it is printed here only when it could not be sent.
+fn tell_client(error: Box<dyn std::error::Error + Send + Sync>) -> Result<()> {
+    write_ended(&mut io::stdout().lock(), &error.to_string()).map_err(|_| error)?;
+    std::process::exit(1);
 }
 
 pub(crate) fn serve<R: CoreRuntime, I: Read, O: Write>(

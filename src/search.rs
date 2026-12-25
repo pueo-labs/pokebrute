@@ -14,6 +14,7 @@ use crate::{
     observation::{Observation, Scene},
     proof::{Inputs, Recorder, Taken},
     protocol::Segment,
+    road::{self, Stage, Trip, Went, hopped},
     routine::{self, A, B, DOWN, Driver, START, UP, WorkerDriver},
     session,
 };
@@ -1103,7 +1104,28 @@ pub(crate) fn walk_route_29_to_grass(
 /// Bark, or Route 29: take Elm's starter when the party is empty, leave the
 /// lab, and stop on Route 29 land once grass is in view. Does not save.
 pub fn reach_route_29(driver: &mut impl Driver, starter: CrystalStarter) -> Result<Observation> {
+    reach_route_29_with(driver, starter, &mut Trip::default()).map(road::arrived)
+}
+
+/// `reach_route_29` with a stop after each hop. Every hop here ends in a
+/// place this road can also start from, so there is nothing to remember.
+pub fn reach_route_29_with<D: Driver>(
+    driver: &mut D,
+    starter: CrystalStarter,
+    trip: &mut Trip<'_, D>,
+) -> Result<Went> {
+    trip.memory.not_past(Stage::Start, "grass")?;
     let current = routine::continue_saved_game(driver, 8000)?;
+    reach_route_29_from(driver, current, starter, trip)
+}
+
+/// `reach_route_29_with` once the saved game has been continued.
+pub(crate) fn reach_route_29_from<D: Driver>(
+    driver: &mut D,
+    current: Observation,
+    starter: CrystalStarter,
+    trip: &mut Trip<'_, D>,
+) -> Result<Went> {
     let party = current
         .party
         .as_ref()
@@ -1111,7 +1133,9 @@ pub fn reach_route_29(driver: &mut impl Driver, starter: CrystalStarter) -> Resu
     let mut observation = if party.is_empty() {
         to_starter_prompt(driver, current, starter)?;
         obtain(driver, &mut None)?;
-        dismiss_until_overworld(driver, 40_000)?
+        let observation = dismiss_until_overworld(driver, 40_000)?;
+        hopped!(trip, driver, observation);
+        observation
     } else {
         current
     };
@@ -1124,8 +1148,10 @@ pub fn reach_route_29(driver: &mut impl Driver, starter: CrystalStarter) -> Resu
     }
     observation = leave_players_house(driver, observation)?;
     observation = exit_elms_lab(driver, observation)?;
+    hopped!(trip, driver, observation);
     observation = exit_new_bark_west(driver, observation)?;
-    walk_route_29_to_grass(driver, observation)
+    hopped!(trip, driver, observation);
+    walk_route_29_to_grass(driver, observation).map(Went::Arrived)
 }
 
 /// One press and release: 16 frames.
@@ -1361,8 +1387,9 @@ impl DialoguePlan {
 
 /// The longest delay a search tries, which bounds a hunt that never meets
 /// its target. At 1 in 65,536 odds, a combination the game can roll is
-/// missed in this many attempts with a chance of about e^-76; a target
-/// still unmet here is one the game does not roll for that starter.
+/// missed by this many independent rolls with a chance of about e^-76. The
+/// waits of one start are not independent, so a target still unmet here may
+/// be one that this start does not give; another save may.
 pub const MAX_ATTEMPTS: u32 = 5_000_000;
 
 /// What a search needs from a worker beyond running input. `WorkerDriver`

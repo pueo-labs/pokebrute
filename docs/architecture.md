@@ -2,7 +2,7 @@
 
 Updated: 2026-12-23. Status: target architecture with an implemented Rust worker, session, checkpoint, observation, and routine layer for Red, Blue, Yellow, and Crystal 1.1. The [development guide](development.md) describes the implemented C ABI, worker protocol, and evidence; remaining interfaces below are proposals.
 
-The design supports a live co-player, starter selection, and shiny hunting through the same session engine. The user owns the controller; automation operates within an objective and can be interrupted. Yellow is the first game, running on the selected mGBA original-ROM runtime. Gen1Recomp is a deferred optional presentation track. The [product design](../DESIGN.md) defines the experience and the [specification](specification.md) defines required behavior.
+The design supports a live co-player, starter selection, and shiny hunting through the same session engine. The user owns the controller; automation operates within an objective and can be interrupted. Yellow is the first game, running on the selected mGBA original-ROM runtime. Gen1Recomp is a planned optional picture beside it. The [product design](../DESIGN.md) defines the experience and the [specification](specification.md) defines required behavior.
 
 ## Components
 
@@ -34,7 +34,7 @@ These components are logical modules, not mandatory services or dependencies. Pr
 
 ## Game runtime boundary
 
-The implemented runtime is a Rust worker with a narrow C interface to pinned `libmgba` (ABI 6). <!-- current:abi --> It exposes per-frame input schedules, side-effect-free `rawRead8` memory snapshots, raw engine state paired with SRAM, and audio capture. Gen1Recomp is deferred; its sandboxed mod API has no external control path (see the [assessment](gen1recomp.md)). Keep API credentials in the Rust supervisor, outside any game bridge. PyBoy remains reference material, not an application dependency.
+The implemented runtime is a Rust worker with a narrow C interface to pinned `libmgba` (ABI 6). <!-- current:abi --> It exposes per-frame input schedules, side-effect-free `rawRead8` memory snapshots, raw engine state paired with SRAM, and audio capture. Gen1Recomp is planned as an optional separate process, reached through a small mod (see the [assessment](gen1recomp.md)). Keep API credentials in the Rust supervisor, outside any game bridge. PyBoy remains reference material, not an application dependency.
 
 The wrapper should expose capabilities equivalent to:
 
