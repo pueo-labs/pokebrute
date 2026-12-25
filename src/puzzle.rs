@@ -139,30 +139,22 @@ pub fn slide_step(
     if tile_exit_blocked(start_tile, dir) {
         return None;
     }
-    let mut next = step_coord(node, start, dir)?;
+    // Crystal ledges jump 2 tiles over the adjacent cliff wall from the ledge tile itself.
+    let next = if tile_is_ledge_jump(start_tile, dir) {
+        let mid = step_coord(node, start, dir)?;
+        step_coord(node, mid, dir)?
+    } else {
+        step_coord(node, start, dir)?
+    };
     if blocked.contains(&next) {
         return None;
     }
-    let mut next_tile = node.tile_at(next.0, next.1)?;
+    let next_tile = node.tile_at(next.0, next.1)?;
     if allow_pits && next_tile == TileKind::Pit {
         return Some(next);
     }
     if !tile_enterable(next_tile, dir, capabilities) {
         return None;
-    }
-    if tile_is_ledge_jump(next_tile, dir) {
-        let land = step_coord(node, next, dir)?;
-        if blocked.contains(&land) {
-            return None;
-        }
-        let land_tile = node.tile_at(land.0, land.1)?;
-        if !tile_enterable(land_tile, dir, capabilities)
-            && !(allow_pits && land_tile == TileKind::Pit)
-        {
-            return None;
-        }
-        next = land;
-        next_tile = land_tile;
     }
 
     let mut cur = next;
@@ -626,8 +618,12 @@ pub struct SwitchPuzzle {
 }
 
 /// Solve for the shortest sequence of switch IDs opening every bit in
-/// `required_open_doors`.
+/// `required_open_doors`. Returns `None` when more than 32 switches are given
+/// or when no sequence reaches `required_open_doors`.
 pub fn solve_switches(puzzle: &SwitchPuzzle) -> Option<Vec<u8>> {
+    if puzzle.switches.len() > 32 {
+        return None;
+    }
     let start = (puzzle.initial_switches, puzzle.initial_doors);
     if start.1 & puzzle.required_open_doors == puzzle.required_open_doors {
         return Some(Vec::new());
@@ -840,5 +836,64 @@ mod tests {
         };
         let seq = solve_switches(&puzzle).unwrap();
         assert_eq!(seq.len(), 3);
+
+        // Over 32 switches returns None instead of overflowing the shift mask.
+        let too_many = SwitchPuzzle {
+            switches: (0..33u8)
+                .map(|id| SwitchRule {
+                    id,
+                    position: (id, 0),
+                    toggles_doors: 1,
+                })
+                .collect(),
+            initial_switches: 0,
+            initial_doors: 0,
+            required_open_doors: 1,
+        };
+        assert_eq!(solve_switches(&too_many), None);
+    }
+
+    #[test]
+    fn slide_step_hops_crystal_ledges_one_way_from_start_tile() {
+        let w = 0x07u8; // cliff/wall
+        let f = 0x00u8; // floor
+        let l = 0xa3u8; // COLL_HOP_DOWN
+        let node = grid_node(
+            4,
+            6,
+            &[
+                &[w, w, w, w],
+                &[w, f, w, w],
+                &[w, l, w, w],
+                &[w, w, w, w],
+                &[w, f, w, w],
+                &[w, w, w, w],
+            ],
+        );
+        let caps = Capabilities::all();
+        let none = BTreeSet::new();
+
+        // Step south onto the ledge tile itself, then jump 2 tiles south over the wall.
+        assert_eq!(
+            slide_step(&node, (1, 1), Direction::South, &caps, &none, false),
+            Some((1, 2))
+        );
+        assert_eq!(
+            slide_step(&node, (1, 2), Direction::South, &caps, &none, false),
+            Some((1, 4))
+        );
+        // Going back north is blocked by both the cliff wall and the one-way ledge.
+        assert_eq!(
+            slide_step(&node, (1, 4), Direction::North, &caps, &none, false),
+            None
+        );
+        assert_eq!(
+            solve_ice_walk(&node, (1, 1), &[(1, 4)], &caps, &none, false),
+            Some(vec![Direction::South, Direction::South])
+        );
+        assert_eq!(
+            solve_ice_walk(&node, (1, 4), &[(1, 1)], &caps, &none, false),
+            None
+        );
     }
 }
