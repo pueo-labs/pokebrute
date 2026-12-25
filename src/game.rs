@@ -2,6 +2,7 @@ use crate::Result;
 
 mod battle_tables;
 pub mod collection;
+pub mod crystal_care;
 pub mod gen3;
 pub mod leafgreen;
 mod method_tables;
