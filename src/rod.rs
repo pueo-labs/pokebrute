@@ -1085,6 +1085,26 @@ mod tests {
             clear(&mut Careful::new(&mut script, &settings), 5000).unwrap();
             script.presses.contains(&RIGHT) || script.presses.contains(&DOWN)
         };
+        // The same in a hop of the road, on the way through Route 30.
+        let hop_runs = |heal_below_percent| {
+            let settings = Settings {
+                heal_below_percent,
+                ..Settings::default()
+            };
+            let mut shown = vec![crystal("ROUTE_30", 1, 1); 3];
+            let mut met = wild(6);
+            met.location.clone_from(&shown[0].location);
+            shown.extend(vec![met; 6]);
+            let mut script = Script::new(shown, crystal("ROUTE_31", 1, 1));
+            let mut trip = Trip::new(settings).on_hop(|_: &mut Script, _| Ok(road::Next::Stop));
+            let went = fetch_old_rod_with(&mut script, &mut trip).unwrap();
+            assert!(matches!(went, Went::Stopped(_)));
+            drop(trip);
+            assert!(script.next.is_empty());
+            script.presses.contains(&RIGHT) || script.presses.contains(&DOWN)
+        };
+        assert!(hop_runs(50));
+        assert!(!hop_runs(30));
         assert!(runs(50));
         assert!(runs(31));
         assert!(!runs(30));

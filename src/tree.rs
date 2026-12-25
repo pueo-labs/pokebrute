@@ -836,7 +836,7 @@ pub fn reach_ilex_forest_with_headbutt_with<D: Driver>(
 mod tests {
     use super::*;
     use crate::observation::{Location, Menu, Player};
-    use crate::testkit::{Script, mon, overworld};
+    use crate::testkit::{Script, battle, mon, overworld};
 
     const TACKLE: u8 = 33;
     const LEER: u8 = 43;
@@ -1261,6 +1261,37 @@ mod tests {
         }
         let error = road.blacked_out(&lead).unwrap_err();
         assert!(error.to_string().contains("blacked out 9 times"));
+    }
+
+    #[test]
+    fn a_hop_runs_from_battles_only_below_the_healing_limit() {
+        let runs = |heal_below_percent| {
+            let settings = Settings {
+                heal_below_percent,
+                ..Settings::default()
+            };
+            let route = crystal("ROUTE_33", 5, 5);
+            let mut met = battle(
+                &route,
+                mon(21, [0x11, 0x11], 9),
+                &["▶FIGHT  PKMN", " PACK   RUN"],
+            );
+            let open = met.battle.as_mut().unwrap();
+            // 30 percent.
+            (open.player.hp, open.player.max_hp) = (6, 20);
+            open.opponent.shiny = Some(false);
+            let mut shown = vec![route; 3];
+            shown.extend(vec![met; 6]);
+            let mut script = Script::new(shown, crystal("AZALEA_TOWN", 30, 9));
+            let mut trip = Trip::new(settings).on_hop(|_: &mut Script, _| Ok(road::Next::Stop));
+            let went = learn_headbutt_with(&mut script, &mut trip).unwrap();
+            assert!(matches!(went, Went::Stopped(_)));
+            drop(trip);
+            assert!(script.next.is_empty());
+            script.presses.contains(&RIGHT) || script.presses.contains(&DOWN)
+        };
+        assert!(runs(50));
+        assert!(!runs(30));
     }
 
     #[test]

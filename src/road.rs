@@ -70,9 +70,10 @@ impl Settings {
     }
 }
 
-/// The highest level the lead may be asked to train to for Falkner. Route 31
-/// has only weak wild Pokemon: a run to level 30 was measured at 1.3 million
-/// frames to the Old Rod, and to level 100 it did not end.
+/// The highest level the lead may be asked to train to for Falkner. This is a
+/// choice about time, not a limit of the road: runs to level 33, 35, and 40
+/// also reached the Old Rod. Route 31 has only weak wild Pokemon, so a run to
+/// level 30 already took 1.3 million frames.
 pub const MAX_GYM_LEVEL: u8 = 30;
 
 /// A driver on a road with settings: it knows when the lead runs.
@@ -607,7 +608,8 @@ impl<D: SearchDriver> SearchDriver for Run<'_, D> {
     }
 }
 
-const NOTES_SCHEMA: u32 = 1;
+/// Version 1 had no hashes.
+const NOTES_SCHEMA: u32 = 2;
 const MAX_NOTES: usize = 4 * 1024 * 1024;
 
 /// What the engine's state does not hold about a run at a checkpoint.
@@ -691,6 +693,20 @@ impl Kept {
         .map_err(|error| {
             format!("What the road remembered at {checkpoint} was not kept, so no road goes on from it: {error}")
         })?;
+        // Notes of another version may have another form, so theirs is read
+        // before the rest.
+        if let Ok(form) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+            let version = form
+                .get("schema_version")
+                .or(form["notes"].get("schema_version"));
+            if let Some(version) = version.filter(|version| **version != NOTES_SCHEMA) {
+                return Err(format!(
+                    "The road notes of {checkpoint} have version {version}, and this program \
+                     reads version {NOTES_SCHEMA}, so no road goes on from it"
+                )
+                .into());
+            }
+        }
         let Sealed {
             sha256: seal,
             notes,
@@ -702,7 +718,7 @@ impl Kept {
             )
             .into());
         }
-        if notes.schema_version != NOTES_SCHEMA || notes.checkpoint != checkpoint {
+        if notes.checkpoint != checkpoint {
             return Err(format!("The road notes of {checkpoint} do not match it").into());
         }
         if notes.frames != way.inputs.frames()
@@ -1224,7 +1240,7 @@ pub(crate) mod tests {
                 |notes| notes.checkpoint = "checkpoint-9".into(),
                 "not match",
             ),
-            (|notes| notes.schema_version = 9, "not match"),
+            (|notes| notes.schema_version = 1, "have version 1"),
             (|notes| notes.losses.faints += 1, "do not add up"),
             (|notes| notes.losses.lost_battles = 0, "do not add up"),
             (|notes| notes.losses.blackouts = 3, "do not add up"),
@@ -1234,6 +1250,13 @@ pub(crate) mod tests {
             let error = refused(change);
             assert!(error.contains(why), "{why}: {error}");
         }
+        // The first form was the notes alone.
+        let mut first = serde_json::to_value(&kept.notes).unwrap();
+        first["schema_version"] = 1.into();
+        first.as_object_mut().unwrap().remove("inputs_sha256");
+        std::fs::write(&file, first.to_string()).unwrap();
+        let error = Kept::load(&scratch.0, id).unwrap_err().to_string();
+        assert!(error.contains("have version 1"), "{error}");
     }
 
     #[test]
