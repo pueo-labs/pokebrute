@@ -6,7 +6,7 @@
 
 *The desktop window's side panel during a starter search, and the result it offers. The game view is left out of these images. They are drawn by the app's own rendering test from sample data.*
 
-> **Status: version 0.4.0 is a source-only development preview.** <!-- current:version --> There are no binary packages yet; build it from the [development guide](docs/development.md). Windows and Linux have gameplay evidence; macOS is built and tested in CI only. See [what works today](#what-works-today) and the [roadmap](ROADMAP.md).
+> **Status: version 0.5.0 is a source-only development preview.** <!-- current:version --> There are no binary packages yet; build it from the [development guide](docs/development.md). Windows and Linux have gameplay evidence; macOS is built and tested in CI only. See [what works today](#what-works-today) and the [roadmap](ROADMAP.md).
 
 ## Earned by play, never edited
 

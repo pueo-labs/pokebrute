@@ -151,7 +151,7 @@ fn listed(session: &Path) -> Vec<finds::Entry> {
 
 /// Hunt a common Pokemon with several workers until two finds come at once.
 /// Every try starts from the same save, with all its balls, and waits longer
-/// than the one before. The first two differ: workers a frame apart can meet
+/// than the one before. The first two differ: two workers can meet
 /// the very same Pokemon, and then its save does not say which find it is.
 fn two_at_once(session: &Path, more: &[&str]) -> Value {
     let folder = session.parent().unwrap();

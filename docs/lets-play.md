@@ -156,7 +156,7 @@ After Crystal reaches the credits, so the shared skills are proven once.
 
 ### Order
 
-1. Merge the parallel wild hunts ([#113](https://github.com/pueo-labs/pokebrute/issues/113)). The tree uses their file handling and locks.
+1. Done on 2026-12-25: the parallel wild hunts ([#113](https://github.com/pueo-labs/pokebrute/issues/113)). The tree uses their file handling and locks.
 2. The mockup and the roads work, side by side. They do not depend on each other.
 3. The three tests that can sink the plan: joined runs, copies that differ, short waits.
 4. The starter hunt as a show. It needs none of the run engine and can ship alone.

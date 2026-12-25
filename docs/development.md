@@ -1,6 +1,6 @@
 # Development and current integration
 
-Updated: 2026-12-23. Version 0.4.0 is a source-only development preview: <!-- current:version --> build it from this guide. There are no binary packages and no supported release. Source is hosted in the [private repository](https://github.com/pueo-labs/pokebrute).
+Updated: 2026-12-25. Version 0.5.0 is a source-only development preview: <!-- current:version --> build it from this guide. There are no binary packages and no supported release. Source is hosted in the [private repository](https://github.com/pueo-labs/pokebrute).
 
 ## What works now
 
@@ -556,7 +556,18 @@ The load of other programs was not controlled, so these are not the limits of an
 
 One hunt with `--target shiny --workers 12 --catch` ran the same day on the same laptop with less other work (load average 7.5 at the start, 22.6 at the end). Admission measured 4.1, 7.1, 10.9, 13.2, and 15.5 trials per second at 1, 2, 4, 8, and 12 workers. It met a shiny Sentret (Attack 6, Defense, Speed, and Special 10) on trial 10,347 after 12 min 56 s, 13.3 trials per second, with no repeat found. Its worker had waited 7 frames. It was kept, then caught with one ball and saved as revision 2; the fresh boot held it, `pokebrute verify` replayed its 945,232 frames from power-on with every check passing, and revision 1 was unchanged. One hunt says nothing about the odds.
 
-That hunt ran before workers could rest, with windows of 80 trials per worker. A hunt now uses the starter search's [admission](#worker-admission) as it is, with its windows of 20. A worker that is asked to rest finishes its trial first, writes its ledger, and stands still in the overworld. The game does not run meanwhile, so it goes on in the same stream, with nothing to catch up on, and its plan never changes. It never rests with an encounter open. A worker that holds a find no longer counts for admission, so nobody waits for one whose find cannot be written. On 2026-12-24, at a load average of 21 to 25, a hunt of 60,000 frames per worker with `--workers 8` and the default admission ran 1, 2, 4, and then 8 workers, at 1.2, 2.3, 3.2, and 4.2 trials per second, and each used its whole budget. A first worker that is done before its first 20 trials, at about 25,000 frames, is still alone: use `--admission fixed` for so short a hunt.
+Measured again on 2026-12-25 with the finished build, twice each, 150,000 frames per worker, `--admission fixed`, on the same laptop at a load average of 5 to 18, part of it from these runs:
+
+| Workers | Distinct trials | Trials per second, first and second run |
+| ---: | ---: | --- |
+| 1 | 134 | 4.6 and 4.6 (whole command, start included) |
+| 4 | 532 | 15.8 and 15.4 |
+| 8 | 1,056 | 23.1 and 32.6 |
+| 12 | 1,585 | 29.1 and 38.5 |
+
+The workers do play different trials: among the 1,585 of the last run, 12 pairs had equal DVs, and even dice give about 19. Still, two of them can meet the very same Pokemon. Of six short hunts for a common Pokemon, with 8 workers and other waits each, three had such a pair among their finds. A pair is two finds, and catching one leaves the other on the list.
+
+The shiny hunt above ran before workers could rest, with windows of 80 trials per worker. A hunt now uses the starter search's [admission](#worker-admission) as it is, with its windows of 20. A worker that is asked to rest finishes its trial first, writes its ledger, and stands still in the overworld. The game does not run meanwhile, so it goes on in the same stream, with nothing to catch up on, and its plan never changes. It never rests with an encounter open. A worker that holds a find no longer counts for admission, so nobody waits for one whose find cannot be written. On 2026-12-24, at a load average of 21 to 25, a hunt of 60,000 frames per worker with `--workers 8` and the default admission ran 1, 2, 4, and then 8 workers, at 1.2, 2.3, 3.2, and 4.2 trials per second, and each used its whole budget. A first worker that is done before its first 20 trials, at about 25,000 frames, is still alone: use `--admission fixed` for so short a hunt.
 
 What is tested where:
 
