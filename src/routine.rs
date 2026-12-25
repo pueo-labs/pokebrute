@@ -582,6 +582,60 @@ fn text_contains(observation: &Observation, needle: &str) -> bool {
         .is_some_and(|lines| lines.iter().any(|line| line.contains(needle)))
 }
 
+fn text_contains_ci(observation: &Observation, needle: &str) -> bool {
+    let lower = needle.to_ascii_lowercase();
+    observation.screen_text.as_ref().is_some_and(|lines| {
+        lines
+            .iter()
+            .any(|line| line.to_ascii_lowercase().contains(&lower))
+    })
+}
+
+/// The entry immediately after the `▶` cursor glyph on the current menu row.
+fn cursor_entry(cursor_line: &str) -> Option<&str> {
+    cursor_line.split('▶').nth(1).map(str::trim)
+}
+
+/// Which slot of the 2x2 battle command menu (`FIGHT`/`PKMN`/`PACK`/`RUN`)
+/// currently holds the cursor, if this observation shows the main battle menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MainMenuCursor {
+    Fight,
+    Pkmn,
+    Pack,
+    Run,
+}
+
+fn main_battle_menu_cursor(observation: &Observation) -> Option<MainMenuCursor> {
+    let line = observation.menu.as_ref()?.cursor_line.as_str();
+    if text_contains(observation, "TYPE/")
+        || text_contains_ci(observation, "which pkmn?")
+        || text_contains(observation, "CANCEL")
+    {
+        return None;
+    }
+    let marked = cursor_entry(line)?;
+    let has_pair = line.contains("FIGHT")
+        || line.contains("PKMN")
+        || line.contains("PACK")
+        || line.contains("ITEM")
+        || line.contains("RUN");
+    if !has_pair {
+        return None;
+    }
+    if marked.starts_with("FIGHT") {
+        Some(MainMenuCursor::Fight)
+    } else if marked.starts_with("PKMN") {
+        Some(MainMenuCursor::Pkmn)
+    } else if marked.starts_with("PACK") || marked.starts_with("ITEM") {
+        Some(MainMenuCursor::Pack)
+    } else if marked.starts_with("RUN") {
+        Some(MainMenuCursor::Run)
+    } else {
+        None
+    }
+}
+
 /// How the scripted battler chooses moves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -727,12 +781,14 @@ struct PendingItem {
     pocket_switches: u8,
     rows_seen: u8,
     selected: bool,
+    left_main_menu: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PendingSwitch {
     party_slot: usize,
     attempted: bool,
+    left_main_menu: bool,
 }
 
 /// Per-battle state keeping setup, cures, heals, switches, and move learning
@@ -821,12 +877,21 @@ impl BattleState {
         {
             self.pending_new_move_id = Some(move_id);
         }
-        let on_main_menu = observation
-            .menu
-            .as_ref()
-            .is_some_and(|menu| menu.cursor_line.starts_with("▶FIGHT"));
+        let on_main_menu = main_battle_menu_cursor(observation).is_some();
+        if observation.scene == Scene::Battle && !on_main_menu {
+            if let Some(pending) = self.pending_item.as_mut() {
+                pending.left_main_menu = true;
+            }
+            if let Some(pending) = self.pending_switch.as_mut() {
+                pending.left_main_menu = true;
+            }
+        }
         if on_main_menu {
-            if let Some(pending) = self.pending_item.take() {
+            if self
+                .pending_item
+                .is_some_and(|pending| pending.left_main_menu)
+                && let Some(pending) = self.pending_item.take()
+            {
                 let count_now = observation
                     .pockets
                     .as_ref()
@@ -843,7 +908,10 @@ impl BattleState {
                     _ => {}
                 }
             }
-            if let Some(pending) = self.pending_switch.take()
+            if self
+                .pending_switch
+                .is_some_and(|pending| pending.left_main_menu)
+                && let Some(pending) = self.pending_switch.take()
                 && pending.attempted
                 && self.active_party_slot != pending.party_slot
             {
@@ -1358,8 +1426,9 @@ fn battle_input_with_plan_and_protected(
         }
         return press(A, 4, 16);
     }
-    // Crystal's party list: forced faint replacement, planned switch, or item target.
-    if text_contains(observation, "Which PKMN?")
+    // Crystal's party list: forced faint replacement, planned switch, or item target
+    // ("Which PKMN?" on faint/switch, "Use on which PKMN?" on battle item use).
+    if text_contains_ci(observation, "which pkmn?")
         && let Some(menu) = cursor
     {
         if let Some(pending) = state.pending_switch {
@@ -1392,20 +1461,21 @@ fn battle_input_with_plan_and_protected(
             press(DOWN, 4, 12)
         };
     }
+    let main_cursor = main_battle_menu_cursor(observation);
     // Battle Pack navigation for an active `pending_item`.
     if let Some(mut pending) = state.pending_item
         && let Some(menu) = cursor
-        && !menu.cursor_line.starts_with("▶FIGHT")
-        && !menu.cursor_line.starts_with("▶PKMN")
-        && !menu.cursor_line.starts_with("▶RUN")
+        && main_cursor.is_none()
         && !text_contains(observation, "TYPE/")
     {
-        let marked = menu.cursor_line.trim();
-        if marked.starts_with("▶PACK") || marked.starts_with("▶ITEM") {
+        let marked = cursor_entry(&menu.cursor_line).unwrap_or(menu.cursor_line.trim());
+        // Crystal opens a `▶USE` / `CANCEL` submenu after selecting an item.
+        if marked.starts_with("USE") {
+            pending.selected = true;
+            state.pending_item = Some(pending);
             return press(A, 4, 16);
         }
-        if pack_row_matches(marked, pending.name) {
-            pending.selected = true;
+        if pack_row_matches(&menu.cursor_line, pending.name) {
             state.pending_item = Some(pending);
             return press(A, 4, 16);
         }
@@ -1426,14 +1496,8 @@ fn battle_input_with_plan_and_protected(
         state.pending_item = Some(pending);
         return press(DOWN, 4, 10);
     }
-    // Top-level battle menu: choose cure/heal/switch/fight.
-    if let Some(menu) = cursor
-        && (menu.cursor_line.starts_with("▶FIGHT")
-            || menu.cursor_line.starts_with("▶PKMN")
-            || menu.cursor_line.starts_with("▶PACK")
-            || menu.cursor_line.starts_with("▶ITEM")
-            || menu.cursor_line.starts_with("▶RUN"))
-    {
+    // Top-level 2x2 battle menu: choose cure/heal/switch, or navigate back to FIGHT.
+    if let Some(which) = main_cursor {
         if let Some((item, name, count_before)) = choose_cure_item(observation, plan, state) {
             state.pending_item = Some(PendingItem {
                 item,
@@ -1443,14 +1507,12 @@ fn battle_input_with_plan_and_protected(
                 pocket_switches: 0,
                 rows_seen: 0,
                 selected: false,
+                left_main_menu: false,
             });
-            return if menu.cursor_line.starts_with("▶PACK") || menu.cursor_line.starts_with("▶ITEM")
-            {
-                press(A, 4, 16)
-            } else if menu.cursor_line.starts_with("▶FIGHT") {
-                press(DOWN, 4, 10)
-            } else {
-                press(LEFT, 4, 10)
+            return match which {
+                MainMenuCursor::Pack => press(A, 4, 16),
+                MainMenuCursor::Fight => press(DOWN, 4, 10),
+                MainMenuCursor::Pkmn | MainMenuCursor::Run => press(LEFT, 4, 10),
             };
         }
         if let Some((item, name, count_before)) = choose_heal_item(observation, plan, state) {
@@ -1462,32 +1524,31 @@ fn battle_input_with_plan_and_protected(
                 pocket_switches: 0,
                 rows_seen: 0,
                 selected: false,
+                left_main_menu: false,
             });
-            return if menu.cursor_line.starts_with("▶PACK") || menu.cursor_line.starts_with("▶ITEM")
-            {
-                press(A, 4, 16)
-            } else if menu.cursor_line.starts_with("▶FIGHT") {
-                press(DOWN, 4, 10)
-            } else {
-                press(LEFT, 4, 10)
+            return match which {
+                MainMenuCursor::Pack => press(A, 4, 16),
+                MainMenuCursor::Fight => press(DOWN, 4, 10),
+                MainMenuCursor::Pkmn | MainMenuCursor::Run => press(LEFT, 4, 10),
             };
         }
         if let Some(party_slot) = choose_switch_slot(observation, plan, state) {
             state.pending_switch = Some(PendingSwitch {
                 party_slot,
                 attempted: false,
+                left_main_menu: false,
             });
-            return if menu.cursor_line.starts_with("▶PKMN") {
-                press(A, 4, 16)
-            } else if menu.cursor_line.starts_with("▶FIGHT") {
-                press(RIGHT, 4, 10)
-            } else {
-                press(UP, 4, 10)
+            return match which {
+                MainMenuCursor::Pkmn => press(A, 4, 16),
+                MainMenuCursor::Fight => press(RIGHT, 4, 10),
+                MainMenuCursor::Pack | MainMenuCursor::Run => press(UP, 4, 10),
             };
         }
-        if menu.cursor_line.starts_with("▶FIGHT") {
-            return press(A, 4, 16);
-        }
+        return match which {
+            MainMenuCursor::Fight => press(A, 4, 16),
+            MainMenuCursor::Pack => press(UP, 4, 10),
+            MainMenuCursor::Pkmn | MainMenuCursor::Run => press(LEFT, 4, 10),
+        };
     }
     if text_contains(observation, "TYPE/")
         && let (Some(menu), Some(best)) = (cursor, choose_move(observation, plan, state))
@@ -2536,6 +2597,7 @@ mod tests {
                 pocket_switches: MAX_PACK_POCKET_SWITCHES,
                 rows_seen: 0,
                 selected: false,
+                left_main_menu: true,
             }),
             ..BattleState::default()
         };
@@ -2558,11 +2620,81 @@ mod tests {
         assert!(pack_state.pending_item.is_none());
         assert!(pack_state.failed_items.contains(&ITEM_AWAKENING));
 
-        // Mean Look / unchanged active mon after attempted switch marks switch_blocked.
+        // Crystal battle Pack `▶USE` submenu and `"Use on which PKMN?"` (lowercase w),
+        // followed by returning to `▶PACK` which reconciles `pending_item` and increments
+        // `cures_used`.
+        let mut use_state = BattleState {
+            pending_item: Some(PendingItem {
+                item: ITEM_AWAKENING,
+                name: "AWAKENING",
+                count_before: 1,
+                is_cure: true,
+                pocket_switches: 0,
+                rows_seen: 0,
+                selected: false,
+                left_main_menu: true,
+            }),
+            active_party_slot: 0,
+            ..BattleState::default()
+        };
+        let mut use_submenu = obs.clone();
+        use_submenu.screen_text = Some(vec!["USE".into(), "CANCEL".into()]);
+        use_submenu.menu = Some(Menu {
+            cursor_line: "▶USE".into(),
+            current_item: 1,
+            max_item: 2,
+        });
+        assert_eq!(
+            battle_input_with_plan_and_protected(
+                &use_submenu,
+                &BattlePlan::WITH_CURES,
+                &mut use_state,
+                PROTECTED_HM_MOVES,
+            )[0]
+            .keys,
+            A
+        );
+        let mut target_prompt = obs.clone();
+        target_prompt.screen_text = Some(vec!["Use on which PKMN?".into()]);
+        target_prompt.menu = Some(Menu {
+            cursor_line: "▶QUILAVA 60/ 70".into(),
+            current_item: 1,
+            max_item: 1,
+        });
+        assert_eq!(
+            battle_input_with_plan_and_protected(
+                &target_prompt,
+                &BattlePlan::WITH_CURES,
+                &mut use_state,
+                PROTECTED_HM_MOVES,
+            )[0]
+            .keys,
+            A
+        );
+        assert!(use_state.pending_item.unwrap().selected);
+        let mut back_on_pack = obs.clone();
+        back_on_pack.pockets = Some(Pockets {
+            items: Some(vec![]),
+            key_items: Some(vec![]),
+            balls: Some(vec![]),
+            tm_hms: Some(vec![]),
+        });
+        back_on_pack.menu = Some(Menu {
+            cursor_line: "▶PACK   RUN".into(),
+            current_item: 1,
+            max_item: 2,
+        });
+        use_state.observe(&back_on_pack);
+        assert!(use_state.pending_item.is_none());
+        assert_eq!(use_state.cures_used(), 1);
+
+        // Mean Look / unchanged active mon returning to `FIGHT  ▶PKMN` latches
+        // `switch_blocked` and navigates LEFT back to `▶FIGHT`.
         let mut blocked_state = BattleState {
             pending_switch: Some(PendingSwitch {
                 party_slot: 3,
                 attempted: true,
+                left_main_menu: true,
             }),
             active_party_slot: 0,
             last_player: Some(PlayerKey {
@@ -2572,8 +2704,59 @@ mod tests {
             }),
             ..BattleState::default()
         };
-        blocked_state.observe(&switch_obs);
+        let mut pkmn_cursor = switch_obs.clone();
+        pkmn_cursor.menu = Some(Menu {
+            cursor_line: "FIGHT  ▶PKMN".into(),
+            current_item: 2,
+            max_item: 2,
+        });
+        blocked_state.observe(&pkmn_cursor);
         assert!(blocked_state.switch_blocked());
         assert!(blocked_state.pending_switch.is_none());
+        assert_eq!(
+            battle_input_with_plan_and_protected(
+                &pkmn_cursor,
+                &BattlePlan::WITH_SWITCH,
+                &mut blocked_state,
+                PROTECTED_HM_MOVES,
+            )[0]
+            .keys,
+            LEFT
+        );
+
+        // When no item/switch applies, `▶PACK` moves UP and `PACK   ▶RUN` moves LEFT to `▶FIGHT`.
+        let mut plain_state = BattleState::default();
+        let mut on_pack = obs.clone();
+        on_pack.menu = Some(Menu {
+            cursor_line: "▶PACK   RUN".into(),
+            current_item: 1,
+            max_item: 2,
+        });
+        assert_eq!(
+            battle_input_with_plan_and_protected(
+                &on_pack,
+                &BattlePlan::DEFAULT,
+                &mut plain_state,
+                PROTECTED_HM_MOVES,
+            )[0]
+            .keys,
+            UP
+        );
+        let mut on_run = obs.clone();
+        on_run.menu = Some(Menu {
+            cursor_line: "PACK   ▶RUN".into(),
+            current_item: 2,
+            max_item: 2,
+        });
+        assert_eq!(
+            battle_input_with_plan_and_protected(
+                &on_run,
+                &BattlePlan::DEFAULT,
+                &mut plain_state,
+                PROTECTED_HM_MOVES,
+            )[0]
+            .keys,
+            LEFT
+        );
     }
 }

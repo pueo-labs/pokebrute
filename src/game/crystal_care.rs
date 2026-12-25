@@ -105,12 +105,12 @@ pub const CRYSTAL_CURE_ITEMS: &[BattleCureItem] = &[
     BattleCureItem {
         item: ITEM_BURNT_BERRY,
         name: "BURNT BERRY",
-        effect: CureEffect::Burn,
+        effect: CureEffect::Freeze,
     },
     BattleCureItem {
         item: ITEM_ICE_BERRY,
         name: "ICE BERRY",
-        effect: CureEffect::Freeze,
+        effect: CureEffect::Burn,
     },
     BattleCureItem {
         item: ITEM_PRZCUREBERRY,
@@ -535,6 +535,19 @@ mod tests {
                 .effect
                 .cures(StatusCondition::Healthy)
         );
+        // Crystal 1.1 ROM verified: Burnt Berry cures freeze, Ice Berry cures burn.
+        let burnt = CRYSTAL_CURE_ITEMS
+            .iter()
+            .find(|entry| entry.item == ITEM_BURNT_BERRY)
+            .unwrap();
+        assert!(burnt.effect.cures(StatusCondition::Frozen));
+        assert!(!burnt.effect.cures(StatusCondition::Burned));
+        let ice = CRYSTAL_CURE_ITEMS
+            .iter()
+            .find(|entry| entry.item == ITEM_ICE_BERRY)
+            .unwrap();
+        assert!(ice.effect.cures(StatusCondition::Burned));
+        assert!(!ice.effect.cures(StatusCondition::Frozen));
         let mut heal_ids = std::collections::BTreeSet::new();
         let mut prev = 0u16;
         for entry in CRYSTAL_HEAL_ITEMS {
