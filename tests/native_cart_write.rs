@@ -186,6 +186,7 @@ fn a_search_result_is_written_only_over_the_save_it_was_made_from() {
     let branch = export.ancestors().nth(3).unwrap();
     let manifest: session::Manifest =
         serde_json::from_slice(&fs::read(branch.join("session.json")).unwrap()).unwrap();
+    assert_eq!(manifest.schema_version, session::SCHEMA_VERSION);
     let lineage = manifest.parent.unwrap();
     // The case under test: the game has rewritten the checkpoint's SRAM.
     let hash = game::sha256(&original);
@@ -215,6 +216,27 @@ fn a_search_result_is_written_only_over_the_save_it_was_made_from() {
         assert!(!root.join("refused").exists());
     }
     assert_eq!(*played_on.lock().unwrap(), newer);
+
+    // A branch from before the import was recorded asks its parent. With
+    // another valid save in place of the parent's import, that is no answer,
+    // and the cartridge that holds that save is not written.
+    let mut older: session::Manifest =
+        serde_json::from_slice(&fs::read(branch.join("session.json")).unwrap()).unwrap();
+    (older.schema_version, older.source_save) = (3, None);
+    fs::write(
+        branch.join("session.json"),
+        serde_json::to_vec(&older).unwrap(),
+    )
+    .unwrap();
+    let old_export = || {
+        let session = session::Session::open(branch).unwrap();
+        session.export(&fs::read(&export).unwrap()).unwrap()
+    };
+    assert_eq!(receipt(&old_export())["source_sram_sha256"], hash.as_str());
+    fs::write(parent.join("source.sav"), &newer).unwrap();
+    let refused = cart_write(&rom, &played_on, &old_export(), &root.join("refused"), None);
+    let refused = refused.unwrap_err();
+    assert!(refused.contains("it has progress since"), "{refused}");
 
     // The cartridge the save came from takes it, after a backup.
     let cartridge = Arc::new(Mutex::new(original.clone()));

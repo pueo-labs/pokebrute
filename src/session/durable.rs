@@ -18,6 +18,8 @@ use std::{
 /// Create a file that must not exist and flush its contents. The name is not
 /// durable until its directory is flushed: finish with `sync_directory`.
 pub fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    #[cfg(all(test, unix))]
+    record::refused(path)?;
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -129,6 +131,23 @@ pub(super) mod record {
 
     thread_local! {
         static LOG: RefCell<Option<Vec<Op>>> = const { RefCell::new(None) };
+    }
+
+    thread_local! {
+        static REFUSED: RefCell<Option<&'static str>> = const { RefCell::new(None) };
+    }
+
+    /// Let writing a new file of this name fail on this thread, as a full
+    /// disk would. None ends it.
+    pub fn refuse(name: Option<&'static str>) {
+        REFUSED.set(name);
+    }
+
+    pub fn refused(path: &std::path::Path) -> std::io::Result<()> {
+        match REFUSED.with_borrow(|name| name.is_some_and(|name| path.ends_with(name))) {
+            true => Err(std::io::ErrorKind::StorageFull.into()),
+            false => Ok(()),
+        }
     }
 
     pub fn push(op: Op) {

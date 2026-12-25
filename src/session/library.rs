@@ -245,7 +245,8 @@ fn fill(view: &mut SessionView, directory: &Path, manifest: &Manifest, game: Gam
     // `Session::open` refuses a session whose starting files are not whole,
     // so a listing must not show it as one that opens.
     let start = game::read_bounded(&directory.join("working.sav"), game.save_bytes(), "save");
-    if manifest.source_save.is_some() {
+    // A branch names the save its line began with, and starts from another.
+    if manifest.source_save.is_some() && manifest.parent.is_none() {
         let mut imported = RevisionView::unread(0, view.created_unix);
         match &start {
             Ok(save) => imported.holds_save(game, save),
