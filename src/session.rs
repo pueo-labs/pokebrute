@@ -539,14 +539,16 @@ impl Drop for WriterLock {
 /// Open and acquire a session's writer lock, retrying briefly when a transient
 /// holder releases it within `LOCK_RETRY_BUDGET`.
 fn acquire_writer_lock(path: &Path) -> std::result::Result<WriterLock, TryLockError> {
-    acquire_writer_lock_with_budget(path, LOCK_RETRY_BUDGET).map(|(lock, _)| lock)
+    acquire_writer_lock_with_budget(path, LOCK_RETRY_BUDGET, |_| {}).map(|(lock, _)| lock)
 }
 
-/// Acquire a writer lock within `budget`, also returning how many `WouldBlock`
-/// retries occurred. Shared by `Session::open`, `claim`, and retry tests.
+/// Acquire a writer lock within `budget`, invoking `on_would_block` with the
+/// 1-based retry count on each transient contention and returning total retries.
+/// Shared by `Session::open`, `claim`, and retry tests.
 fn acquire_writer_lock_with_budget(
     path: &Path,
     budget: Duration,
+    mut on_would_block: impl FnMut(usize),
 ) -> std::result::Result<(WriterLock, usize), TryLockError> {
     let lock = OpenOptions::new()
         .read(true)
@@ -574,6 +576,7 @@ fn acquire_writer_lock_with_budget(
                     return Err(TryLockError::WouldBlock);
                 }
                 retries += 1;
+                on_would_block(retries);
                 thread::sleep(remaining.min(LOCK_RETRY_STEP));
             }
             Err(error) => return Err(error),
@@ -2086,8 +2089,8 @@ pub(crate) mod tests {
         assert!(err.is::<InUse>(), "{err}");
         drop(claimed);
 
-        // Brief holder released after the waiter starts must retry past
-        // WouldBlock and succeed without racing CI thread scheduling.
+        // Hold the lock until the waiter actually observes WouldBlock, then
+        // wake the releaser via channel (no timers, no race in either direction).
         let lock_path = dir.join("writer.lock");
         let file = OpenOptions::new()
             .read(true)
@@ -2097,17 +2100,19 @@ pub(crate) mod tests {
             .open(&lock_path)
             .unwrap();
         file.try_lock().unwrap();
-        let started = std::sync::Arc::new(std::sync::Barrier::new(2));
-        let started_worker = std::sync::Arc::clone(&started);
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
         let releaser = thread::spawn(move || {
-            started_worker.wait();
-            thread::sleep(Duration::from_millis(20));
+            let _ = rx.recv();
             let _ = file.unlock();
             drop(file);
         });
-        started.wait();
         let (writer_lock, retries) =
-            acquire_writer_lock_with_budget(&lock_path, Duration::from_secs(5)).unwrap();
+            acquire_writer_lock_with_budget(&lock_path, Duration::from_secs(5), |retry| {
+                if retry == 1 {
+                    tx.send(()).unwrap();
+                }
+            })
+            .unwrap();
         assert!(retries >= 1, "expected at least one WouldBlock retry");
         drop(writer_lock);
         releaser.join().unwrap();
