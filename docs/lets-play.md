@@ -141,6 +141,19 @@ After Crystal reaches the credits, so the shared skills are proven once.
 | [#173](https://github.com/pueo-labs/pokebrute/issues/173) | Play LeafGreen to the credits | L | #172 |
 | [#174](https://github.com/pueo-labs/pokebrute/issues/174) | Play Emerald to the credits | L | #173 |
 
+### A better-looking picture
+
+[Gen1Recomp](gen1recomp.md) recreates these games and can show them in 3D. The real game still plays in mGBA, with its own dice and saves: only the picture changes. It is optional, and the player installs it.
+
+| Issue | Work | Size | Needs |
+| --- | --- | --- | --- |
+| [#187](https://github.com/pueo-labs/pokebrute/issues/187) | Connect to Gen1Recomp: a small mod that listens to the app | S | nothing |
+| [#188](https://github.com/pueo-labs/pokebrute/issues/188) | Show the real game's walk in Gen1Recomp's 3D world | M | #187, #152 |
+| [#189](https://github.com/pueo-labs/pokebrute/issues/189) | Show battles, menus, and text in the better picture | L | #188 |
+| [#190](https://github.com/pueo-labs/pokebrute/issues/190) | Choose the picture in Let's Play: original or 3D | M | #188, #155 |
+| [#191](https://github.com/pueo-labs/pokebrute/issues/191) | Play Gen1Recomp itself as its own game | L | #187, #140, #141 |
+| [#192](https://github.com/pueo-labs/pokebrute/issues/192) | Compare with a 3D view of our own | S | #188, #161 |
+
 ### Order
 
 1. Merge the parallel wild hunts ([#113](https://github.com/pueo-labs/pokebrute/issues/113)). The tree uses their file handling and locks.
@@ -150,6 +163,8 @@ After Crystal reaches the credits, so the shared skills are proven once.
 5. Whole runs against a tree, then the battle work.
 6. Episode 1 in the window. Only then does the app open on it.
 7. The rest of Crystal, then LeafGreen, then Emerald. The [roads](roads.md) list every milestone.
+
+The better picture runs beside this. Its connection test (#187) needs nothing and can come early. The 3D walk needs a recording that plays in the window (#152).
 
 The model work starts once there is a table of real decisions to judge it by.
 
@@ -176,6 +191,7 @@ The app must work fully without any of these. None is bundled, downloaded for th
 | A model server the player runs, such as llama.cpp or Ollama | The optional model | The script plays |
 | ffmpeg, if the player has it | Turning a recording into a video file | The recording still plays in the app |
 | OBS, if the player uses it | Capturing the window | Nothing changes |
+| Gen1Recomp, if the player has it | A 3D picture of the run, and a game of its own | The original screen is shown |
 
 Battle plans use the JSON the app already reads and writes. The world map is read by our own code from the player's ROM.
 

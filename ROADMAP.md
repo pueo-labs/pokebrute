@@ -35,7 +35,7 @@ Gen1Recomp leaves the milestone 0 gate and becomes an optional later presentatio
 - Its license is GPLv3 with Section 7 additional terms, and its launcher is proprietary. Both need a separate distribution decision.
 - It releases several times a day, which makes pinning and regression checks costly.
 
-Revisit when it offers a stable mod-API version, an external control or headless interface, and cartridge-faithful Gen 1/2 RNG. See the [Gen1Recomp assessment](docs/gen1recomp.md).
+Changed on 2026-12-25: the owner wants full support for it, above all as a better picture for a stream. Its mods can now be reached from outside. The plan is an optional 3D picture of the real game first, and then the recreation as a game of its own ([#187](https://github.com/pueo-labs/pokebrute/issues/187) to [#192](https://github.com/pueo-labs/pokebrute/issues/192)). mGBA stays the runtime for original games, hunts, and proof, for the first and third reasons above. See the [Gen1Recomp assessment](docs/gen1recomp.md).
 
 ### Observation policy
 
@@ -142,7 +142,7 @@ Requirements: [PLAT-01](docs/specification.md#plat-01-native-desktop-application
 Still open: the UI toolkit decision, keyboard/gamepad focus and accessibility checks, declared performance budgets, packaging, and macOS/Linux runtime evidence. See [development](docs/development.md).
 
 - Use the identified Yellow ROM and isolated save fixtures described in the local input status below. Keep their original files unchanged.
-- The production original-ROM runtime is the pinned native `libmgba` bridge in a Rust worker. Gen1Recomp is a later optional presentation track, not a milestone 0 gate. PyBoy remains research material; the application must not require Python.
+- The production original-ROM runtime is the pinned native `libmgba` bridge in a Rust worker. Gen1Recomp is a planned optional picture and a game of its own, not a milestone 0 gate. PyBoy remains research material; the application must not require Python.
 - Use the [Rust core and dependency policy](docs/stack-decision.md) for the implementation design.
 - Evaluate Slint with Rust as the native UI candidate using an actual game-view and takeover test; Qt/CXX-Qt and Iced are alternatives if required capabilities fail. Check Windows, macOS, and Linux installation, frame/audio behavior, keyboard/gamepad focus, accessibility, save export, and cancellation before selecting the toolkit.
 - Audit the actual per-target dependency/feature graph, native build/runtime requirements, licenses, package size, and startup behavior. Select one UI toolkit and justified renderer configuration. Start with standard threads/channels; add service or async infrastructure only for demonstrated requirements. Preserve accessibility and targeted Linux display support when trimming features.

@@ -12,7 +12,7 @@ Reviewed: 2026-09-24 (see [findings from 2026-09-24](#findings-from-2026-09-24))
 | PokéBot Gen3 uses `libmgba` and Python bindings for the five official GBA titles. | Study working emulator/game interfaces before extending desktop automation. | [PokéBot Gen3](https://github.com/40Cakes/pokebot-gen3) |
 | mGBA supports GB/GBC/GBA, Lua scripting, local linking, and configurable controls. | One emulator family can cover several initial games; validate each feature through the selected integration. | [mGBA project](https://github.com/mgba-emu/mgba) |
 | Emulator APIs expose game data and frames. | Screen-to-JSON does not require a vision model for every field. | [mGBA API](https://mgba.io/docs/scripting.html), [PyBoy API](https://docs.pyboy.dk/) |
-| Gen1Recomp provides a native recreation with mod APIs and cartridge-save conversion code, but not cartridge Gen 1/2 RNG or an external control path. | Deferred to an optional presentation track; mGBA is the runtime (2026-09-24). | [Source assessment](gen1recomp.md) |
+| Gen1Recomp provides a native recreation with mod APIs and cartridge-save conversion code, and since v0.4.20 a control path through mods, but not cartridge Gen 1/2 RNG. | Planned as an optional picture and a separate game (2026-12-25); mGBA is the runtime. | [Source assessment](gen1recomp.md) |
 
 The recommendation to combine game decoders, OCR, optional local vision, and Jev is an engineering inference from these capabilities. No source establishes that this exact combined system already completes the intended PokéBrute tasks.
 

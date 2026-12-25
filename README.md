@@ -109,7 +109,7 @@ The [roadmap](ROADMAP.md) has the order and the completion criteria.
 | [Language and stack](docs/stack-decision.md) | Rust, the native interface, and dependency policy |
 | [Research](docs/research.md) | Dated findings and primary sources |
 | [Backend continuity](docs/backend-continuity.md) | The pinned mGBA engine and alternatives |
-| [Gen1Recomp](docs/gen1recomp.md) and [prototype review](docs/legacy-review.md) | Deferred and historical tracks |
+| [Gen1Recomp](docs/gen1recomp.md) and [prototype review](docs/legacy-review.md) | A planned 3D picture, and a historical track |
 
 Engineering instructions for people and agents are in [AGENTS.md](AGENTS.md). Development is hosted in the [private repository](https://github.com/pueo-labs/pokebrute).
 
