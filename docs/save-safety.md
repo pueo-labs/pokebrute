@@ -178,7 +178,8 @@ than guesses. Details and the review that drove them are in the
 - `grind` and `travel` never save after they hand the controller back in a
   battle or a prompt. What follows, a blackout for example, is the player's to
   decide. The report then has `saved` false and `not_saved` says why. A run that
-  stops where the player can move, for its budget for example, is saved. A save
+  stops where the player can move, for its budget for example, is saved. A battle
+  or text that is open when `grind` is done is played to its end first. A save
   that could not be confirmed is still reported as saved when the worker
   published it as it stopped.
 - A slow disk does not cut a save short: the worker says it is publishing, and

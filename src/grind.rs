@@ -146,8 +146,8 @@ impl Report {
     }
 }
 
-/// How long a run may go on after its frame budget to reach a place to stop,
-/// such as the end of a battle.
+/// How long a run may go on after its goal or its frame budget to reach a
+/// place to stop, such as the end of a battle.
 const FINISH_FRAMES: u64 = 60_000;
 
 /// Whether the player stands on the map with no battle, text, or script, and
@@ -506,20 +506,25 @@ fn play<D: Driver>(
     mut event: impl FnMut(&mut Report, u64, &str, String),
 ) -> Result<String> {
     let mut blind = 0;
+    // Why the run is over, and the last frame it may go on to.
+    let mut over: Option<(&str, u64)> = None;
     Ok(loop {
-        if driver.frames() >= limit {
+        if over.is_none() && driver.frames() >= limit {
+            over = Some(("frame budget exhausted", limit + FINISH_FRAMES));
+        }
+        if let Some((why, last)) = over {
             // A run is stopped where it can be saved: what is open, such as a
             // battle, is played to its end first.
             if free_on_map(&observation) {
                 observation = routine::settle(driver, 2000)?;
                 if free_on_map(&observation) {
                     report.on_map = true;
-                    break "frame budget exhausted".into();
+                    break why.into();
                 }
             }
-            if driver.frames() >= limit + FINISH_FRAMES {
+            if driver.frames() >= last {
                 report.interventions_needed += 1;
-                break "frame budget exhausted".into();
+                break why.into();
             }
         }
         let Some((level, hp, max_hp)) = lead(&observation) else {
@@ -528,18 +533,18 @@ fn play<D: Driver>(
             continue;
         };
         report.end_level = level;
-        let done = if level >= goal.target_level {
-            Some("target level reached")
-        } else if report.battles >= goal.max_battles {
-            Some("battle budget exhausted")
-        } else {
-            None
-        };
-        if let Some(done) = done {
-            report.on_map = free_on_map(&observation);
-            // Another battle is already open, and it is the player's.
-            report.interventions_needed += u32::from(observation.scene == Scene::Battle);
-            break done.into();
+        if over.is_none() {
+            let done = if level >= goal.target_level {
+                Some("target level reached")
+            } else if report.battles >= goal.max_battles {
+                Some("battle budget exhausted")
+            } else {
+                None
+            };
+            if let Some(done) = done {
+                over = Some((done, driver.frames() + FINISH_FRAMES));
+                continue;
+            }
         }
         match observation.scene {
             Scene::Battle => {
@@ -922,14 +927,54 @@ mod tests {
         assert_eq!(report.stop_reason, "no grass in view");
         assert!(report.on_map && report.handback().is_none());
         assert_eq!(report.interventions_needed, 1);
+    }
 
-        // A goal that is met while a battle is open is handed back.
-        let mut met = goal(Wild::Flee);
-        met.target_level = 1;
-        let mut script = Script::new([], open);
-        let report = grind(&mut script, met, no_heal, 100_000, |_| {}).unwrap();
-        assert_eq!(report.handback(), Some("target level reached"));
-        assert!(script.presses.is_empty());
+    /// A goal is stopped at like a budget: what is open is played to its end
+    /// and the run is saved there, or it is handed back.
+    #[test]
+    fn a_goal_met_with_something_open_is_finished_first() {
+        let base = overworld(vec![mon(25, [0x11, 0x11], 20)], 0);
+        let wild = mon(16, [0x28, 0x54], 12);
+        let open = battle(&base, wild.clone(), &["FIGHT PKMN", "ITEM ▶RUN"]);
+        let away = battle(&base, wild, &["Got away safely!"]);
+        let mut talk = base.clone();
+        talk.scene = Scene::TextOrMenu;
+        let mut fainted = base.clone();
+        fainted.party.as_mut().unwrap()[0].hp = 0;
+
+        let mut level = goal(Wild::Flee);
+        level.target_level = 1;
+        let mut battles = goal(Wild::Flee);
+        battles.max_battles = 0;
+        let mut fight = vec![open.clone(); 5];
+        fight.push(away);
+        for (goal, reason) in [
+            (level, "target level reached"),
+            (battles, "battle budget exhausted"),
+        ] {
+            let run = |frames: Vec<Observation>, rest: &Observation| {
+                let mut script = Script::new(frames, rest.clone());
+                grind(&mut script, goal, no_heal, 1_000_000, |_| {}).unwrap()
+            };
+            for (frames, fought) in [
+                (vec![], 0),
+                (fight.clone(), 1),
+                (vec![talk.clone(); 5], 0),
+                (vec![fainted.clone(); 5], 0),
+            ] {
+                let report = run(frames, &base);
+                assert_eq!(report.stop_reason, reason);
+                assert_eq!((report.battles, report.fled), (fought, fought));
+                assert!(report.on_map && report.handback().is_none());
+            }
+            // What does not end is the player's, and is not saved.
+            for rest in [&talk, &fainted] {
+                let report = run(vec![], rest);
+                assert_eq!(report.handback(), Some(reason));
+                assert!(!report.on_map && report.frames >= FINISH_FRAMES);
+                assert!(report.frames < 2 * FINISH_FRAMES);
+            }
+        }
     }
 
     #[test]

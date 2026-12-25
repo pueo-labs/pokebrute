@@ -153,10 +153,10 @@ fn run(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
                 std::process::exit(code);
             }
         }
-        "grind" => grind(&options)?,
+        "grind" => grind(&options, &std::env::current_exe()?)?,
         "hunt" => hunt(&options)?,
         "reach" => reach(&options)?,
-        "travel" => travel(&options)?,
+        "travel" => travel(&options, &std::env::current_exe()?)?,
         #[cfg(feature = "desktop")]
         "play" => match (options.get("--session"), options.get("--sessions")) {
             (Some(_), Some(_)) => {
@@ -501,7 +501,7 @@ this engine, which says nothing about the proof.",
     },
     CommandSpec {
         name: "grind",
-        usage: "Usage: pokebrute grind --session DIRECTORY --target-level N [options]\n  --session DIRECTORY  Red, Blue, or Yellow session to continue. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --target-level N  Party-lead level to reach. Required.\n  --heal-below PERCENT  Heal below this HP percent. Default: 40.\n  --heal-at PLACE  auto, home, or center. Default: auto.\n  --wild POLICY  fight, flee, or catch. Default: fight.\n  --max-battles N  Stop after this many battles. Default: 100.\n  --save  Save in the game afterwards. Default: off. Also accepts true.\n    Nothing is saved when the controller comes back in a\n    battle or a prompt.\nLocal scripted co-player raising the party lead on Route 1.\nauto heals at the Viridian Pokemon Center once the save has been to\nViridian City, and with Mom until then.\nThe controller comes back when the lead faints, a move that does not\nfit is offered, or a catch cannot be made. \"handback\" then says why.",
+        usage: "Usage: pokebrute grind --session DIRECTORY --target-level N [options]\n  --session DIRECTORY  Red, Blue, or Yellow session to continue. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --target-level N  Party-lead level to reach. Required.\n  --heal-below PERCENT  Heal below this HP percent. Default: 40.\n  --heal-at PLACE  auto, home, or center. Default: auto.\n  --wild POLICY  fight, flee, or catch. Default: fight.\n  --max-battles N  Stop after this many battles. Default: 100.\n  --save  Save in the game afterwards. Default: off. Also accepts true.\n    Nothing is saved when the controller comes back.\nLocal scripted co-player raising the party lead on Route 1.\nauto heals at the Viridian Pokemon Center once the save has been to\nViridian City, and with Mom until then.\nA battle or text that is open when the run is over is played to its\nend first, which can be one battle more than --max-battles.\nThe controller comes back when the lead faints, a move that does not\nfit is offered, a catch cannot be made, or what is open does not end.\n\"handback\" then says why.",
         options: &[
             value("--session"),
             value("--backend"),
@@ -2240,7 +2240,7 @@ fn backend(options: &BTreeMap<String, String>) -> Result<PathBuf> {
 /// to a target level on Route 1, healing with Mom or at the Viridian Pokemon
 /// Center. Supports saves in Pallet
 /// Town, Red's house, Oak's lab, or Route 1. With --save, saves in game afterward.
-fn grind(options: &BTreeMap<String, String>) -> Result<()> {
+fn grind(options: &BTreeMap<String, String>, program: &Path) -> Result<()> {
     require_yellow(Path::new(
         options.get("--session").ok_or("Missing --session")?,
     ))?;
@@ -2271,9 +2271,9 @@ fn grind(options: &BTreeMap<String, String>) -> Result<()> {
         return Err("--heal-below must be from 0 to 100".into());
     }
     let save = options.contains_key("--save");
-    let before = session::Session::open(directory)?.revision();
-    let mut client = Client::spawn_headless(&std::env::current_exe()?, directory, &backend)?;
+    let mut client = Client::spawn_headless(program, directory, &backend)?;
     let mut driver = WorkerDriver::start(&mut client)?;
+    let before = driver.client.revision();
     routine::continue_saved_game(&mut driver, 6000)?;
     grind::to_route_1(&mut driver)?;
     let mut last = None;
@@ -2310,9 +2310,7 @@ fn grind(options: &BTreeMap<String, String>) -> Result<()> {
         None
     };
     let stopped = client.stop();
-    // Gone, so that the session can be read.
-    drop(client);
-    let kept = kept.after_stop(before, published(directory));
+    let kept = kept.after_stop(before, client.revision());
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
@@ -2340,36 +2338,31 @@ struct Kept {
 }
 
 impl Kept {
-    /// Correct this by the session's newest revision after the worker
-    /// stopped. A worker publishes the game's save as it stops, so a save
-    /// that could not be confirmed may be in the session after all.
-    fn after_stop(mut self, before: u64, after: Option<u64>) -> Self {
+    /// Correct this by the session's newest revision in the worker's first
+    /// reply and in its answer to the stop. A worker publishes the game's
+    /// save as it stops, so a save that could not be confirmed may be in the
+    /// session after all.
+    fn after_stop(mut self, before: Option<u64>, after: Option<u64>) -> Self {
         if self.saved {
             return self;
         }
-        match (after, &self.error) {
-            (Some(after), _) if after > before => {
+        match (before, after, &self.error) {
+            (Some(before), Some(after), _) if after > before => {
                 self.saved = true;
                 self.not_saved = None;
                 self.error = self.error.map(|error| {
                     format!("The progress is saved in the session as revision {after}, which was published as the worker stopped. Before that: {error}")
                 });
             }
-            (None, Some(error)) => {
+            (_, None, Some(error)) => {
                 self.not_saved = Some(format!(
-                    "{error}. Whether it was published as the worker stopped could not be read"
+                    "{error}. The worker did not say whether it was published as it stopped"
                 ));
             }
             _ => {}
         }
         self
     }
-}
-
-/// The session's newest revision, 0 for the save it started from.
-fn published(directory: &Path) -> Option<u64> {
-    let session = session::Session::open(directory).ok()?;
-    Some(session.revision())
 }
 
 /// Save the game a co-play command played, unless it gave the controller
@@ -2404,7 +2397,7 @@ fn save_after_play(asked: bool, ended: Option<&str>, save: impl FnOnce() -> Resu
 
 /// Local scripted co-play: continue the saved Yellow game and walk one
 /// segment between Route 1, Viridian City, and its Pokemon Center.
-fn travel(options: &BTreeMap<String, String>) -> Result<()> {
+fn travel(options: &BTreeMap<String, String>, program: &Path) -> Result<()> {
     use pokebrute::{
         client::Client,
         journey::{self, Walked, Wild},
@@ -2420,9 +2413,9 @@ fn travel(options: &BTreeMap<String, String>) -> Result<()> {
     let wild = get("--wild").map_or(Ok(Wild::Flee), Wild::parse)?;
     let save = options.contains_key("--save");
     let backend = backend(options)?;
-    let before = session::Session::open(directory)?.revision();
-    let mut client = Client::spawn_headless(&std::env::current_exe()?, directory, &backend)?;
+    let mut client = Client::spawn_headless(program, directory, &backend)?;
     let mut driver = WorkerDriver::start(&mut client)?;
+    let before = driver.client.revision();
     fn go(driver: &mut impl routine::Driver, to: &str, wild: Wild) -> Result<Walked> {
         routine::continue_saved_game(driver, 6000)?;
         match to {
@@ -2451,8 +2444,7 @@ fn travel(options: &BTreeMap<String, String>) -> Result<()> {
     // A handback leaves a battle or a prompt open, and that is not saved.
     let kept = save_after_play(save, handback, || driver.save_and_confirm().map(drop));
     let stopped = client.stop();
-    drop(client);
-    let kept = kept.after_stop(before, published(directory));
+    let kept = kept.after_stop(before, client.revision());
     let location = observation.location.as_ref();
     let lead = observation.party.as_ref().and_then(|party| party.first());
     println!(
@@ -3659,7 +3651,7 @@ mod tests {
     #[test]
     fn a_save_published_by_the_stop_is_reported_as_saved() {
         let failed = || save_after_play(true, None, || Err("too slow".into()));
-        let kept = failed().after_stop(3, Some(4));
+        let kept = failed().after_stop(Some(3), Some(4));
         assert!(kept.saved && kept.not_saved.is_none());
         let error = kept.error.unwrap();
         assert!(
@@ -3667,17 +3659,81 @@ mod tests {
             "{error}"
         );
         assert!(error.contains("too slow"), "{error}");
-        assert_eq!(failed().after_stop(3, Some(3)), failed());
-        let kept = failed().after_stop(3, None);
+        assert_eq!(failed().after_stop(Some(3), Some(3)), failed());
+        let kept = failed().after_stop(Some(3), None);
         assert!(!kept.saved && kept.error == failed().error);
-        assert!(kept.not_saved.unwrap().contains("could not be read"));
+        assert!(kept.not_saved.unwrap().contains("did not say"));
         // Nothing was asked for, and the game's save changed all the same.
         let unasked = || save_after_play(false, None, || Ok(()));
-        let kept = unasked().after_stop(0, Some(1));
+        let kept = unasked().after_stop(Some(0), Some(1));
         assert!(kept.saved && kept.not_saved.is_none() && kept.error.is_none());
-        assert_eq!(unasked().after_stop(1, Some(1)), unasked());
+        assert_eq!(unasked().after_stop(Some(1), Some(1)), unasked());
         let saved = || save_after_play(true, None, || Ok(()));
-        assert_eq!(saved().after_stop(1, Some(2)), saved());
+        assert_eq!(saved().after_stop(Some(1), Some(2)), saved());
+    }
+
+    /// The commands themselves on the real Yellow ROM. A script stands between
+    /// them and the real worker: after the first flush a file takes the place
+    /// of the revision store, so that publishing fails, and it is gone again
+    /// when the worker is told to stop.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "Requires the private Yellow fixtures, the native bridge, and a built pokebrute; see docs/development.md"]
+    fn a_save_that_only_the_stop_publishes_is_told_by_grind_and_travel() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let built = |name: &str, fallback: &str| {
+            std::env::var_os(name).map_or_else(|| root.join(fallback), std::path::PathBuf::from)
+        };
+        let backend = built("POKEBRUTE_BACKEND", "build/native/libpokebrute_runtime.so");
+        let program = built("POKEBRUTE_PROGRAM", "target/release/pokebrute");
+        let fixtures = root.join(".local/fixtures/yellow");
+        let scratch = std::env::temp_dir().join(format!("pokebrute-late-{}", std::process::id()));
+        let session = session::prepare(
+            &fixtures.join("yellow.gb"),
+            Some(&fixtures.join("progress.sav")),
+            &scratch,
+        )
+        .unwrap();
+        let proxy = scratch.join("worker.sh");
+        let script = format!(
+            r#"#!/bin/sh
+blocked=
+while IFS= read -r line; do
+  case "$line" in
+    *Flush*) [ "$blocked" ] || {{ mv '{store}' '{store}.kept'; : > '{store}'; blocked=1; }} ;;
+    *Stop*) rm '{store}'; mv '{store}.kept' '{store}'; printf '%s\n' "$line"; exit ;;
+  esac
+  printf '%s\n' "$line"
+done | '{program}' "$@"
+"#,
+            store = session.join("revisions").display(),
+            program = program.display(),
+        );
+        fs::write(&proxy, script).unwrap();
+        fs::set_permissions(&proxy, fs::Permissions::from_mode(0o700)).unwrap();
+        let options = |more: [&str; 2]| {
+            BTreeMap::from(
+                [
+                    ("--session", session.to_str().unwrap()),
+                    ("--backend", backend.to_str().unwrap()),
+                    ("--save", "true"),
+                    (more[0], more[1]),
+                ]
+                .map(|(name, value)| (name.to_owned(), value.to_owned())),
+            )
+        };
+        let told = |ended: Result<()>, revision| {
+            let error = ended.unwrap_err().to_string();
+            let saved = format!("saved in the session as revision {revision},");
+            assert!(error.contains(&saved), "{error}");
+            let session = session::Session::open(&session).unwrap();
+            assert_eq!(session.revision(), revision);
+        };
+        // The grind ends on Route 1, where the walk can begin.
+        told(grind(&options(["--target-level", "1"]), &proxy), 1);
+        told(travel(&options(["--to", "viridian-city"]), &proxy), 2);
+        fs::remove_dir_all(&scratch).unwrap();
     }
 
     #[test]

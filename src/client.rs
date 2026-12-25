@@ -38,6 +38,8 @@ pub struct Client {
     opened: bool,
     /// A request got no reply.
     broken: bool,
+    /// The session's newest revision as the last reply stated it.
+    revision: Option<u64>,
     watchdog: Option<thread::JoinHandle<()>>,
 }
 
@@ -139,6 +141,7 @@ impl Client {
             running,
             opened: false,
             broken: false,
+            revision: None,
             watchdog: Some(watchdog),
         })
     }
@@ -146,6 +149,13 @@ impl Client {
     /// The session directory this worker owns.
     pub fn session(&self) -> &Path {
         &self.session
+    }
+
+    /// The session's newest revision when the worker last replied, or None
+    /// when the last request got no reply. The worker holds the session's
+    /// writer lock, so no other writer's save is counted.
+    pub fn revision(&self) -> Option<u64> {
+        self.revision
     }
 
     pub fn request(&mut self, command: Command) -> Result<Reply> {
@@ -186,6 +196,7 @@ impl Client {
         })();
         *self.pending.lock().unwrap() = None;
         self.broken |= result.is_err();
+        self.revision = result.as_ref().ok().map(|reply| reply.header.revision);
         let result = result.map_err(|error| self.ended(error));
         self.opened |= result.is_ok();
         result
