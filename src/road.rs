@@ -315,7 +315,7 @@ impl Losses {
 
     /// Read one observation. True when something was added to `log`; its
     /// frame is filled in by the caller.
-    fn see(&mut self, observation: &Observation) -> bool {
+    pub(crate) fn see(&mut self, observation: &Observation) -> bool {
         let before = self.log.len();
         let unread = observation.unknown.contains_key("battle");
         let battle = observation.battle.as_ref();

@@ -285,8 +285,25 @@ pub(crate) fn leg(
                 format!("Leg to {goal:?} did not finish: {}", describe(&observation)).into(),
             );
         }
+        let before_money = observation.player.as_ref().map(|player| player.money);
+        let before_pos = observation
+            .location
+            .as_ref()
+            .map(|location| (location.x, location.y));
+        let was_battle = observation.scene == Scene::Battle || observation.battle.is_some();
         let cleared = clear(driver, SCENE_BUDGET)?;
-        if walk::map_key(&cleared) != Some(map) {
+        let poorer = matches!(
+            (before_money, cleared.player.as_ref()),
+            (Some(before), Some(player)) if player.money < before
+        );
+        let sent_back = was_battle
+            && matches!(
+                (before_pos, cleared.location.as_ref()),
+                (Some((bx, by)), Some(after)) if bx.abs_diff(after.x) > 1 || by.abs_diff(after.y) > 1
+            );
+        // Stop on a same-map blackout so the caller re-evaluates its plan
+        // (for example, healing or training after losing to the Azalea rival).
+        if walk::map_key(&cleared) != Some(map) || poorer || sent_back {
             return Ok(cleared);
         }
     }

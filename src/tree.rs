@@ -286,6 +286,49 @@ fn talk_facing(
     Err(failure.unwrap_or_else(|| format!("No side of {target:?} to stand on").into()))
 }
 
+/// Watches every observation inside one hop so multiple same-map blackouts
+/// (such as repeated losses to the Azalea rival) are all counted instead of
+/// collapsed into one.
+struct CountBlackouts<'a, D> {
+    inner: &'a mut D,
+    losses: road::Losses,
+    blackouts: u32,
+}
+
+impl<'a, D: Driver> CountBlackouts<'a, D> {
+    fn new(inner: &'a mut D, start: &Observation) -> Self {
+        let mut losses = road::Losses::default();
+        losses.see(start);
+        Self {
+            inner,
+            losses,
+            blackouts: 0,
+        }
+    }
+}
+
+impl<D: Driver> Driver for CountBlackouts<'_, D> {
+    fn run(&mut self, segments: &[Segment]) -> Result<Observation> {
+        let observation = self.inner.run(segments)?;
+        let before = self.losses.blackouts;
+        self.losses.see(&observation);
+        self.blackouts += self.losses.blackouts - before;
+        Ok(observation)
+    }
+
+    fn frames(&self) -> u64 {
+        self.inner.frames()
+    }
+
+    fn sampled(&self) -> &[u8] {
+        self.inner.sampled()
+    }
+
+    fn flee_below_percent(&self) -> u8 {
+        self.inner.flee_below_percent()
+    }
+}
+
 /// Walk to `tile`, then step through the warp beside it. In a cave that
 /// last step can start a wild battle, which is cleared before the next try.
 pub(crate) fn exit(
@@ -297,15 +340,22 @@ pub(crate) fn exit(
     let mut failure = None;
     for _ in 0..4 {
         let beside = leg(driver, map, Goal::Tile(tile.0, tile.1), &[])?;
-        if walk::map_key(&beside) != Some(map) {
+        if walk::map_key(&beside) != Some(map)
+            || at(&beside) != Some((i32::from(tile.0), i32::from(tile.1)))
+        {
             return Ok(beside);
         }
         match through(driver, map, keys) {
             Ok(observation) => return Ok(observation),
             Err(error) => {
                 failure = Some(error);
+                let before_money = beside.player.as_ref().map(|player| player.money);
                 let observation = clear(driver, SCENE_BUDGET)?;
-                if walk::map_key(&observation) != Some(map) {
+                let poorer = matches!(
+                    (before_money, observation.player.as_ref()),
+                    (Some(before), Some(player)) if player.money < before
+                );
+                if walk::map_key(&observation) != Some(map) || poorer {
                     return Ok(observation);
                 }
             }
@@ -763,22 +813,21 @@ pub fn learn_headbutt_with<D: Driver>(driver: &mut D, trip: &mut Trip<'_, D>) ->
         }
         road.hops += 1;
         let money = observation.player.as_ref().map(|player| player.money);
-        observation = hop(
-            &mut Careful::new(driver, &trip.settings),
-            &maps,
-            here,
-            observation,
-            road,
-            &trip.settings,
-        )?;
+        let mut careful = Careful::new(driver, &trip.settings);
+        let mut watched = CountBlackouts::new(&mut careful, &observation);
+        observation = hop(&mut watched, &maps, here, observation, road, &trip.settings)?;
         if observation.scene != Scene::Overworld
             || observation.story.is_none()
             || observation.player.is_none()
             || observation.party.is_none()
         {
-            observation = clear(&mut Careful::new(driver, &trip.settings), SCENE_BUDGET)?;
+            observation = clear(&mut watched, SCENE_BUDGET)?;
         }
-        if whited_out(&maps, here, money, &observation) {
+        let blackouts =
+            watched
+                .blackouts
+                .max(u32::from(whited_out(&maps, here, money, &observation)));
+        for _ in 0..blackouts {
             road.blacked_out(&observation)?;
         }
         hopped!(trip, driver, observation);
@@ -1331,6 +1380,61 @@ mod tests {
         assert_eq!(memory.stage(), Stage::Headbutt);
         assert_eq!(memory.tree.hops, 1);
         assert_eq!((memory.tree.blackouts, memory.tree.train_to), (1, 22));
+    }
+
+    #[test]
+    fn multiple_same_map_blackouts_in_one_hop_are_all_counted() {
+        let mut start = crystal("AZALEA_TOWN", 5, 10);
+        start.player.as_mut().unwrap().money = 1000;
+        let mut lost = battle(&start, mon(159, [0x11, 0x11], 40), &["▶FIGHT"]);
+        lost.game_id = Game::Crystal.id().into();
+        lost.location = start.location.clone();
+        lost.player = start.player.clone();
+        lost.story = start.story;
+        lost.battle.as_mut().unwrap().player.hp = 0;
+        lost.party.as_mut().unwrap()[0].hp = 0;
+        let mut after_first = crystal("AZALEA_TOWN", 15, 10);
+        after_first.player.as_mut().unwrap().money = 500;
+        let mut lost_again = lost.clone();
+        lost_again.player.as_mut().unwrap().money = 500;
+        let mut after_second = crystal("AZALEA_TOWN", 15, 10);
+        after_second.player.as_mut().unwrap().money = 250;
+        let mut script = Script::new(
+            vec![lost, after_first.clone(), lost_again, after_second.clone()],
+            after_second,
+        );
+        let mut watched = CountBlackouts::new(&mut script, &start);
+        for _ in 0..4 {
+            watched.run(&[Segment { keys: 0, frames: 2 }]).unwrap();
+        }
+        assert_eq!(watched.blackouts, 2);
+        let mut road = Road::default();
+        for _ in 0..watched.blackouts {
+            road.blacked_out(&after_first).unwrap();
+        }
+        assert_eq!((road.blackouts, road.train_to), (2, 22));
+    }
+
+    #[test]
+    fn a_same_map_blackout_stops_a_leg_immediately() {
+        let mut town = crystal("AZALEA_TOWN", 5, 10);
+        town.player.as_mut().unwrap().money = 1000;
+        let mut area = vec![".".repeat(30); 30];
+        area[16].replace_range(9..14, ".....");
+        town.area = Some(area.clone());
+        let mut in_battle = battle(&town, mon(159, [0x11, 0x11], 40), &["▶FIGHT"]);
+        in_battle.game_id = Game::Crystal.id().into();
+        in_battle.location = town.location.clone();
+        in_battle.player = town.player.clone();
+        in_battle.area = Some(area.clone());
+        let mut respawned = crystal("AZALEA_TOWN", 15, 10);
+        respawned.player.as_mut().unwrap().money = 500;
+        respawned.area = Some(area);
+        let mut script = Script::new(vec![in_battle, respawned.clone()], respawned);
+        let maps = Maps::new().unwrap();
+        let after = leg(&mut script, maps.azalea, Goal::Tile(3, 10), &[]).unwrap();
+        assert_eq!(at(&after), Some((15, 10)));
+        assert_eq!(after.player.unwrap().money, 500);
     }
 
     #[test]
