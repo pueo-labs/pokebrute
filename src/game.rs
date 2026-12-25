@@ -3,6 +3,8 @@ use crate::Result;
 mod battle_tables;
 pub mod collection;
 pub mod crystal_care;
+pub mod crystal_facts;
+pub mod crystal_prompts;
 pub mod gen3;
 pub mod leafgreen;
 mod method_tables;

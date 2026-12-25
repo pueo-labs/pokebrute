@@ -680,6 +680,59 @@ pub fn observe(
     );
     let facing = stable(&mut unknown, "facing", facing(previous), facing(current));
     let story = stable(&mut unknown, "story", story(previous), story(current));
+    let story_facts = super::crystal_facts::read_story_facts(previous, current);
+    if story_facts.flags.len() < super::crystal_facts::CRYSTAL_FLAGS.len() {
+        unknown.insert(
+            "story_facts.flags".into(),
+            "one or more story flags changed between frames".into(),
+        );
+    }
+    if story_facts.johto_badges.is_none() {
+        unknown.insert(
+            "story_facts.johto_badges".into(),
+            "changed between frames".into(),
+        );
+    }
+    if story_facts.kanto_badges.is_none() {
+        unknown.insert(
+            "story_facts.kanto_badges".into(),
+            "changed between frames".into(),
+        );
+    }
+    if story_facts.pokegear_flags.is_none() {
+        unknown.insert(
+            "story_facts.pokegear_flags".into(),
+            "changed between frames".into(),
+        );
+    }
+    if story_facts.indigo_fly_unlocked.is_none() {
+        unknown.insert(
+            "story_facts.indigo_fly_unlocked".into(),
+            "changed between frames".into(),
+        );
+    }
+    if story_facts.weekday.is_none() {
+        unknown.insert(
+            "story_facts.weekday".into(),
+            "invalid or changed weekday".into(),
+        );
+    }
+    let pockets = super::crystal_facts::read_pockets(previous, current);
+    for (name, present) in [
+        ("pockets.items", pockets.items.is_some()),
+        ("pockets.key_items", pockets.key_items.is_some()),
+        ("pockets.balls", pockets.balls.is_some()),
+        ("pockets.tm_hms", pockets.tm_hms.is_some()),
+    ] {
+        if !present {
+            unknown.insert(
+                name.into(),
+                "pocket failed checks or changed between frames".into(),
+            );
+        }
+    }
+    let story_facts = Some(story_facts);
+    let pockets = Some(pockets);
     let area = match (scene, rom) {
         (Scene::Overworld, Some(rom)) => area(current, rom),
         _ => None,
@@ -720,6 +773,8 @@ pub fn observe(
         fish_swarm,
         facing,
         story,
+        story_facts,
+        pockets,
     }
 }
 
@@ -1167,6 +1222,25 @@ mod tests {
             }
         );
         assert_eq!(story(&snapshot(|_| {})).unwrap(), Story::default());
+        // Disagreement across frames records unknown entries for pokegear,
+        // indigo fly unlock, and torn story flags.
+        let before = snapshot(|_| {});
+        let after = snapshot(|set| {
+            set(EVENT_FLAGS + 3, &[0x80]);
+            set(super::super::crystal_facts::POKEGEAR_FLAGS_ADDR, &[0x02]);
+            set(
+                super::super::crystal_facts::VISITED_SPAWNS_ADDR + 1,
+                &[1 << 5],
+            );
+        });
+        let split = observe(None, &before, &after, 1);
+        assert!(split.unknown.contains_key("story_facts.flags"));
+        assert!(split.unknown.contains_key("story_facts.pokegear_flags"));
+        assert!(
+            split
+                .unknown
+                .contains_key("story_facts.indigo_fly_unlocked")
+        );
     }
 
     #[test]
