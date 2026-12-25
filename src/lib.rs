@@ -23,6 +23,7 @@ pub mod probe;
 pub mod prompt;
 pub mod proof;
 pub mod protocol;
+pub mod puzzle;
 pub mod reach;
 pub mod replay;
 pub mod road;
