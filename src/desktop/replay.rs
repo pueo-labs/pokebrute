@@ -5,10 +5,12 @@ use super::{audio, theme};
 use crate::{find::Bridge, runtime::Runtime};
 use pokebrute::{
     Result,
+    flash::FlashLimiter,
     game::{self, Game},
     proof::{self, Check, Inputs, Proof},
     replay::{Marker, PlaybackMode, ReplaySession, ReplaySpeed, status_caption},
     session::evidence,
+    takeover::{TakeoverSession, owner_badge},
 };
 use slint::{
     CloseRequestResponse, ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, Timer,
@@ -44,6 +46,10 @@ slint::slint! {
         in property <int> screen-height: 144;
         in property <bool> paused: false;
         in property <bool> finished: false;
+        in property <bool> taken-over: false;
+        in property <bool> flash-limiter-enabled: true;
+        in property <bool> reduced-motion: false;
+        in property <bool> clean-capture: false;
         in property <string> speed-text: "1x";
         in property <float> progress: 0;
         in property <[MarkerItem]> markers;
@@ -51,17 +57,36 @@ slint::slint! {
         callback toggle-pause();
         callback cycle-speed();
         callback jump-marker(int);
+        callback takeover-key();
+        callback hand-back();
+        callback game-key(int, bool);
+        callback toggle-flash-limiter();
+        callback toggle-reduced-motion();
+        callback toggle-clean-capture();
         callback focus-player();
 
         focus-player => { player-input.focus(); }
         init => { Palette.color-scheme = ColorScheme.dark; }
 
-        VerticalLayout {
-            padding: 16px; spacing: 12px;
+        function gb-key-code(text: string) -> int {
+            if text == Key.UpArrow { return 64; }
+            if text == Key.DownArrow { return 128; }
+            if text == Key.LeftArrow { return 32; }
+            if text == Key.RightArrow { return 16; }
+            if text == "z" || text == "Z" { return 1; }
+            if text == "x" || text == "X" { return 2; }
+            if text == Key.Return { return 8; }
+            if text == " " { return 4; }
+            return 0;
+        }
 
-            HorizontalLayout {
+        VerticalLayout {
+            padding: root.clean-capture ? 0px : 16px;
+            spacing: root.clean-capture ? 0px : 12px;
+
+            if !root.clean-capture: HorizontalLayout {
                 height: 44px; spacing: 12px;
-                Rectangle { width: 4px; background: #6e9fd4; border-radius: 2px; }
+                Rectangle { width: 4px; background: root.taken-over ? #e5c15b : #6e9fd4; border-radius: 2px; }
                 VerticalLayout {
                     alignment: center; horizontal-stretch: 1;
                     Text {
@@ -77,35 +102,56 @@ slint::slint! {
                     alignment: center;
                     Rectangle {
                         width: 112px; height: 32px; border-radius: 16px;
-                        background: #1a2d44; border-width: 1px; border-color: #6e9fd4;
+                        background: root.taken-over ? #3a3219 : #1a2d44;
+                        border-width: 1px;
+                        border-color: root.taken-over ? #e5c15b : #6e9fd4;
                         accessible-role: text;
                         accessible-label: "Playback mode: " + root.mode-badge;
                         Text {
-                            text: root.mode-badge; color: #e4f0fb;
+                            text: root.mode-badge;
+                            color: root.taken-over ? #f1d98a : #e4f0fb;
                             font-size: 13px; font-weight: 700; letter-spacing: 1px;
                             horizontal-alignment: center; vertical-alignment: center;
                         }
                     }
                 }
-                Button {
+                if root.taken-over: Button {
+                    text: "Hand back"; width: 96px;
+                    clicked => { root.hand-back(); root.focus-player(); }
+                }
+                if !root.taken-over: Button {
                     text: root.paused ? "Resume" : "Pause"; width: 92px;
                     enabled: root.error-text == "";
                     clicked => { root.toggle-pause(); root.focus-player(); }
                 }
-                Button {
+                if !root.taken-over: Button {
                     text: root.speed-text; width: 64px;
                     accessible-label: "Replay speed. Faster speeds mute audio.";
                     enabled: root.error-text == "";
                     clicked => { root.cycle-speed(); root.focus-player(); }
                 }
+                Button {
+                    text: root.flash-limiter-enabled ? "Flash: On" : "Flash: Off"; width: 88px;
+                    clicked => { root.toggle-flash-limiter(); root.focus-player(); }
+                }
+                Button {
+                    text: root.reduced-motion ? "Motion: Low" : "Motion: Std"; width: 98px;
+                    clicked => { root.toggle-reduced-motion(); root.focus-player(); }
+                }
+                Button {
+                    text: "1080p"; width: 64px;
+                    accessible-label: "Chrome-free 1080p local window. Connects to nothing.";
+                    clicked => { root.toggle-clean-capture(); root.focus-player(); }
+                }
             }
 
             Rectangle {
                 vertical-stretch: 1; background: #070b0c;
-                border-radius: 10px; border-width: 1px; border-color: #283538;
+                border-radius: root.clean-capture ? 0px : 10px;
+                border-width: root.clean-capture ? 0px : 1px; border-color: #283538;
                 player-input := FocusScope {
                     accessible-role: groupbox;
-                    accessible-label: "Replay screen. Space pauses or resumes; S changes speed. Game inputs are ignored.";
+                    accessible-label: "Replay screen. Press T to take over on the displayed frame. Game keys do nothing before T.";
                     property <int> scale: max(
                         1,
                         min(
@@ -117,6 +163,21 @@ slint::slint! {
                         if event.modifiers.control || event.modifiers.alt || event.modifiers.meta {
                             return reject;
                         }
+                        if event.text == Key.Escape && root.clean-capture {
+                            root.toggle-clean-capture();
+                            return accept;
+                        }
+                        if event.text == "t" || event.text == "T" {
+                            root.takeover-key();
+                            return accept;
+                        }
+                        if root.taken-over {
+                            let code = root.gb-key-code(event.text);
+                            if code != 0 {
+                                root.game-key(code, true);
+                                return accept;
+                            }
+                        }
                         if event.text == " " {
                             root.toggle-pause();
                             return accept;
@@ -124,6 +185,16 @@ slint::slint! {
                         if event.text == "s" || event.text == "S" {
                             root.cycle-speed();
                             return accept;
+                        }
+                        return reject;
+                    }
+                    key-released(event) => {
+                        if root.taken-over {
+                            let code = root.gb-key-code(event.text);
+                            if code != 0 {
+                                root.game-key(code, false);
+                                return accept;
+                            }
                         }
                         return reject;
                     }
@@ -153,7 +224,7 @@ slint::slint! {
                 }
             }
 
-            Rectangle {
+            if !root.clean-capture: Rectangle {
                 height: 6px; border-radius: 3px; background: #2a383b;
                 Rectangle {
                     x: 0; y: 0; height: parent.height; border-radius: 3px;
@@ -162,7 +233,7 @@ slint::slint! {
                 }
             }
 
-            HorizontalLayout {
+            if !root.clean-capture: HorizontalLayout {
                 spacing: 8px;
                 Text {
                     text: "Jump to:"; color: #8fa1a2;
@@ -252,12 +323,52 @@ struct Shared {
     speed: ReplaySpeed,
     closed: bool,
     jump_to: Option<u64>,
+    taken_over: bool,
+    takeover_requested: bool,
+    hand_back_requested: bool,
+    manual_keys: u8,
+    manual_logged_frames: u64,
     pixels: Option<Vec<u8>>,
     frame: u64,
     total_frames: u64,
     finished: bool,
     note: String,
     error: Option<String>,
+    flash_limiter: FlashLimiter,
+    reduced_motion: bool,
+    clean_capture: bool,
+    render_clock: Instant,
+}
+
+fn handle_replay_takeover(state: &mut Shared) {
+    if !state.taken_over {
+        state.taken_over = true;
+        state.takeover_requested = true;
+        state.hand_back_requested = false;
+        state.manual_keys = 0;
+        state.paused = true;
+    }
+}
+
+fn handle_replay_hand_back(state: &mut Shared) {
+    if state.taken_over {
+        state.taken_over = false;
+        state.hand_back_requested = true;
+        state.takeover_requested = false;
+        state.manual_keys = 0;
+    }
+}
+
+fn handle_replay_game_key(state: &mut Shared, keys: i32, down: bool) {
+    // Per #156: game keys do nothing before T takes over.
+    if !state.taken_over {
+        return;
+    }
+    if down {
+        state.manual_keys |= keys as u8;
+    } else {
+        state.manual_keys &= !(keys as u8);
+    }
 }
 
 const FRAME_STEP: Duration = Duration::from_micros(16_667);
@@ -302,12 +413,21 @@ pub fn run(proof_dir: &Path, rom_path: &Path, backend: &Path) -> Result<()> {
         speed: ReplaySpeed::X1,
         closed: false,
         jump_to: None,
+        taken_over: false,
+        takeover_requested: false,
+        hand_back_requested: false,
+        manual_keys: 0,
+        manual_logged_frames: 0,
         pixels: None,
         frame: 0,
         total_frames: loaded.proof.frames,
         finished: false,
         note: initial_note,
         error: None,
+        flash_limiter: FlashLimiter::new(),
+        reduced_motion: false,
+        clean_capture: false,
+        render_clock: Instant::now(),
     }));
 
     {
@@ -334,6 +454,62 @@ pub fn run(proof_dir: &Path, rom_path: &Path, backend: &Path) -> Result<()> {
             if frame >= 0 {
                 state.jump_to = Some(frame as u64);
                 state.finished = false;
+            }
+        });
+    }
+    {
+        let shared = Arc::clone(&shared);
+        app.on_takeover_key(move || {
+            handle_replay_takeover(&mut shared.lock().unwrap());
+        });
+    }
+    {
+        let shared = Arc::clone(&shared);
+        app.on_hand_back(move || {
+            handle_replay_hand_back(&mut shared.lock().unwrap());
+        });
+    }
+    {
+        let shared = Arc::clone(&shared);
+        app.on_game_key(move |keys, down| {
+            handle_replay_game_key(&mut shared.lock().unwrap(), keys, down);
+        });
+    }
+    {
+        let shared = Arc::clone(&shared);
+        app.on_toggle_flash_limiter(move || {
+            let mut state = shared.lock().unwrap();
+            let next = !state.flash_limiter.enabled();
+            state.flash_limiter.set_enabled(next);
+        });
+    }
+    {
+        let shared = Arc::clone(&shared);
+        app.on_toggle_reduced_motion(move || {
+            let mut state = shared.lock().unwrap();
+            let reduced = !state.reduced_motion;
+            state.reduced_motion = reduced;
+            state.flash_limiter.set_reduced_motion(reduced);
+        });
+    }
+    {
+        let weak = app.as_weak();
+        let shared = Arc::clone(&shared);
+        app.on_toggle_clean_capture(move || {
+            let clean = {
+                let mut state = shared.lock().unwrap();
+                state.clean_capture = !state.clean_capture;
+                state.clean_capture
+            };
+            if let Some(app) = weak.upgrade() {
+                app.set_clean_capture(clean);
+                let (w, h) = if clean {
+                    (1920u32, 1080u32)
+                } else {
+                    (960u32, 680u32)
+                };
+                app.window()
+                    .set_size(slint::LogicalSize::new(w as f32, h as f32));
             }
         });
     }
@@ -366,12 +542,23 @@ pub fn run(proof_dir: &Path, rom_path: &Path, backend: &Path) -> Result<()> {
                 return;
             };
             let mut state = shared.lock().unwrap();
-            let pixels = state.pixels.take();
+            let mut pixels = state.pixels.take();
+            let ts_ms = state.render_clock.elapsed().as_millis() as u64;
+            if let Some(frame_buf) = pixels.as_mut() {
+                state
+                    .flash_limiter
+                    .process(frame_buf, screen_w as u32, screen_h as u32, ts_ms);
+            }
             let paused = state.paused;
             let speed = state.speed;
             let frame = state.frame;
             let total = state.total_frames;
             let finished = state.finished;
+            let taken_over = state.taken_over;
+            let manual_frames = state.manual_logged_frames;
+            let flash_on = state.flash_limiter.enabled();
+            let reduced = state.reduced_motion;
+            let clean = state.clean_capture;
             let note = state.note.clone();
             let error = state.error.clone();
             drop(state);
@@ -386,8 +573,20 @@ pub fn run(proof_dir: &Path, rom_path: &Path, backend: &Path) -> Result<()> {
             }
             app.set_paused(paused);
             app.set_finished(finished);
+            app.set_taken_over(taken_over);
+            app.set_flash_limiter_enabled(flash_on);
+            app.set_reduced_motion(reduced);
+            app.set_clean_capture(clean);
+            app.set_mode_badge(owner_badge(taken_over).into());
             app.set_speed_text(speed.label().into());
-            app.set_status_caption(status_caption(speed, frame, total, None).into());
+            let caption = if taken_over {
+                format!(
+                    "YOU  |  Isolated branch at frame {frame} ({manual_frames} manual frames logged)"
+                )
+            } else {
+                status_caption(speed, frame, total, None)
+            };
+            app.set_status_caption(caption.into());
             app.set_progress(frame as f32 / total.max(1) as f32);
             app.set_note_text(note.into());
             if let Some(error) = error {
@@ -420,21 +619,97 @@ fn worker_loop(
         false,
     )?;
     let mut session = ReplaySession::new(runtime, &loaded.inputs, loaded.markers)?;
+    let mut active_takeover: Option<TakeoverSession<Runtime>> = None;
     let mut audio_on = false;
     let mut next_tick = Instant::now();
 
     loop {
-        let (closed, paused, speed, jump_to) = {
+        let (closed, paused, speed, jump_to, takeover_req, hand_back_req, manual_keys) = {
             let mut state = shared.lock().unwrap();
             (
                 state.closed,
                 state.paused,
                 state.speed,
                 state.jump_to.take(),
+                std::mem::take(&mut state.takeover_requested),
+                std::mem::take(&mut state.hand_back_requested),
+                state.manual_keys,
             )
         };
         if closed {
             break;
+        }
+
+        if takeover_req && active_takeover.is_none() {
+            if audio_on {
+                session.machine_mut().configure_audio(0)?;
+                audio_on = false;
+            }
+            if let Some((_, audio_sink)) = &sink {
+                audio_sink.clear();
+            }
+            let target_frame = session.frame();
+            let branch_runtime = Runtime::open(
+                backend,
+                loaded.game.platform(),
+                &loaded.rom,
+                &loaded.start,
+                false,
+            )?;
+            let (branch, pixels) = TakeoverSession::from_replay(
+                &mut session,
+                target_frame,
+                &loaded.inputs,
+                None,
+                branch_runtime,
+            )?;
+            active_takeover = Some(branch);
+            let mut state = shared.lock().unwrap();
+            state.manual_logged_frames = 0;
+            state.frame = target_frame;
+            state.note =
+                format!("Isolated branch from frame {target_frame}; parent recording untouched.");
+            if pixels.is_some() {
+                state.pixels = pixels;
+            }
+            next_tick = Instant::now() + FRAME_STEP;
+            continue;
+        }
+
+        if hand_back_req {
+            if let Some(branch) = active_takeover.take() {
+                let handoff = branch.hand_back()?;
+                let mut state = shared.lock().unwrap();
+                state.frame = session.frame();
+                state.note = format!(
+                    "Handed back ({} manual frames logged from frame {}). Parent replay unchanged.",
+                    handoff.manual_inputs.frames(),
+                    handoff.origin.parent_frame
+                );
+                state.paused = false;
+            }
+            next_tick = Instant::now() + FRAME_STEP;
+            continue;
+        }
+
+        if let Some(branch) = active_takeover.as_mut() {
+            let pixels = branch.play_manual(manual_keys, 1, true)?;
+            {
+                let mut state = shared.lock().unwrap();
+                state.frame = branch.frame();
+                state.manual_logged_frames = branch.manual_inputs().frames();
+                if pixels.is_some() {
+                    state.pixels = pixels;
+                }
+            }
+            let now = Instant::now();
+            if next_tick > now {
+                thread::sleep(next_tick - now);
+                next_tick += FRAME_STEP;
+            } else {
+                next_tick = now + FRAME_STEP;
+            }
+            continue;
         }
 
         if let Some(target) = jump_to {
@@ -509,6 +784,58 @@ fn worker_loop(
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn replay_ignores_game_keys_until_t_and_switches_owner_immediately() {
+        let mut shared = Shared {
+            paused: false,
+            speed: ReplaySpeed::X1,
+            closed: false,
+            jump_to: None,
+            taken_over: false,
+            takeover_requested: false,
+            hand_back_requested: false,
+            manual_keys: 0,
+            manual_logged_frames: 0,
+            pixels: None,
+            frame: 42,
+            total_frames: 100,
+            finished: false,
+            note: String::new(),
+            error: None,
+            flash_limiter: FlashLimiter::new(),
+            reduced_motion: false,
+            clean_capture: false,
+            render_clock: Instant::now(),
+        };
+        // Before T: every game key is ignored.
+        for key in [1, 2, 4, 8, 16, 32, 64, 128] {
+            handle_replay_game_key(&mut shared, key, true);
+        }
+        assert!(!shared.taken_over);
+        assert_eq!(shared.manual_keys, 0);
+        assert_eq!(owner_badge(shared.taken_over), "REPLAY");
+
+        // Pressing T switches owner badge to YOU immediately.
+        let started = Instant::now();
+        handle_replay_takeover(&mut shared);
+        assert!(shared.taken_over);
+        assert!(shared.takeover_requested);
+        assert_eq!(owner_badge(shared.taken_over), "YOU");
+        assert!(started.elapsed().as_millis() < 100);
+
+        // After T: game keys flow to the isolated branch.
+        handle_replay_game_key(&mut shared, 1, true);
+        assert_eq!(shared.manual_keys, 1);
+        handle_replay_game_key(&mut shared, 1, false);
+        assert_eq!(shared.manual_keys, 0);
+
+        // Handing back restores REPLAY badge and clears manual keys.
+        handle_replay_hand_back(&mut shared);
+        assert!(!shared.taken_over);
+        assert!(shared.hand_back_requested);
+        assert_eq!(owner_badge(shared.taken_over), "REPLAY");
+    }
 
     #[test]
     fn validate_replay_inputs_rejects_mismatched_rom_or_start_save() {
