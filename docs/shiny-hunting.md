@@ -58,7 +58,7 @@ Each attempt is cheaper than a player's because a worker does not reboot the gam
 
 Yellow from a new game, 12 workers, target `shiny:15,10,10,10`: 51,576 attempts in 3,132 s (16.5 per second, slower than Crystal because Oak's Pikachu scene runs about 1,840 frames before the DVs are set). Four Pikachu had Gen 2 shiny DVs, at attempts 82 (10/10/10/10), 25,408 (2/10/10/10), 33,844 (14/10/10/10), and 51,559 (15/10/10/10, the target). That last one is shiny with the best possible Attack once traded to Gold, Silver, or Crystal. Expected for that many attempts: 6.3 shinies and 0.8 at Attack 15.
 
-Yellow's dice look even: 35,681 distinct combinations, 15,895 repeats against 15,873 for fair dice (z 0.3), every DV's chi-square under the 5 percent line (13.5, 16.6, 17.7, 20.9), and no neighboring delays alike. The one uneven thing is which bytes follow each other, and it favors no shiny and no perfect roll ([the mathematics](mathematics.md)).
+Yellow's dice look even: 35,681 distinct combinations, 15,895 repeats against 15,873 for fair dice (z 0.3), every DV's chi-square under the 5 percent line (13.5, 16.6, 17.7, 20.9), and no neighboring delays alike. Two things are uneven: which bytes follow each other, which favors no shiny and no perfect roll, and equal rolls up to 64 waits apart, 246 where fair dice give 50, because attempts met the same moment again ([the mathematics](mathematics.md)).
 
 ## Are the dice fair?
 

@@ -1388,8 +1388,8 @@ impl DialoguePlan {
 /// The longest delay a search tries, which bounds a hunt that never meets
 /// its target. At 1 in 65,536 odds, a combination the game can roll is
 /// missed by this many independent rolls with a chance of about e^-76. The
-/// waits of one start are not independent, so a target still unmet here is
-/// one that this start does not give; another save can.
+/// waits of one start are not independent, so a target still unmet here may
+/// be one that this start does not give; another save may.
 pub const MAX_ATTEMPTS: u32 = 5_000_000;
 
 /// What a search needs from a worker beyond running input. `WorkerDriver`

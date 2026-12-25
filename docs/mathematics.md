@@ -13,12 +13,12 @@ The work was done in four parts, and a fifth pass recomputed the main results wi
 
 ## In short
 
-1. **Crystal's dice stutter.** The two bytes that make a starter's stats come up equal 1.73 times too often. That makes the shiny with 10 in everything about 1 in 37,800 instead of 1 in 65,536, and any shiny about 1 in 7,530 instead of 1 in 8,192.
+1. **Crystal's dice stutter.** The two bytes that make a starter's stats come up equal about 1.73 times as often as even dice give (measured, one save). That makes the shiny with 10 in everything about 1 in 37,800 instead of 1 in 65,536, and any shiny about 1 in 7,530 instead of 1 in 8,192 (computed from the byte counts; the shiny count itself cannot tell yet).
 2. **A shiny starter in Crystal is always a boy.** Female needs an Attack value of 0 or 1. Shiny needs at least 2.
 3. **LeafGreen has six perfect starters.** Among 4,294,967,296 states of its generator, six give 31 in every stat: three Modest, one Timid, one Calm, one Docile.
 4. **A save decides its own luck.** From one save, the same wait always gives the same Pokemon. Searching it again is a replay, not a second chance.
-5. **A potion beats a perfect roll.** In the early fights a good roll is worth about one level, and a Super Potion with a Berry two to four. Healing before Falkner may matter more than training.
-6. **Luck climbs like a staircase.** Keeping the best copy at each of 25 milestones gains five times as much as picking the best of as many whole runs.
+5. **A potion beats a perfect roll.** In the early fights a good roll is worth about one level, and a Super Potion with a Berry two to four. Healing before Falkner may matter more than training (model).
+6. **Luck climbs like a staircase.** Keeping the best copy at each of 25 milestones gains five times as much as picking the best of as many whole runs (exact for equal, independent stages whose luck adds up).
 
 ## 1. Crystal's dice
 
@@ -33,9 +33,9 @@ The second byte is the result. A starter calls it twice in a row: the first byte
 
     first byte - second byte = D + c
 
-where c is the carry out of the second addition. The bytes are equal when D + c is 0. That happens in two ways, not one: D = 0 with no carry, and D = 255 with a carry, which wraps around to 0. Every other difference has only one way. **Two doors lead to doubles.**
+where c is the carry out of the second addition. The bytes are equal when D + c is 0: either D = 0 with no carry, or D = 255 with a carry, which wraps around to 0. Every difference has two such ways, but the carry is likelier the larger D is. For most differences the two chances add up to one full share. At D = 0 there is almost never a carry, and at D = 255 almost always, so equal bytes get nearly two shares. **Two doors lead to doubles, and both stand open.**
 
-Counted over all 2^30 cases, with the 11 machine cycles between the routine's two clock readings, equal bytes should come up 1.826 times as often as with even dice (exact, for a random start). Each byte on its own stays even, which is why checking each stat separately never showed this.
+Counted over all 2^30 cases, with 11 machine cycles between the routine's two clock readings and no interrupt between them, equal bytes should come up 1.826 times as often as with even dice (exact for that model, averaged over random starts). Each byte on its own stays even, which is why checking each stat separately never showed this.
 
 ### The test
 
@@ -48,7 +48,7 @@ The prediction and its pass marks were [written down first](https://github.com/p
 | The other seven shinies | 224 | 223 | **223** | |
 | Any shiny | 256 | 281.5 | **277** | Too close to tell apart |
 
-The favour is real, and its size is **1.73, range 1.68 to 1.79**, not 1.83. An earlier 208,226 rolls gave 1.70, range 1.52 to 1.89. The missing part sits one step away: equal, or one apart, come up 2.990 times as often as even dice together, where 2.996 was predicted. Only the split between them is off, as if the two clock readings were about 17 cycles apart and not 11. Why is open.
+The favour is real, and in this save its size is **1.73, range 1.68 to 1.79** (95 percent), not 1.83. The range groups rolls by total wait, because they are not independent. That grouping was chosen after the data, and it is the cautious one: the planned grouping, by arrival, gives 1.71 to 1.76. An earlier 208,226 rolls gave 1.70, range 1.52 to 1.89. The missing part sits one step away: equal, or one apart, come up 2.990 times as often as even dice together, where 2.996 was predicted. Only the split between them is off, as if the two clock readings were about 17 cycles apart and not 11. A likely cause is in the game's code: an interrupt at the end of each visible screen line takes about 27 cycles, and sometimes it falls between the two readings. In a simulation with random timing it lowers 1.826 to 1.78, so it explains part of the gap. The rest is open.
 
 What follows (computed from those byte counts, not counted directly):
 
@@ -68,8 +68,8 @@ Older pages here said that Crystal favours some combinations, because hunts met 
 
 What repeats is the moment:
 
-- **Our own rhythm.** The first search pressed a button every 16 frames. Waiting 16 frames longer sometimes saved one press, so two attempts met the same moment of the same game. The first Cyndaquil hunt has 114 equal pairs at most 64 waits apart, where even dice give 9. The search in use since 2026-12-23 does not do this.
-- **The clock's carousel.** The clock is a 16-bit counter of cycles, and a frame is 70,224 of them. The two share a factor of 16, so the clock is back at the same point of a frame after 65,536 / 16 = 4,096 frames, 68.6 seconds. The resumed Bulbasaur hunt has 257 equal pairs at multiples of 4,096 waits, where even dice give 0.3.
+- **Our own rhythm.** The first search pressed a button every 16 frames. Waiting 16 frames longer sometimes saved one press, so two attempts met the same moment of the same game. The first Cyndaquil hunt has 114 equal pairs at most 64 waits apart, where even dice give 9.5. The search in use since 2026-12-23 does not do this.
+- **The clock's carousel.** The clock is a 16-bit counter of cycles, and a frame is 70,224 of them. The two share a factor of 16, so the clock is back at the same point of a frame after 65,536 / 16 = 4,096 frames, 68.6 seconds. The resumed Bulbasaur hunt has 257 equal pairs at multiples of 4,096 waits, where even dice give 0.3. The return is common, not certain: some hunts show no such pairs.
 
 `hunt-stats` counts both kinds of pair next to what even dice give.
 
@@ -91,7 +91,7 @@ LeafGreen has one 32-bit number that visits all 4,294,967,296 values in a fixed 
 
 So everything can be counted (exact):
 
-- **Every mix of six stats exists**, but only six states give 31 in all six. An Adamant Charmander with six perfect stats was never in the game.
+- **Every mix of six stats exists**, but only six states give 31 in all six (for the usual order of the rolls, which all 46,943 starters had). An Adamant Charmander with six perfect stats never comes from that order.
 - **30 percent of personalities never occur.**
 - **A shiny perfect starter exists for 3 trainers in 8,192**, two Pokemon each. For everyone else there is none, however long they wait.
 
@@ -152,9 +152,9 @@ Thirty recorded runs to Headbutt lost 153 battles (measured). Where depends on t
 
 The first column predicts 10.9 wins for the 66 recorded tries, and play gave 10. The others have not been played.
 
-**Chikorita at Falkner.** It lost 9 of 9 at level 14 and won 9 of 9 at level 16. It looks like a matter of level. But the road goes from the gym's two trainers straight to Falkner, and Chikorita arrived hurt. At 16 it came back with full health. The model gives level 14 a 63 percent chance at full health and 4 percent at half.
+**Chikorita at Falkner.** It lost 9 of 9 at level 14 and won 9 of 9 at level 16. It looks like a matter of level. At 16 it had also evolved into Bayleef, and the gym's trainers were already beaten. And at 14 the road went from those trainers straight to Falkner, so Chikorita arrived hurt. At 16 it came back with full health. The model gives level 14 a 63 percent chance at full health and 4 percent at half.
 
-**Chikorita at Bugsy.** Scyther's Fury Cutter doubles with each hit, 10, 20, 40, 80, 160, so healing only feeds it. A Geodude from Union Cave, on the way there, beats Scyther alone 84 to 93 percent of the time at level 11, and better than 99 percent at level 15 (model). That Geodude is nine levels below a Bayleef that wins one time in five.
+**Chikorita at Bugsy.** Scyther's Fury Cutter doubles with each hit, 10, 20, 40, 80, 160, so healing only feeds it. A Geodude from Union Cave, on the way there, beats Scyther alone 84 to 93 percent of the time at level 11, and better than 99 percent at level 15 (model). A level 15 Geodude is nine levels below the level 24 Bayleef that wins about one time in five (model).
 
 **One Growl is genius and two are a blunder.** For a level 14 Chikorita against Falkner, one Growl lifts 59 percent to 71, and always using a second drops it to 42 (model). Damage is rounded down: the first Growl cuts Gust from 12 to 8, the second leaves it at 8.
 
@@ -179,7 +179,7 @@ But it can keep what mattered there: the roll is the game's own, nothing is writ
 
 ## Open questions
 
-- Why the two clock readings act as if 17 cycles apart.
+- Whether the screen-line interrupt explains all of the 17 cycles. Logging the clock readings in the emulator would settle it.
 - The shiny rate itself, counted over about 12 million rolls from many saves.
 - Gold and Silver, wild Pokemon, and a real console. Nothing here has checked them.
 - Every line marked model. First on the list: better moves at the rival (130 to 210 copies a side), then potions there, and Falkner with and without a heal (36 a side each).
