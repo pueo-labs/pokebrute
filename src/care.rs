@@ -10,7 +10,7 @@ use crate::{
     Result,
     observation::{ItemCount, Observation, Pokemon, Scene},
     protocol::Segment,
-    routine::{A, B, DOWN, Driver, RIGHT},
+    routine::{A, B, DOWN, Driver, UP},
     search::SearchDriver,
 };
 use serde::{Deserialize, Serialize};
@@ -133,25 +133,60 @@ fn press(keys: u8) -> [Segment; 2] {
     ]
 }
 
-fn strip_cursor(text: &str) -> &str {
-    text.trim_start_matches(|ch: char| !ch.is_ascii_alphanumeric())
-        .trim()
+fn normalize_label(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut pending_space = false;
+    for ch in text.chars() {
+        let mapped = match ch {
+            'é' | 'É' => 'E',
+            other => other.to_ascii_uppercase(),
+        };
+        if mapped.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if out.is_empty() && !mapped.is_ascii_alphanumeric() {
+            continue;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        out.push(mapped);
+    }
+    out
 }
 
-fn menu_item_matches(cursor_upper: &str, wanted_upper: &str) -> bool {
-    let trimmed = strip_cursor(cursor_upper);
-    let Some(rest) = trimmed.strip_prefix(wanted_upper) else {
+fn menu_item_matches(cursor: &str, wanted_norm: &str) -> bool {
+    let normalized = normalize_label(cursor);
+    let Some(rest) = normalized.strip_prefix(wanted_norm) else {
         return false;
     };
-    rest.is_empty()
-        || rest.starts_with(|ch: char| ch.is_whitespace() || matches!(ch, '$' | '¥' | '₽'))
+    rest.is_empty() || rest.starts_with([' ', '$', '¥', '₽'])
+}
+
+fn parse_mart_quantity(text: &str) -> Option<u8> {
+    for (idx, _) in text.match_indices('×') {
+        let after = text[idx + '×'.len_utf8()..].trim_start();
+        let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+        if let Ok(qty) = digits.parse::<u8>()
+            && qty > 0
+        {
+            return Some(qty);
+        }
+    }
+    None
 }
 
 /// Drive a mart menu to buy `planned.buy` units of `planned.name`.
 ///
 /// Only selects `BUY`, never `SELL`. Refuses immediately when money is unread
 /// or would fall below `money_floor`, or if the item row does not appear
-/// within 20 menu rows.
+/// within 20 menu rows. On the quantity picker, uses `UP` (`+1`) and `DOWN`
+/// (`-1`) closed-loop against the displayed `×NN` count (never `RIGHT`, which
+/// jumps by `+10` in Crystal).
 pub fn buy_at_mart(
     driver: &mut impl Driver,
     planned: &PlannedBuy,
@@ -161,7 +196,7 @@ pub fn buy_at_mart(
     if planned.buy == 0 {
         return driver.run(&[Segment { keys: 0, frames: 2 }]);
     }
-    let wanted = planned.name.trim().to_uppercase();
+    let wanted = normalize_label(&planned.name);
     if wanted.is_empty() {
         return Err("Refusing mart purchase with empty item name".into());
     }
@@ -181,7 +216,6 @@ pub fn buy_at_mart(
     }
 
     let mut rows_seen = 0u8;
-    let mut qty_taps = 0u8;
     let mut chosen_item = false;
     let mut confirmed = false;
 
@@ -198,7 +232,6 @@ pub fn buy_at_mart(
             .as_ref()
             .map(|menu| menu.cursor_line.as_str())
             .unwrap_or("");
-        let upper = cursor.to_uppercase();
         let text = observation
             .screen_text
             .as_deref()
@@ -212,16 +245,16 @@ pub fn buy_at_mart(
                 observation = driver.run(&[Segment { keys: 0, frames: 8 }])?;
                 continue;
             }
-            if menu_item_matches(&upper, "BUY") {
+            if menu_item_matches(cursor, "BUY") {
                 observation = driver.run(&press(A))?;
                 continue;
             }
-            if menu_item_matches(&upper, &wanted) {
+            if menu_item_matches(cursor, &wanted) {
                 chosen_item = true;
                 observation = driver.run(&press(A))?;
                 continue;
             }
-            if menu_item_matches(&upper, "CANCEL") {
+            if menu_item_matches(cursor, "CANCEL") {
                 return Err(format!("Mart does not list {}", planned.name).into());
             }
             rows_seen += 1;
@@ -235,7 +268,7 @@ pub fn buy_at_mart(
         if confirmed && observation.menu.is_none() {
             return Ok(observation);
         }
-        if menu_item_matches(&upper, "YES") && !confirmed {
+        if menu_item_matches(cursor, "YES") && !confirmed {
             // Confirm only when the purchase would keep the money floor.
             let now_money = observation
                 .player
@@ -251,10 +284,15 @@ pub fn buy_at_mart(
             continue;
         }
         if text.contains('×') || text.contains("HOW MANY") {
-            let target_taps = planned.buy.saturating_sub(1);
-            if qty_taps < target_taps {
-                qty_taps += 1;
-                observation = driver.run(&press(RIGHT))?;
+            let Some(current) = parse_mart_quantity(&text) else {
+                // Wait for a readable count rather than stepping blind.
+                observation = driver.run(&[Segment { keys: 0, frames: 8 }])?;
+                continue;
+            };
+            if current < planned.buy {
+                observation = driver.run(&press(UP))?;
+            } else if current > planned.buy {
+                observation = driver.run(&press(DOWN))?;
             } else {
                 observation = driver.run(&press(A))?;
             }
@@ -829,13 +867,73 @@ mod tests {
         );
         let end = buy_at_mart(&mut script, &buy, 500, 10_000).unwrap();
         assert_eq!(end.player.unwrap().money, 600);
-        assert_eq!(script.presses, vec![A, DOWN, A, RIGHT, A, A]);
+        assert_eq!(script.presses, vec![A, DOWN, A, UP, A, A]);
 
         // Floor refusal presses nothing.
         let mut poor = Script::new([base.clone()], base);
         let err = buy_at_mart(&mut poor, &buy, 700, 10_000).unwrap_err();
         assert!(err.to_string().contains("below floor"));
         assert!(poor.presses.is_empty());
+    }
+
+    #[test]
+    fn buy_at_mart_matches_crystal_poke_ball_and_steps_quantity_closed_loop() {
+        assert!(menu_item_matches("▶POKé BALL ¥200", "POKE BALL"));
+        assert!(menu_item_matches("▶POKÉ  BALL   ¥200", "POKE BALL"));
+        assert!(!menu_item_matches("▶SUPER POTION ¥700", "POTION"));
+        assert!(!menu_item_matches("▶GREAT BALL ¥600", "POKE BALL"));
+        assert_eq!(parse_mart_quantity("HOW MANY? × 1"), Some(1));
+        assert_eq!(parse_mart_quantity("×03"), Some(3));
+        assert_eq!(parse_mart_quantity("HOW MANY?"), None);
+
+        let mut base = overworld(vec![mon(155, [0x11, 0x11], 20)], 0);
+        base.player = Some(crate::observation::Player {
+            name: "Test".into(),
+            trainer_id: 1,
+            money: 1000,
+            badges: 0,
+        });
+        let menu = |rows: &[&str], line: &str| {
+            let mut obs = base.clone();
+            obs.scene = Scene::TextOrMenu;
+            obs.screen_text = Some(rows.iter().map(|row| (*row).to_owned()).collect());
+            obs.menu = Some(crate::observation::Menu {
+                cursor_line: line.into(),
+                current_item: 0,
+                max_item: 2,
+            });
+            obs
+        };
+        let done = {
+            let mut obs = base.clone();
+            obs.player.as_mut().unwrap().money = 600;
+            obs
+        };
+        let buy = PlannedBuy {
+            item: 0x05,
+            name: "POKE BALL".into(),
+            current: 0,
+            buy: 2,
+            unit_price: 200,
+            total_cost: 400,
+        };
+        // Includes Crystal's accented "POKé BALL", an unreadable quantity frame,
+        // a dropped UP frame (× 1 repeated), and an overshoot (× 3 -> DOWN -> × 2).
+        let mut script = Script::new(
+            [
+                menu(&["▶POKé BALL ¥200", " CANCEL"], "▶POKé BALL ¥200"),
+                menu(&["HOW MANY?"], "HOW MANY?"),
+                menu(&["HOW MANY?", "× 1"], "× 1"),
+                menu(&["HOW MANY?", "× 1"], "× 1"),
+                menu(&["HOW MANY?", "× 3"], "× 3"),
+                menu(&["HOW MANY?", "× 2"], "× 2"),
+                menu(&["▶YES", " NO"], "▶YES"),
+            ],
+            done,
+        );
+        let end = buy_at_mart(&mut script, &buy, 500, 10_000).unwrap();
+        assert_eq!(end.player.unwrap().money, 600);
+        assert_eq!(script.presses, vec![A, UP, UP, DOWN, A, A]);
     }
 
     #[test]
