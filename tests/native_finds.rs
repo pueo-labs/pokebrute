@@ -404,10 +404,52 @@ fn signal(pid: u32, name: &str) {
     ));
 }
 
+/// Trials in the ledgers of a session. A hunt writes them about every second.
+fn logged(session: &Path) -> usize {
+    let files = fs::read_dir(session.join("ledger")).into_iter();
+    let files = files.flatten().flatten();
+    files
+        .map(|file| fs::read_to_string(file.path()).map_or(0, |lines| lines.lines().count()))
+        .sum()
+}
+
+/// Wait for something a hunt does, which can take long on a busy machine. The
+/// hunt is ended when it does not come.
+fn until(what: &str, child: &mut Child, happened: impl Fn(u32) -> bool) {
+    let limit = Instant::now() + Duration::from_secs(300);
+    while !happened(child.id()) {
+        let ended = child.try_wait().unwrap();
+        if ended.is_some() || Instant::now() > limit {
+            let _ = child.kill();
+            panic!("{ended:?} before {what}");
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn workers_of(pid: u32) -> Vec<u32> {
     let children = output(Command::new("pgrep").args(["-P", &pid.to_string()]));
     let children = String::from_utf8(children.stdout).unwrap();
     children.lines().map(|pid| pid.parse().unwrap()).collect()
+}
+
+/// The same without a process of its own, which takes long on a busy machine.
+#[cfg(target_os = "linux")]
+fn workers_now(pid: u32) -> Vec<u32> {
+    let threads = fs::read_dir(format!("/proc/{pid}/task")).into_iter();
+    let lists = threads.flatten().flatten().filter_map(|thread| {
+        // Each thread lists what it started.
+        fs::read_to_string(thread.path().join("children")).ok()
+    });
+    let mut workers: Vec<u32> = lists
+        .flat_map(|list| {
+            let list: Vec<_> = list.split_whitespace().map(str::parse).collect();
+            list.into_iter().flatten()
+        })
+        .collect();
+    // The order they were started in, but for the wrap of the numbers.
+    workers.sort_unstable();
+    workers
 }
 
 /// The hunt is killed at many points, some of them right around its finds.
@@ -786,8 +828,9 @@ fn a_hunt_that_was_cut_short_is_not_forgotten() {
 
     // Ctrl-C ends one worker's hunt with a report, and it is not cut short.
     let hunt = [&map[..], &["--frames", "2000000"]].concat();
-    let child = start(&session, &hunt);
-    thread::sleep(Duration::from_secs(2));
+    let before = logged(&session);
+    let mut child = start(&session, &hunt);
+    until("its first trial", &mut child, |_| logged(&session) > before);
     signal(child.id(), "-INT");
     let ended = child.wait_with_output().unwrap();
     assert!(ended.status.success());
@@ -824,6 +867,79 @@ fn a_hunt_holds_the_session_from_its_look_to_its_plan() {
         assert!(planned(&session), "{workers}");
         assert!(child.wait().unwrap().success());
     }
+}
+
+/// Between its plan and its worker a hunt does not hold the session. What
+/// another one found by then ends it before anything is pressed.
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "Requires the private Crystal ROM and built native bridge; see docs/development.md"]
+fn a_find_made_before_the_worker_has_the_session_ends_the_hunt() {
+    let scratch = Scratch::new();
+    let session = on_route_29(&scratch);
+    let twin = scratch.0.join("twin").join("session");
+    copy_session(&session, &twin);
+    let hunt = ["--map", "ROUTE_29", "--target", "species:16"];
+    let other = well("hunt", &twin, &[&hunt[..], &["--frames", "60000"]].concat());
+    let id = other["undecided"][0]["checkpoint"].as_str().unwrap();
+
+    let lock = session.join("writer.lock");
+    let mut stopped = false;
+    'tries: for _ in 0..50 {
+        let _ = fs::remove_dir_all(session.join("hunts"));
+        // It meets no perfect one, so that a try that is too late finds nothing.
+        let mut child = start_saying(&session, &["--map", "ROUTE_29", "--frames", "3000"]);
+        let children = format!("/proc/{0}/task/{0}/children", child.id());
+        let worker = loop {
+            let list = fs::read_to_string(&children).unwrap_or_default();
+            if let Some(worker) = list.split_whitespace().next() {
+                break worker.parse::<u32>().unwrap();
+            }
+            if let Some(ended) = child.try_wait().unwrap() {
+                // All of it went by while this test did not run. Try again.
+                assert!(ended.success());
+                continue 'tries;
+            }
+        };
+        signal(worker, "-STOP");
+        // What cannot be looked at, as in the middle of its start, does not
+        // count as a worker without the lock.
+        let held = fs::read_dir(format!("/proc/{worker}/fd")).map_or(true, |files| {
+            files
+                .flatten()
+                .filter_map(|file| fs::read_link(file.path()).ok())
+                .any(|file| file == lock)
+        });
+        if held {
+            // Too late to be in between. Try again.
+            signal(worker, "-CONT");
+            child.wait_with_output().unwrap();
+            continue;
+        }
+        assert!(planned(&session));
+        for folder in ["finds", "checkpoints"] {
+            copy_session(&twin.join(folder).join(id), &session.join(folder).join(id));
+        }
+        signal(worker, "-CONT");
+        let ended = child.wait_with_output().unwrap();
+        let said = String::from_utf8(ended.stderr).unwrap();
+        assert!(!ended.status.success(), "{said}");
+        assert!(said.contains("in the meantime"), "{said}");
+        stopped = true;
+        break;
+    }
+    assert!(
+        stopped,
+        "the worker was never seen before it had the session"
+    );
+    let list = well("hunt", &session, &["--finds"]);
+    assert_eq!(list["finds"].as_array().unwrap().len(), 1);
+    assert_eq!(list["finds"][0]["checkpoint"], id);
+    assert_eq!(list["finds"][0]["state"], "undecided");
+    // It played nothing, so there is nothing to make up for.
+    let plans = |hunt: &Value| hunt["hunt"] != other["hunt"];
+    let open = list["unfinished_hunts"].as_array();
+    assert!(!open.into_iter().flatten().any(plans), "{list}");
 }
 
 /// The save has moved on and an older find does not open. The command that
@@ -990,15 +1106,16 @@ fn a_killed_worker_and_a_signal_end_a_hunt_with_a_report() {
     ];
     let hunt = [&hunt[..], &["--frames", "2000000", "--pass-shinies"]].concat();
     for name in ["-INT", "-TERM"] {
-        let child = start(&session, &hunt);
-        let limit = Instant::now() + Duration::from_secs(30);
-        while workers_of(child.id()).len() < 3 {
-            assert!(Instant::now() < limit);
-            thread::sleep(Duration::from_millis(5));
-        }
-        thread::sleep(Duration::from_millis(700));
+        let before = logged(&session);
+        let mut child = start(&session, &hunt);
+        until("three workers and a trial", &mut child, |id| {
+            workers_of(id).len() == 3 && logged(&session) > before
+        });
         signal(workers_of(child.id())[0], "-KILL");
-        thread::sleep(Duration::from_millis(700));
+        // It is on the list until the hunt has noticed.
+        until("the end of the worker", &mut child, |id| {
+            workers_of(id).len() == 2
+        });
         signal(child.id(), name);
         let output = child.wait_with_output().unwrap();
         assert!(output.status.success());
@@ -1020,8 +1137,167 @@ fn ticks(pid: u32) -> Option<u64> {
     Some(fields[11].parse::<u64>().ok()? + fields[12].parse::<u64>().ok()?)
 }
 
-/// Workers on one processor add nothing to each other, so the later ones
-/// rest. A hunt is stopped, and one is killed, while a worker rests.
+/// Lets the workers after the first have a tenth of the processor time it
+/// gets, on a busy machine as on a free one: they are stopped whenever they
+/// had more. So they add too little, and admission lets them rest.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct Throttle {
+    /// The processor time of the first worker and of this one when this one
+    /// had started up, and since when it is stopped.
+    seen: std::collections::BTreeMap<u32, (u64, u64, Option<Instant>)>,
+}
+
+#[cfg(target_os = "linux")]
+impl Throttle {
+    /// Processor time a worker has to itself, to start and to play a little.
+    const START: u64 = 100;
+    /// A hunt gives up on a worker that is silent for five seconds.
+    const LONGEST_STOP: Duration = Duration::from_secs(1);
+
+    /// Whether a later worker rests: it is free to run and does not.
+    fn look(&mut self, workers: &[u32]) -> bool {
+        let first = ticks(workers[0]).unwrap_or(0);
+        let mut rests = false;
+        for &worker in &workers[1..] {
+            let Some(ran) = ticks(worker).filter(|&ran| ran >= Self::START) else {
+                continue;
+            };
+            let (since, base, stopped) = self.seen.entry(worker).or_insert((first, ran, None));
+            let over = (ran - *base) * 10 > first - *since;
+            let long = stopped.is_some_and(|since| since.elapsed() > Self::LONGEST_STOP);
+            if stopped.is_some() && (long || !over) {
+                signal(worker, "-CONT");
+                *stopped = None;
+            } else if stopped.is_none() && over {
+                signal(worker, "-STOP");
+                *stopped = Some(Instant::now());
+            }
+            rests |= !over && !running(worker);
+        }
+        rests
+    }
+
+    fn release(&mut self) {
+        for (worker, (_, _, stopped)) in &mut self.seen {
+            if stopped.take().is_some() {
+                // It may have ended.
+                let _ = output(Command::new("kill").args(["-CONT", &worker.to_string()]));
+            }
+        }
+    }
+}
+
+/// A stopped worker cannot notice that its hunt is gone.
+#[cfg(target_os = "linux")]
+impl Drop for Throttle {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// A long hunt that does not outlive a test that fails.
+#[cfg(target_os = "linux")]
+struct Long(Option<Child>);
+
+#[cfg(target_os = "linux")]
+impl Drop for Long {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Whether any thread of a process runs or would, or is stopped.
+#[cfg(target_os = "linux")]
+fn running(pid: u32) -> bool {
+    let threads = fs::read_dir(format!("/proc/{pid}/task")).into_iter();
+    threads.flatten().flatten().any(|thread| {
+        let stat = fs::read_to_string(thread.path().join("stat")).unwrap_or_default();
+        let state = stat.rsplit_once(") ").map(|(_, rest)| rest.as_bytes()[0]);
+        state != Some(b'S')
+    })
+}
+
+/// Start a hunt and return when one of its workers rests. How long that may
+/// take is counted in the processor time of its first worker: on a busy
+/// machine that is little for a long while.
+///
+/// On a very busy machine admission can end with nobody resting: a worker that
+/// is silent for five seconds is given up, and a rate from one or two trials
+/// can seem to have risen by chance. Then another hunt is started.
+#[cfg(target_os = "linux")]
+fn resting_hunt(session: &Path, hunt: &[&str]) -> (Long, u32) {
+    const WORK: u64 = 8_000;
+    'hunts: for _ in 0..8 {
+        let long = Long(Some(start(session, hunt)));
+        let id = long.0.as_ref().unwrap().id();
+        let mut throttle = Throttle::default();
+        let mut known = Vec::new();
+        let mut moved = (0, Instant::now());
+        // One worker was free to run and did nothing at all, while the first
+        // one played on for this many ticks.
+        let mut still: Option<(u64, Vec<Option<u64>>)> = None;
+        loop {
+            thread::sleep(Duration::from_millis(10));
+            let workers = workers_now(id);
+            let first = workers.first().and_then(|&pid| ticks(pid));
+            let given_up = known.iter().any(|worker| !workers.contains(worker));
+            if given_up || first.is_some_and(|first| first > WORK) {
+                drop(throttle);
+                drop(long);
+                forget_hunts(session);
+                continue 'hunts;
+            }
+            let Some(first) = first else {
+                assert!(moved.1.elapsed() < Duration::from_secs(300), "no worker");
+                continue;
+            };
+            if first != moved.0 {
+                moved = (first, Instant::now());
+            }
+            assert!(moved.1.elapsed() < Duration::from_secs(300), "it hangs");
+            known.clone_from(&workers);
+            if workers.len() < 2 {
+                continue;
+            }
+            let rests = throttle.look(&workers);
+            let ran: Vec<_> = workers.iter().map(|&pid| ticks(pid)).collect();
+            match &still {
+                Some((since, others)) if rests && *others == ran[1..] => {
+                    if first >= since + 50 {
+                        throttle.release();
+                        return (long, id);
+                    }
+                }
+                _ => still = rests.then(|| (first, ran[1..].to_vec())),
+            }
+        }
+    }
+    panic!("no worker rested in any hunt");
+}
+
+/// Let go of the hunts that were cut short, once their workers are gone.
+#[cfg(target_os = "linux")]
+fn forget_hunts(session: &Path) {
+    let limit = Instant::now() + Duration::from_secs(300);
+    let list = loop {
+        let (list, ended_well, said) = run("hunt", session, &["--finds"]);
+        if ended_well && list.get("branches_left").is_none() {
+            break list;
+        }
+        assert!(Instant::now() < limit, "{list} {said}");
+    };
+    for hunt in list["unfinished_hunts"].as_array().into_iter().flatten() {
+        let id = hunt["hunt"].as_str().unwrap();
+        well("hunt", session, &["--set-aside", id]);
+    }
+}
+
+/// Workers that add too little rest. A hunt is stopped, and one is killed,
+/// while a worker rests.
 #[test]
 #[cfg(target_os = "linux")]
 #[ignore = "Requires the private Crystal ROM and built native bridge; see docs/development.md"]
@@ -1031,34 +1307,10 @@ fn a_hunt_can_be_stopped_or_killed_while_a_worker_rests() {
     let hunt = ["--map", "ROUTE_29", "--workers", "4", "--pass-shinies"];
     let hunt = [&hunt[..], &["--frames", "2000000"]].concat();
     for name in ["-INT", "-TERM", "-KILL"] {
-        let child = start(&session, &hunt);
-        let limit = Instant::now() + Duration::from_secs(240);
-        let mut pinned = BTreeSet::new();
-        let mut still = 0;
-        // Three looks in a row at which one worker stood still and another
-        // one did not.
-        while still < 3 {
-            assert!(Instant::now() < limit, "no worker rested");
-            let workers = workers_of(child.id());
-            for &worker in &workers {
-                if pinned.insert(worker) {
-                    let worker = worker.to_string();
-                    output(Command::new("taskset").args(["-a", "-c", "-p", "0", &worker]));
-                }
-            }
-            let before: Vec<_> = workers.iter().map(|&pid| ticks(pid)).collect();
-            thread::sleep(Duration::from_millis(400));
-            let after = workers.iter().map(|&pid| ticks(pid));
-            let ran: Vec<_> = before
-                .into_iter()
-                .zip(after)
-                .map(|(before, after)| after != before)
-                .collect();
-            let rests = ran.contains(&true) && ran.contains(&false);
-            still = if rests { still + 1 } else { 0 };
-        }
+        let (mut long, id) = resting_hunt(&session, &hunt);
         let asked = Instant::now();
-        signal(child.id(), name);
+        signal(id, name);
+        let child = long.0.take().unwrap();
         let output = child.wait_with_output().unwrap();
         assert!(asked.elapsed() < Duration::from_secs(20));
         if name == "-KILL" {
