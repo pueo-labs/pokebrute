@@ -40,7 +40,9 @@ pub struct Stats {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Found {
+    /// Which attempt it was, counting from 1.
     pub attempt: u32,
+    /// The frames it waited, counting from 0.
     pub delay: u32,
     pub dvs: Dvs,
 }
@@ -52,7 +54,8 @@ pub struct Luck {
     pub distinct_attempts: usize,
     /// Attempts a shiny takes on average.
     pub expected_attempts_per_shiny: f64,
-    /// Attempt at which the first shiny appeared, if any.
+    /// Attempt at which the first shiny appeared, if any, counting from 1 as
+    /// the hunt's ledger does.
     pub first_shiny_attempt: Option<u32>,
     /// Chance that a fair game shows a shiny by that attempt: 0.5 is an
     /// average hunt, low is lucky, high is unlucky.
@@ -95,7 +98,11 @@ pub fn analyze(report: &Report) -> Stats {
     let rolled: Vec<(u32, u32, Dvs)> = report
         .attempts
         .iter()
-        .filter_map(|attempt| attempt.dvs.map(|dvs| (attempt.index, attempt.delay, dvs)))
+        .filter_map(|attempt| {
+            // A report numbers its attempts from 0.
+            let nth = attempt.index.saturating_add(1);
+            attempt.dvs.map(|dvs| (nth, attempt.delay, dvs))
+        })
         .collect();
     let completed = rolled.len();
     let elapsed_seconds = report.elapsed_ms as f64 / 1000.0;
@@ -114,7 +121,7 @@ pub fn analyze(report: &Report) -> Stats {
         .filter(|found| found.dvs.attack == 15)
         .map(|found| found.attempt)
         .min();
-    let chance = |odds: f64, attempt: u32| 1.0 - (1.0 - odds).powf(f64::from(attempt) + 1.0);
+    let chance = |odds: f64, attempt: u32| 1.0 - (1.0 - odds).powf(f64::from(attempt));
     let n = completed as f64;
     // A resumed run is part of one longer hunt, and a replay is not a second
     // chance: luck counts every distinct attempt from the same start once.
@@ -124,8 +131,8 @@ pub fn analyze(report: &Report) -> Stats {
             (
                 f64::from(total.completed),
                 total.strongest_shinies as usize,
-                total.first_shiny.map(|nth| nth.saturating_sub(1)),
-                total.first_strongest.map(|nth| nth.saturating_sub(1)),
+                total.first_shiny,
+                total.first_strongest,
             )
         }
         None => {
@@ -309,9 +316,9 @@ mod tests {
         rolled.push(dvs(15, 10, 10, 10));
         let stats = analyze(&report(rolled));
         assert_eq!(stats.shinies.len(), 1);
-        assert_eq!(stats.luck.first_shiny_attempt, Some(99));
+        assert_eq!(stats.luck.first_shiny_attempt, Some(100));
         assert_eq!(stats.luck.strongest_shinies, 1);
-        assert_eq!(stats.luck.first_strongest_attempt, Some(99));
+        assert_eq!(stats.luck.first_strongest_attempt, Some(100));
         let any = stats.luck.chance_by_then.unwrap();
         assert!(stats.luck.strongest_chance_by_then.unwrap() < any);
         let chance = stats.luck.chance_by_then.unwrap();
@@ -349,7 +356,7 @@ mod tests {
         let stats = analyze(&resumed);
         assert_eq!(stats.completed, 100);
         assert_eq!(stats.luck.distinct_attempts, 8100);
-        assert_eq!(stats.luck.first_shiny_attempt, Some(8099));
+        assert_eq!(stats.luck.first_shiny_attempt, Some(8100));
         assert!((stats.luck.expected_shinies - 8100.0 * SHINY_ODDS).abs() < 1e-12);
         let chance = stats.luck.chance_by_then.unwrap();
         assert!((chance - (1.0 - (1.0 - SHINY_ODDS).powi(8100))).abs() < 1e-12);

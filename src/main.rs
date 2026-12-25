@@ -415,12 +415,12 @@ this engine, which says nothing about the proof.",
     },
     CommandSpec {
         name: "hunt-stats",
-        usage: "Usage: pokebrute hunt-stats --report FILE\n  --report FILE  A starter-search report, as it printed it.\nSpeed, luck, and whether the rolled DVs look like fair dice.",
+        usage: "Usage: pokebrute hunt-stats --report FILE\n  --report FILE  A starter-search report, as it printed it.\nSpeed, luck, and whether the rolled DVs look like fair dice.\nAttempts count from 1. Delays, and a report's own index, count from 0.",
         options: &[value("--report"), flag("--help"), flag("-h")],
     },
     CommandSpec {
         name: "hunt-charts",
-        usage: "Usage: pokebrute hunt-charts --reports LIST --out DIRECTORY\n  --reports LIST  LABEL=FILE pairs, comma separated: starter-search\n                  reports and the label to show for each.\n  --out DIRECTORY  Where to write the SVG charts, summary.json, table.md.\nCharts of time to target, luck, speed, repeated DVs, and DV values.",
+        usage: "Usage: pokebrute hunt-charts --reports LIST --out DIRECTORY\n  --reports LIST  LABEL=FILE pairs, comma separated: starter-search\n                  reports and the label to show for each. A file name\n                  may hold a comma.\n  --out DIRECTORY  Where to write the SVG charts, summary.json, table.md.\nCharts of time to target, luck, speed, repeated DVs, and DV values.",
         options: &[
             value("--reports"),
             value("--out"),
@@ -1382,8 +1382,7 @@ fn hunt_stats(file: &Path) -> Result<()> {
 }
 
 fn read_report(file: &Path) -> Result<pokebrute::search::Report> {
-    let text = game::read_bounded(file, 256 * 1024 * 1024, "report")?;
-    let value: serde_json::Value = serde_json::from_slice(&text)?;
+    let value: serde_json::Value = game::read_json(file, 256 * 1024 * 1024, "report")?;
     let report = value.get("report").cloned().unwrap_or(value);
     let gen3 = report["game_id"]
         .as_str()
@@ -1405,29 +1404,51 @@ fn read_report(file: &Path) -> Result<pokebrute::search::Report> {
 fn hunt_charts(list: &str, out: &Path) -> Result<()> {
     use pokebrute::charts;
     let mut hunts = Vec::new();
-    for entry in list.split(',').filter(|entry| !entry.trim().is_empty()) {
-        let (label, file) = entry
-            .split_once('=')
-            .ok_or_else(|| format!("'{entry}' is not LABEL=FILE"))?;
-        hunts.push(charts::summarize(
-            label.trim(),
-            &read_report(Path::new(file.trim()))?,
-        ));
+    for (label, file) in report_list(list, |file| Path::new(file).is_file())? {
+        hunts.push(charts::summarize(&label, &read_report(Path::new(&file))?));
     }
     if hunts.is_empty() {
         return Err("--reports names no reports".into());
+/// Split `--reports` into labels and files. A comma separates two pairs, and
+/// can also be part of a file's name: what follows it is a pair of its own
+/// when it holds a '=', unless only the longer name is a file.
+fn report_list(list: &str, is_file: impl Fn(&str) -> bool) -> Result<Vec<(String, String)>> {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for piece in list.split(',') {
+        if let Some((_, file)) = pairs.last_mut() {
+            let longer = format!("{file},{piece}");
+            if is_file(longer.trim()) || (!piece.contains('=') && !is_file(file.trim())) {
+                *file = longer;
+                continue;
+            }
+        }
+        if piece.trim().is_empty() {
+            continue;
+        }
+        let (label, file) = piece
+            .split_once('=')
+            .ok_or_else(|| format!("'{piece}' is not LABEL=FILE"))?;
+        pairs.push((label.trim().to_owned(), file.to_owned()));
     }
-    std::fs::create_dir_all(out)?;
+    for (_, file) in &mut pairs {
+        *file = file.trim().to_owned();
+    }
+    Ok(pairs)
+}
+
+    }
+    std::fs::create_dir_all(out).map_err(|error| game::named(out, error))?;
+    let write = |name: &str, text: String| {
+        let path = out.join(name);
+        std::fs::write(&path, text).map_err(|error| game::named(&path, error))
+    };
     let mut written = Vec::new();
     for chart in charts::draw(&hunts) {
-        std::fs::write(out.join(&chart.name), chart.svg)?;
+        write(&chart.name, chart.svg)?;
         written.push(chart.name);
     }
-    std::fs::write(
-        out.join("summary.json"),
-        serde_json::to_string_pretty(&hunts)? + "\n",
-    )?;
-    std::fs::write(out.join("table.md"), charts::table(&hunts))?;
+    write("summary.json", serde_json::to_string_pretty(&hunts)? + "\n")?;
+    write("table.md", charts::table(&hunts))?;
     written.extend(["summary.json".to_owned(), "table.md".to_owned()]);
     println!(
         "{}",

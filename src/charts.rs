@@ -259,8 +259,21 @@ pub fn draw(hunts: &[HuntSummary]) -> Vec<Chart> {
         },
     ];
     for hunt in hunts.iter().filter(|hunt| hunt.completed >= 5000) {
+        // Labels that differ only in case or signs give the same file name.
+        // Each hunt keeps its own file, the later ones with a number.
+        let base = match slug(&hunt.label) {
+            slug if slug.is_empty() => "dvs-hunt".to_owned(),
+            slug => format!("dvs-{slug}"),
+        };
+        let name = (1u32..)
+            .map(|nth| match nth {
+                1 => format!("{base}.svg"),
+                _ => format!("{base}-{nth}.svg"),
+            })
+            .find(|name| charts.iter().all(|chart| chart.name != *name))
+            .unwrap_or_default();
         charts.push(Chart {
-            name: format!("dvs-{}.svg", slug(&hunt.label)),
+            name,
             svg: dv_distribution(hunt),
         });
     }
@@ -1107,6 +1120,26 @@ mod tests {
             );
             assert!(!chart.svg.contains("<hunt>"), "{}", chart.name);
         }
-        assert!(table(&[hunt]).contains("| Test & <hunt> | any shiny |"));
+        assert!(table(std::slice::from_ref(&hunt)).contains("| Test & <hunt> | any shiny |"));
+
+        // Labels that give the same file name still get a file each.
+        let labeled = |label: &str| summarize(label, &report);
+        let names: Vec<_> =
+            draw(&["Red 1", "red-1", "red 1 2", "RED:1", "\u{e9}", "?"].map(labeled))
+                .into_iter()
+                .skip(4)
+                .map(|chart| chart.name)
+                .collect();
+        assert_eq!(
+            names,
+            [
+                "dvs-red-1.svg",
+                "dvs-red-1-2.svg",
+                "dvs-red-1-2-2.svg",
+                "dvs-red-1-3.svg",
+                "dvs-hunt.svg",
+                "dvs-hunt-2.svg"
+            ]
+        );
     }
 }
