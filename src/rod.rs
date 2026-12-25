@@ -15,7 +15,7 @@ use crate::{
     game::{Game, methods},
     observation::{AREA_BORDER, AREA_WATER, Observation, Scene},
     protocol::Segment,
-    road::{self, Settings, Stage, Trip, Went, arrive, hopped},
+    road::{self, Careful, Settings, Stage, Trip, Went, arrive, hopped},
     routine::{A, B, DOWN, Driver, LEFT, RIGHT, START, UP},
     walk::{self, Goal, MapKey},
 };
@@ -31,6 +31,9 @@ const GYM_TRIES: u8 = 5;
 /// Hops before the road gives up. The straight road is about twenty, and
 /// every training trip adds four.
 const HOP_LIMIT: u32 = 400;
+/// Frames of training with no experience gained before the road gives up.
+/// One won battle takes a few thousand.
+const IDLE_TRAINING: u64 = 120_000;
 
 pub(crate) fn key(name: &str) -> Result<MapKey> {
     methods::map_key(name)
@@ -228,6 +231,9 @@ pub(crate) fn train(
     };
     let mut observation = current;
     let mut blocked = 0u8;
+    let experience = |observation: &Observation| lead(observation).and_then(|lead| lead.experience);
+    let mut most = experience(&observation);
+    let mut gained_at = driver.frames();
     for step in 0..2000u32 {
         if walk::map_key(&observation) != Some(map) || !wanted(&observation) {
             return Ok(observation);
@@ -250,6 +256,17 @@ pub(crate) fn train(
         };
         if observation.scene != Scene::Overworld || observation.party.is_none() {
             observation = clear(driver, SCENE_BUDGET)?;
+        }
+        let now = experience(&observation);
+        if now > most {
+            most = now;
+            gained_at = driver.frames();
+        } else if driver.frames() - gained_at > IDLE_TRAINING {
+            return Err(format!(
+                "The lead trained for {IDLE_TRAINING} frames and gained no experience. The road stops here: {}",
+                describe(&observation)
+            )
+            .into());
         }
     }
     Ok(observation)
@@ -509,7 +526,7 @@ pub fn fetch_old_rod_with<D: Driver>(driver: &mut D, trip: &mut Trip<'_, D>) -> 
     if first.game_id != Game::Crystal.id() {
         return Err("The road to the Old Rod is English Crystal 1.1 only".into());
     }
-    let mut observation = clear(driver, SCENE_BUDGET)?;
+    let mut observation = clear(&mut Careful::new(driver, &trip.settings), SCENE_BUDGET)?;
     if observation
         .party
         .as_ref()
@@ -546,13 +563,20 @@ pub fn fetch_old_rod_with<D: Driver>(driver: &mut D, trip: &mut Trip<'_, D>) -> 
             return Err(format!("The road did not finish: {}", describe(&observation)).into());
         }
         road.hops += 1;
-        observation = hop(driver, &maps, here, observation, road, &trip.settings)?;
+        observation = hop(
+            &mut Careful::new(driver, &trip.settings),
+            &maps,
+            here,
+            observation,
+            road,
+            &trip.settings,
+        )?;
         if observation.scene != Scene::Overworld
             || observation.bag.is_none()
             || observation.player.is_none()
             || observation.party.is_none()
         {
-            observation = clear(driver, SCENE_BUDGET)?;
+            observation = clear(&mut Careful::new(driver, &trip.settings), SCENE_BUDGET)?;
         }
         hopped!(trip, driver, observation);
     }
@@ -817,7 +841,7 @@ pub fn reach_route_32_with_rod_with<D: Driver>(
 mod tests {
     use super::*;
     use crate::observation::{Facing, Location, Menu, Player, Story};
-    use crate::testkit::{Script, mon, overworld};
+    use crate::testkit::{Script, battle, mon, overworld};
 
     /// A Crystal overworld on `map` at (x, y) with a level 10 lead.
     fn crystal(map: &str, x: u8, y: u8) -> Observation {
@@ -1012,6 +1036,13 @@ mod tests {
         assert_eq!(violet_plan(&road, true, true, false), Violet::Center);
         road.aide_asked = true;
         assert_eq!(violet_plan(&road, true, true, false), Violet::Route32);
+        // The level that was set is where the first try is made, and the
+        // least for every later one.
+        let set = Settings {
+            gym_level: 18,
+            ..Settings::default()
+        };
+        assert_eq!(road.gym_level(&set), 18);
         // A loss raises the next try to two levels above the lead's level
         // at that loss, which the gym's own trainers may have raised.
         let settings = Settings::default();
@@ -1028,6 +1059,96 @@ mod tests {
         }
         let error = road.lost(&beaten).unwrap_err();
         assert!(error.to_string().contains("lost 6 times"));
+        assert_eq!(road.gym_level(&set), 19);
+    }
+
+    #[test]
+    fn a_lead_between_the_healing_limit_and_the_usual_share_fights_on() {
+        let wild = |hp| {
+            let mut shown = battle(
+                &crystal("ROUTE_31", 1, 1),
+                mon(10, [0x11, 0x11], 9),
+                &["▶FIGHT  PKMN", " PACK   RUN"],
+            );
+            let open = shown.battle.as_mut().unwrap();
+            open.player.hp = hp;
+            open.opponent.shiny = Some(false);
+            shown
+        };
+        // 6 of 20 HP is 30 percent. RUN is reached with DOWN and RIGHT.
+        let runs = |heal_below_percent| {
+            let settings = Settings {
+                heal_below_percent,
+                ..Settings::default()
+            };
+            let mut script = Script::new(vec![wild(6); 6], crystal("ROUTE_31", 1, 1));
+            clear(&mut Careful::new(&mut script, &settings), 5000).unwrap();
+            script.presses.contains(&RIGHT) || script.presses.contains(&DOWN)
+        };
+        assert!(runs(50));
+        assert!(runs(31));
+        assert!(!runs(30));
+        assert!(!runs(0));
+    }
+
+    #[test]
+    fn training_that_brings_no_experience_ends_with_an_error() {
+        // Each step takes as long as one with a battle that was run from.
+        struct Meadow {
+            frames: u64,
+            step: u8,
+            gains: bool,
+        }
+        impl Driver for Meadow {
+            fn run(&mut self, segments: &[Segment]) -> Result<Observation> {
+                for segment in segments {
+                    self.frames += 60 * u64::from(segment.frames);
+                    match segment.keys {
+                        RIGHT => self.step = 1,
+                        LEFT => self.step = 0,
+                        _ => {}
+                    }
+                }
+                let mut shown = crystal("ROUTE_31", self.step, 0);
+                shown.area = Some(area(&[",,", ".."]));
+                let lead = &mut shown.party.as_mut().unwrap()[0];
+                let gained = if self.gains { self.frames / 50_000 } else { 0 };
+                lead.experience = Some(100 + gained as u32);
+                if gained >= 5 {
+                    lead.level = 14;
+                }
+                Ok(shown)
+            }
+
+            fn frames(&self) -> u64 {
+                self.frames
+            }
+        }
+        let meadow = |gains| {
+            let mut driver = Meadow {
+                frames: 0,
+                step: 0,
+                gains,
+            };
+            let here = key("ROUTE_31").unwrap();
+            let current = driver.run(&[]).unwrap();
+            let settings = Settings::default();
+            let after = train(&mut driver, here, current, |observation| {
+                wants_training(observation, 14, &settings)
+            });
+            (after.map_err(|error| error.to_string()), driver.frames)
+        };
+        let (after, frames) = meadow(false);
+        let error = after.unwrap_err();
+        assert!(error.contains("gained no experience"), "{error}");
+        assert!(
+            (IDLE_TRAINING..IDLE_TRAINING + 20_000).contains(&frames),
+            "{frames}"
+        );
+        // Slow training is still training.
+        let (after, frames) = meadow(true);
+        assert!(after.is_ok(), "{after:?}");
+        assert!(frames > IDLE_TRAINING);
     }
 
     #[test]

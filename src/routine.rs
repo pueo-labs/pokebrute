@@ -28,6 +28,10 @@ pub trait Driver {
     fn run(&mut self, segments: &[Segment]) -> Result<Observation>;
     /// Total frames executed through this driver.
     fn frames(&self) -> u64;
+    /// The share of its HP below which the lead runs from a wild Pokemon.
+    fn flee_below_percent(&self) -> u8 {
+        crate::errand::FLEE_BELOW_PERCENT
+    }
 }
 
 /// Drives an owned worker as the agent under the current control epoch.

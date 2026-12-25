@@ -15,7 +15,7 @@ use crate::{
     game::{Game, move_data},
     observation::{AREA_CUT_TREE, AREA_HEADBUTT_TREE, Observation, Scene, Story},
     protocol::Segment,
-    road::{self, Settings, Stage, Trip, Went, arrive, hopped},
+    road::{self, Careful, Settings, Stage, Trip, Went, arrive, hopped},
     rod::{
         at, beside, face_mark, heal, hurt, key, lead, lead_level, leave_center, marked_row, talk,
         train, worn,
@@ -745,7 +745,7 @@ pub fn learn_headbutt_with<D: Driver>(driver: &mut D, trip: &mut Trip<'_, D>) ->
     if first.game_id != Game::Crystal.id() {
         return Err("The road to Headbutt is English Crystal 1.1 only".into());
     }
-    let mut observation = clear(driver, SCENE_BUDGET)?;
+    let mut observation = clear(&mut Careful::new(driver, &trip.settings), SCENE_BUDGET)?;
     trip.memory.stage = Stage::Headbutt;
     loop {
         match knows(&observation, HEADBUTT) {
@@ -762,13 +762,20 @@ pub fn learn_headbutt_with<D: Driver>(driver: &mut D, trip: &mut Trip<'_, D>) ->
         }
         road.hops += 1;
         let money = observation.player.as_ref().map(|player| player.money);
-        observation = hop(driver, &maps, here, observation, road, &trip.settings)?;
+        observation = hop(
+            &mut Careful::new(driver, &trip.settings),
+            &maps,
+            here,
+            observation,
+            road,
+            &trip.settings,
+        )?;
         if observation.scene != Scene::Overworld
             || observation.story.is_none()
             || observation.player.is_none()
             || observation.party.is_none()
         {
-            observation = clear(driver, SCENE_BUDGET)?;
+            observation = clear(&mut Careful::new(driver, &trip.settings), SCENE_BUDGET)?;
         }
         if whited_out(&maps, here, money, &observation) {
             road.blacked_out(&observation)?;
@@ -1243,11 +1250,40 @@ mod tests {
         let mut worn_out = lead.clone();
         worn_out.party.as_mut().unwrap()[0].hp = 1;
         assert!(!road.wants_training(&worn_out, &settings));
+        // Unless the healing limit that was set lets it go on.
+        let brave = Settings {
+            heal_below_percent: 0,
+            ..settings
+        };
+        assert!(road.wants_training(&worn_out, &brave));
         for _ in 1..BLACKOUTS {
             road.blacked_out(&lead).unwrap();
         }
         let error = road.blacked_out(&lead).unwrap_err();
         assert!(error.to_string().contains("blacked out 9 times"));
+    }
+
+    #[test]
+    fn each_hop_is_counted_and_a_blackout_is_remembered_before_the_callback() {
+        // From Route 33 into Azalea Town, healed and with half the money.
+        let mut route = crystal("ROUTE_33", 5, 5);
+        route.player.as_mut().unwrap().money = 1000;
+        let mut town = crystal("AZALEA_TOWN", 15, 10);
+        town.player.as_mut().unwrap().money = 500;
+        let mut told = Vec::new();
+        let mut trip = Trip::default().on_hop(|driver: &mut Script, hop: &road::Hop<'_>| {
+            told.push((driver.frames, hop.memory.tree.clone()));
+            Ok(road::Next::Stop)
+        });
+        let mut driver = Script::new(vec![route; 4], town.clone());
+        let went = learn_headbutt_with(&mut driver, &mut trip).unwrap();
+        assert_eq!(went, Went::Stopped(town));
+        let memory = trip.memory.clone();
+        drop(trip);
+        assert_eq!(told, [(driver.frames, memory.tree.clone())]);
+        assert_eq!(memory.stage(), Stage::Headbutt);
+        assert_eq!(memory.tree.hops, 1);
+        assert_eq!((memory.tree.blackouts, memory.tree.train_to), (1, 22));
     }
 
     #[test]

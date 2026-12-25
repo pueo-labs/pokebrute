@@ -53,13 +53,54 @@ impl Default for Settings {
 
 impl Settings {
     pub fn check(self) -> Result<Self> {
-        if !(1..=100).contains(&self.gym_level) {
-            return Err("The gym level must be from 1 to 100".into());
+        if !(1..=MAX_GYM_LEVEL).contains(&self.gym_level) {
+            return Err(format!("The gym level must be from 1 to {MAX_GYM_LEVEL}").into());
         }
         if self.heal_below_percent > 100 {
             return Err("The healing limit must be from 0 to 100 percent".into());
         }
         Ok(self)
+    }
+
+    /// The lead runs from a wild Pokemon below this share of its HP. Never
+    /// above the healing limit: between the two it would run from every
+    /// battle and never go back to heal.
+    pub(crate) fn flee_below_percent(self) -> u8 {
+        crate::errand::FLEE_BELOW_PERCENT.min(self.heal_below_percent)
+    }
+}
+
+/// The highest level the lead may be asked to train to for Falkner. Route 31
+/// has only weak wild Pokemon: a run to level 30 was measured at 1.3 million
+/// frames to the Old Rod, and to level 100 it did not end.
+pub const MAX_GYM_LEVEL: u8 = 30;
+
+/// A driver on a road with settings: it knows when the lead runs.
+pub(crate) struct Careful<'a, D> {
+    inner: &'a mut D,
+    flee_below_percent: u8,
+}
+
+impl<'a, D: Driver> Careful<'a, D> {
+    pub(crate) fn new(inner: &'a mut D, settings: &Settings) -> Self {
+        Self {
+            inner,
+            flee_below_percent: settings.flee_below_percent(),
+        }
+    }
+}
+
+impl<D: Driver> Driver for Careful<'_, D> {
+    fn run(&mut self, segments: &[Segment]) -> Result<Observation> {
+        self.inner.run(segments)
+    }
+
+    fn frames(&self) -> u64 {
+        self.inner.frames()
+    }
+
+    fn flee_below_percent(&self) -> u8 {
+        self.flee_below_percent
     }
 }
 
@@ -1103,7 +1144,7 @@ mod tests {
         let settings = Settings::default();
         assert_eq!((settings.gym_level, settings.heal_below_percent), (14, 50));
         assert!(settings.check().is_ok());
-        for (gym_level, heal_below_percent) in [(0, 50), (101, 50), (14, 101)] {
+        for (gym_level, heal_below_percent) in [(0, 50), (31, 50), (100, 50), (14, 101)] {
             let settings = Settings {
                 gym_level,
                 heal_below_percent,
@@ -1120,5 +1161,15 @@ mod tests {
         assert!(!rod::worn(&hurt, &at(55)));
         assert!(rod::worn(&hurt, &at(56)));
         assert!(!rod::worn(&hurt, &at(0)));
+        // The lead never runs above the limit at which it goes back.
+        for (heal, flee) in [(0, 0), (1, 1), (39, 39), (40, 40), (50, 40), (100, 40)] {
+            assert_eq!(at(heal).flee_below_percent(), flee);
+            let mut script = Script::new([], hurt.clone());
+            assert_eq!(
+                Careful::new(&mut script, &at(heal)).flee_below_percent(),
+                flee
+            );
+            assert_eq!(script.flee_below_percent(), 40);
+        }
     }
 }

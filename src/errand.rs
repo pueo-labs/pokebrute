@@ -37,8 +37,9 @@ const PLAYERS_HOUSE_2F: MapKey = (JOHTO, 7);
 const MYSTERY_EGG: u8 = 0x45;
 /// Hops before the errand gives up. The straight errand is eleven.
 const HOP_LIMIT: u32 = 48;
-/// Below this share of its HP, the lead runs from a wild battle.
-const FLEE_BELOW_PERCENT: u32 = 40;
+/// Below this share of its HP, the lead runs from a wild battle, unless the
+/// road's settings ask for less.
+pub(crate) const FLEE_BELOW_PERCENT: u8 = 40;
 /// RUN attempts in one battle before the lead fights instead.
 const FLEE_TRIES: u8 = 3;
 
@@ -97,11 +98,11 @@ fn holds_egg(observation: &Observation) -> Option<bool> {
         .map(|bag| bag.has_key_item(MYSTERY_EGG))
 }
 
-fn lead_is_low(observation: &Observation) -> bool {
+fn lead_is_low(observation: &Observation, percent: u8) -> bool {
     observation.battle.as_ref().is_some_and(|battle| {
         battle.kind == BattleKind::Wild
             && u32::from(battle.player.hp) * 100
-                < u32::from(battle.player.max_hp) * FLEE_BELOW_PERCENT
+                < u32::from(battle.player.max_hp) * u32::from(percent)
     })
 }
 
@@ -206,7 +207,7 @@ pub(crate) fn clear_answering(
                 Some(Some(false)) | None => {}
             }
             let left = limit.saturating_sub(driver.frames());
-            if lead_is_low(&observation) {
+            if lead_is_low(&observation, driver.flee_below_percent()) {
                 observation = flee(driver, left)?;
                 if observation.scene != Scene::Battle {
                     continue;
