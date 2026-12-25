@@ -1,6 +1,6 @@
 # PokéBrute roadmap
 
-Updated: 2026-12-24.
+Updated: 2026-12-25.
 
 This is an implementation plan. Priority describes intended order; dependencies identify what must actually be available. There are no calendar estimates.
 
@@ -72,7 +72,15 @@ The product does not write stats, personality, or RNG, and it does not include a
 
 ## The goal: Let's Play
 
-Set by the owner on 2026-12-24. The app's main screen becomes a show: choose a game, press one button, and watch it brute-force the best starter, play on, fan out into parallel games at the hard parts, keep the best few, and go on to the credits, with one replayable recording from power-on at the end. The single tools move into a menu. The show is not built yet. Its first part is: on 2026-12-24 Crystal's roads learned to stop after each hop, count every loss, take their training level and healing limit as settings, go on from a checkpoint in another worker with what they remembered, and record from power-on ([issue 139](https://github.com/pueo-labs/pokebrute/issues/139), [development](docs/development.md#roads-in-pieces)).
+Set by the owner on 2026-12-24. The app's main screen becomes a show: choose a game, press one button, and watch it brute-force the best starter, play on, fan out into parallel games at the hard parts, keep the best few, and go on to the credits, with one replayable recording from power-on at the end. The single tools move into a menu. The show UI itself is not merged yet (PR #206 is in review).
+
+Progress merged on `main` (`2e98124`) as of 2026-12-25 (details and exact caveats in [development](docs/development.md#wave-1-and-2-additions-2026-12-25)):
+- **Public CI and repo hygiene (#198):** `pueo-labs/pokebrute` is public on GitHub-hosted runners only (`ubuntu-latest`, `windows-2025`, `macos-latest`), with Private Vulnerability Reporting enabled, CYA docs/templates, `PokéBrute` prose spelling, legacy Python/`WIP/` removed, and the macOS `client::tests` race fixed.
+- **Session lock reliability (#201):** raised `LOCK_RETRY_BUDGET` to 250 ms and replaced the timed sleep in `lock_retries_brief_holder_and_refuses_active_owner` with channel synchronization.
+- **Show building blocks (#196 / #153, #197 / #152):** `src/wall.rs` composes up to 64 screens (1080p p95 `1.55 ms`, 4K p95 `6.72 ms` on Linux) and `src/replay.rs` + `src/desktop/replay.rs` replay proofs in a window (Crystal 1.1 starter proof matched all 11 checks at 5,440 to 5,806 fps on Linux).
+- **Episode 1 core (#199 / #140, #141; #202 / #149; #204 / #183):** typed skills, precondition-checked legal-option menu, and deterministic chooser (`poke_balls` and `old_rod_ready` smoke passed on real Crystal ROM; full road matrix and side-copy sweep open); Gen 1/2 split-stat/KO/PP/Smokescreen-2 battle policy (Azalea rival paired arena `0/36 -> 7/36 -> 18/36`; Bugsy arena open); Ilex Forest worn-lead east-gate fix (211-wait Chikorita reproducer passed on real ROM; 30-wait sweep open).
+- **Crystal-to-credits foundations (#200 / #161; #203 / #160, #162; #205 / #164):** Crystal 1.1 ROM world graph (`388` maps, `1,312` warps, `142` connections; not yet wired into live roads); game-neutral story facts/four pockets and fail-closed prompt rules (20/20 live Pack readings with 0 disagreements; `progress.sav` is empty-bag and live prompt runs remain open); shopping/gym-readiness/team-care/fixed-encounter contracts (9 synthetic unit tests only; live mart/swap/TM-HM/Gyarados runs remain open).
+- Earlier foundation (2026-12-24): Crystal's roads stop after each hop, count every loss, take their training level and healing limit as settings, go on from a checkpoint in another worker with what they remembered, and record from power-on ([issue 139](https://github.com/pueo-labs/pokebrute/issues/139), [development](docs/development.md#roads-in-pieces)).
 
 The [Let's Play plan](docs/lets-play.md) holds the design, the tests that could prove it wrong, the order of work, and the questions the owner still has to answer. The [roads](docs/roads.md) list every milestone from the second badge to the end of Crystal, LeafGreen, and Emerald. The work is filed under five GitHub milestones:
 
