@@ -8,6 +8,10 @@
 
 > **Status: version 0.5.0 is a source-only development preview.** <!-- current:version --> There are no binary packages yet; build it from the [development guide](docs/development.md). Windows and Linux have gameplay evidence; macOS is built and tested in CI only. See [what works today](#what-works-today) and the [roadmap](ROADMAP.md).
 
+> **Notice:** PokéBrute is an unofficial, non-commercial, open-source passion project (no monetization) and is not affiliated with, endorsed by, or sponsored by Nintendo, The Pokémon Company, Game Freak, or Creatures.
+> It ships no ROMs, BIOSes, keys, sprites, audio, or copyrighted game assets, includes no DRM circumvention or links to ROM sites, and requires your own lawfully obtained files.
+> ROMs, ROM requests, links to pirated files, saves, and copyrighted game frames are not tolerated in issues or pull requests; committed screenshots omit copyrighted game frames and use synthetic or sample data only.
+
 ## Earned by play, never edited
 
 PokéBrute does what a patient player does, thousands of times faster: save, try, check, and repeat until the game gives you what you want. It never writes a Pokémon, its stats, or any other value into a save, and it does not manipulate the random number generator. Every Pokémon it keeps is one the game produced in ordinary play and saved through the game's own menu. A target the game cannot produce is reported as not found, never filled in. This applies to every game it supports. See [how a shiny hunt works](docs/shiny-hunting.md).
@@ -48,6 +52,8 @@ Every hunt below ran on one laptop, from the owner's own cartridges. Each perfec
 The [hunt analysis](docs/hunt-analysis.md) has every hunt, the odds, luck, speed, and checks that the game's dice were fair.
 
 ## Quick start
+
+If you do not already own these classics, please buy legitimate copies. A cartridge reader/writer such as an Epilogue GB Operator (or alternatives like a GBxCart RW or Joey Jr.) lets you back up your own physical cartridges, run PokéBrute on your real saves, and write earned-by-play progress back. PokéBrute is not affiliated with or sponsored by Epilogue or any hardware or game maker. Direct hardware support today is for the GB Operator; other dumpers work through exported `.sav` files. Always follow local copyright law.
 
 You need Rust, CMake, and a C/C++ toolchain. The [development guide](docs/development.md#build-on-windows-macos-and-linux) lists everything for Windows, macOS, and Linux.
 
@@ -114,10 +120,10 @@ The [roadmap](ROADMAP.md) has the order and the completion criteria.
 | [Backend continuity](docs/backend-continuity.md) | The pinned mGBA engine and alternatives |
 | [Gen1Recomp](docs/gen1recomp.md) and [prototype review](docs/legacy-review.md) | A planned 3D picture, and a historical track |
 
-Engineering instructions for people and agents are in [AGENTS.md](AGENTS.md). Development is hosted in the [private repository](https://github.com/pueo-labs/pokebrute).
+Engineering instructions for people and agents are in [AGENTS.md](AGENTS.md). Contribution rules are in [CONTRIBUTING.md](CONTRIBUTING.md), and vulnerability reporting is in [SECURITY.md](SECURITY.md). Development is hosted in the [public repository](https://github.com/pueo-labs/pokebrute).
 
 ## License and scope
 
-PokéBrute's original code and documentation are licensed under [Apache 2.0](LICENSE). Dependencies keep their own licenses; see [third-party notices](THIRD_PARTY_NOTICES.md). PokéBrute is unofficial and is not affiliated with, endorsed by, or sponsored by Nintendo, The Pokémon Company, Game Freak, or Creatures. Pokémon and related names belong to their respective rights holders.
+PokéBrute's original code and documentation are licensed under [Apache 2.0](LICENSE). Dependencies keep their own licenses; see [third-party notices](THIRD_PARTY_NOTICES.md). PokéBrute is an unofficial, non-commercial hobby project with no monetization and is not affiliated with, endorsed by, or sponsored by Nintendo, The Pokémon Company, Game Freak, or Creatures. Pokémon and related names belong to their respective rights holders.
 
-No ROMs, firmware, game assets, or keys are included. Use game files you are authorized to use, and follow the law and license terms where you live; owning a cartridge does not by itself permit every kind of copying or distribution. The software is provided as is, without a warranty of save recovery, cartridge compatibility, or any gameplay result. Keep your own backups before importing, experimenting, or writing to a cartridge.
+No ROMs, BIOSes, firmware, game assets, keys, or personal saves are included, and there is no DRM circumvention or linking to ROM sites. None of those materials, nor ROM requests, links to pirated files, or copyrighted game frames, are accepted in issues, pull requests, or security reports; offending posts will be removed (see [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md)). All public and committed screenshots omit copyrighted game frames and use synthetic or sample data only. This README is not legal advice and promises no legal immunity. Users are solely responsible for using game files they have lawfully obtained and are authorized to use, and for complying with the law and license terms where they live; owning a cartridge does not by itself permit every kind of copying or distribution. The software is provided as is, without a warranty of save recovery, cartridge compatibility, or any gameplay result. Keep your own backups before importing, experimenting, or writing to a cartridge.
