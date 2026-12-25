@@ -127,18 +127,33 @@ pub struct Report {
     /// Stops that need the user: a blackout, a stall, or missing state.
     pub interventions_needed: u32,
     pub stop_reason: String,
+    /// Whether the player stood on the map, free to move and not fainted,
+    /// when the run stopped. The game can be saved there, also when the
+    /// reason is a budget or grass that is not in view.
+    #[serde(default)]
+    pub on_map: bool,
     pub frames: u64,
     pub elapsed_ms: u128,
     pub events: Vec<Event>,
 }
 
 impl Report {
-    /// Why the controller went back to the player, if it did. The game is
-    /// then wherever it stopped, often in an open battle, so nothing may be
-    /// pressed after it, not even to save.
+    /// Why the controller went back to the player in the middle of something,
+    /// if it did: a battle, a prompt, or a blackout. Nothing may be pressed
+    /// after that, not even to save.
     pub fn handback(&self) -> Option<&str> {
-        (self.interventions_needed > 0).then_some(self.stop_reason.as_str())
+        (self.interventions_needed > 0 && !self.on_map).then_some(self.stop_reason.as_str())
     }
+}
+
+/// How long a run may go on after its frame budget to reach a place to stop,
+/// such as the end of a battle.
+const FINISH_FRAMES: u64 = 60_000;
+
+/// Whether the player stands on the map with no battle, text, or script, and
+/// with a lead that has not fainted.
+fn free_on_map(observation: &Observation) -> bool {
+    observation.scene == Scene::Overworld && lead(observation).is_some_and(|(_, hp, _)| hp > 0)
 }
 
 /// Direction toward grass in the map view: an adjacent grass step if there is
@@ -406,18 +421,19 @@ fn to_route_1_with(driver: &mut impl Driver, returns: Returns) -> Result<Walked>
 /// the party and returns to a place with grass in view, or says why it gave
 /// the controller back. `notify` sees the report after every new event, so
 /// a window can show progress as it happens. The first event states the
-/// wild policy.
+/// wild policy. A run that ends on an error shows `notify` its last report,
+/// with the error as the stop reason.
 pub fn grind<D: Driver>(
     driver: &mut D,
     goal: Goal,
-    mut heal: impl FnMut(&mut D) -> Result<Option<String>>,
+    heal: impl FnMut(&mut D) -> Result<Option<String>>,
     budget: u64,
     mut notify: impl FnMut(&Report),
 ) -> Result<Report> {
     let started = Instant::now();
     let start_frames = driver.frames();
     let limit = start_frames + budget;
-    let mut observation = routine::settle(driver, 2000)?;
+    let observation = routine::settle(driver, 2000)?;
     let (start_level, _, _) = lead(&observation).ok_or("The party lead is unknown")?;
     let mut report = Report {
         schema_version: REPORT_SCHEMA,
@@ -435,6 +451,7 @@ pub fn grind<D: Driver>(
         heals: 0,
         interventions_needed: 0,
         stop_reason: String::new(),
+        on_map: false,
         frames: 0,
         elapsed_ms: 0,
         events: Vec::new(),
@@ -453,11 +470,57 @@ pub fn grind<D: Driver>(
         "policy",
         format!("Wild Pokemon: {}", goal.wild.label()),
     );
+    let ended = play(
+        driver,
+        goal,
+        heal,
+        limit,
+        observation,
+        &mut report,
+        &mut event,
+    );
+    report.frames = driver.frames() - start_frames;
+    report.elapsed_ms = started.elapsed().as_millis();
+    match ended {
+        Ok(reason) => {
+            report.stop_reason = reason;
+            Ok(report)
+        }
+        Err(error) => {
+            report.stop_reason = error.to_string();
+            let frame = report.events.last().map_or(0, |event| event.frame);
+            event(&mut report, frame, "error", error.to_string());
+            Err(error)
+        }
+    }
+}
+
+/// Play until there is a reason to stop, and return it.
+fn play<D: Driver>(
+    driver: &mut D,
+    goal: Goal,
+    mut heal: impl FnMut(&mut D) -> Result<Option<String>>,
+    limit: u64,
+    mut observation: Observation,
+    report: &mut Report,
+    mut event: impl FnMut(&mut Report, u64, &str, String),
+) -> Result<String> {
     let mut blind = 0;
-    report.stop_reason = loop {
+    Ok(loop {
         if driver.frames() >= limit {
-            report.interventions_needed += 1;
-            break "frame budget exhausted".into();
+            // A run is stopped where it can be saved: what is open, such as a
+            // battle, is played to its end first.
+            if free_on_map(&observation) {
+                observation = routine::settle(driver, 2000)?;
+                if free_on_map(&observation) {
+                    report.on_map = true;
+                    break "frame budget exhausted".into();
+                }
+            }
+            if driver.frames() >= limit + FINISH_FRAMES {
+                report.interventions_needed += 1;
+                break "frame budget exhausted".into();
+            }
         }
         let Some((level, hp, max_hp)) = lead(&observation) else {
             // Party structures change during some transitions; look again.
@@ -465,11 +528,18 @@ pub fn grind<D: Driver>(
             continue;
         };
         report.end_level = level;
-        if level >= goal.target_level {
-            break "target level reached".into();
-        }
-        if report.battles >= goal.max_battles {
-            break "battle budget exhausted".into();
+        let done = if level >= goal.target_level {
+            Some("target level reached")
+        } else if report.battles >= goal.max_battles {
+            Some("battle budget exhausted")
+        } else {
+            None
+        };
+        if let Some(done) = done {
+            report.on_map = free_on_map(&observation);
+            // Another battle is already open, and it is the player's.
+            report.interventions_needed += u32::from(observation.scene == Scene::Battle);
+            break done.into();
         }
         match observation.scene {
             Scene::Battle => {
@@ -511,24 +581,19 @@ pub fn grind<D: Driver>(
                         journey::Fled::Away => {}
                         journey::Fled::StillInBattle => {
                             report.interventions_needed += 1;
-                            event(
-                                &mut report,
-                                after.frame,
-                                "stop",
-                                format!("Could not run{named}"),
-                            );
+                            event(report, after.frame, "stop", format!("Could not run{named}"));
                             break "could not run from a wild battle".into();
                         }
                         journey::Fled::LeadFainted => {
                             report.lost += 1;
                             report.interventions_needed += 1;
                             let why = journey::Handback::LeadFainted.reason();
-                            event(&mut report, after.frame, "stop", format!("{why}{named}"));
+                            event(report, after.frame, "stop", format!("{why}{named}"));
                             break why.into();
                         }
                     }
                     report.fled += 1;
-                    event(&mut report, after.frame, "battle", format!("Ran{named}"));
+                    event(report, after.frame, "battle", format!("Ran{named}"));
                     observation = after;
                     continue;
                 }
@@ -538,12 +603,12 @@ pub fn grind<D: Driver>(
                     let stop = match end {
                         catch::End::Caught => {
                             report.caught += 1;
-                            event(&mut report, after.frame, "battle", format!("Caught{named}"));
+                            event(report, after.frame, "battle", format!("Caught{named}"));
                             None
                         }
                         catch::End::Gone => {
                             report.ended += 1;
-                            event(&mut report, after.frame, "battle", format!("Ended{named}"));
+                            event(report, after.frame, "battle", format!("Ended{named}"));
                             None
                         }
                         catch::End::NoBalls => Some(journey::Handback::NoPokeBalls),
@@ -553,7 +618,7 @@ pub fn grind<D: Driver>(
                     };
                     if let Some(why) = stop {
                         report.interventions_needed += 1;
-                        event(&mut report, after.frame, "stop", why.reason().into());
+                        event(report, after.frame, "stop", why.reason().into());
                         break why.reason().into();
                     }
                     observation = after;
@@ -570,7 +635,7 @@ pub fn grind<D: Driver>(
                     report.lost += 1;
                     report.interventions_needed += 1;
                     let why = journey::Handback::LeadFainted.reason();
-                    event(&mut report, after.frame, "stop", format!("{why}{named}"));
+                    event(report, after.frame, "stop", format!("{why}{named}"));
                     break why.into();
                 }
                 if outcome == BattleOutcome::NewMove {
@@ -581,7 +646,7 @@ pub fn grind<D: Driver>(
                     }
                     report.interventions_needed += 1;
                     let why = journey::Handback::NewMove.reason();
-                    event(&mut report, after.frame, "stop", format!("{why}{named}"));
+                    event(report, after.frame, "stop", format!("{why}{named}"));
                     break why.into();
                 }
                 match outcome {
@@ -589,17 +654,12 @@ pub fn grind<D: Driver>(
                     BattleOutcome::Lost => report.lost += 1,
                     _ => report.ended += 1,
                 }
-                event(
-                    &mut report,
-                    after.frame,
-                    "battle",
-                    format!("{outcome:?}{named}"),
-                );
+                event(report, after.frame, "battle", format!("{outcome:?}{named}"));
                 if let Some((after_level, _, _)) = lead(&after)
                     && after_level > level
                 {
                     event(
-                        &mut report,
+                        report,
                         after.frame,
                         "level",
                         format!("{level} -> {after_level}"),
@@ -615,20 +675,20 @@ pub fn grind<D: Driver>(
                 if u32::from(hp) * 100 < u32::from(max_hp) * u32::from(goal.heal_below_percent) =>
             {
                 event(
-                    &mut report,
+                    report,
                     observation.frame,
                     "healing",
                     format!("HP {hp}/{max_hp}"),
                 );
                 if let Some(why) = heal(driver)? {
                     report.interventions_needed += 1;
-                    event(&mut report, observation.frame, "stop", why.clone());
+                    event(report, observation.frame, "stop", why.clone());
                     break why;
                 }
                 report.heals += 1;
                 observation = routine::settle(driver, 2000)?;
                 event(
-                    &mut report,
+                    report,
                     observation.frame,
                     "heal",
                     lead(&observation).map_or("HP not read".into(), |(_, hp, max)| {
@@ -649,13 +709,9 @@ pub fn grind<D: Driver>(
                         continue;
                     }
                     report.interventions_needed += 1;
+                    report.on_map = free_on_map(&observation);
                     let view = observation.map_view.clone().unwrap_or_default().join("/");
-                    event(
-                        &mut report,
-                        observation.frame,
-                        "stop",
-                        format!("view {view}"),
-                    );
+                    event(report, observation.frame, "stop", format!("view {view}"));
                     break "no grass in view".into();
                 };
                 blind = 0;
@@ -678,10 +734,7 @@ pub fn grind<D: Driver>(
             }
             _ => observation = driver.run(&[Segment { keys: 0, frames: 8 }])?,
         }
-    };
-    report.frames = driver.frames() - start_frames;
-    report.elapsed_ms = started.elapsed().as_millis();
-    Ok(report)
+    })
 }
 
 #[cfg(test)]
@@ -824,6 +877,84 @@ mod tests {
         assert_eq!(said("healing"), format!("HP 2/{max}"));
         assert_eq!(said("heal"), format!("HP {max}/{max}"));
         assert_eq!(report.heals, 1);
+    }
+
+    /// A budget, or grass that is not in view, ends a good run where the
+    /// player can move. That run is saved; only one cut off in the middle of
+    /// something is not.
+    #[test]
+    fn a_budget_stops_on_the_map_and_is_no_handback() {
+        let base = overworld(vec![mon(25, [0x11, 0x11], 20)], 0);
+        let wild = mon(16, [0x28, 0x54], 12);
+        let run = |frames: Vec<Observation>, rest: Observation, budget| {
+            let mut script = Script::new(frames, rest);
+            grind(&mut script, goal(Wild::Flee), no_heal, budget, |_| {}).unwrap()
+        };
+        let report = run(vec![], base.clone(), 10);
+        assert_eq!(report.stop_reason, "frame budget exhausted");
+        assert!(report.on_map && report.handback().is_none());
+
+        // An open battle is finished before the run stops.
+        let open = battle(&base, wild.clone(), &["FIGHT PKMN", "ITEM ▶RUN"]);
+        let away = battle(&base, wild, &["Got away safely!"]);
+        let mut frames = vec![open.clone(); 5];
+        frames.push(away);
+        let report = run(frames, base.clone(), 10);
+        assert_eq!(report.stop_reason, "frame budget exhausted");
+        assert_eq!((report.battles, report.fled), (1, 1));
+        assert!(report.on_map && report.handback().is_none());
+
+        // Text that never ends is cut off, and so is a fainted lead.
+        let mut talk = base.clone();
+        talk.scene = Scene::TextOrMenu;
+        let mut fainted = base.clone();
+        fainted.party.as_mut().unwrap()[0].hp = 0;
+        for rest in [talk, fainted] {
+            let report = run(vec![], rest, 10);
+            assert!(!report.on_map);
+            assert_eq!(report.handback(), Some("frame budget exhausted"));
+            assert!(report.frames >= FINISH_FRAMES);
+        }
+
+        let mut bare = base;
+        bare.map_view = None;
+        let report = run(vec![], bare, 100_000);
+        assert_eq!(report.stop_reason, "no grass in view");
+        assert!(report.on_map && report.handback().is_none());
+        assert_eq!(report.interventions_needed, 1);
+
+        // A goal that is met while a battle is open is handed back.
+        let mut met = goal(Wild::Flee);
+        met.target_level = 1;
+        let mut script = Script::new([], open);
+        let report = grind(&mut script, met, no_heal, 100_000, |_| {}).unwrap();
+        assert_eq!(report.handback(), Some("target level reached"));
+        assert!(script.presses.is_empty());
+    }
+
+    #[test]
+    fn a_run_that_ends_on_an_error_leaves_a_whole_report() {
+        let mut hurt = mon(25, [0x11, 0x11], 20);
+        hurt.hp = 2;
+        let mut script = Script::new([], overworld(vec![hurt], 0));
+        let mut last = None;
+        let error = grind(
+            &mut script,
+            goal(Wild::Fight),
+            |_| {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                Err("the worker is gone".into())
+            },
+            100_000,
+            |report| last = Some(report.clone()),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "the worker is gone");
+        let last = last.unwrap();
+        assert_eq!(last.stop_reason, "the worker is gone");
+        assert!(last.frames > 0 && last.elapsed_ms >= 5);
+        assert_eq!(last.events.last().unwrap().kind, "error");
+        assert!(!last.on_map);
     }
 
     #[test]

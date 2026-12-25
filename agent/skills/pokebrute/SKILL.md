@@ -112,7 +112,8 @@ the user what happened.
   policy`, `the bag was not read for the catch policy`, and `the battle was
   not read` hand the game back: the user decides, in the window. `handback`
   then names the reason, and nothing is saved even with `save`:
-  `saved` is false and `not_saved` says why.
+  `saved` is false and `not_saved` says why. With `on_map` true the player
+  stood free on the map, so a budget stop there was saved.
 - `travel`: `arrived` true is success. Otherwise `handback` names the
   reason, with the same words.
 - A `hunt` match, and a shiny that is not the target (`stop` is `other
