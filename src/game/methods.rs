@@ -148,6 +148,24 @@ pub fn map_key(map: &str) -> Option<(u8, u8)> {
         .map(|entry| (entry.0, entry.1))
 }
 
+/// The name of a Crystal map by group and number.
+pub fn map_name(group: u8, number: u8) -> Option<&'static str> {
+    tables::CRYSTAL_MAPS
+        .iter()
+        .find(|entry| entry.0 == group && entry.1 == number)
+        .map(|entry| entry.2)
+}
+
+/// Every named Crystal 1.1 map entry `(group, number, name)`.
+pub fn crystal_maps() -> &'static [(u8, u8, &'static str)] {
+    &tables::CRYSTAL_MAPS
+}
+
+/// Whether Crystal 1.1's permission table marks `collision` as land.
+pub fn is_crystal_land(collision: u8) -> bool {
+    tables::CRYSTAL_LAND[usize::from(collision)]
+}
+
 /// The chance of a bite on one cast, out of 256. Every group in the pinned
 /// table uses the same threshold.
 pub fn bite_chance(group: u8) -> Option<u16> {

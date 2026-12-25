@@ -22,6 +22,7 @@ pub mod probe;
 pub mod proof;
 pub mod protocol;
 pub mod reach;
+pub mod replay;
 pub mod road;
 pub mod rod;
 pub mod routine;
@@ -33,6 +34,8 @@ pub mod stats;
 mod testkit;
 pub mod tree;
 pub mod walk;
+pub mod wall;
 pub mod wild;
+pub mod world;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
