@@ -773,13 +773,25 @@ slint::slint! {
         callback set-lets-play-goal(int);
         callback set-lets-play-value(int);
         callback open-tool(string);
+        callback focus-tools();
+
+        focus-tools => { tools-btn.focus(); }
 
         init => { Palette.color-scheme = root.theme-dark ? ColorScheme.dark : ColorScheme.light; }
         changed theme-dark => { Palette.color-scheme = root.theme-dark ? ColorScheme.dark : ColorScheme.light; }
 
         property <bool> idle: root.busy == "";
 
-        VerticalLayout {
+        start-keys := FocusScope {
+            key-pressed(event) => {
+                if event.text == Key.Escape && root.tools-open {
+                    root.toggle-tools();
+                    root.focus-tools();
+                    return accept;
+                }
+                return reject;
+            }
+            VerticalLayout {
             padding: 16px; spacing: 14px;
 
             HorizontalLayout {
@@ -790,9 +802,9 @@ slint::slint! {
                     Text { text: "Your games"; color: Theme.text; font-size: 16px; font-weight: 600; overflow: elide; }
                     Text { text: root.folder-line; color: Theme.text-dim; font-size: 12px; overflow: elide; }
                 }
-                Button {
+                tools-btn := Button {
                     text: root.tools-open ? "Hide tools" : "Tools"; width: 100px;
-                    accessible-label: "Tools menu: starter search, wild hunt, library, cartridge reader, export save";
+                    accessible-label: "Tools menu: starter search, wild hunt, library, cartridge reader, export save. Press Escape while open to close.";
                     clicked => { root.toggle-tools(); }
                 }
                 Button { text: "Look again"; width: 104px; enabled: root.idle; accessible-label: "Look again for games and for a cartridge reader"; clicked => { root.refresh(); } }
@@ -902,7 +914,7 @@ slint::slint! {
                                         }
                                     }
                                 }
-                                Body { text: "Crystal 1.1: story view, Episode 1 skills, starter search, shiny hunt, and export. (Full unattended Episode 1 window playback is still in progress.)"; font-size: 12px; color: Theme.accent-bright; }
+                                Body { text: "Crystal 1.1: Watch Crystal Episode 1 via Hand over inside any Crystal session (T or Stop episode to take over), plus story view, starter search, shiny hunt, and export."; font-size: 12px; color: Theme.accent-bright; }
                                 Body { text: "Red, Blue, Yellow: starter search, shiny hunt, Route 1 co-play, and export (no full story yet). LeafGreen 1.0, Emerald: play and live reads only (no co-play or L/R keys yet)."; font-size: 11px; color: Theme.text-dim; }
                             }
                         }
@@ -1051,6 +1063,7 @@ slint::slint! {
                     }
                 }
             }
+        }
         }
     }
 }

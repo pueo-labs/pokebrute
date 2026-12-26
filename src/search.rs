@@ -37,6 +37,106 @@ pub use roll::{Attempt, Candidate, Roll};
 
 pub const REPORT_SCHEMA: u32 = 2;
 pub const BASE_LABEL: &str = "before starter";
+
+/// Proven #144 Crystal arrival x pre-roll wait split keeping total idle wait
+/// within 510 frames (8.54 s at 59.7275 Hz) across 65,536 combinations.
+pub const SHORT_WAIT_ARRIVALS: u32 = 256;
+pub const SHORT_WAIT_ROLLS: u32 = 256;
+pub const SHORT_WAIT_SPACE: u32 = SHORT_WAIT_ARRIVALS * SHORT_WAIT_ROLLS;
+pub const SHORT_WAIT_MAX_FRAMES: u32 = (SHORT_WAIT_ARRIVALS - 1) + (SHORT_WAIT_ROLLS - 1);
+pub const SHORT_WAIT_MAX_SECONDS: f64 = SHORT_WAIT_MAX_FRAMES as f64 / 59.7275;
+
+/// One Crystal bedroom-arrival x pre-roll-wait coordinate from #144.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShortWaitPoint {
+    pub arrival_frames: u32,
+    pub roll_wait_frames: u32,
+}
+
+impl ShortWaitPoint {
+    pub fn total_wait_frames(self) -> u32 {
+        self.arrival_frames + self.roll_wait_frames
+    }
+}
+
+/// Map a linear delay index `0..65_536` into the #144 arrival x wait grid.
+pub fn short_wait_point(delay: u32) -> Option<ShortWaitPoint> {
+    if delay >= SHORT_WAIT_SPACE {
+        return None;
+    }
+    Some(ShortWaitPoint {
+        arrival_frames: delay / SHORT_WAIT_ROLLS,
+        roll_wait_frames: delay % SHORT_WAIT_ROLLS,
+    })
+}
+
+/// Summary emitted by a Crystal #144 two-stage short-wait starter search.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShortWaitReport {
+    pub starter: String,
+    pub arrivals_played: u32,
+    pub attempts: u32,
+    pub distinct_outcomes: usize,
+    pub max_wait_frames: u32,
+    pub max_wait_seconds: f64,
+    pub found: Option<(ShortWaitPoint, Dvs)>,
+    pub best: Option<(ShortWaitPoint, Dvs)>,
+}
+
+/// One `(arrival, pre-roll wait)` coordinate paired with its rolled DVs.
+pub type ShortWaitOutcome = (ShortWaitPoint, Dvs);
+
+/// Result of searching pre-roll waits for one Crystal bedroom arrival.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShortWaitArrivalResult {
+    pub attempts: Vec<ShortWaitOutcome>,
+    pub matched: Option<ShortWaitOutcome>,
+}
+
+/// Search Crystal starters on one worker using the #144 bedroom-arrival x
+/// pre-roll-wait split starting from `bedroom_cp` (`PLAYERS_HOUSE_2F`).
+pub fn search_short_wait_crystal_on_arrival(
+    driver: &mut impl SearchDriver,
+    bedroom_cp: &str,
+    starter: CrystalStarter,
+    arrival: u32,
+    first_wait: u32,
+    max_attempts: u32,
+    target: Option<Target>,
+) -> Result<ShortWaitArrivalResult> {
+    driver.restore(bedroom_cp)?;
+    if arrival > 0 {
+        driver.idle(u64::from(arrival))?;
+    }
+    route_to_crystal_starter(driver, starter)?;
+    approach_roll(driver)?;
+    driver.mark()?;
+
+    let mut seen = None;
+    let mut attempts = Vec::new();
+    let mut matched = None;
+    for wait in first_wait..SHORT_WAIT_ROLLS {
+        if attempts.len() as u32 >= max_attempts {
+            break;
+        }
+        driver.rewind()?;
+        if wait > 0 {
+            driver.idle(u64::from(wait))?;
+        }
+        let dvs = receive(driver, &mut seen)?;
+        let point = ShortWaitPoint {
+            arrival_frames: arrival,
+            roll_wait_frames: wait,
+        };
+        if target.is_some_and(|want| want.met(&dvs)) {
+            matched = Some((point, dvs));
+            attempts.push((point, dvs));
+            break;
+        }
+        attempts.push((point, dvs));
+    }
+    Ok(ShortWaitArrivalResult { attempts, matched })
+}
 const PIKACHU: u8 = 0x54;
 /// Frames of dialogue allowed for one attempt after its delay.
 const ATTEMPT_BUDGET: u64 = 6000;
@@ -4124,5 +4224,34 @@ mod tests {
         let reached = cursor.seek(&mut driver, (), 5, &progress, || false);
         assert_eq!(reached.unwrap(), Reached::Delay);
         assert_eq!(driver.at, 5);
+    }
+
+    #[test]
+    fn short_wait_split_maps_65536_unique_points_within_510_frames() {
+        assert_eq!(SHORT_WAIT_SPACE, 65_536);
+        assert_eq!(SHORT_WAIT_MAX_FRAMES, 510);
+        assert!((SHORT_WAIT_MAX_SECONDS - 8.53878).abs() < 0.001);
+        assert_eq!(
+            short_wait_point(0),
+            Some(ShortWaitPoint {
+                arrival_frames: 0,
+                roll_wait_frames: 0,
+            })
+        );
+        assert_eq!(
+            short_wait_point(65_535),
+            Some(ShortWaitPoint {
+                arrival_frames: 255,
+                roll_wait_frames: 255,
+            })
+        );
+        assert_eq!(short_wait_point(65_536), None);
+        let mut seen = BTreeSet::new();
+        for idx in 0..SHORT_WAIT_SPACE {
+            let point = short_wait_point(idx).unwrap();
+            assert!(point.total_wait_frames() <= SHORT_WAIT_MAX_FRAMES);
+            assert!(seen.insert((point.arrival_frames, point.roll_wait_frames)));
+        }
+        assert_eq!(seen.len(), SHORT_WAIT_SPACE as usize);
     }
 }
