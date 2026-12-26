@@ -178,11 +178,11 @@ slint::slint! {
                                 return accept;
                             }
                         }
-                        if event.text == " " {
+                        if !root.taken-over && event.text == " " {
                             root.toggle-pause();
                             return accept;
                         }
-                        if event.text == "s" || event.text == "S" {
+                        if !root.taken-over && (event.text == "s" || event.text == "S") {
                             root.cycle-speed();
                             return accept;
                         }
@@ -241,7 +241,7 @@ slint::slint! {
                 }
                 for marker in root.markers: Button {
                     text: marker.label;
-                    enabled: root.error-text == "";
+                    enabled: root.error-text == "" && !root.taken-over;
                     clicked => { root.jump-marker(marker.frame); root.focus-player(); }
                 }
                 Rectangle { horizontal-stretch: 1; }
@@ -340,11 +340,34 @@ struct Shared {
     render_clock: Instant,
 }
 
+fn handle_replay_toggle_pause(state: &mut Shared) {
+    if state.taken_over || (state.finished && state.paused) {
+        return;
+    }
+    state.paused = !state.paused;
+}
+
+fn handle_replay_cycle_speed(state: &mut Shared) {
+    if state.taken_over {
+        return;
+    }
+    state.speed = state.speed.cycle();
+}
+
+fn handle_replay_jump_marker(state: &mut Shared, frame: i32) {
+    if state.taken_over || frame < 0 {
+        return;
+    }
+    state.jump_to = Some(frame as u64);
+    state.finished = false;
+}
+
 fn handle_replay_takeover(state: &mut Shared) {
     if !state.taken_over {
         state.taken_over = true;
         state.takeover_requested = true;
         state.hand_back_requested = false;
+        state.jump_to = None;
         state.manual_keys = 0;
         state.paused = true;
     }
@@ -355,6 +378,7 @@ fn handle_replay_hand_back(state: &mut Shared) {
         state.taken_over = false;
         state.hand_back_requested = true;
         state.takeover_requested = false;
+        state.jump_to = None;
         state.manual_keys = 0;
     }
 }
@@ -433,28 +457,19 @@ pub fn run(proof_dir: &Path, rom_path: &Path, backend: &Path) -> Result<()> {
     {
         let shared = Arc::clone(&shared);
         app.on_toggle_pause(move || {
-            let mut state = shared.lock().unwrap();
-            if state.finished && state.paused {
-                return;
-            }
-            state.paused = !state.paused;
+            handle_replay_toggle_pause(&mut shared.lock().unwrap());
         });
     }
     {
         let shared = Arc::clone(&shared);
         app.on_cycle_speed(move || {
-            let mut state = shared.lock().unwrap();
-            state.speed = state.speed.cycle();
+            handle_replay_cycle_speed(&mut shared.lock().unwrap());
         });
     }
     {
         let shared = Arc::clone(&shared);
         app.on_jump_marker(move |frame| {
-            let mut state = shared.lock().unwrap();
-            if frame >= 0 {
-                state.jump_to = Some(frame as u64);
-                state.finished = false;
-            }
+            handle_replay_jump_marker(&mut shared.lock().unwrap(), frame);
         });
     }
     {
@@ -816,13 +831,28 @@ mod tests {
         assert_eq!(shared.manual_keys, 0);
         assert_eq!(owner_badge(shared.taken_over), "REPLAY");
 
-        // Pressing T switches owner badge to YOU immediately.
+        // Seed a pending jump before takeover and verify T clears it.
+        handle_replay_jump_marker(&mut shared, 77);
+        assert_eq!(shared.jump_to, Some(77));
+
+        // Pressing T switches owner badge to YOU immediately and clears stale jump.
         let started = Instant::now();
         handle_replay_takeover(&mut shared);
         assert!(shared.taken_over);
         assert!(shared.takeover_requested);
+        assert_eq!(shared.jump_to, None);
         assert_eq!(owner_badge(shared.taken_over), "YOU");
         assert!(started.elapsed().as_millis() < 100);
+
+        // During takeover, replay controls (jump, speed, pause) are ignored.
+        let paused_before = shared.paused;
+        let speed_before = shared.speed;
+        handle_replay_jump_marker(&mut shared, 12);
+        handle_replay_cycle_speed(&mut shared);
+        handle_replay_toggle_pause(&mut shared);
+        assert_eq!(shared.jump_to, None);
+        assert_eq!(shared.speed, speed_before);
+        assert_eq!(shared.paused, paused_before);
 
         // After T: game keys flow to the isolated branch.
         handle_replay_game_key(&mut shared, 1, true);
@@ -830,11 +860,16 @@ mod tests {
         handle_replay_game_key(&mut shared, 1, false);
         assert_eq!(shared.manual_keys, 0);
 
-        // Handing back restores REPLAY badge and clears manual keys.
+        // Handing back restores REPLAY badge, keeps jump cleared, and re-enables controls.
         handle_replay_hand_back(&mut shared);
         assert!(!shared.taken_over);
         assert!(shared.hand_back_requested);
+        assert_eq!(shared.jump_to, None);
         assert_eq!(owner_badge(shared.taken_over), "REPLAY");
+        handle_replay_jump_marker(&mut shared, 25);
+        assert_eq!(shared.jump_to, Some(25));
+        handle_replay_cycle_speed(&mut shared);
+        assert_ne!(shared.speed, speed_before);
     }
 
     #[test]
