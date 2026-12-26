@@ -8,8 +8,9 @@
 use super::show::ShowPalette;
 use pokebrute::{
     campaign::CampaignEvaluation,
+    observation::{Observation, Scene},
     replay::{Marker, ReplaySpeed, cut_caption, format_game_time},
-    skill::{Chooser, SkillChoice, SkillMenu, StatePage},
+    skill::{self, Chooser, Milestone, SkillChoice, SkillContext, SkillMenu, StatePage},
 };
 use std::collections::BTreeSet;
 
@@ -217,12 +218,114 @@ pub struct StorySnapshot {
 pub struct StoryPresenter {
     pacer: StoryPacer,
     timeline: Vec<StoryMarker>,
+    last_badges: Option<u8>,
+    last_party_len: Option<usize>,
+    last_lead_level: Option<u8>,
+    last_in_battle: bool,
 }
 
 impl StoryPresenter {
     #[allow(dead_code)]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Update the live presenter from a real game observation, recording
+    /// timeline transitions (battle, badge, catch, level up) and producing a
+    /// live `StorySnapshot` (`is_demo == false`).
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub fn update_from_observation(
+        &mut self,
+        observation: &Observation,
+        goal: Milestone,
+        context: &SkillContext,
+        menu: &SkillMenu,
+        choice: Option<&SkillChoice>,
+        campaign: Option<&CampaignEvaluation>,
+        episode: u8,
+        skipped_frames: u64,
+    ) -> StorySnapshot {
+        let mut active_event = None;
+        let frame = observation.frame;
+        let in_battle = observation.scene == Scene::Battle;
+        if in_battle && !self.last_in_battle {
+            let label = observation
+                .battle
+                .as_ref()
+                .and_then(|b| b.opponent.species.clone())
+                .unwrap_or_else(|| "Battle".into());
+            self.record_marker(StoryMarker {
+                frame,
+                kind: StoryEventKind::Battle,
+                label,
+                detail: "Entered battle".into(),
+            });
+            active_event = Some(StoryEventKind::Battle);
+        }
+        self.last_in_battle = in_battle;
+
+        if let Some(badges) = observation.player.as_ref().map(|p| p.badges) {
+            if let Some(prev) = self.last_badges
+                && badges.count_ones() > prev.count_ones()
+            {
+                self.record_marker(StoryMarker {
+                    frame,
+                    kind: StoryEventKind::Badge,
+                    label: format!("Badge #{}", badges.count_ones()),
+                    detail: format!("Mask {badges:#04x}"),
+                });
+                active_event = Some(StoryEventKind::Badge);
+            }
+            self.last_badges = Some(badges);
+        }
+
+        if let Some(party) = observation.party.as_ref() {
+            if let Some(prev_len) = self.last_party_len
+                && party.len() > prev_len
+            {
+                let species = party
+                    .last()
+                    .and_then(|m| m.species.clone())
+                    .unwrap_or_else(|| "Pokemon".into());
+                self.record_marker(StoryMarker {
+                    frame,
+                    kind: StoryEventKind::Catch,
+                    label: species,
+                    detail: format!("Party size {}", party.len()),
+                });
+                active_event = Some(StoryEventKind::Catch);
+            }
+            self.last_party_len = Some(party.len());
+            if let Some(lead) = party.first() {
+                if let Some(prev_lvl) = self.last_lead_level
+                    && lead.level > prev_lvl
+                {
+                    let species = lead.species.clone().unwrap_or_else(|| "Lead".into());
+                    self.record_marker(StoryMarker {
+                        frame,
+                        kind: StoryEventKind::LevelUp,
+                        label: format!("{species} Lv {}", lead.level),
+                        detail: format!("Up from Lv {prev_lvl}"),
+                    });
+                    active_event = Some(StoryEventKind::LevelUp);
+                }
+                self.last_lead_level = Some(lead.level);
+            }
+        }
+
+        let page = skill::build_state_page(goal, observation, context, menu);
+        let mut snap = self.snapshot(
+            &page,
+            choice,
+            Some(menu),
+            campaign,
+            episode,
+            active_event,
+            skipped_frames,
+        );
+        snap.title = "Crystal Story View (LIVE)".into();
+        snap.is_demo = false;
+        snap
     }
 
     #[allow(dead_code)]
