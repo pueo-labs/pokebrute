@@ -538,6 +538,10 @@ impl<D: SearchDriver> Driver for Run<'_, D> {
     fn frames(&self) -> u64 {
         self.recorder.frames()
     }
+
+    fn sampled(&self) -> &[u8] {
+        self.recorder.sampled()
+    }
 }
 
 impl<D: SearchDriver> SearchDriver for Run<'_, D> {
