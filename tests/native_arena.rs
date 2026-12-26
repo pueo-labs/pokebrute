@@ -12,13 +12,17 @@ use pokebrute::{
     game::Game,
     observation::{Observation, Scene},
     protocol::Segment,
-    road::{Kept, Next, Run, Trip, Went},
-    routine::{A, BattleOutcome, BattlePlan, Driver, LEFT, Returns, WorkerDriver, fight_with_plan},
+    road::{Kept, Next, Run, Settings, Trip, Went},
+    routine::{
+        A, B, BattleOutcome, BattlePlan, DOWN, Driver, LEFT, RIGHT, Returns, UP, WorkerDriver,
+        fight_with_plan,
+    },
     search::CrystalStarter,
     session, tree,
     walk::{self, Goal},
 };
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
@@ -103,6 +107,11 @@ fn azalea_town_key() -> (Option<u8>, u8) {
     (Some(8), 7)
 }
 
+fn azalea_gym_key() -> (Option<u8>, u8) {
+    // Verified against `src/game/tables.rs` (`CRYSTAL_MAPS`).
+    (Some(8), 5)
+}
+
 fn map_is(obs: &Observation, name: &str) -> bool {
     obs.location.as_ref().and_then(|loc| loc.map.as_deref()) == Some(name)
 }
@@ -130,8 +139,11 @@ struct MoveCounter<'a, D: Driver> {
     ember: u32,
     smokescreen: u32,
     other_moves: u32,
+    by_move_id: BTreeMap<u8, u32>,
     croconaw_smokescreen: u32,
+    scyther_smokescreen: u32,
     saw_croconaw: Option<String>,
+    saw_scyther: Option<String>,
     saw_lead: Option<String>,
 }
 
@@ -144,8 +156,11 @@ impl<'a, D: Driver> MoveCounter<'a, D> {
             ember: 0,
             smokescreen: 0,
             other_moves: 0,
+            by_move_id: BTreeMap::new(),
             croconaw_smokescreen: 0,
+            scyther_smokescreen: 0,
             saw_croconaw: None,
+            saw_scyther: None,
             saw_lead: None,
         }
     }
@@ -184,6 +199,19 @@ impl<D: Driver> Driver for MoveCounter<'_, D> {
                     battle.opponent.stats.special_defense
                 ));
             }
+            if battle.opponent.species_index == 123 && self.saw_scyther.is_none() {
+                self.saw_scyther = Some(format!(
+                    "Scyther Lv{} HP {}/{} Atk {} Def {} Spd {} SpA {} SpD {:?}",
+                    battle.opponent.level,
+                    battle.opponent.hp,
+                    battle.opponent.max_hp,
+                    battle.opponent.stats.attack,
+                    battle.opponent.stats.defense,
+                    battle.opponent.stats.speed,
+                    battle.opponent.stats.special,
+                    battle.opponent.stats.special_defense
+                ));
+            }
             let cur = (
                 battle.player.species_index,
                 battle.player.moves.ids,
@@ -196,6 +224,7 @@ impl<D: Driver> Driver for MoveCounter<'_, D> {
                 for slot in 0..4 {
                     if cur.2[slot] < prev_pp[slot] {
                         let used = u32::from(prev_pp[slot] - cur.2[slot]);
+                        *self.by_move_id.entry(cur.1[slot]).or_default() += used;
                         match cur.1[slot] {
                             33 => self.tackle += used,
                             52 => self.ember += used,
@@ -203,6 +232,9 @@ impl<D: Driver> Driver for MoveCounter<'_, D> {
                                 self.smokescreen += used;
                                 if battle.opponent.species_index == 159 {
                                     self.croconaw_smokescreen += used;
+                                }
+                                if battle.opponent.species_index == 123 {
+                                    self.scyther_smokescreen += used;
                                 }
                             }
                             _ => self.other_moves += used,
@@ -225,12 +257,15 @@ struct Trial {
     wait: u64,
     won: bool,
     outcome: BattleOutcome,
+    hp_left: u16,
     frames: u64,
     tackle: u32,
     ember: u32,
     smokescreen: u32,
     croconaw_smokescreen: u32,
+    scyther_smokescreen: u32,
     other_moves: u32,
+    by_move_id: BTreeMap<u8, u32>,
     lead_note: Option<String>,
     foe_note: Option<String>,
 }
@@ -338,16 +373,25 @@ fn azalea_rival_paired_arena() {
                                 fight_with_plan(&mut counter, BATTLE_BUDGET, Returns::NEVER, plan)
                                     .unwrap();
                             let frames = counter.frames() - start_frames;
+                            let hp_left = counter
+                                .run(&[Segment { keys: 0, frames: 1 }])
+                                .ok()
+                                .and_then(|o| o.party)
+                                .and_then(|p| p.iter().find(|m| !m.egg).map(|m| m.hp))
+                                .unwrap_or(0);
                             mine.push(Trial {
                                 wait,
                                 won: outcome == BattleOutcome::Won,
                                 outcome,
+                                hp_left,
                                 frames,
                                 tackle: counter.tackle,
                                 ember: counter.ember,
                                 smokescreen: counter.smokescreen,
                                 croconaw_smokescreen: counter.croconaw_smokescreen,
+                                scyther_smokescreen: counter.scyther_smokescreen,
                                 other_moves: counter.other_moves,
+                                by_move_id: counter.by_move_id,
                                 lead_note: counter.saw_lead,
                                 foe_note: counter.saw_croconaw,
                             });
@@ -424,4 +468,363 @@ fn azalea_rival_paired_arena() {
     print_pair(results[0].0, &results[0].1, results[1].0, &results[1].1);
     print_pair(results[0].0, &results[0].1, results[2].0, &results[2].1);
     print_pair(results[1].0, &results[1].1, results[2].0, &results[2].1);
+}
+
+fn clear_to_overworld(driver: &mut impl Driver, limit_frames: u64) -> Observation {
+    let mut obs = driver.run(&[Segment { keys: 0, frames: 2 }]).unwrap();
+    let deadline = driver.frames() + limit_frames;
+    while obs.scene != Scene::Overworld {
+        assert!(
+            driver.frames() < deadline,
+            "did not return to overworld (scene {:?}, loc {:?})",
+            obs.scene,
+            obs.location
+        );
+        obs = if obs.scene == Scene::Battle {
+            let (after, _) =
+                fight_with_plan(driver, BATTLE_BUDGET, Returns::NEVER, BattlePlan::DEFAULT)
+                    .unwrap();
+            after
+        } else {
+            driver.run(&press(B, 4, 10)).unwrap()
+        };
+    }
+    obs
+}
+
+fn capture_before_bugsy(root: &Path, starter: CrystalStarter) -> (PathBuf, Kept) {
+    let blank = blank_cartridge(root);
+    let start = fs::read(blank.join("working.sav")).unwrap();
+    let mut client = worker(&blank);
+    let mut driver = WorkerDriver::start(&mut client).unwrap();
+    assert_eq!(driver.game, Game::Crystal);
+    let mut run = Run::new(&mut driver);
+    let mut trip =
+        Trip::new(Settings::default()).on_hop(|_: &mut Run<'_, WorkerDriver<'_>>, hop| {
+            let obs = hop.observation;
+            let has_hive = obs
+                .player
+                .as_ref()
+                .is_some_and(|p| p.badges & HIVE_BADGE != 0);
+            if map_is(obs, "AZALEA_GYM") && !has_hive {
+                Ok(Next::Stop)
+            } else {
+                Ok(Next::GoOn)
+            }
+        });
+    let went = tree::reach_ilex_forest_with_headbutt_with(&mut run, starter, &mut trip).unwrap();
+    assert!(
+        matches!(went, Went::Stopped(_)),
+        "did not reach AZALEA_GYM for {starter:?}: {went:?}"
+    );
+    let (settings, mut memory) = (trip.settings, trip.memory.clone());
+    drop(trip);
+
+    // Clear intercepting Azalea Gym trainers once, heal if hurt, and stand
+    // right beside Bugsy at (5, 7) with full HP before checkpointing.
+    let gym = azalea_gym_key();
+    let targets = [
+        ((5, 8), UP),
+        ((4, 7), RIGHT),
+        ((6, 7), LEFT),
+        ((5, 6), DOWN),
+    ];
+    let mut chosen_facing = UP;
+    let mut stood_by_bugsy = false;
+    for _attempt in 0..8 {
+        let mut obs = clear_to_overworld(&mut run, 8_000);
+        if !map_is(&obs, "AZALEA_GYM") {
+            let mut trip = Trip::resume(settings, memory.clone()).on_hop(
+                |_: &mut Run<'_, WorkerDriver<'_>>, hop| {
+                    let has_hive = hop
+                        .observation
+                        .player
+                        .as_ref()
+                        .is_some_and(|p| p.badges & HIVE_BADGE != 0);
+                    if map_is(hop.observation, "AZALEA_GYM") && !has_hive {
+                        Ok(Next::Stop)
+                    } else {
+                        Ok(Next::GoOn)
+                    }
+                },
+            );
+            let went = tree::learn_headbutt_with(&mut run, &mut trip).unwrap();
+            assert!(
+                matches!(went, Went::Stopped(_)),
+                "did not re-enter AZALEA_GYM: {went:?}"
+            );
+            memory = trip.memory.clone();
+            drop(trip);
+            obs = clear_to_overworld(&mut run, 8_000);
+        }
+        assert!(
+            obs.player
+                .as_ref()
+                .is_none_or(|p| p.badges & HIVE_BADGE == 0),
+            "unexpectedly already beat Bugsy while staging arena"
+        );
+        // Walk to Bugsy's adjacent tile (5, 8) first; if a trainer intercepts,
+        // defeat them and heal before taking the checkpoint.
+        let mut reached = false;
+        for &((tx, ty), facing) in &targets {
+            match walk::walk(&mut run, gym, Goal::Tile(tx, ty), &[], WALK_BUDGET) {
+                Ok(after) if after.scene == Scene::Overworld && map_is(&after, "AZALEA_GYM") => {
+                    chosen_facing = facing;
+                    reached = true;
+                    break;
+                }
+                Ok(after) if after.scene == Scene::Battle => {
+                    let (_, _) = fight_with_plan(
+                        &mut run,
+                        BATTLE_BUDGET,
+                        Returns::NEVER,
+                        BattlePlan::DEFAULT,
+                    )
+                    .unwrap();
+                    let _ = clear_to_overworld(&mut run, 8_000);
+                }
+                Ok(_) | Err(_) => {
+                    let _ = clear_to_overworld(&mut run, 8_000);
+                }
+            }
+        }
+        if !reached {
+            continue;
+        }
+        obs = run.run(&[Segment { keys: 0, frames: 2 }]).unwrap();
+        if lead_hurt(&obs) {
+            // Exit gym to heal via road helper, then re-enter cleanly.
+            let _ = walk::walk(&mut run, gym, Goal::Tile(4, 15), &[], WALK_BUDGET);
+            let _ = run.run(&press(DOWN, 12, 20));
+            let _ = clear_to_overworld(&mut run, 8_000);
+            let mut trip = Trip::resume(settings, memory.clone()).on_hop(
+                |_: &mut Run<'_, WorkerDriver<'_>>, hop| {
+                    let has_hive = hop
+                        .observation
+                        .player
+                        .as_ref()
+                        .is_some_and(|p| p.badges & HIVE_BADGE != 0);
+                    if map_is(hop.observation, "AZALEA_GYM")
+                        && !has_hive
+                        && !lead_hurt(hop.observation)
+                    {
+                        Ok(Next::Stop)
+                    } else {
+                        Ok(Next::GoOn)
+                    }
+                },
+            );
+            let went = tree::learn_headbutt_with(&mut run, &mut trip).unwrap();
+            assert!(
+                matches!(went, Went::Stopped(_)),
+                "failed healing trip before Bugsy"
+            );
+            memory = trip.memory.clone();
+            drop(trip);
+            continue;
+        }
+        // Face Bugsy cleanly without stepping.
+        let _ = run.run(&press(chosen_facing, 2, 6)).unwrap();
+        stood_by_bugsy = true;
+        break;
+    }
+    assert!(stood_by_bugsy, "could not reach Bugsy cleanly with full HP");
+    let kept = run.keep("before-bugsy", &start, settings, &memory).unwrap();
+    (blank, kept)
+}
+
+fn trigger_bugsy(driver: &mut WorkerDriver<'_>, wait: u64) {
+    if wait > 0 {
+        driver.idle(wait).unwrap();
+    }
+    let mut obs = driver.run(&[Segment { keys: 0, frames: 2 }]).unwrap();
+    let deadline = driver.frames() + 8_000;
+    let mut attempts = 0u32;
+    while obs.scene != Scene::Battle {
+        assert!(
+            driver.frames() < deadline,
+            "Bugsy battle did not trigger (scene {:?}, loc {:?})",
+            obs.scene,
+            obs.location
+        );
+        obs = if obs.scene == Scene::Overworld {
+            if attempts == 0 {
+                attempts += 1;
+                driver.run(&press(A, 4, 12)).unwrap()
+            } else {
+                // In case the player wasn't facing Bugsy yet, try each cardinal facing.
+                let dir = [UP, RIGHT, LEFT, DOWN][(attempts as usize) % 4];
+                attempts += 1;
+                let _ = driver.run(&press(dir, 2, 6)).unwrap();
+                driver.run(&press(A, 4, 12)).unwrap()
+            }
+        } else {
+            driver.run(&press(A, 4, 12)).unwrap()
+        };
+    }
+}
+
+fn run_bugsy_arena(label: &str, starter: CrystalStarter) {
+    let scratch = Scratch::new(&format!("bugsy-{label}"));
+    let (session_dir, kept) = capture_before_bugsy(&scratch.0, starter);
+    let waits = fixed_waits();
+    let policies = [
+        ("legacy_type_only", BattlePlan::LEGACY),
+        ("expected_damage", BattlePlan::DAMAGE_ONLY),
+        ("expected_damage_smokescreen_2", BattlePlan::SMOKESCREEN),
+    ];
+    println!(
+        "=== Arena: Azalea Bugsy ({starter:?}, frame {}) ({COPIES} fixed waits per policy, stride {WAIT_STRIDE}) ===",
+        kept.notes.frames
+    );
+    let mut results: Vec<(&str, Vec<Trial>)> = Vec::new();
+    for (name, plan) in policies {
+        let next = AtomicUsize::new(0);
+        let mut trials: Vec<Trial> = thread::scope(|scope| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut mine = Vec::new();
+                        loop {
+                            let idx = next.fetch_add(1, Ordering::Relaxed);
+                            if idx >= COPIES {
+                                return mine;
+                            }
+                            let wait = waits[idx];
+                            let work = scratch.0.join(format!("{name}-{idx}"));
+                            fs::create_dir(&work).unwrap();
+                            let (branch, copy) =
+                                session::branch(&session_dir, &kept.notes.checkpoint, &work)
+                                    .unwrap();
+                            let mut client = worker(&branch);
+                            let mut driver = WorkerDriver::start(&mut client).unwrap();
+                            driver.restore(&copy).unwrap();
+                            trigger_bugsy(&mut driver, wait);
+                            let start_frames = driver.frames();
+                            let mut counter = MoveCounter::new(&mut driver);
+                            let (_, outcome) =
+                                fight_with_plan(&mut counter, BATTLE_BUDGET, Returns::NEVER, plan)
+                                    .unwrap();
+                            let frames = counter.frames() - start_frames;
+                            let hp_left = counter
+                                .run(&[Segment { keys: 0, frames: 1 }])
+                                .ok()
+                                .and_then(|o| o.party)
+                                .and_then(|p| p.iter().find(|m| !m.egg).map(|m| m.hp))
+                                .unwrap_or(0);
+                            mine.push(Trial {
+                                wait,
+                                won: outcome == BattleOutcome::Won,
+                                outcome,
+                                hp_left,
+                                frames,
+                                tackle: counter.tackle,
+                                ember: counter.ember,
+                                smokescreen: counter.smokescreen,
+                                croconaw_smokescreen: counter.croconaw_smokescreen,
+                                scyther_smokescreen: counter.scyther_smokescreen,
+                                other_moves: counter.other_moves,
+                                by_move_id: counter.by_move_id,
+                                lead_note: counter.saw_lead,
+                                foe_note: counter.saw_scyther,
+                            });
+                            let _ = fs::remove_dir_all(&work);
+                        }
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap())
+                .collect()
+        });
+        trials.sort_by_key(|t| t.wait);
+        let wins = trials.iter().filter(|t| t.won).count();
+        let total_frames: u64 = trials.iter().map(|t| t.frames).sum();
+        let mut winning_hp: Vec<u16> = trials.iter().filter(|t| t.won).map(|t| t.hp_left).collect();
+        winning_hp.sort_unstable();
+        let hp_summary = if winning_hp.is_empty() {
+            "none".to_owned()
+        } else {
+            format!(
+                "{}/{}/{}",
+                winning_hp[0],
+                winning_hp[winning_hp.len() / 2],
+                winning_hp[winning_hp.len() - 1]
+            )
+        };
+        let mut total_moves: BTreeMap<u8, u32> = BTreeMap::new();
+        for t in &trials {
+            for (&id, &cnt) in &t.by_move_id {
+                *total_moves.entry(id).or_default() += cnt;
+            }
+        }
+        let max_scyther_smokescreen: u32 = trials
+            .iter()
+            .map(|t| t.scyther_smokescreen)
+            .max()
+            .unwrap_or(0);
+        let lead = trials
+            .iter()
+            .find_map(|t| t.lead_note.as_deref())
+            .unwrap_or("none");
+        let foe = trials
+            .iter()
+            .find_map(|t| t.foe_note.as_deref())
+            .unwrap_or("none");
+        let non_decided = trials
+            .iter()
+            .filter(|t| !matches!(t.outcome, BattleOutcome::Won | BattleOutcome::Lost))
+            .count();
+        println!(
+            "policy={name} wins={wins}/{COPIES} ({:.1}%) other={non_decided} hp_min_med_max={hp_summary} avg_frames={} max_scyther_smokescreen={max_scyther_smokescreen} moves={total_moves:?}",
+            wins as f64 * 100.0 / COPIES as f64,
+            total_frames / COPIES as u64,
+        );
+        println!("  sample lead: {lead}");
+        println!("  sample foe:  {foe}");
+        assert_eq!(trials.len(), COPIES);
+        assert!(
+            trials.iter().any(|t| t.foe_note.is_some()),
+            "policy {name} never observed Scyther"
+        );
+        assert!(
+            max_scyther_smokescreen <= 2,
+            "policy {name} exceeded max 2 Smokescreens on Scyther: {max_scyther_smokescreen}"
+        );
+        results.push((name, trials));
+    }
+    let print_pair = |base_name: &str, base: &[Trial], name: &str, other: &[Trial]| {
+        let mut both_win = 0usize;
+        let mut both_lose = 0usize;
+        let mut base_only = 0usize;
+        let mut other_only = 0usize;
+        for (a, b) in base.iter().zip(other.iter()) {
+            assert_eq!(a.wait, b.wait);
+            match (a.won, b.won) {
+                (true, true) => both_win += 1,
+                (false, false) => both_lose += 1,
+                (true, false) => base_only += 1,
+                (false, true) => other_only += 1,
+            }
+        }
+        println!(
+            "  paired {name} vs {base_name}: both_win={both_win} other_only={other_only} base_only={base_only} both_lose={both_lose}"
+        );
+    };
+    print_pair(results[0].0, &results[0].1, results[1].0, &results[1].1);
+    print_pair(results[0].0, &results[0].1, results[2].0, &results[2].1);
+    print_pair(results[1].0, &results[1].1, results[2].0, &results[2].1);
+}
+
+#[test]
+#[ignore = "Requires the private Crystal ROM and built native bridge"]
+fn azalea_bugsy_paired_arena() {
+    run_bugsy_arena("cyndaquil", CrystalStarter::Cyndaquil);
+}
+
+#[test]
+#[ignore = "Requires the private Crystal ROM and built native bridge"]
+fn azalea_bugsy_chikorita_paired_arena() {
+    run_bugsy_arena("chikorita", CrystalStarter::Chikorita);
 }

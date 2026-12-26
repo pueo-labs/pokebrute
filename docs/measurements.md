@@ -64,3 +64,52 @@ Additional `256 x 256` observations:
 - The `64 x 64` subset reproduced `3,969` distinct spreads and `127` equal pairs (passing the `>= 3,770` bar in #144).
 
 Caveats: one starter (`Cyndaquil`), one starting save (blank cartridge), one Linux machine. Wiring multi-arrival scheduling directly into `pokebrute search` remains separate work.
+
+## 4. Azalea Bugsy paired arenas (#149)
+
+Added `azalea_bugsy_paired_arena` (`Cyndaquil`) and `azalea_bugsy_chikorita_paired_arena` (`Chikorita`) to `tests/native_arena.rs`, staging one full-HP checkpoint right beside Bugsy at `(5, 7)` inside `AZALEA_GYM` (past any intercepting gym trainers, healed if hurt) from a blank cartridge, then playing `36` fixed waits (stride `19`) per policy (`LEGACY` vs `DAMAGE_ONLY` vs `SMOKESCREEN`) with exact PP-drop move counting.
+
+Commands (`--release`, `--no-default-features`, `4` workers):
+- `cargo test --release --locked --no-default-features --test native_arena azalea_bugsy_paired_arena -- --ignored --nocapture`
+- `cargo test --release --locked --no-default-features --test native_arena azalea_bugsy_chikorita_paired_arena -- --ignored --nocapture`
+
+Results (`Cyndaquil`, checkpoint frame `291,795`, `99.87 s` wall time; lead Quilava Lv 19 HP `55/55` Atk `32` Def `33` Spd `40` SpA `37` SpD `31`, moves `[33, 43, 108, 52]`; foe Scyther Lv 16 HP `50/50` Atk `43` Def `33` Spd `41` SpA `25` SpD `33`):
+
+| Policy | Wins | HP left (min / med / max) | Avg frames | Max Scyther Smokescreen | Moves (PP drops) |
+| --- | ---: | --- | ---: | ---: | --- |
+| `legacy_type_only` | `36/36 (100.0%)` | `41 / 51 / 58` | `5,674` | `0` | Ember (`52`): `142` |
+| `expected_damage` | `36/36 (100.0%)` | `41 / 51 / 58` | `5,674` | `0` | Ember (`52`): `142` |
+| `expected_damage_smokescreen_2` | `36/36 (100.0%)` | `41 / 51 / 58` | `5,674` | `0` | Ember (`52`): `142` |
+
+Paired comparison: `both_win=36, other_only=0, base_only=0, both_lose=0` across all three pairs. Against Bugsy with Lv 19 Quilava, 2x-effective Ember already dominates under `legacy_type_only`, so all three policies play identically.
+
+Results (`Chikorita`, checkpoint frame `452,319`, `139.51 s` wall time; lead Bayleef Lv 24 HP `71/71` Atk `42` Def `53` Spd `41` SpA `42` SpD `51`, moves `[33, 45, 75, 115]`; foe Scyther Lv 16 HP `50/50` Atk `43` Def `33` Spd `41` SpA `25` SpD `33`):
+
+| Policy | Wins | HP left (min / med / max) | Avg frames | Max Scyther Smokescreen | Moves (PP drops) |
+| --- | ---: | --- | ---: | ---: | --- |
+| `legacy_type_only` | `7/36 (19.4%)` | `6 / 14 / 47` | `7,400` | `0` | Tackle (`33`): `231`, Razor Leaf (`75`): `65` |
+| `expected_damage` | `4/36 (11.1%)` | `7 / 10 / 21` | `7,485` | `0` | Tackle (`33`): `204`, Razor Leaf (`75`): `85` |
+| `expected_damage_smokescreen_2` | `4/36 (11.1%)` | `7 / 10 / 21` | `7,485` | `0` | Tackle (`33`): `204`, Razor Leaf (`75`): `85` |
+
+Paired comparison (`expected_damage` and `expected_damage_smokescreen_2` vs `legacy_type_only`): `both_win=2, other_only=2, base_only=5, both_lose=27`. Bayleef has no Smokescreen, so `expected_damage` and `expected_damage_smokescreen_2` are identical (`both_win=4, both_lose=32`). `expected_damage` chose Razor Leaf more often (`85` vs `65`) against Bug/Poison Metapod and Kakuna where Special vs lower SpDef favors Razor Leaf over Tackle; at `n=36`, the `7/36` vs `4/36` gap is small and within sampling noise, and neither policy uses Reflect (`115`).
+
+Caveats: one Linux machine, `n=36` fixed waits per policy, `Totodile` Bugsy arena not yet measured.
+
+## 5. Real Crystal 1.1 decision-table pilot (#168)
+
+Ran `tests/native_decision_table.rs::pilot_decision_table_scores_deterministically` (`4` parallel workers) from blank cartridges across all three starters, capturing one Azalea Town decision after `cleared_slowpoke_well` (`3` decisions total: `1` Open [`chikorita`], `2` Sealed [`cyndaquil`, `totodile`]), playing all `7` legal offered `skill::Skill` options across `12` fixed waits (`0, 17, 34, ..., 187`, `252` total playouts, `120,000`-frame cap per playout, kept outside playable recordings).
+
+Command: `cargo test --release --locked --no-default-features --test native_decision_table -- --ignored --nocapture`
+
+Result (`811.08 s` wall time, deterministic repeated scoring verified, JSON round-trip verified):
+- Summary: `decisions=3`, `sealed=2`, `script_regret=29.16`, `random_regret=50.00`, `inert=0`
+
+| Starter (split) | `opt=0` `story_to` | `opt=1` `beat_gym` (script) | `opt=2` `travel` | `opt=3` `travel` | `opt=4` `travel` | `opt=5` `save` | `opt=6` `hand_back` |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `chikorita` (Open) | `0/12`, `2` losses, `119,999f` | `0/12`, `1` loss, `22,438f` | `12/12`, `0` losses, `1,028f` | `12/12`, `0` losses, `354f` | `12/12`, `0` losses, `550f` | `0/12`, `0` losses, `698f` | `0/12`, `0` losses, `0f` |
+| `cyndaquil` (Sealed) | `4/12`, `1` loss, `104,419f` | `12/12`, `0` losses, `20,562f` | `12/12`, `0` losses, `1,017f` | `12/12`, `0` losses, `354f` | `12/12`, `0` losses, `522f` | `0/12`, `0` losses, `698f` | `0/12`, `0` losses, `0f` |
+| `totodile` (Sealed) | `0/12`, `1` loss, `119,999f` | `5/12`, `1` loss, `21,913f` | `12/12`, `0` losses, `1,029f` | `12/12`, `0` losses, `354f` | `12/12`, `0` losses, `530f` | `0/12`, `0` losses, `698f` | `0/12`, `0` losses, `0f` |
+
+Honest scope and methodological note:
+- Sample size is **`3` decisions x `12` waits (`252` playouts)**, far below #168's `300`-decision / `30`-run / `100`-playout target (`200` sealed).
+- `script_regret = 29.16` vs `random_regret = 50.00` confirms deterministic scoring and strict separation from random on this pilot, **but** scoring heterogeneous options by raw `SkillOutcome::Done` rewards short `travel` options (`12/12` in `354..1,029` frames) over `beat_gym` (`0/12` Chikorita, `5/12` Totodile, `12/12` Cyndaquil in `20,562..22,438` frames) and penalizes `save`/`hand_back` (`0/12`). The full 300-decision table must score every option against a common downstream milestone/horizon (for example, reaching `TmHeadbutt` cleanly without a blackout) rather than per-skill completion.

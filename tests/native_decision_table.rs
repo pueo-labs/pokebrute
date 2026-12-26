@@ -25,6 +25,8 @@ use pokebrute::{
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
+    thread,
 };
 
 const PILOT_WAITS: [u64; 12] = [0, 17, 34, 51, 68, 85, 102, 119, 136, 153, 170, 187];
@@ -155,44 +157,71 @@ fn pilot_decision_table_scores_deterministically() {
         };
         let mut outcomes = Vec::new();
         for (opt_idx, offered) in menu.offered.iter().enumerate() {
-            let mut wins = 0u32;
-            let mut total_losses = 0u32;
-            let mut total_frames = 0u64;
-            for &wait in &PILOT_WAITS {
-                let work = scratch.0.join(format!("play-{idx}-{opt_idx}-{wait}"));
-                fs::create_dir(&work).unwrap();
-                let (branch, copy) =
-                    session::branch(&session_dir, &kept.notes.checkpoint, &work).unwrap();
-                let mut client = worker(&branch);
-                let mut driver = WorkerDriver::start(&mut client).unwrap();
-                driver.restore(&copy).unwrap();
-                if wait > 0 {
-                    driver.idle(wait).unwrap();
-                }
-                let mut run = Run::new(&mut driver);
-                let obs = run
-                    .run(&[pokebrute::protocol::Segment { keys: 0, frames: 2 }])
-                    .unwrap();
-                let mut ctx = SkillContext::from_memory(kept.notes.memory.clone(), &obs);
-                let report = skill::run_skill_in_run(
-                    &mut run,
-                    &offered.skill,
-                    &offered.targets,
-                    120_000,
-                    &mut ctx,
-                );
-                let clean = matches!(report.outcome, skill::SkillOutcome::Done)
-                    && report
-                        .losses_observed
-                        .as_ref()
-                        .is_none_or(|l| l.blackouts == 0);
-                if clean {
-                    wins += 1;
-                }
-                total_losses += report.losses_observed.as_ref().map_or(0, |l| l.blackouts);
-                total_frames += report.frames_spent;
-                let _ = fs::remove_dir_all(&work);
-            }
+            let next = AtomicUsize::new(0);
+            let playouts: Vec<(bool, u32, u64)> = thread::scope(|scope| {
+                let handles: Vec<_> = (0..4)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            let mut mine = Vec::new();
+                            loop {
+                                let wi = next.fetch_add(1, Ordering::Relaxed);
+                                if wi >= PILOT_WAITS.len() {
+                                    return mine;
+                                }
+                                let wait = PILOT_WAITS[wi];
+                                let work = scratch.0.join(format!("play-{idx}-{opt_idx}-{wait}"));
+                                fs::create_dir(&work).unwrap();
+                                let (branch, copy) =
+                                    session::branch(&session_dir, &kept.notes.checkpoint, &work)
+                                        .unwrap();
+                                let mut client = worker(&branch);
+                                let mut driver = WorkerDriver::start(&mut client).unwrap();
+                                driver.restore(&copy).unwrap();
+                                if wait > 0 {
+                                    driver.idle(wait).unwrap();
+                                }
+                                let mut run = Run::new(&mut driver);
+                                let obs = run
+                                    .run(&[pokebrute::protocol::Segment { keys: 0, frames: 2 }])
+                                    .unwrap();
+                                let mut ctx =
+                                    SkillContext::from_memory(kept.notes.memory.clone(), &obs);
+                                let report = skill::run_skill_in_run(
+                                    &mut run,
+                                    &offered.skill,
+                                    &offered.targets,
+                                    120_000,
+                                    &mut ctx,
+                                );
+                                let clean = matches!(report.outcome, skill::SkillOutcome::Done)
+                                    && report
+                                        .losses_observed
+                                        .as_ref()
+                                        .is_none_or(|l| l.blackouts == 0);
+                                let losses =
+                                    report.losses_observed.as_ref().map_or(0, |l| l.blackouts);
+                                mine.push((clean, losses, report.frames_spent));
+                                let _ = fs::remove_dir_all(&work);
+                            }
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .flat_map(|h| h.join().unwrap())
+                    .collect()
+            });
+            let wins = playouts.iter().filter(|(clean, _, _)| *clean).count() as u32;
+            let total_losses: u32 = playouts.iter().map(|(_, l, _)| *l).sum();
+            let total_frames: u64 = playouts.iter().map(|(_, _, f)| *f).sum();
+            let mean_frames = total_frames / PILOT_WAITS.len() as u64;
+            println!(
+                "  decision={} opt={opt_idx} ({}) script={} wins={wins}/{} losses={total_losses} mean_frames={mean_frames}",
+                starter_label(starter),
+                offered.skill.name(),
+                opt_idx == script_pos,
+                PILOT_WAITS.len()
+            );
             outcomes.push(
                 OptionOutcome::from_clean_win_rate(
                     opt_idx,
@@ -200,7 +229,7 @@ fn pilot_decision_table_scores_deterministically() {
                     PILOT_WAITS.len() as u32,
                     wins,
                     total_losses,
-                    total_frames / PILOT_WAITS.len() as u64,
+                    mean_frames,
                 )
                 .unwrap(),
             );
