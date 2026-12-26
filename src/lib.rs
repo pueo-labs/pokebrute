@@ -12,6 +12,8 @@ pub mod client;
 pub mod control;
 pub mod egg;
 pub mod errand;
+pub mod eval;
+pub mod flash;
 pub mod game;
 pub mod grind;
 pub mod handoff;
@@ -38,6 +40,7 @@ pub mod skill;
 pub mod stats;
 pub mod story;
 pub mod stuck;
+pub mod takeover;
 #[cfg(test)]
 mod testkit;
 pub mod tree;

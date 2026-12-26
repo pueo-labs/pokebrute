@@ -267,10 +267,28 @@ fn substructure(personality: u32, wanted: usize) -> usize {
 }
 
 const GROWTH: usize = 0;
+const ATTACKS: usize = 1;
 const MISC: usize = 3;
 
-/// Decode one 100-byte party record, as it is in a save and in memory.
-pub fn party_member(record: &[u8]) -> Result<Gen3Member> {
+/// Full decoded view of one 100-byte Gen 3 party record (checksum verified).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Gen3PartyDetail {
+    pub member: Gen3Member,
+    pub held_item: u16,
+    pub experience: u32,
+    pub moves: [u16; 4],
+    pub pp: [u8; 4],
+    pub status: u32,
+    pub attack: u16,
+    pub defense: u16,
+    pub speed: u16,
+    pub sp_attack: u16,
+    pub sp_defense: u16,
+}
+
+/// Decode one 100-byte party record including decrypted moves, PP, held item,
+/// experience, status, and live stats.
+pub(crate) fn party_member_detail(record: &[u8]) -> Result<Gen3PartyDetail> {
     if record.len() != MEMBER {
         return Err("A Gen 3 party record is 100 bytes".into());
     }
@@ -286,9 +304,27 @@ pub fn party_member(record: &[u8]) -> Result<Gen3Member> {
     if sum != u16_at(record, 0x1c) {
         return Err("Its checksum does not match".into());
     }
-    let species_index = u16_at(&secure, substructure(personality, GROWTH) * 12);
-    let packed = u32_at(&secure, substructure(personality, MISC) * 12 + 4);
+    let growth = substructure(personality, GROWTH) * 12;
+    let attacks = substructure(personality, ATTACKS) * 12;
+    let misc = substructure(personality, MISC) * 12;
+    let species_index = u16_at(&secure, growth);
+    let held_item = u16_at(&secure, growth + 2);
+    let experience = u32_at(&secure, growth + 4);
+    let moves = [
+        u16_at(&secure, attacks),
+        u16_at(&secure, attacks + 2),
+        u16_at(&secure, attacks + 4),
+        u16_at(&secure, attacks + 6),
+    ];
+    let pp = [
+        secure[attacks + 8],
+        secure[attacks + 9],
+        secure[attacks + 10],
+        secure[attacks + 11],
+    ];
+    let packed = u32_at(&secure, misc + 4);
     let flags = record[0x13];
+    let status = u32_at(record, 0x50);
     let level = record[0x54];
     let (hp, max_hp) = (u16_at(record, 0x56), u16_at(record, 0x58));
     if !known_species(species_index)
@@ -300,17 +336,34 @@ pub fn party_member(record: &[u8]) -> Result<Gen3Member> {
     {
         return Err("Its species, level or HP is not possible".into());
     }
-    Ok(Gen3Member {
-        species_index,
-        level,
-        hp,
-        max_hp,
-        personality,
-        nature: NATURES[personality as usize % 25].into(),
-        ivs: Ivs::from_packed(packed),
-        shiny: shiny(personality, trainer),
-        egg: packed >> 30 & 1 != 0,
+    Ok(Gen3PartyDetail {
+        member: Gen3Member {
+            species_index,
+            level,
+            hp,
+            max_hp,
+            personality,
+            nature: NATURES[personality as usize % 25].into(),
+            ivs: Ivs::from_packed(packed),
+            shiny: shiny(personality, trainer),
+            egg: packed >> 30 & 1 != 0,
+        },
+        held_item,
+        experience,
+        moves,
+        pp,
+        status,
+        attack: u16_at(record, 0x5a),
+        defense: u16_at(record, 0x5c),
+        speed: u16_at(record, 0x5e),
+        sp_attack: u16_at(record, 0x60),
+        sp_defense: u16_at(record, 0x62),
     })
+}
+
+/// Decode one 100-byte party record, as it is in a save and in memory.
+pub fn party_member(record: &[u8]) -> Result<Gen3Member> {
+    party_member_detail(record).map(|detail| detail.member)
 }
 
 /// The save counter of a complete slot, and where each section is.
