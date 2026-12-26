@@ -208,21 +208,21 @@ fn read_slice(snapshot: &[u8], address: u32, len: usize) -> Option<&[u8]> {
     snapshot.get(offset..offset + len)
 }
 
-fn read_u8(snapshot: &[u8], address: u32) -> Option<u8> {
+pub(crate) fn read_u8(snapshot: &[u8], address: u32) -> Option<u8> {
     read_slice(snapshot, address, 1).map(|bytes| bytes[0])
 }
 
-fn read_u16(snapshot: &[u8], address: u32) -> Option<u16> {
+pub(crate) fn read_u16(snapshot: &[u8], address: u32) -> Option<u16> {
     let bytes = read_slice(snapshot, address, 2)?;
     Some(u16::from_le_bytes([bytes[0], bytes[1]]))
 }
 
-fn read_u32(snapshot: &[u8], address: u32) -> Option<u32> {
+pub(crate) fn read_u32(snapshot: &[u8], address: u32) -> Option<u32> {
     let bytes = read_slice(snapshot, address, 4)?;
     Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
-fn valid_block_ptr(snapshot: &[u8], ptr_addr: u32, block_size: u32) -> Option<u32> {
+pub(crate) fn valid_block_ptr(snapshot: &[u8], ptr_addr: u32, block_size: u32) -> Option<u32> {
     let addr = read_u32(snapshot, ptr_addr)?;
     let end = addr.checked_add(block_size)?;
     if addr >= EWRAM && end <= EWRAM_END {
@@ -232,7 +232,7 @@ fn valid_block_ptr(snapshot: &[u8], ptr_addr: u32, block_size: u32) -> Option<u3
     }
 }
 
-fn decode_pocket(
+pub(crate) fn decode_pocket(
     snapshot: &[u8],
     base: u32,
     slots: usize,
@@ -256,7 +256,11 @@ fn decode_pocket(
     Some(items)
 }
 
-fn decode_party_list(snapshot: &[u8], base: u32, count: usize) -> Option<Vec<Gen3PartyDetail>> {
+pub(crate) fn decode_party_list(
+    snapshot: &[u8],
+    base: u32,
+    count: usize,
+) -> Option<Vec<Gen3PartyDetail>> {
     if count > 6 {
         return None;
     }
@@ -268,10 +272,10 @@ fn decode_party_list(snapshot: &[u8], base: u32, count: usize) -> Option<Vec<Gen
     Some(out)
 }
 
-fn decode_foe_party(snapshot: &[u8]) -> Option<Vec<Gen3PartyDetail>> {
+pub(crate) fn decode_foe_party_at(snapshot: &[u8], base: u32) -> Option<Vec<Gen3PartyDetail>> {
     let mut out = Vec::new();
     for index in 0..6 {
-        let bytes = read_slice(snapshot, FOE_PARTY + (index as u32) * 100, 100)?;
+        let bytes = read_slice(snapshot, base + (index as u32) * 100, 100)?;
         if bytes.iter().all(|&b| b == 0) {
             break;
         }
@@ -280,7 +284,11 @@ fn decode_foe_party(snapshot: &[u8]) -> Option<Vec<Gen3PartyDetail>> {
     Some(out)
 }
 
-fn decode_battle_mon(snapshot: &[u8], addr: u32) -> Option<BattleMon> {
+fn decode_foe_party(snapshot: &[u8]) -> Option<Vec<Gen3PartyDetail>> {
+    decode_foe_party_at(snapshot, FOE_PARTY)
+}
+
+pub(crate) fn decode_battle_mon(snapshot: &[u8], addr: u32) -> Option<BattleMon> {
     let raw = read_slice(snapshot, addr, BATTLE_MON_SIZE as usize)?;
     let u16_at = |off: usize| u16::from_le_bytes([raw[off], raw[off + 1]]);
     let u32_at =
@@ -317,10 +325,14 @@ fn decode_battle_mon(snapshot: &[u8], addr: u32) -> Option<BattleMon> {
     })
 }
 
-fn decode_current_cell(snapshot: &[u8], place: Place) -> Option<MapCell> {
-    let xsize = read_u32(snapshot, VMAP_ADDR)? as i32;
-    let ysize = read_u32(snapshot, VMAP_ADDR + 4)? as i32;
-    let map_ptr = read_u32(snapshot, VMAP_ADDR + 8)?;
+pub(crate) fn decode_current_cell_at(
+    snapshot: &[u8],
+    vmap_addr: u32,
+    place: Place,
+) -> Option<MapCell> {
+    let xsize = read_u32(snapshot, vmap_addr)? as i32;
+    let ysize = read_u32(snapshot, vmap_addr + 4)? as i32;
+    let map_ptr = read_u32(snapshot, vmap_addr + 8)?;
     if xsize <= 0 || ysize <= 0 || xsize > 512 || ysize > 512 {
         return None;
     }
@@ -335,6 +347,10 @@ fn decode_current_cell(snapshot: &[u8], place: Place) -> Option<MapCell> {
         .checked_add(gx as u32)?;
     let cell_addr = map_ptr.checked_add(idx.checked_mul(2)?)?;
     read_u16(snapshot, cell_addr).map(MapCell::from_raw)
+}
+
+fn decode_current_cell(snapshot: &[u8], place: Place) -> Option<MapCell> {
+    decode_current_cell_at(snapshot, VMAP_ADDR, place)
 }
 
 /// Read an event flag from a validated `SaveBlock1` slice.
@@ -482,7 +498,7 @@ pub fn decode_leafgreen_snapshot(snapshot: &[u8]) -> Option<LeafGreenSnapshot> {
     })
 }
 
-fn agree<T: PartialEq>(a: Option<T>, b: Option<T>) -> Option<T> {
+pub(crate) fn agree<T: PartialEq>(a: Option<T>, b: Option<T>) -> Option<T> {
     match (a, b) {
         (Some(x), Some(y)) if x == y => Some(x),
         _ => None,
@@ -517,7 +533,7 @@ pub fn read_leafgreen_live(previous: &[u8], current: &[u8]) -> Option<LeafGreenS
     })
 }
 
-fn detail_to_pokemon(detail: &Gen3PartyDetail) -> Option<Pokemon> {
+pub(crate) fn detail_to_pokemon(detail: &Gen3PartyDetail) -> Option<Pokemon> {
     let species_index = u8::try_from(detail.member.species_index).ok()?;
     let held_item = u8::try_from(detail.held_item).ok()?;
     let mut ids = [0u8; 4];
@@ -548,7 +564,7 @@ fn detail_to_pokemon(detail: &Gen3PartyDetail) -> Option<Pokemon> {
     })
 }
 
-fn battle_mon_to_pokemon(mon: &BattleMon) -> Option<Pokemon> {
+pub(crate) fn battle_mon_to_pokemon(mon: &BattleMon) -> Option<Pokemon> {
     let species_index = u8::try_from(mon.species).ok()?;
     let held_item = u8::try_from(mon.item).ok()?;
     let mut ids = [0u8; 4];
