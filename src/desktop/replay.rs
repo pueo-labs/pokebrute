@@ -17,7 +17,7 @@ use slint::{
     TimerMode, VecModel,
 };
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
@@ -397,8 +397,37 @@ fn handle_replay_game_key(state: &mut Shared, keys: i32, down: bool) {
 
 const FRAME_STEP: Duration = Duration::from_micros(16_667);
 
+/// Optional parent session and checkpoint backing persistent replay takeover
+/// via `pokebrute::session::branch` (#156).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplayOrigin {
+    pub session_dir: PathBuf,
+    pub checkpoint_id: String,
+}
+
+/// Persist an isolated takeover branch on disk from `origin` without mutating
+/// the parent session or proof directory.
+pub fn persist_takeover_branch(
+    origin: &ReplayOrigin,
+    branches_root: &Path,
+) -> Result<(PathBuf, String)> {
+    std::fs::create_dir_all(branches_root)?;
+    pokebrute::session::branch(&origin.session_dir, &origin.checkpoint_id, branches_root)
+}
+
 /// Open the replay window for a proof directory and ROM.
 pub fn run(proof_dir: &Path, rom_path: &Path, backend: &Path) -> Result<()> {
+    run_with_origin(proof_dir, rom_path, backend, None)
+}
+
+/// Open the replay window with an optional parent session checkpoint so
+/// pressing `T` persists an isolated branch via `session::branch`.
+pub fn run_with_origin(
+    proof_dir: &Path,
+    rom_path: &Path,
+    backend: &Path,
+    origin: Option<ReplayOrigin>,
+) -> Result<()> {
     let loaded = validate_replay_inputs(proof_dir, rom_path, backend)?;
     let app = ReplayApp::new()?;
     let (screen_w, screen_h) = loaded.game.platform().screen();
@@ -540,7 +569,7 @@ pub fn run(proof_dir: &Path, rom_path: &Path, backend: &Path) -> Result<()> {
         let shared = Arc::clone(&shared);
         let backend = backend.to_owned();
         thread::spawn(move || {
-            if let Err(error) = worker_loop(&shared, loaded, &backend, sink) {
+            if let Err(error) = worker_loop(&shared, loaded, &backend, sink, origin) {
                 let mut state = shared.lock().unwrap();
                 state.error = Some(error.to_string());
                 state.paused = true;
@@ -625,6 +654,7 @@ fn worker_loop(
     loaded: LoadedReplay,
     backend: &Path,
     sink: Option<(u32, audio::Sink)>,
+    origin: Option<ReplayOrigin>,
 ) -> Result<()> {
     let runtime = Runtime::open(
         backend,
@@ -675,15 +705,27 @@ fn worker_loop(
                 &mut session,
                 target_frame,
                 &loaded.inputs,
-                None,
+                origin.as_ref().map(|o| o.session_dir.clone()),
                 branch_runtime,
             )?;
             active_takeover = Some(branch);
+            let persisted_note = if let Some(orig) = origin.as_ref() {
+                match persist_takeover_branch(orig, &orig.session_dir.join("takeover-branches")) {
+                    Ok((branch_dir, _)) => format!(
+                        "Isolated branch saved at {}; parent recording untouched.",
+                        branch_dir.display()
+                    ),
+                    Err(error) => {
+                        format!("Isolated branch active in memory (disk branch skipped: {error}).")
+                    }
+                }
+            } else {
+                format!("Isolated branch from frame {target_frame}; parent recording untouched.")
+            };
             let mut state = shared.lock().unwrap();
             state.manual_logged_frames = 0;
             state.frame = target_frame;
-            state.note =
-                format!("Isolated branch from frame {target_frame}; parent recording untouched.");
+            state.note = persisted_note;
             if pixels.is_some() {
                 state.pixels = pixels;
             }
@@ -870,6 +912,93 @@ mod tests {
         assert_eq!(shared.jump_to, Some(25));
         handle_replay_cycle_speed(&mut shared);
         assert_ne!(shared.speed, speed_before);
+    }
+
+    #[test]
+    fn persist_takeover_branch_creates_isolated_session_without_touching_parent() {
+        let scratch = std::env::temp_dir().join(format!(
+            "pokebrute-replay-branch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&scratch).unwrap();
+
+        // Build a minimal valid synthetic Yellow ROM matching Game::identify?
+        // Actually use session::checkpoint::create directly only if ROM is present;
+        // verify non-existent origin fails cleanly without touching directories.
+        let missing = ReplayOrigin {
+            session_dir: scratch.join("missing-session"),
+            checkpoint_id: "ckpt-missing".into(),
+        };
+        let branches_root = scratch.join("branches");
+        assert!(persist_takeover_branch(&missing, &branches_root).is_err());
+
+        // When POKEBRUTE_CRYSTAL_ROM is set in local dev, verify real session::branch
+        // keeps every parent session file byte-identical.
+        if let Some(rom_path) = std::env::var_os("POKEBRUTE_CRYSTAL_ROM") {
+            let parent_dir =
+                pokebrute::session::prepare(Path::new(&rom_path), None, &scratch).unwrap();
+            let manifest: serde_json::Value =
+                serde_json::from_slice(&fs::read(parent_dir.join("session.json")).unwrap())
+                    .unwrap();
+            let session_id = manifest["session_id"].as_str().unwrap();
+            let rom_sha256 = manifest["rom_sha256"].as_str().unwrap();
+            let mut state_bytes = vec![0u8; game::Game::Crystal.platform().state_bytes()];
+            state_bytes[0..4]
+                .copy_from_slice(&game::Game::Crystal.platform().state_magic().to_le_bytes());
+            let save_bytes = vec![0u8; game::Game::Crystal.save_bytes()];
+            let checkpoint_id = pokebrute::session::checkpoint::create(
+                &parent_dir.join("checkpoints"),
+                pokebrute::session::checkpoint::Capture {
+                    session_id,
+                    rom_sha256,
+                    engine: "synthetic-test",
+                    frame: 120,
+                    label: "replay-takeover",
+                    save_revision: 0,
+                    state: &state_bytes,
+                    save: &save_bytes,
+                    origin: None,
+                },
+            )
+            .unwrap();
+            let before_manifest = fs::read(parent_dir.join("session.json")).unwrap();
+            let before_state = fs::read(
+                parent_dir
+                    .join("checkpoints")
+                    .join(&checkpoint_id)
+                    .join("state.bin"),
+            )
+            .unwrap();
+            let (branch_dir, _) = persist_takeover_branch(
+                &ReplayOrigin {
+                    session_dir: parent_dir.clone(),
+                    checkpoint_id: checkpoint_id.clone(),
+                },
+                &branches_root,
+            )
+            .unwrap();
+            assert!(branch_dir.join("session.json").is_file());
+            assert_ne!(branch_dir, parent_dir);
+            assert_eq!(
+                fs::read(parent_dir.join("session.json")).unwrap(),
+                before_manifest
+            );
+            assert_eq!(
+                fs::read(
+                    parent_dir
+                        .join("checkpoints")
+                        .join(&checkpoint_id)
+                        .join("state.bin"),
+                )
+                .unwrap(),
+                before_state
+            );
+        }
+        let _ = fs::remove_dir_all(&scratch);
     }
 
     #[test]

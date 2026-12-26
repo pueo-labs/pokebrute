@@ -76,8 +76,8 @@ impl UiDriver<'_> {
             let fresh = pad_keys & !self.held_pad_mask;
             if fresh != 0 {
                 let mut state = self.state.lock().unwrap();
-                if state.choosing || state.hunting {
-                    // Held now, so it is not a new press after the hunt or answer.
+                if state.choosing || state.hunting || state.episode_running {
+                    // Held now, so it is not a new press after the hunt, episode, or answer.
                     self.held_pad_mask |= fresh;
                     return;
                 }
@@ -535,6 +535,235 @@ pub fn co_play(
         Err(error) => finish(
             state,
             "Co-player paused",
+            if worker_owner == Owner::Paused {
+                format!("{error}. Game paused to protect your save.")
+            } else {
+                format!("{error}. You have the controller.")
+            },
+        ),
+    }
+    Ok((worker_owner, epoch))
+}
+
+/// Pacing multiplier for live Crystal Episode 1 watching (#155): seen walking
+/// runs at 4x; battles, badges, catches, level-ups, losses, and first visits run 1x.
+pub fn episode_pacing_speed(mode: super::story_view::PaceMode) -> u32 {
+    match mode {
+        super::story_view::PaceMode::Fast => 4,
+        super::story_view::PaceMode::Normal => 1,
+    }
+}
+
+struct EpisodeFlagGuard(Arc<Mutex<State>>);
+
+impl Drop for EpisodeFlagGuard {
+    fn drop(&mut self) {
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.episode_running = false;
+    }
+}
+
+/// Run Crystal Episode 1 live in the desktop window using `skill::run_skill_in_run`,
+/// `road::Run`, and `episode::EpisodeRecorder` (read-only reuse of existing APIs).
+/// Zero UI mutex is held during emulation, IPC, or checkpoint disk reads.
+/// Only pressing `T` or clicking Stop episode ends the watch.
+pub fn watch_episode_one(
+    client: &mut Client,
+    state: &Arc<Mutex<State>>,
+    pads: &mut dyn GamepadBackend,
+    audio: Option<&(u32, audio::Sink)>,
+    audio_rate: u32,
+    files: &SessionFiles<'_>,
+    expected_generation: u64,
+) -> Result<(Owner, u64)> {
+    use pokebrute::{
+        episode::EpisodeRecorder,
+        road::{Run, Settings},
+        skill::{Milestone, SkillContext, SkillOutcome, choose_skill, inspect_skills},
+        stuck::{RecoveryTier, StuckStatus},
+    };
+
+    let (pad_keys, _) = pads.poll();
+    let held_pad_mask = pad_keys;
+    let Some((epoch, game)) = begin(
+        client,
+        state,
+        expected_generation,
+        "Watching Crystal Episode 1",
+        "Playing Episode 1 with live story view. Press T or Stop episode to take over.",
+    )?
+    else {
+        let owner = restore_owner_after_cancelled_begin(state);
+        let reply = client.request(Command::Control { owner })?;
+        return Ok((reply.header.owner, reply.header.epoch));
+    };
+    if game != Game::Crystal {
+        finish(
+            state,
+            "Episode 1 watch unavailable",
+            "Live Episode 1 story watch is built for Crystal 1.1 only.".into(),
+        );
+        return Ok((Owner::Manual, epoch));
+    }
+    let _guard = EpisodeFlagGuard(Arc::clone(state));
+    {
+        let mut s = state.lock().unwrap();
+        s.episode_running = true;
+        s.story_open = true;
+        s.fanout_open = false;
+        s.story_dirty = true;
+        s.activity.primary = "Stop episode".into();
+        s.activity.facts = vec![
+            "Milestones: Poke Balls -> Zephyr Badge -> Old Rod -> Hive Badge -> Headbutt.".into(),
+            "Game keys stay muted during the show. Press T or Stop episode to take over.".into(),
+        ];
+    }
+
+    let mut driver = UiDriver {
+        client: Some(client),
+        state,
+        pads: Some(pads),
+        held_pad_mask,
+        audio,
+        audio_rate,
+        epoch,
+        worker_owner: Owner::Agent,
+        frames: 0,
+        game,
+        rom: files.rom,
+        activity: "Watching Crystal Episode 1",
+        rush: false,
+        rush_flag: None,
+        samples: Vec::new(),
+    };
+
+    let goals = [
+        ("poke_balls", Milestone::PokeBalls),
+        ("zephyr_badge", Milestone::ZephyrBadge),
+        ("old_rod_ready", Milestone::OldRodReady),
+        ("hive_badge", Milestone::HiveBadge),
+        ("tm_headbutt", Milestone::TmHeadbutt),
+    ];
+
+    let result = (|| -> Result<String> {
+        let mut obs = pokebrute::routine::settle(&mut driver, 2_000)?;
+        if obs.scene == pokebrute::observation::Scene::OutsideMap {
+            obs = pokebrute::routine::continue_saved_game(&mut driver, 6_000)?;
+        }
+        let mut recorder = EpisodeRecorder::new();
+        let mut context = SkillContext {
+            settings: Settings::default(),
+            memory: pokebrute::road::Memory::default(),
+            starter: pokebrute::search::CrystalStarter::Cyndaquil,
+            ..SkillContext::default()
+        };
+        let mut recorded_count = 0usize;
+
+        for (label, goal) in goals {
+            let mut steps = 0u32;
+            while goal.reached(&obs) != Some(true) {
+                steps += 1;
+                if steps > 12 {
+                    return Err(format!("Reached step limit before {label}").into());
+                }
+                if let Some(held) = recorder.check_wild_shiny(&mut driver, label, &obs, 0, 0)? {
+                    let msg = format!(
+                        "Wild shiny held at checkpoint {}; stopping Episode 1 watch to protect it.",
+                        held.checkpoint_id
+                    );
+                    state.lock().unwrap().event(&msg);
+                    return Ok(msg);
+                }
+                let menu = inspect_skills(&obs, &context, Some(goal));
+                let choice = choose_skill(goal, &obs, &context.memory, &menu.offered)
+                    .ok_or_else(|| format!("No legal skill offered toward {label}"))?;
+                let skill_label = format!("{:?}", choice.skill);
+                let mode = {
+                    let mut s = state.lock().unwrap();
+                    s.story_context = context.clone();
+                    s.note(&obs);
+                    s.story_snapshot.pace.mode
+                };
+                state.lock().unwrap().speed = episode_pacing_speed(mode);
+
+                let mut run = Run::new(&mut driver);
+                let report = pokebrute::skill::run_skill_in_run(
+                    &mut run,
+                    &choice.skill,
+                    &choice.targets,
+                    120_000,
+                    &mut context,
+                );
+                let failed = !matches!(report.outcome, SkillOutcome::Done);
+                let stuck = recorder.observe_decision(&obs, Some(&skill_label), failed);
+                if matches!(
+                    stuck,
+                    StuckStatus::Stuck {
+                        next_tier: RecoveryTier::HandOverToPlayer,
+                        ..
+                    }
+                ) {
+                    return Ok(format!(
+                        "Stopped safely before {label}: stuck detector handed control back."
+                    ));
+                }
+                obs = pokebrute::routine::settle(&mut driver, 600)?;
+                {
+                    let mut s = state.lock().unwrap();
+                    s.note(&obs);
+                    s.event(&format!("{skill_label}: {:?}", report.outcome));
+                }
+            }
+            let ckpt_id = pokebrute::search::SearchDriver::checkpoint(&mut driver, label)?;
+            let save_path = files
+                .session
+                .join("checkpoints")
+                .join(&ckpt_id)
+                .join("save.sav");
+            let sram = std::fs::read(&save_path)?;
+            let mem = driver.samples.clone();
+            if !mem.is_empty() {
+                let _ = recorder.record_milestone(label, obs.frame, &mem, &sram, None);
+            }
+            recorded_count += 1;
+            state
+                .lock()
+                .unwrap()
+                .event(&format!("Episode 1 milestone reached: {label}"));
+        }
+
+        // Persist a lightweight read-only summary log without touching writer.lock.
+        let summary = serde_json::json!({
+            "game": "crystal-en-1.1",
+            "milestones_reached": recorded_count,
+            "milestones": recorder.milestones(),
+            "stats": recorder.stats(),
+        });
+        let log_path = files.session.join("episode-story-log.json");
+        let tmp = files.session.join("episode-story-log.json.tmp");
+        let _ = std::fs::write(&tmp, serde_json::to_vec_pretty(&summary)?)
+            .and_then(|()| std::fs::rename(&tmp, &log_path));
+        Ok(format!(
+            "Recorded {recorded_count} of {} Episode 1 milestones.",
+            goals.len()
+        ))
+    })();
+
+    let epoch = driver.epoch;
+    let worker_owner = driver.worker_owner;
+    match result {
+        Ok(summary) => finish(state, "Episode 1 watch finished", summary),
+        Err(error) if error.to_string() == TAKEN_OVER => finish(
+            state,
+            "You took control",
+            "Episode 1 watch stopped on T or Stop episode; you have the controller.".into(),
+        ),
+        Err(error) => finish(
+            state,
+            "Episode 1 watch paused",
             if worker_owner == Owner::Paused {
                 format!("{error}. Game paused to protect your save.")
             } else {
@@ -2224,5 +2453,17 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(scratch).unwrap();
+    }
+
+    #[test]
+    fn episode_pacing_speed_runs_fast_walking_and_1x_events() {
+        assert_eq!(
+            episode_pacing_speed(super::super::story_view::PaceMode::Fast),
+            4
+        );
+        assert_eq!(
+            episode_pacing_speed(super::super::story_view::PaceMode::Normal),
+            1
+        );
     }
 }

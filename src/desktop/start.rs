@@ -151,6 +151,13 @@ impl Model {
         }
     }
 
+    #[allow(dead_code)]
+    fn close_tools(&mut self) -> bool {
+        let was_open = self.tools_open;
+        self.tools_open = false;
+        was_open
+    }
+
     fn handle_open_tool(&mut self, tool: &str) {
         self.tools_notice = match tool {
             "starter-search" => {
@@ -1275,6 +1282,9 @@ mod tests {
         assert!(model.tools_notice.contains("Export saved progress"));
         model.handle_open_tool("wild-hunt");
         assert!(model.tools_notice.contains("CLI"));
+        assert!(model.close_tools());
+        assert!(!model.tools_open);
+        assert!(!model.close_tools());
     }
 
     #[test]
