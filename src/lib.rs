@@ -13,6 +13,7 @@ pub mod control;
 pub mod egg;
 pub mod errand;
 pub mod eval;
+pub mod fanout;
 pub mod flash;
 pub mod game;
 pub mod grind;
