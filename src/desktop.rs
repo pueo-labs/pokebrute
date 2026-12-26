@@ -185,6 +185,14 @@ struct State {
     library_loading: bool,
     /// A finished library reading the window has not shown yet.
     library: Option<library::Shown>,
+    /// W3C-style flash limiter applied to the final displayed game frame.
+    flash_limiter: pokebrute::flash::FlashLimiter,
+    /// App-level reduced-motion toggle (tightens flash limit and disables transitions).
+    reduced_motion: bool,
+    /// Chrome-free 1080p local capture layout (connects to nothing).
+    clean_capture: bool,
+    /// Monotonic clock origin for rolling 1,000 ms flash limiter timestamps.
+    render_clock: Instant,
 }
 
 const PLAYING: &str =
@@ -252,6 +260,10 @@ impl State {
             saved_starter: None,
             library_loading: false,
             library: None,
+            flash_limiter: pokebrute::flash::FlashLimiter::new(),
+            reduced_motion: false,
+            clean_capture: false,
+            render_clock: Instant::now(),
         }
     }
 
@@ -757,6 +769,35 @@ fn connect(app: &App, state: &Arc<Mutex<State>>, game: Game, session: &Path) {
         }
     }));
     app.on_takeover_key(shared(handle_takeover_key));
+    app.on_toggle_flash_limiter(shared(|state| {
+        let next = !state.flash_limiter.enabled();
+        state.flash_limiter.set_enabled(next);
+    }));
+    app.on_toggle_reduced_motion(shared(|state| {
+        state.reduced_motion = !state.reduced_motion;
+        state.flash_limiter.set_reduced_motion(state.reduced_motion);
+    }));
+    {
+        let weak = app.as_weak();
+        let state = Arc::clone(state);
+        app.on_toggle_clean_capture(move || {
+            let clean = {
+                let mut state = state.lock().unwrap();
+                state.clean_capture = !state.clean_capture;
+                state.clean_capture
+            };
+            if let Some(app) = weak.upgrade() {
+                app.set_clean_capture(clean);
+                let (w, h) = if clean {
+                    (1920u32, 1080u32)
+                } else {
+                    (1120u32, 700u32)
+                };
+                app.window()
+                    .set_size(slint::LogicalSize::new(w as f32, h as f32));
+            }
+        });
+    }
     {
         let state = Arc::clone(state);
         app.on_set_show_view(move |index| {
@@ -1138,12 +1179,20 @@ fn search_activity(hunt: &HuntView, title: &str) -> Activity {
 }
 
 fn render(app: &App, state: &mut State, game: Game, shown: &mut Shown) {
-    if let Some(pixels) = state.pixels.take() {
+    let ts_ms = state.render_clock.elapsed().as_millis() as u64;
+    if let Some(mut pixels) = state.pixels.take() {
         let (width, height) = game.platform().screen();
+        state
+            .flash_limiter
+            .process(&mut pixels, width as u32, height as u32, ts_ms);
         let buffer =
             SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&pixels, width as u32, height as u32);
         app.set_game_image(Image::from_rgba8(buffer));
     }
+    app.set_flash_limiter_enabled(state.flash_limiter.enabled());
+    app.set_reduced_motion(state.reduced_motion);
+    app.set_clean_capture(state.clean_capture);
+    app.set_flashes_limited(state.flash_limiter.total_limited().min(i32::MAX as u64) as i32);
     if let Some(hunt) = state.hunt.as_ref() {
         let progress = Arc::clone(&hunt.progress);
         if let Some(show) = state.show.as_mut() {
@@ -1165,8 +1214,11 @@ fn render(app: &App, state: &mut State, game: Game, shown: &mut Shown) {
         let paused = replay.paused;
         let speed = replay.speed;
         drop(replay);
-        if let Some(pixels) = pixels {
+        if let Some(mut pixels) = pixels {
             let (width, height) = game.platform().screen();
+            state
+                .flash_limiter
+                .process(&mut pixels, width as u32, height as u32, ts_ms);
             let buffer = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
                 &pixels,
                 width as u32,
@@ -2458,6 +2510,85 @@ mod tests {
                 .iter()
                 .any(|fact| fact.starts_with("Invalid nickname:"))
         );
+    }
+
+    #[test]
+    fn flash_limiter_and_clean_capture_defaults_and_toggles() {
+        let mut state = State::new();
+        assert!(state.flash_limiter.enabled());
+        assert!(!state.reduced_motion);
+        assert!(!state.clean_capture);
+
+        state.reduced_motion = true;
+        state.flash_limiter.set_reduced_motion(true);
+        assert_eq!(
+            state.flash_limiter.max_reversals(),
+            pokebrute::flash::REDUCED_MOTION_MAX_REVERSALS
+        );
+
+        state.flash_limiter.set_enabled(false);
+        assert!(!state.flash_limiter.enabled());
+        state.clean_capture = true;
+        assert!(state.clean_capture);
+    }
+
+    /// Render the chrome-free 1080p clean capture layout offscreen using
+    /// synthetic geometric frames only (no copyrighted game frames or sprites).
+    #[test]
+    #[ignore = "Writes offscreen clean-capture render for visual inspection"]
+    fn render_clean_capture_offscreen() {
+        use slint::platform::{
+            Platform, WindowAdapter,
+            software_renderer::{MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType},
+        };
+        use std::rc::Rc;
+        struct Offscreen(Rc<MinimalSoftwareWindow>);
+        impl Platform for Offscreen {
+            fn create_window_adapter(
+                &self,
+            ) -> std::result::Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+                Ok(self.0.clone())
+            }
+        }
+        let (width, height) = (1920u32, 1080u32);
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        slint::platform::set_platform(Box::new(Offscreen(window.clone()))).unwrap();
+        let app = App::new().unwrap();
+        window
+            .window()
+            .set_size(slint::PhysicalSize::new(width, height));
+        app.show().unwrap();
+        let out = std::env::var_os("POKEBRUTE_RENDER_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join(".local/renders"));
+        std::fs::create_dir_all(&out).unwrap();
+
+        let mut tile = Vec::with_capacity(160 * 144 * 4);
+        for y in 0..144u32 {
+            for x in 0..160u32 {
+                let stripe = ((x / 16) + (y / 16)) % 2 == 0;
+                let r = (x * 255 / 160) as u8;
+                let g = if stripe { 140 } else { 70 };
+                let b = (y * 255 / 144) as u8;
+                tile.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+        let mut state = State::new();
+        state.pixels = Some(tile);
+        state.clean_capture = true;
+        theme::apply(&app, ThemeKind::Night);
+        render(&app, &mut state, Game::Crystal, &mut Shown::default());
+        slint::platform::update_timers_and_animations();
+        std::thread::sleep(Duration::from_millis(100));
+        slint::platform::update_timers_and_animations();
+        window.request_redraw();
+        let mut buffer = vec![PremultipliedRgbaColor::default(); (width * height) as usize];
+        window.draw_if_needed(|renderer| {
+            renderer.render(&mut buffer, width as usize);
+        });
+        let mut ppm = format!("P6\n{width} {height}\n255\n").into_bytes();
+        ppm.extend(buffer.iter().flat_map(|p| [p.red, p.green, p.blue]));
+        std::fs::write(out.join("clean-capture-1080p.ppm"), ppm).unwrap();
     }
 
     #[test]
