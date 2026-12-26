@@ -405,14 +405,32 @@ pub struct ReplayOrigin {
     pub checkpoint_id: String,
 }
 
+/// Default sibling directory outside `session_dir` for persisted replay
+/// takeover branches so the parent session directory tree is never mutated.
+pub fn default_branches_root(session_dir: &Path) -> Result<PathBuf> {
+    let parent = session_dir
+        .parent()
+        .ok_or("Session directory has no parent folder for takeover branches")?;
+    Ok(parent.join("takeover-branches"))
+}
+
 /// Persist an isolated takeover branch on disk from `origin` without mutating
-/// the parent session or proof directory.
+/// the parent session directory tree or proof directory. Refuses any
+/// `branches_root` located inside (or equal to) `origin.session_dir`.
 pub fn persist_takeover_branch(
     origin: &ReplayOrigin,
     branches_root: &Path,
 ) -> Result<(PathBuf, String)> {
+    let session_canon = std::fs::canonicalize(&origin.session_dir)?;
+    if branches_root.starts_with(&origin.session_dir) || branches_root.starts_with(&session_canon) {
+        return Err("Takeover branches directory must live outside the parent session".into());
+    }
     std::fs::create_dir_all(branches_root)?;
-    pokebrute::session::branch(&origin.session_dir, &origin.checkpoint_id, branches_root)
+    let root_canon = std::fs::canonicalize(branches_root)?;
+    if root_canon.starts_with(&session_canon) {
+        return Err("Takeover branches directory must live outside the parent session".into());
+    }
+    pokebrute::session::branch(&origin.session_dir, &origin.checkpoint_id, &root_canon)
 }
 
 /// Open the replay window for a proof directory and ROM.
@@ -710,7 +728,9 @@ fn worker_loop(
             )?;
             active_takeover = Some(branch);
             let persisted_note = if let Some(orig) = origin.as_ref() {
-                match persist_takeover_branch(orig, &orig.session_dir.join("takeover-branches")) {
+                let result = default_branches_root(&orig.session_dir)
+                    .and_then(|root| persist_takeover_branch(orig, &root));
+                match result {
                     Ok((branch_dir, _)) => format!(
                         "Isolated branch saved at {}; parent recording untouched.",
                         branch_dir.display()
@@ -973,16 +993,46 @@ mod tests {
                     .join("state.bin"),
             )
             .unwrap();
+            let mut before_entries: Vec<String> = fs::read_dir(&parent_dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            before_entries.sort();
+
+            // Writing inside the parent session directory must be refused.
+            let inside = parent_dir.join("takeover-branches");
+            assert!(
+                persist_takeover_branch(
+                    &ReplayOrigin {
+                        session_dir: parent_dir.clone(),
+                        checkpoint_id: checkpoint_id.clone(),
+                    },
+                    &inside,
+                )
+                .is_err()
+            );
+            assert!(!inside.exists());
+
+            // Writing to the default sibling folder succeeds and leaves the
+            // parent session directory entries and contents completely unchanged.
+            let sibling_root = default_branches_root(&parent_dir).unwrap();
             let (branch_dir, _) = persist_takeover_branch(
                 &ReplayOrigin {
                     session_dir: parent_dir.clone(),
                     checkpoint_id: checkpoint_id.clone(),
                 },
-                &branches_root,
+                &sibling_root,
             )
             .unwrap();
             assert!(branch_dir.join("session.json").is_file());
             assert_ne!(branch_dir, parent_dir);
+            assert!(!branch_dir.starts_with(&parent_dir));
+            let mut after_entries: Vec<String> = fs::read_dir(&parent_dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            after_entries.sort();
+            assert_eq!(after_entries, before_entries);
             assert_eq!(
                 fs::read(parent_dir.join("session.json")).unwrap(),
                 before_manifest

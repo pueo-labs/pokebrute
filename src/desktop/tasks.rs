@@ -554,15 +554,19 @@ pub fn episode_pacing_speed(mode: super::story_view::PaceMode) -> u32 {
     }
 }
 
-struct EpisodeFlagGuard(Arc<Mutex<State>>);
+struct EpisodeFlagGuard {
+    state: Arc<Mutex<State>>,
+    previous_speed: u32,
+}
 
 impl Drop for EpisodeFlagGuard {
     fn drop(&mut self) {
         let mut state = self
-            .0
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.episode_running = false;
+        state.speed = self.previous_speed;
     }
 }
 
@@ -608,9 +612,9 @@ pub fn watch_episode_one(
         );
         return Ok((Owner::Manual, epoch));
     }
-    let _guard = EpisodeFlagGuard(Arc::clone(state));
-    {
+    let previous_speed = {
         let mut s = state.lock().unwrap();
+        let prev = s.speed;
         s.episode_running = true;
         s.story_open = true;
         s.fanout_open = false;
@@ -620,7 +624,12 @@ pub fn watch_episode_one(
             "Milestones: Poke Balls -> Zephyr Badge -> Old Rod -> Hive Badge -> Headbutt.".into(),
             "Game keys stay muted during the show. Press T or Stop episode to take over.".into(),
         ];
-    }
+        prev
+    };
+    let _guard = EpisodeFlagGuard {
+        state: Arc::clone(state),
+        previous_speed,
+    };
 
     let mut driver = UiDriver {
         client: Some(client),
@@ -697,7 +706,16 @@ pub fn watch_episode_one(
                     120_000,
                     &mut context,
                 );
-                let failed = !matches!(report.outcome, SkillOutcome::Done);
+                // Exit immediately on T / Stop episode instead of logging a bogus failure.
+                driver.still_agent()?;
+                if let SkillOutcome::HandedBack(reason) = report.outcome {
+                    let msg = format!(
+                        "Stopped safely before {label}: skill handed control back ({reason:?})."
+                    );
+                    state.lock().unwrap().event(&msg);
+                    return Ok(msg);
+                }
+                let failed = !report.outcome.is_success();
                 let stuck = recorder.observe_decision(&obs, Some(&skill_label), failed);
                 if matches!(
                     stuck,
@@ -724,7 +742,13 @@ pub fn watch_episode_one(
                 .join(&ckpt_id)
                 .join("save.sav");
             let sram = std::fs::read(&save_path)?;
-            let mem = driver.samples.clone();
+            // `driver.samples` stores two consecutive snapshots; hash only the
+            // final end-of-frame sample so it matches `RunProof`.
+            let mem = if driver.samples.len() >= 2 {
+                pokebrute::search::SearchDriver::memory(&driver).to_vec()
+            } else {
+                Vec::new()
+            };
             if !mem.is_empty() {
                 let _ = recorder.record_milestone(label, obs.frame, &mem, &sram, None);
             }
@@ -2465,5 +2489,21 @@ mod tests {
             episode_pacing_speed(super::super::story_view::PaceMode::Normal),
             1
         );
+        let state = Arc::new(Mutex::new(State::new()));
+        {
+            let mut s = state.lock().unwrap();
+            s.speed = 2;
+            s.episode_running = true;
+        }
+        {
+            let _guard = EpisodeFlagGuard {
+                state: Arc::clone(&state),
+                previous_speed: 2,
+            };
+            state.lock().unwrap().speed = 4;
+        }
+        let s = state.lock().unwrap();
+        assert!(!s.episode_running);
+        assert_eq!(s.speed, 2);
     }
 }
