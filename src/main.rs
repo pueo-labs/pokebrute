@@ -1732,6 +1732,7 @@ fn starter_search_short_wait(
     let first_point = search::short_wait_point(from_delay)
         .ok_or_else(|| format!("--from-delay {from_delay} is outside 256x256"))?;
     let next_arrival = AtomicU32::new(first_point.arrival_frames);
+    let remaining_attempts = AtomicU32::new(max_attempts);
     let total_attempts = AtomicU32::new(0);
     let stop = AtomicBool::new(false);
     #[derive(Default)]
@@ -1759,6 +1760,7 @@ fn starter_search_short_wait(
                 let executable = &executable;
                 let bedroom_cp = &bedroom_cp;
                 let next_arrival = &next_arrival;
+                let remaining_attempts = &remaining_attempts;
                 let total_attempts = &total_attempts;
                 let stop = &stop;
                 let state = &state;
@@ -1777,16 +1779,33 @@ fn starter_search_short_wait(
                         if arrival >= SHORT_WAIT_ARRIVALS {
                             break;
                         }
-                        let prev = total_attempts.load(Ordering::Relaxed);
-                        if prev >= max_attempts {
-                            break;
-                        }
-                        let budget = (max_attempts - prev).min(SHORT_WAIT_ROLLS);
                         let first_wait = if arrival == first_point.arrival_frames {
                             first_point.roll_wait_frames
                         } else {
                             0
                         };
+                        let room = SHORT_WAIT_ROLLS - first_wait;
+                        let budget = loop {
+                            let rem = remaining_attempts.load(Ordering::Relaxed);
+                            if rem == 0 {
+                                break 0;
+                            }
+                            let take = room.min(rem);
+                            if remaining_attempts
+                                .compare_exchange_weak(
+                                    rem,
+                                    rem - take,
+                                    Ordering::Relaxed,
+                                    Ordering::Relaxed,
+                                )
+                                .is_ok()
+                            {
+                                break take;
+                            }
+                        };
+                        if budget == 0 {
+                            break;
+                        }
                         let outcome = search::search_short_wait_crystal_on_arrival(
                             &mut driver,
                             &copy_cp,
@@ -1797,7 +1816,7 @@ fn starter_search_short_wait(
                             target,
                         )?;
                         let count = outcome.attempts.len() as u32;
-                        let now = total_attempts.fetch_add(count, Ordering::Relaxed) + count;
+                        total_attempts.fetch_add(count, Ordering::Relaxed);
                         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                         guard.arrivals_played += 1;
                         for (point, dvs) in outcome.attempts {
@@ -1817,8 +1836,6 @@ fn starter_search_short_wait(
                         }
                         if let Some(found) = outcome.matched {
                             guard.found.get_or_insert(found);
-                            stop.store(true, Ordering::Relaxed);
-                        } else if now >= max_attempts {
                             stop.store(true, Ordering::Relaxed);
                         }
                     }
@@ -1936,7 +1953,9 @@ fn episode(options: &BTreeMap<String, String>) -> Result<()> {
     let mut final_cp = String::new();
     let mut final_healed = false;
     let mut model_byte = 0u8;
-    let mut total_losses = 0u32;
+    let mut total_faints = 0u32;
+    let mut total_lost_battles = 0u32;
+    let mut total_blackouts = 0u32;
 
     for (idx, (name, milestone, badge_count)) in plan_steps.iter().enumerate() {
         let skill = Skill::StoryTo {
@@ -1986,9 +2005,11 @@ fn episode(options: &BTreeMap<String, String>) -> Result<()> {
             .is_some_and(|p| p.iter().all(|m| m.hp == m.max_hp));
         recorder.record_milestone(name, frame, &mem, &sram, badge_side_save)?;
         recorder.stats_mut().layers = (idx + 1) as u32;
-        total_losses = run
-            .losses()
-            .map_or(0, |l| l.faints + l.blackouts + l.lost_battles);
+        if let Some(l) = run.losses() {
+            total_faints = l.faints;
+            total_lost_battles = l.lost_battles;
+            total_blackouts = l.blackouts;
+        }
         final_mem = mem;
         final_sram = sram;
         final_cp = cp_id;
@@ -2060,7 +2081,7 @@ fn episode(options: &BTreeMap<String, String>) -> Result<()> {
         healed: final_healed,
         standing_still: true,
         passed: true,
-        losses: total_losses,
+        losses: total_blackouts,
         rare_finds: 0,
         player_marked: false,
         stat_score: 0,
@@ -2090,7 +2111,11 @@ fn episode(options: &BTreeMap<String, String>) -> Result<()> {
             "frame": m.frame,
             "badge_side_save": m.badge_side_save.is_some(),
         })).collect::<Vec<_>>(),
-        "losses": total_losses,
+        "losses": {
+            "faints": total_faints,
+            "lost_battles": total_lost_battles,
+            "blackouts": total_blackouts,
+        },
         "proof_path": proof_path.display().to_string(),
         "fanout_plan_path": fanout_plan_path.display().to_string(),
     });
