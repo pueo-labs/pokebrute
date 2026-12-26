@@ -13,7 +13,11 @@
 //! - Zero strobing; calm/reduced-motion toggle and mute toggle are first-class.
 
 use super::{show::ShowPalette, story_view::Canvas};
-use pokebrute::{Result, replay::cut_caption};
+use pokebrute::{
+    Result,
+    fanout::{CandidateStatus, KeepSlotKind, LayerAction, LayerPlan},
+    replay::cut_caption,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Delay between memory change and visible effect (owner's #157 rule: ~1.4 s).
@@ -356,6 +360,133 @@ pub struct FanoutPresenter {
 }
 
 impl FanoutPresenter {
+    /// Build a live presenter from a real persisted `fanout::LayerPlan`
+    /// (`is_demo == false`), preserving held shinies outside the 8 mixed
+    /// slots, exact cut line, try counts, and parent -> child tree.
+    #[allow(dead_code)]
+    pub fn from_layer_plan(plan: &LayerPlan, stake_line: String) -> Result<Self> {
+        plan.validate()?;
+        let total_tries = plan.candidates.len() as u64;
+        let mut slot_labels: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+        for slot in &plan.slots {
+            let label = match slot.kind {
+                KeepSlotKind::FinalOrder => "Final order",
+                KeepSlotKind::NextGymPrepared => "Next gym",
+                KeepSlotKind::FastestNoLoss => "Fastest no-loss",
+                KeepSlotKind::OtherStartingRun => "Other start",
+                KeepSlotKind::DeterministicDraw => "Fixed draw",
+            };
+            slot_labels
+                .entry(slot.candidate_id.as_str())
+                .or_default()
+                .push(label.to_owned());
+        }
+
+        let mut branches = Vec::with_capacity(plan.candidates.len());
+        let mut sorted = plan.candidates.clone();
+        sorted.sort_by_key(|c| match c.status {
+            CandidateStatus::Kept => 0u8,
+            CandidateStatus::Held => 1,
+            CandidateStatus::Active => 2,
+            CandidateStatus::DroppedNoMoreCopies => 3,
+        });
+
+        let mut cut_line = 0usize;
+        for (idx, cand) in sorted.iter().enumerate() {
+            if cand.status == CandidateStatus::Kept {
+                cut_line = idx + 1;
+            }
+            let outcome = match cand.status {
+                CandidateStatus::Kept => RunOutcome::Advanced {
+                    reason: format!(
+                        "{} losses, {} rare, stat {}, {} frames.",
+                        cand.losses, cand.rare_finds, cand.stat_score, cand.frames
+                    ),
+                },
+                CandidateStatus::Held => RunOutcome::HeldShiny {
+                    checkpoint_id: cand.checkpoint_id.clone(),
+                    reason: if !cand.held_shiny_ids.is_empty() {
+                        format!(
+                            "Held outside the 8 slots ({} shiny encounter(s)).",
+                            cand.held_shiny_ids.len()
+                        )
+                    } else {
+                        "Held outside the 8 slots (rare find or player mark).".into()
+                    },
+                },
+                CandidateStatus::DroppedNoMoreCopies => RunOutcome::FellOut {
+                    reason: "No more copies; checkpoint preserved.".into(),
+                },
+                CandidateStatus::Active => RunOutcome::InProgress,
+            };
+            let one_line_reason = outcome.reason().to_owned();
+            let kept_slots = slot_labels
+                .get(cand.id.as_str())
+                .cloned()
+                .unwrap_or_default();
+            branches.push(BranchSummary {
+                id: cand.id.clone(),
+                name: cand.id.clone(),
+                parent_id: cand.parent_id.clone(),
+                outcome,
+                rank: Some(idx + 1),
+                tries_in_group: total_tries.max(1),
+                score_line: format!(
+                    "L:{} R:{} S:{} | {} f",
+                    cand.losses, cand.rare_finds, cand.stat_score, cand.frames
+                ),
+                one_line_reason,
+                frames_played: cand.frames,
+                skipped_frames: 0,
+                kept_slots,
+            });
+        }
+
+        // Only link parent IDs present in this plan's node list so single-layer
+        // plans render cleanly without missing-parent errors.
+        let present: BTreeSet<String> = branches.iter().map(|b| b.id.clone()).collect();
+        let tree_nodes: Vec<BranchSummary> = branches
+            .iter()
+            .cloned()
+            .map(|mut b| {
+                if b.parent_id.as_ref().is_some_and(|p| !present.contains(p)) {
+                    b.parent_id = None;
+                }
+                b
+            })
+            .collect();
+        let tree = FamilyTree::new(tree_nodes)?;
+        let rule = match plan.action {
+            LayerAction::Advance => {
+                "RULE: 8 mixed slots (3 final, 2 gym, 1 fast, 1 other, 1 draw); shinies held"
+            }
+            LayerAction::TrainMoreOrStepBack => {
+                "RULE: Under 4 passed - train more or step back (shinies still held)"
+            }
+        };
+
+        Ok(Self {
+            is_demo: false,
+            stage: FanoutStage {
+                name: format!("{} - Layer {}", plan.run_id, plan.layer),
+                save_origin: format!("Run {} layer {}", plan.run_id, plan.layer),
+                rule: rule.into(),
+                cut_line,
+                stake_line,
+                total_tries: total_tries.max(1),
+                skipped_frames: 0,
+                branches,
+                pick_your_winner: None,
+            },
+            tree,
+            versus: None,
+            effects: EffectQueue::new(),
+            calm: false,
+            muted: false,
+            opened_set_aside: None,
+        })
+    }
+
     pub fn pick_winner(&mut self, branch_index: usize) -> Option<&str> {
         let branch = self.stage.branches.get(branch_index)?;
         self.stage.pick_your_winner = Some(branch.name.clone());
