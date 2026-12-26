@@ -332,7 +332,10 @@ fn buy_dept_store_potions(
     }
     walk::tap(driver, RIGHT)?;
     let mut clerk = driver.run(&[
-        Segment { keys: A, frames: 4 },
+        Segment {
+            keys: u16::from(A),
+            frames: 4,
+        },
         Segment {
             keys: 0,
             frames: 24,
