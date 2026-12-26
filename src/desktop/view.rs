@@ -210,6 +210,8 @@ slint::slint! {
             if text == "x" || text == "X" { return 2; }
             if text == Key.Return { return 8; }
             if text == " " { return 4; }
+            if text == "e" || text == "E" { return 256; }
+            if text == "q" || text == "Q" { return 512; }
             return 0;
         }
 
@@ -286,7 +288,7 @@ slint::slint! {
                         border-width: root.clean-capture ? 0px : 1px; border-color: Theme.line;
                         game-input := FocusScope {
                             accessible-role: groupbox;
-                            accessible-label: "Game screen. Arrow keys move, Z is A, X is B, Enter is Start, Space is Select. During a hunt, only T or Stop search ends it.";
+                            accessible-label: "Game screen. Arrow keys move, Z is A, X is B, Enter is Start, Space is Select, Q is L, E is R on GBA. During a hunt, only T or Stop search ends it.";
                             property <int> game-scale: max(1, min(floor((self.width - 16px) / 160px), floor((self.height - 16px) / 144px)));
                             key-pressed(event) => {
                                 if event.modifiers.control || event.modifiers.alt || event.modifiers.meta { return reject; }
@@ -498,8 +500,8 @@ slint::slint! {
                             VerticalLayout {
                                 alignment: center; padding: 48px; spacing: 12px;
                                 Text { text: "Controls"; color: Theme.text; font-size: 22px; font-weight: 600; }
-                                Body { text: "Keyboard: arrow keys move, Z is A, X is B, Enter is Start, Space is Select. Click the game first so it has keyboard focus."; }
-                                Body { text: "Gamepad: d-pad or left stick moves; the east face button is A and the south face button is B."; }
+                                Body { text: "Keyboard: arrow keys move, Z is A, X is B, Enter is Start, Space is Select, Q is L and E is R on GBA. Click the game first so it has keyboard focus."; }
+                                Body { text: "Gamepad: d-pad or left stick moves; east is A, south is B, shoulder triggers are L and R on GBA."; }
                                 Body { text: "While the co-player plays or searches, any key or button takes the controller back at once."; }
                                 HorizontalLayout { alignment: start; Button { text: "Got it"; width: 120px; clicked => { root.help-open = false; root.focus-game(); } } }
                             }

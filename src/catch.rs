@@ -92,7 +92,10 @@ const AFTER_BATTLE_LIMIT: u32 = 400;
 
 fn press(keys: u8) -> [Segment; 2] {
     [
-        Segment { keys, frames: 4 },
+        Segment {
+            keys: u16::from(keys),
+            frames: 4,
+        },
         Segment {
             keys: 0,
             frames: 12,

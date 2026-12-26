@@ -33,7 +33,7 @@ Your saves get the same care. Every write is backed up first, checked before and
 
 ![The Library screen: what each saved game holds, read only, and the steps for taking a save to a cartridge](docs/images/library.png)
 
-Supported builds are English Red, Blue, and Yellow, and Crystal 1.1, identified by exact ROM hash. English LeafGreen 1.0 and Emerald open for manual play, without the L and R buttons, with checked saves and export. LeafGreen also has a starter hunt from a new game; neither has wild hunts or a co-player. Other builds are refused. Details and evidence for each feature are in the [development guide](docs/development.md#what-works-now).
+Supported builds are English Red, Blue, and Yellow, and Crystal 1.1, identified by exact ROM hash. English LeafGreen 1.0 and Emerald open for manual play, including L and R buttons (Q/E on keyboard, shoulder triggers on gamepads), with checked saves and export. LeafGreen also has a starter hunt from a new game; neither has wild hunts or a co-player. Other builds are refused. Details and evidence for each feature are in the [development guide](docs/development.md#what-works-now).
 
 ## Hunts so far
 

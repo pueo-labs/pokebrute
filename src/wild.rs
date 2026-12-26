@@ -1232,7 +1232,7 @@ mod tests {
             }
             for segment in segments {
                 for _ in 0..segment.frames {
-                    self.frame(segment.keys);
+                    self.frame(u8::try_from(segment.keys).unwrap());
                 }
             }
             self.sample();

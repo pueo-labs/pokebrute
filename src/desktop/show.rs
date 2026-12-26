@@ -424,7 +424,7 @@ pub fn naming_move_segments(from: (usize, usize), to: (usize, usize)) -> Vec<Seg
     };
     for _ in 0..h_steps {
         segments.push(Segment {
-            keys: h_key,
+            keys: u16::from(h_key),
             frames: 4,
         });
         segments.push(Segment {
@@ -434,7 +434,7 @@ pub fn naming_move_segments(from: (usize, usize), to: (usize, usize)) -> Vec<Seg
     }
     for _ in 0..v_steps {
         segments.push(Segment {
-            keys: v_key,
+            keys: u16::from(v_key),
             frames: 4,
         });
         segments.push(Segment {
@@ -478,7 +478,10 @@ pub fn type_crystal_nickname(driver: &mut impl routine::Driver, name: &str) -> R
         }
         if on_nickname_prompt(&obs) {
             driver.run(&[
-                Segment { keys: A, frames: 4 },
+                Segment {
+                    keys: u16::from(A),
+                    frames: 4,
+                },
                 Segment {
                     keys: 0,
                     frames: 24,
@@ -491,7 +494,10 @@ pub fn type_crystal_nickname(driver: &mut impl routine::Driver, name: &str) -> R
             return Ok(false);
         }
         driver.run(&[
-            Segment { keys: B, frames: 4 },
+            Segment {
+                keys: u16::from(B),
+                frames: 4,
+            },
             Segment {
                 keys: 0,
                 frames: 12,
@@ -527,7 +533,7 @@ pub fn type_crystal_nickname(driver: &mut impl routine::Driver, name: &str) -> R
         if want_lower != lower && ch.is_ascii_alphabetic() {
             driver.run(&[
                 Segment {
-                    keys: routine::SELECT,
+                    keys: u16::from(routine::SELECT),
                     frames: 4,
                 },
                 Segment {
@@ -538,7 +544,10 @@ pub fn type_crystal_nickname(driver: &mut impl routine::Driver, name: &str) -> R
             lower = want_lower;
         }
         let mut segs = naming_move_segments(cursor, (row, col));
-        segs.push(Segment { keys: A, frames: 4 });
+        segs.push(Segment {
+            keys: u16::from(A),
+            frames: 4,
+        });
         segs.push(Segment {
             keys: 0,
             frames: 12,
@@ -549,14 +558,17 @@ pub fn type_crystal_nickname(driver: &mut impl routine::Driver, name: &str) -> R
     // Confirm the name with START then A.
     driver.run(&[
         Segment {
-            keys: routine::START,
+            keys: u16::from(routine::START),
             frames: 4,
         },
         Segment {
             keys: 0,
             frames: 12,
         },
-        Segment { keys: A, frames: 4 },
+        Segment {
+            keys: u16::from(A),
+            frames: 4,
+        },
         Segment {
             keys: 0,
             frames: 24,
@@ -1372,7 +1384,10 @@ fn capture_attempt_frame(
         let observe = step >= 8;
         let reply = client.request(Command::Run {
             segments: vec![
-                Segment { keys: B, frames: 4 },
+                Segment {
+                    keys: u16::from(B),
+                    frames: 4,
+                },
                 Segment {
                     keys: 0,
                     frames: 12,
@@ -1896,7 +1911,7 @@ mod tests {
     fn naming_move_segments_wrap_shortest_way() {
         let segs = naming_move_segments((0, 0), (0, 8));
         assert_eq!(segs.len(), 2);
-        assert_eq!(segs[0].keys, routine::LEFT);
+        assert_eq!(segs[0].keys, u16::from(routine::LEFT));
         assert_eq!(crystal_name_cell('A'), Some((false, 0, 0)));
         assert_eq!(crystal_name_cell('z'), Some((true, 2, 7)));
     }

@@ -125,7 +125,10 @@ pub fn plan_purchase(
 
 fn press(keys: u8) -> [Segment; 2] {
     [
-        Segment { keys, frames: 4 },
+        Segment {
+            keys: u16::from(keys),
+            frames: 4,
+        },
         Segment {
             keys: 0,
             frames: 16,
