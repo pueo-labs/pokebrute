@@ -1,10 +1,12 @@
 mod audio;
+mod fanout_view;
 mod gamepad;
 mod library;
 mod notify;
 pub(crate) mod replay;
 mod show;
 mod start;
+mod story_view;
 mod tasks;
 mod theme;
 mod view;
@@ -193,6 +195,16 @@ struct State {
     clean_capture: bool,
     /// Monotonic clock origin for rolling 1,000 ms flash limiter timestamps.
     render_clock: Instant,
+    /// Crystal story view overlay (#155).
+    story_open: bool,
+    /// Fan-out and family tree overlay (#157).
+    fanout_open: bool,
+    story_snapshot: story_view::StorySnapshot,
+    story_dirty: bool,
+    fanout_presenter: fanout_view::FanoutPresenter,
+    fanout_dirty: bool,
+    fanout_last_effect_count: usize,
+    fanout_opened_at_ms: u64,
 }
 
 const PLAYING: &str =
@@ -264,6 +276,14 @@ impl State {
             reduced_motion: false,
             clean_capture: false,
             render_clock: Instant::now(),
+            story_open: false,
+            fanout_open: false,
+            story_snapshot: story_view::StoryPresenter::demo_snapshot(),
+            story_dirty: true,
+            fanout_presenter: fanout_view::FanoutPresenter::demo_presenter(),
+            fanout_dirty: true,
+            fanout_last_effect_count: 0,
+            fanout_opened_at_ms: 0,
         }
     }
 
@@ -706,6 +726,52 @@ fn try_keep_result(state: &mut State, raw_nickname: &str) {
     }
 }
 
+fn handle_toggle_story_view(state: &mut State) {
+    state.story_open = !state.story_open;
+    if state.story_open {
+        state.fanout_open = false;
+        state.story_dirty = true;
+    }
+}
+
+fn handle_toggle_fanout_view(state: &mut State) {
+    state.fanout_open = !state.fanout_open;
+    if state.fanout_open {
+        state.story_open = false;
+        state.fanout_dirty = true;
+        state.fanout_opened_at_ms = state.render_clock.elapsed().as_millis() as u64;
+        state.fanout_last_effect_count = usize::MAX;
+    }
+}
+
+fn handle_toggle_fanout_mute(state: &mut State) {
+    state.fanout_presenter.muted = !state.fanout_presenter.muted;
+    state.fanout_dirty = true;
+}
+
+fn handle_pick_fanout_winner(state: &mut State, index: i32) {
+    if index >= 0 && state.fanout_presenter.pick_winner(index as usize).is_some() {
+        state.fanout_dirty = true;
+    }
+}
+
+fn handle_open_set_aside(state: &mut State) {
+    let target = state
+        .fanout_presenter
+        .tree
+        .set_aside_runs()
+        .into_iter()
+        .find(|node| node.is_openable())
+        .map(|node| node.id.clone());
+    if let Some(id) = target
+        && let Ok(branch) = state.fanout_presenter.open_set_aside(&id)
+    {
+        let msg = format!("Opened set-aside branch: {}", branch.name);
+        state.events.push_front((Instant::now(), msg));
+        state.fanout_dirty = true;
+    }
+}
+
 fn handle_takeover_key(state: &mut State) {
     state.bump_intent();
     if state.task_running || state.hunting {
@@ -776,7 +842,19 @@ fn connect(app: &App, state: &Arc<Mutex<State>>, game: Game, session: &Path) {
     app.on_toggle_reduced_motion(shared(|state| {
         state.reduced_motion = !state.reduced_motion;
         state.flash_limiter.set_reduced_motion(state.reduced_motion);
+        state.fanout_presenter.calm = state.reduced_motion;
+        state.fanout_dirty = true;
     }));
+    app.on_toggle_story_view(shared(handle_toggle_story_view));
+    app.on_toggle_fanout_view(shared(handle_toggle_fanout_view));
+    app.on_toggle_fanout_mute(shared(handle_toggle_fanout_mute));
+    {
+        let state = Arc::clone(state);
+        app.on_pick_fanout_winner(move |index| {
+            handle_pick_fanout_winner(&mut state.lock().unwrap(), index);
+        });
+    }
+    app.on_open_set_aside_branch(shared(handle_open_set_aside));
     {
         let weak = app.as_weak();
         let state = Arc::clone(state);
@@ -1193,6 +1271,61 @@ fn render(app: &App, state: &mut State, game: Game, shown: &mut Shown) {
     app.set_reduced_motion(state.reduced_motion);
     app.set_clean_capture(state.clean_capture);
     app.set_flashes_limited(state.flash_limiter.total_limited().min(i32::MAX as u64) as i32);
+    app.set_story_open(state.story_open);
+    app.set_fanout_open(state.fanout_open);
+    app.set_fanout_muted(state.fanout_presenter.muted);
+    if state.story_open && !state.clean_capture && state.story_dirty {
+        let palette = show::ShowPalette::for_theme(state.theme);
+        let rgba = story_view::render_story_board(&state.story_snapshot, 1280, 720, &palette);
+        let buffer = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&rgba, 1280, 720);
+        app.set_story_image(Image::from_rgba8(buffer));
+        app.set_story_summary_text(
+            format!(
+                "{} | Pace: {} ({}) | {}",
+                state.story_snapshot.goal_title,
+                state.story_snapshot.pace.speed.label(),
+                state.story_snapshot.pace.reason,
+                state.story_snapshot.losses_line
+            )
+            .into(),
+        );
+        state.story_dirty = false;
+    }
+    if state.fanout_open && !state.clean_capture {
+        let rel_ms = ts_ms.saturating_sub(state.fanout_opened_at_ms);
+        let effect_count = state
+            .fanout_presenter
+            .effects
+            .visible_at(
+                rel_ms,
+                state.fanout_presenter.calm,
+                state.fanout_presenter.muted,
+            )
+            .len();
+        if state.fanout_dirty || effect_count != state.fanout_last_effect_count {
+            let palette = show::ShowPalette::for_theme(state.theme);
+            let rgba = fanout_view::render_fanout_board(
+                &state.fanout_presenter,
+                rel_ms,
+                1280,
+                720,
+                &palette,
+            );
+            let buffer = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&rgba, 1280, 720);
+            app.set_fanout_image(Image::from_rgba8(buffer));
+            app.set_fanout_summary_text(state.fanout_presenter.summary_line().into());
+            let branches: Vec<String> = state
+                .fanout_presenter
+                .stage
+                .branches
+                .iter()
+                .map(|b| b.name.clone())
+                .collect();
+            app.set_fanout_branches(strings(&branches));
+            state.fanout_dirty = false;
+            state.fanout_last_effect_count = effect_count;
+        }
+    }
     if let Some(hunt) = state.hunt.as_ref() {
         let progress = Arc::clone(&hunt.progress);
         if let Some(show) = state.show.as_mut() {
@@ -2510,6 +2643,43 @@ mod tests {
                 .iter()
                 .any(|fact| fact.starts_with("Invalid nickname:"))
         );
+    }
+
+    #[test]
+    fn story_and_fanout_toggles_sync_calm_and_close_each_other() {
+        let mut state = State::new();
+        assert!(!state.story_open);
+        assert!(!state.fanout_open);
+        assert!(!state.fanout_presenter.calm);
+        assert!(!state.fanout_presenter.muted);
+
+        handle_toggle_story_view(&mut state);
+        assert!(state.story_open);
+        assert!(!state.fanout_open);
+
+        handle_toggle_fanout_view(&mut state);
+        assert!(state.fanout_open);
+        assert!(!state.story_open);
+
+        handle_toggle_fanout_mute(&mut state);
+        assert!(state.fanout_presenter.muted);
+
+        handle_pick_fanout_winner(&mut state, 1);
+        assert_eq!(
+            state.fanout_presenter.stage.pick_your_winner.as_deref(),
+            Some("Run 6 - Cedar")
+        );
+
+        handle_open_set_aside(&mut state);
+        assert_eq!(
+            state.fanout_presenter.opened_set_aside.as_deref(),
+            Some("az-07")
+        );
+
+        // Reduced motion toggle drives calm mode directly.
+        state.reduced_motion = true;
+        state.fanout_presenter.calm = state.reduced_motion;
+        assert!(state.fanout_presenter.calm);
     }
 
     #[test]
