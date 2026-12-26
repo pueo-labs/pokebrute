@@ -727,11 +727,11 @@ pub fn run_episode3<D: SearchDriver>(
     let _after_c4 = release_beasts(driver, graph, settings)?;
 
     // C5: Dance Theater Kimono Girls + HM03 Surf.
-    let (_after_c5, surf_prompt_rules, kimono_girls_talked) =
+    let (after_c5, surf_prompt_rules, kimono_girls_talked) =
         fetch_hm03_surf(driver, graph, settings)?;
 
     // C6: Optional training + Ecruteak Gym invisible floor + Morty Fog Badge.
-    let train_battles = if lead_level(&obs).unwrap_or(0) < settings.target_level {
+    let train_battles = if lead_level(&after_c5).unwrap_or(0) < settings.target_level {
         train_on_route_37(driver, graph, &maps, settings)?.1
     } else {
         0
