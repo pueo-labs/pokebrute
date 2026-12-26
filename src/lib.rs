@@ -10,6 +10,7 @@ pub mod catch;
 pub mod charts;
 pub mod client;
 pub mod control;
+pub mod ecruteak;
 pub mod egg;
 pub mod episode;
 pub mod errand;

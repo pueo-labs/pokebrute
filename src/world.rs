@@ -572,7 +572,11 @@ impl WorldGraph {
                     from, direction, ..
                 } => {
                     for warp in &node.warps {
-                        if (warp.x, warp.y) != (loc.x, loc.y) {
+                        let skip_floor_dropin = capabilities
+                            .blocked_warps
+                            .contains(&(here, (warp.x, warp.y)))
+                            && node.tile_at(warp.x, warp.y) == Some(TileKind::Floor);
+                        if (warp.x, warp.y) != (loc.x, loc.y) && !skip_floor_dropin {
                             avoid_tiles.push((warp.x, warp.y));
                         }
                     }
@@ -590,7 +594,14 @@ impl WorldGraph {
                     ..
                 } => {
                     for warp in &node.warps {
-                        if (warp.x, warp.y) != (wx, wy) && (warp.x, warp.y) != (loc.x, loc.y) {
+                        let skip_floor_dropin = capabilities
+                            .blocked_warps
+                            .contains(&(here, (warp.x, warp.y)))
+                            && node.tile_at(warp.x, warp.y) == Some(TileKind::Floor);
+                        if (warp.x, warp.y) != (wx, wy)
+                            && (warp.x, warp.y) != (loc.x, loc.y)
+                            && !skip_floor_dropin
+                        {
                             avoid_tiles.push((warp.x, warp.y));
                         }
                     }
@@ -854,10 +865,24 @@ impl WorldGraph {
                         continue;
                     }
                     if let Some(warp) = node.warp_at(nx, ny) {
-                        self.enqueue_warp(&mut search, (state, cost), node, warp, to, capabilities);
-                        // Stepping onto a warp tile triggers the warp instead of
-                        // walking past it on the same map.
-                        continue;
+                        let blocked_floor_warp =
+                            capabilities.blocked_warps.contains(&(mk, (nx, ny)))
+                                && classify_collision(next_raw) == TileKind::Floor;
+                        if !blocked_floor_warp {
+                            self.enqueue_warp(
+                                &mut search,
+                                (state, cost),
+                                node,
+                                warp,
+                                to,
+                                capabilities,
+                            );
+                            // Stepping onto an active warp tile triggers the warp
+                            // instead of walking past it on the same map.
+                            continue;
+                        }
+                        // Blocked warps on plain floor (such as Burned Tower
+                        // B1F drop-in landings) can still be walked across.
                     }
                     let next_state = (mk, nx, ny);
                     let next_cost = cost + 1;
@@ -1974,6 +1999,135 @@ mod tests {
             graph
                 .follow_route(&mut no_budget, b, &Capabilities::none(), &[], 0)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn blocked_floor_warp_is_walkable_but_blocked_door_warp_is_not() {
+        let hall = MapKey::new(3, 14);
+        let side = MapKey::new(3, 13);
+        let goal = MapKey::new(4, 9);
+        // 4x2 corridor: player at (0, 0), middle warp at (1, 0), east exit
+        // warp at (3, 0) -> goal.
+        let hall_node = |mid_coll: u8| MapNode {
+            key: hall,
+            name: Some("HALL".to_owned()),
+            width_blocks: 2,
+            height_blocks: 1,
+            border_block: 0,
+            tileset: 0,
+            environment: 0,
+            landmark: 0,
+            connections: vec![],
+            collisions: vec![0x00, mid_coll, 0x00, 0x00, 0x07, 0x07, 0x07, 0x07],
+            warps: vec![
+                WarpEvent {
+                    warp_id: 1,
+                    x: 1,
+                    y: 0,
+                    dest_map: side,
+                    dest_warp_id: 1,
+                    dest_xy: Some((0, 0)),
+                    dynamic: false,
+                },
+                WarpEvent {
+                    warp_id: 2,
+                    x: 3,
+                    y: 0,
+                    dest_map: goal,
+                    dest_warp_id: 1,
+                    dest_xy: Some((0, 0)),
+                    dynamic: false,
+                },
+            ],
+        };
+        let side_node = MapNode {
+            key: side,
+            name: Some("SIDE".to_owned()),
+            width_blocks: 1,
+            height_blocks: 1,
+            border_block: 0,
+            tileset: 0,
+            environment: 0,
+            landmark: 0,
+            connections: vec![],
+            collisions: vec![0x00; 4],
+            warps: vec![WarpEvent {
+                warp_id: 1,
+                x: 0,
+                y: 0,
+                dest_map: hall,
+                dest_warp_id: 1,
+                dest_xy: Some((1, 0)),
+                dynamic: false,
+            }],
+        };
+        let goal_node = MapNode {
+            key: goal,
+            name: Some("GOAL".to_owned()),
+            width_blocks: 1,
+            height_blocks: 1,
+            border_block: 0,
+            tileset: 0,
+            environment: 0,
+            landmark: 0,
+            connections: vec![],
+            collisions: vec![0x00; 4],
+            warps: vec![WarpEvent {
+                warp_id: 1,
+                x: 0,
+                y: 0,
+                dest_map: hall,
+                dest_warp_id: 2,
+                dest_xy: None,
+                dynamic: false,
+            }],
+        };
+
+        // 1. Blocked warp on COLL_FLOOR (0x00) is walked across to reach (3, 0).
+        let floor_graph =
+            WorldGraph::from_nodes(vec![hall_node(0x00), side_node.clone(), goal_node.clone()])
+                .unwrap();
+        let mut caps = Capabilities::none();
+        caps.blocked_warps.insert((hall, (1, 0)));
+        let steps = floor_graph
+            .plan_route_from_tile(hall, (0, 0), goal, &caps)
+            .expect("blocked floor warp must allow walking across");
+        assert_eq!(steps.len(), 1);
+        assert!(matches!(
+            steps[0],
+            WorldStep::UseWarp {
+                tile: (3, 0),
+                to,
+                ..
+            } if to == goal
+        ));
+
+        // 2. Unblocked floor warp at (1, 0) is still taken as a warp transition
+        //    (so it cannot walk past (1, 0) on row 0 without routing around (1, 1)).
+        let unblocked = floor_graph
+            .plan_route_from_tile(hall, (0, 0), side, &Capabilities::none())
+            .expect("unblocked floor warp still transitions");
+        assert!(matches!(
+            unblocked[0],
+            WorldStep::UseWarp {
+                tile: (1, 0),
+                to,
+                ..
+            } if to == side
+        ));
+
+        // 3. Blocked warp on COLL_DOOR (0x71) is neither taken nor walked across.
+        let door_hall = MapNode {
+            width_blocks: 2,
+            height_blocks: 1,
+            collisions: vec![0x00, COLL_DOOR, 0x00, 0x00, 0x07, 0x07, 0x07, 0x07],
+            ..hall_node(COLL_DOOR)
+        };
+        let door_graph = WorldGraph::from_nodes(vec![door_hall, side_node, goal_node]).unwrap();
+        assert_eq!(
+            door_graph.plan_route_from_tile(hall, (0, 0), goal, &caps),
+            None
         );
     }
 }
