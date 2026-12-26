@@ -66,7 +66,10 @@ fn run(client: &mut Client, epoch: u64, segments: &[(u8, u16)], observe: bool) -
         .request(Command::Run {
             segments: segments
                 .iter()
-                .map(|&(keys, frames)| Segment { keys, frames })
+                .map(|&(keys, frames)| Segment {
+                    keys: u16::from(keys),
+                    frames,
+                })
                 .collect(),
             epoch,
             owner: Owner::Agent,
@@ -267,7 +270,10 @@ fn checkpoints_replay_deterministically_and_memory_matches_the_save() {
         .request(Command::Run {
             segments: WANDER
                 .iter()
-                .map(|&(keys, frames)| Segment { keys, frames })
+                .map(|&(keys, frames)| Segment {
+                    keys: u16::from(keys),
+                    frames,
+                })
                 .collect(),
             epoch: restored.header.epoch,
             owner: Owner::Agent,
@@ -402,7 +408,10 @@ fn crystal_sessions_replay_deterministically_and_export_cartridge_sram() {
             .request(Command::Run {
                 segments: schedule
                     .iter()
-                    .map(|&(keys, frames)| Segment { keys, frames })
+                    .map(|&(keys, frames)| Segment {
+                        keys: u16::from(keys),
+                        frames,
+                    })
                     .collect(),
                 epoch,
                 owner: Owner::Agent,

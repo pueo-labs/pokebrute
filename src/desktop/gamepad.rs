@@ -4,20 +4,22 @@
 use gilrs::{Axis, Button, Gilrs};
 use pokebrute::Result;
 
-pub const A: u8 = 1;
-pub const B: u8 = 2;
-pub const SELECT: u8 = 4;
-pub const START: u8 = 8;
-pub const RIGHT: u8 = 16;
-pub const LEFT: u8 = 32;
-pub const UP: u8 = 64;
-pub const DOWN: u8 = 128;
+pub const A: u16 = 1;
+pub const B: u16 = 2;
+pub const SELECT: u16 = 4;
+pub const START: u16 = 8;
+pub const RIGHT: u16 = 16;
+pub const LEFT: u16 = 32;
+pub const UP: u16 = 64;
+pub const DOWN: u16 = 128;
+pub const R: u16 = 256;
+pub const L: u16 = 512;
 const STICK_THRESHOLD: f32 = 0.5;
 
 /// Trait for gamepad polling, allowing synthetic tests to inject controller events.
 pub trait GamepadBackend: Send {
-    /// Current Game Boy key mask across connected pads and the number connected.
-    fn poll(&mut self) -> (u8, usize);
+    /// Current button mask (A=0..Down=7, R=8, L=9) across connected pads and the number connected.
+    fn poll(&mut self) -> (u16, usize);
 }
 
 pub struct Pads {
@@ -25,7 +27,7 @@ pub struct Pads {
 }
 
 impl GamepadBackend for Pads {
-    fn poll(&mut self) -> (u8, usize) {
+    fn poll(&mut self) -> (u16, usize) {
         self.poll()
     }
 }
@@ -33,22 +35,22 @@ impl GamepadBackend for Pads {
 #[cfg(test)]
 use std::sync::{
     Arc,
-    atomic::{AtomicU8, Ordering},
+    atomic::{AtomicU16, Ordering},
 };
 
 /// Stand-in gamepad backend for synthetic tests.
 #[cfg(test)]
 #[derive(Debug, Clone)]
 pub struct TestPad {
-    pub keys: Arc<AtomicU8>,
+    pub keys: Arc<AtomicU16>,
     pub connected: usize,
     pub polls: usize,
 }
 
 #[cfg(test)]
 impl TestPad {
-    pub fn new() -> (Self, Arc<AtomicU8>) {
-        let keys = Arc::new(AtomicU8::new(0));
+    pub fn new() -> (Self, Arc<AtomicU16>) {
+        let keys = Arc::new(AtomicU16::new(0));
         (
             Self {
                 keys: Arc::clone(&keys),
@@ -62,7 +64,7 @@ impl TestPad {
 
 #[cfg(test)]
 impl GamepadBackend for TestPad {
-    fn poll(&mut self) -> (u8, usize) {
+    fn poll(&mut self) -> (u16, usize) {
         self.polls += 1;
         (self.keys.load(Ordering::Relaxed), self.connected)
     }
@@ -86,13 +88,13 @@ impl Pads {
         }
     }
 
-    /// Current Game Boy key mask across connected pads and the number connected.
-    pub fn poll(&mut self) -> (u8, usize) {
+    /// Current button mask (A=0..Down=7, R=8, L=9) across connected pads and the number connected.
+    pub fn poll(&mut self) -> (u16, usize) {
         let Some(gilrs) = self.gilrs.as_mut() else {
             return (0, 0);
         };
         while gilrs.next_event().is_some() {}
-        let mut keys = 0;
+        let mut keys = 0u16;
         let mut connected = 0;
         for (_, pad) in gilrs.gamepads() {
             connected += 1;
@@ -105,6 +107,10 @@ impl Pads {
                 (Button::DPadLeft, LEFT),
                 (Button::DPadUp, UP),
                 (Button::DPadDown, DOWN),
+                (Button::RightTrigger, R),
+                (Button::RightTrigger2, R),
+                (Button::LeftTrigger, L),
+                (Button::LeftTrigger2, L),
             ] {
                 if pad.is_pressed(button) {
                     keys |= key;
@@ -117,7 +123,7 @@ impl Pads {
     }
 }
 
-fn stick(value: f32, positive: u8, negative: u8) -> u8 {
+fn stick(value: f32, positive: u16, negative: u16) -> u16 {
     if value > STICK_THRESHOLD {
         positive
     } else if value < -STICK_THRESHOLD {
@@ -136,5 +142,14 @@ mod tests {
         assert_eq!(stick(0.3, RIGHT, LEFT), 0);
         assert_eq!(stick(0.9, RIGHT, LEFT), RIGHT);
         assert_eq!(stick(-0.9, UP, DOWN), DOWN);
+    }
+
+    #[test]
+    fn test_pad_carries_gba_shoulder_buttons() {
+        let (mut pad, keys) = TestPad::new();
+        keys.store(L | R | A, Ordering::Relaxed);
+        assert_eq!(pad.poll(), (L | R | A, 1));
+        assert_eq!(R, pokebrute::protocol::KEY_R);
+        assert_eq!(L, pokebrute::protocol::KEY_L);
     }
 }

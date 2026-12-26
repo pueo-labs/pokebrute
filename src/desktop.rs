@@ -111,7 +111,7 @@ struct Member {
 
 struct State {
     owner: Owner,
-    keys: u8,
+    keys: u16,
     export: bool,
     closed: bool,
     finished: bool,
@@ -130,6 +130,10 @@ struct State {
     audio: String,
     /// The user asked the co-player to grind (tagged with the intent generation).
     task_requested: Option<u64>,
+    /// Live Crystal Episode 1 watch was requested (#155).
+    episode_requested: Option<u64>,
+    /// Live Crystal Episode 1 watch is active; game keys stay ignored until T or Stop episode.
+    episode_running: bool,
     /// A starter search the user asked to start (tagged with the intent generation).
     hunt_requested: Option<HuntRequest>,
     /// Monotonic counter incremented on user ownership/pause/close changes so an
@@ -216,7 +220,7 @@ const PLAYING: &str =
 /// co-player for a game whose memory is not read.
 fn playing(game: Option<Game>) -> Activity {
     let text = if game.is_some_and(Game::gen3) {
-        "Use the keyboard or a gamepad. The co-player cannot play this game yet, and L and R have no key."
+        "Use the keyboard (Q is L, E is R) or a gamepad. The co-player cannot play this game yet."
     } else {
         PLAYING
     };
@@ -244,6 +248,8 @@ impl State {
             gamepads: 0,
             audio: String::new(),
             task_requested: None,
+            episode_requested: None,
+            episode_running: false,
             hunt_requested: None,
             intent_generation: 0,
             task_running: false,
@@ -530,6 +536,13 @@ fn tasks(
         ("Grind a level on Route 1".into(), grind.0, grind.1),
         ("Find a starter".into(), starter.0, starter.1),
     ];
+    if game == Game::Crystal {
+        list.push((
+            "Watch Crystal Episode 1".into(),
+            "Plays through Poke Balls, Zephyr, Old Rod, Hive Badge, and Headbutt with live story view (4x seen walking, 1x events). Only T or Stop episode ends it.".into(),
+            true,
+        ));
+    }
     if let Some(saved) = saved_starter {
         list.push((
             "Review preserved starter".into(),
@@ -830,16 +843,16 @@ fn handle_open_set_aside(state: &mut State) {
 
 fn handle_takeover_key(state: &mut State) {
     state.bump_intent();
-    if state.task_running || state.hunting {
+    if state.task_running || state.hunting || state.episode_running {
         state.owner = Owner::Manual;
     }
 }
 
 fn handle_key_input(state: &mut State, keys: i32, down: bool) {
-    // During the starter hunt show or result choice, stray game keys
-    // must never stop the hunt or dismiss a find. Only Stop search or
-    // pressing T takes control back.
-    if state.choosing || state.hunting {
+    // During the starter hunt show, Episode 1 watch, or result choice, stray
+    // game keys must never stop the show or dismiss a find. Only the explicit
+    // Stop button or pressing T takes control back.
+    if state.choosing || state.hunting || state.episode_running {
         return;
     }
     state.input_seen = true;
@@ -854,9 +867,9 @@ fn handle_key_input(state: &mut State, keys: i32, down: bool) {
         return;
     }
     if down {
-        state.keys |= keys as u8;
+        state.keys |= keys as u16;
     } else {
-        state.keys &= !(keys as u8);
+        state.keys &= !(keys as u16);
     }
 }
 
@@ -1072,14 +1085,24 @@ fn connect(app: &App, state: &Arc<Mutex<State>>, game: Game, session: &Path) {
             if !available || state.task_running || state.failed || state.recovering {
                 return;
             }
-            match index {
-                0 => state.task_requested = Some(state.intent_generation),
-                1 => {
+            let Some(title) = usize::try_from(index)
+                .ok()
+                .and_then(|idx| options.get(idx))
+                .map(|option| option.0.as_str())
+            else {
+                return;
+            };
+            match title {
+                "Grind a level on Route 1" => state.task_requested = Some(state.intent_generation),
+                "Find a starter" => {
                     if let Some(app) = weak.upgrade() {
                         app.set_panel("search-setup".into());
                     }
                 }
-                2 => {
+                "Watch Crystal Episode 1" => {
+                    state.episode_requested = Some(state.intent_generation);
+                }
+                "Review preserved starter" => {
                     if let Some(saved) = state.saved_starter.clone() {
                         state.panel = Some("result");
                         state.reviewing = true;
@@ -1926,6 +1949,24 @@ fn supervise(
             )?;
             continue;
         }
+        let episode_request = state.lock().unwrap().episode_requested.take();
+        if let Some(generation) = episode_request {
+            (owner, epoch) = tasks::watch_episode_one(
+                &mut client,
+                state,
+                &mut pads,
+                audio.as_ref(),
+                audio_rate,
+                &tasks::SessionFiles {
+                    session,
+                    backend,
+                    rom: rom.as_deref(),
+                    program: &program,
+                },
+                generation,
+            )?;
+            continue;
+        }
         let requested = state.lock().unwrap().task_requested.take();
         if let Some(generation) = requested {
             (owner, epoch) = tasks::co_play(
@@ -2718,6 +2759,32 @@ mod tests {
     }
 
     #[test]
+    fn episode_watch_ignores_game_keys_until_t_and_lists_crystal_task() {
+        let crystal_tasks = tasks(Game::Crystal, None, None);
+        assert!(
+            crystal_tasks
+                .iter()
+                .any(|(title, _, avail)| title == "Watch Crystal Episode 1" && *avail)
+        );
+        let yellow_tasks = tasks(Game::Yellow, None, None);
+        assert!(
+            !yellow_tasks
+                .iter()
+                .any(|(title, _, _)| title == "Watch Crystal Episode 1")
+        );
+
+        let mut state = State::new();
+        state.owner = Owner::Agent;
+        state.episode_running = true;
+        handle_key_input(&mut state, 1, true);
+        assert_eq!(state.owner, Owner::Agent);
+        assert_eq!(state.keys, 0);
+
+        handle_takeover_key(&mut state);
+        assert_eq!(state.owner, Owner::Manual);
+    }
+
+    #[test]
     fn story_and_fanout_toggles_sync_calm_and_close_each_other() {
         let mut state = State::new();
         assert!(!state.story_open);
@@ -2989,8 +3056,8 @@ mod tests {
         state.owner = Owner::Agent;
         state.task_running = true;
         state.hunting = true;
-        // Game keys (A=1, B=2, Select=4, Start=8, D-pad) must be ignored during a hunt.
-        for key in [1, 2, 4, 8, 16, 32, 64, 128] {
+        // Game keys (A=1, B=2, Select=4, Start=8, D-pad, R=256, L=512) must be ignored during a hunt.
+        for key in [1, 2, 4, 8, 16, 32, 64, 128, 256, 512] {
             handle_key_input(&mut state, key, true);
             handle_key_input(&mut state, key, false);
         }

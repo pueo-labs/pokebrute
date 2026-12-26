@@ -8,7 +8,8 @@ use std::{
     rc::Rc,
 };
 
-pub const ABI_VERSION: u32 = 6;
+pub const ABI_VERSION: u32 = 7;
+use pokebrute::protocol::KEY_MASK;
 
 /// ABI and engine string from a bridge library, without loading a ROM.
 pub struct BridgeInfo {
@@ -46,7 +47,7 @@ pub const MAX_RUN_FRAMES: usize = pokebrute::protocol::MAX_RUN_FRAMES as usize;
 
 type Create = unsafe extern "C" fn(*const u8, usize, *const u8, usize, u32) -> *mut c_void;
 type Destroy = unsafe extern "C" fn(*mut c_void);
-type Run = unsafe extern "C" fn(*mut c_void, *const u8, u32, *mut u8, usize) -> i32;
+type Run = unsafe extern "C" fn(*mut c_void, *const u16, u32, *mut u8, usize) -> i32;
 type AudioConfigure = unsafe extern "C" fn(*mut c_void, u32) -> i32;
 type AudioRead = unsafe extern "C" fn(*mut c_void, *mut i16, usize) -> usize;
 type ReadMemory = unsafe extern "C" fn(*mut c_void, *mut u8, usize) -> i32;
@@ -90,7 +91,7 @@ impl Runtime {
         // SAFETY: This developer-selected path must be the trusted bridge built from
         // native/CMakeLists.txt. ROMs never select executable libraries.
         let library = unsafe { Library::new(path)? };
-        // SAFETY: Each signature below matches native/bridge.c for ABI version 6,
+        // SAFETY: Each signature below matches native/bridge.c for ABI version 7,
         // which is verified first. Copied function pointers stay valid because
         // the Library is stored in the returned Runtime and dropped after the handle.
         let runtime = unsafe {
@@ -159,10 +160,13 @@ impl Runtime {
         &self.engine
     }
 
-    /// Run one frame per key mask. Returns RGBA pixels only when requested.
-    pub fn run(&mut self, keys: &[u8], video: bool) -> Result<Option<Vec<u8>>> {
+    /// Run one frame per key mask (A=0..Down=7, R=8, L=9). Returns RGBA pixels only when requested.
+    pub fn run(&mut self, keys: &[u16], video: bool) -> Result<Option<Vec<u8>>> {
         if keys.is_empty() || keys.len() > MAX_RUN_FRAMES {
             return Err("Frame schedule is empty or exceeds the run budget".into());
+        }
+        if keys.iter().any(|&mask| mask & !KEY_MASK != 0) {
+            return Err("Frame schedule contains unsupported button bits".into());
         }
         let mut rgba = if video {
             vec![0; self.platform.frame_bytes()]

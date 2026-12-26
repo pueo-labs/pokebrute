@@ -37,6 +37,106 @@ pub use roll::{Attempt, Candidate, Roll};
 
 pub const REPORT_SCHEMA: u32 = 2;
 pub const BASE_LABEL: &str = "before starter";
+
+/// Proven #144 Crystal arrival x pre-roll wait split keeping total idle wait
+/// within 510 frames (8.54 s at 59.7275 Hz) across 65,536 combinations.
+pub const SHORT_WAIT_ARRIVALS: u32 = 256;
+pub const SHORT_WAIT_ROLLS: u32 = 256;
+pub const SHORT_WAIT_SPACE: u32 = SHORT_WAIT_ARRIVALS * SHORT_WAIT_ROLLS;
+pub const SHORT_WAIT_MAX_FRAMES: u32 = (SHORT_WAIT_ARRIVALS - 1) + (SHORT_WAIT_ROLLS - 1);
+pub const SHORT_WAIT_MAX_SECONDS: f64 = SHORT_WAIT_MAX_FRAMES as f64 / 59.7275;
+
+/// One Crystal bedroom-arrival x pre-roll-wait coordinate from #144.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShortWaitPoint {
+    pub arrival_frames: u32,
+    pub roll_wait_frames: u32,
+}
+
+impl ShortWaitPoint {
+    pub fn total_wait_frames(self) -> u32 {
+        self.arrival_frames + self.roll_wait_frames
+    }
+}
+
+/// Map a linear delay index `0..65_536` into the #144 arrival x wait grid.
+pub fn short_wait_point(delay: u32) -> Option<ShortWaitPoint> {
+    if delay >= SHORT_WAIT_SPACE {
+        return None;
+    }
+    Some(ShortWaitPoint {
+        arrival_frames: delay / SHORT_WAIT_ROLLS,
+        roll_wait_frames: delay % SHORT_WAIT_ROLLS,
+    })
+}
+
+/// Summary emitted by a Crystal #144 two-stage short-wait starter search.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShortWaitReport {
+    pub starter: String,
+    pub arrivals_played: u32,
+    pub attempts: u32,
+    pub distinct_outcomes: usize,
+    pub max_wait_frames: u32,
+    pub max_wait_seconds: f64,
+    pub found: Option<(ShortWaitPoint, Dvs)>,
+    pub best: Option<(ShortWaitPoint, Dvs)>,
+}
+
+/// One `(arrival, pre-roll wait)` coordinate paired with its rolled DVs.
+pub type ShortWaitOutcome = (ShortWaitPoint, Dvs);
+
+/// Result of searching pre-roll waits for one Crystal bedroom arrival.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShortWaitArrivalResult {
+    pub attempts: Vec<ShortWaitOutcome>,
+    pub matched: Option<ShortWaitOutcome>,
+}
+
+/// Search Crystal starters on one worker using the #144 bedroom-arrival x
+/// pre-roll-wait split starting from `bedroom_cp` (`PLAYERS_HOUSE_2F`).
+pub fn search_short_wait_crystal_on_arrival(
+    driver: &mut impl SearchDriver,
+    bedroom_cp: &str,
+    starter: CrystalStarter,
+    arrival: u32,
+    first_wait: u32,
+    max_attempts: u32,
+    target: Option<Target>,
+) -> Result<ShortWaitArrivalResult> {
+    driver.restore(bedroom_cp)?;
+    if arrival > 0 {
+        driver.idle(u64::from(arrival))?;
+    }
+    route_to_crystal_starter(driver, starter)?;
+    approach_roll(driver)?;
+    driver.mark()?;
+
+    let mut seen = None;
+    let mut attempts = Vec::new();
+    let mut matched = None;
+    for wait in first_wait..SHORT_WAIT_ROLLS {
+        if attempts.len() as u32 >= max_attempts {
+            break;
+        }
+        driver.rewind()?;
+        if wait > 0 {
+            driver.idle(u64::from(wait))?;
+        }
+        let dvs = receive(driver, &mut seen)?;
+        let point = ShortWaitPoint {
+            arrival_frames: arrival,
+            roll_wait_frames: wait,
+        };
+        if target.is_some_and(|want| want.met(&dvs)) {
+            matched = Some((point, dvs));
+            attempts.push((point, dvs));
+            break;
+        }
+        attempts.push((point, dvs));
+    }
+    Ok(ShortWaitArrivalResult { attempts, matched })
+}
 const PIKACHU: u8 = 0x54;
 /// Frames of dialogue allowed for one attempt after its delay.
 const ATTEMPT_BUDGET: u64 = 6000;
@@ -478,7 +578,7 @@ fn route_to_ball(driver: &mut impl Driver, ball_x: u8) -> Result<Observation> {
     routine::navigate_to(driver, routine::OAKS_LAB, ball_x, 4, 3000)?;
     let observation = driver.run(&[
         Segment {
-            keys: UP,
+            keys: u16::from(UP),
             frames: 3,
         },
         Segment {
@@ -633,7 +733,13 @@ fn place(observation: &Observation) -> Option<(u8, u8, u8)> {
 /// One step. Crystal's first press in a direction only turns, so the caller
 /// repeats the step until the map changes or the attempt limit is hit.
 fn step(driver: &mut impl Driver, keys: u8) -> Result<Observation> {
-    driver.run(&[Segment { keys, frames: 16 }, Segment { keys: 0, frames: 8 }])
+    driver.run(&[
+        Segment {
+            keys: u16::from(keys),
+            frames: 16,
+        },
+        Segment { keys: 0, frames: 8 },
+    ])
 }
 
 /// Tap a direction and let the resulting turn or step finish.
@@ -643,7 +749,10 @@ fn step(driver: &mut impl Driver, keys: u8) -> Result<Observation> {
 /// coordinates move, so the tap is short and the rest of the wait is idle.
 fn tap(driver: &mut impl Driver, keys: u8) -> Result<Observation> {
     driver.run(&[
-        Segment { keys, frames: 4 },
+        Segment {
+            keys: u16::from(keys),
+            frames: 4,
+        },
         Segment {
             keys: 0,
             frames: 32,
@@ -821,7 +930,7 @@ fn to_starter_prompt(
     routine::navigate_to(driver, ELMS_LAB, starter.ball_x(), 4, 6000)?;
     driver.run(&[
         Segment {
-            keys: UP,
+            keys: u16::from(UP),
             frames: 3,
         },
         Segment {
@@ -913,7 +1022,10 @@ fn dismiss_until_overworld(driver: &mut impl Driver, budget: u64) -> Result<Obse
             continue;
         }
         observation = driver.run(&[
-            Segment { keys: B, frames: 4 },
+            Segment {
+                keys: u16::from(B),
+                frames: 4,
+            },
             Segment {
                 keys: 0,
                 frames: 12,
@@ -1197,7 +1309,10 @@ pub(crate) fn reach_route_29_from<D: Driver>(
 /// One press and release: 16 frames.
 fn press(keys: u8) -> [Segment; 2] {
     [
-        Segment { keys, frames: 4 },
+        Segment {
+            keys: u16::from(keys),
+            frames: 4,
+        },
         Segment {
             keys: 0,
             frames: 12,
@@ -1338,7 +1453,7 @@ fn text_schedule(mut frame: u32, count: u32) -> Vec<Segment> {
         };
         let frames = left.min(end - frame);
         segments.push(Segment {
-            keys,
+            keys: u16::from(keys),
             frames: u16::try_from(frames).unwrap_or(16),
         });
         frame += frames;
@@ -2526,7 +2641,10 @@ pub fn save_in_game(driver: &mut impl Driver) -> Result<Observation> {
         // B advances text and answers NO to nickname and other prompts; A
         // could open the naming keyboard or accept an unwanted offer.
         observation = driver.run(&[
-            Segment { keys: B, frames: 4 },
+            Segment {
+                keys: u16::from(B),
+                frames: 4,
+            },
             Segment {
                 keys: 0,
                 frames: 12,
@@ -2539,7 +2657,7 @@ pub fn save_in_game(driver: &mut impl Driver) -> Result<Observation> {
     }
     observation = driver.run(&[
         Segment {
-            keys: START,
+            keys: u16::from(START),
             frames: 4,
         },
         Segment {
@@ -2553,7 +2671,7 @@ pub fn save_in_game(driver: &mut impl Driver) -> Result<Observation> {
         }
         observation = driver.run(&[
             Segment {
-                keys: DOWN,
+                keys: u16::from(DOWN),
                 frames: 4,
             },
             Segment {
@@ -2567,7 +2685,10 @@ pub fn save_in_game(driver: &mut impl Driver) -> Result<Observation> {
     }
     // Select SAVE, wait for the YES/NO prompt, and confirm YES (the default).
     observation = driver.run(&[
-        Segment { keys: A, frames: 4 },
+        Segment {
+            keys: u16::from(A),
+            frames: 4,
+        },
         Segment {
             keys: 0,
             frames: 16,
@@ -2585,7 +2706,10 @@ pub fn save_in_game(driver: &mut impl Driver) -> Result<Observation> {
         }
     }
     observation = driver.run(&[
-        Segment { keys: A, frames: 4 },
+        Segment {
+            keys: u16::from(A),
+            frames: 4,
+        },
         Segment {
             keys: 0,
             frames: 30,
@@ -2606,7 +2730,10 @@ pub fn save_in_game(driver: &mut impl Driver) -> Result<Observation> {
                 .is_some_and(|lines| lines.iter().any(|line| line.ends_with('▼')));
         let keys = if waiting { A } else { 0 };
         observation = driver.run(&[
-            Segment { keys, frames: 4 },
+            Segment {
+                keys: u16::from(keys),
+                frames: 4,
+            },
             Segment {
                 keys: 0,
                 frames: 26,
@@ -2619,7 +2746,10 @@ pub fn save_in_game(driver: &mut impl Driver) -> Result<Observation> {
     }
     // Dismiss the confirmation and let SRAM writes settle.
     driver.run(&[
-        Segment { keys: A, frames: 4 },
+        Segment {
+            keys: u16::from(A),
+            frames: 4,
+        },
         Segment {
             keys: 0,
             frames: 120,
@@ -2714,7 +2844,7 @@ mod tests {
             assert!(Command::schedule_frames(segments).is_ok(), "{segments:?}");
             for segment in segments {
                 self.keys.extend(std::iter::repeat_n(
-                    segment.keys,
+                    u8::try_from(segment.keys).unwrap(),
                     usize::from(segment.frames),
                 ));
             }
@@ -2736,7 +2866,9 @@ mod tests {
         let keys = |segments: &[Segment]| -> Vec<u8> {
             segments
                 .iter()
-                .flat_map(|s| std::iter::repeat_n(s.keys, usize::from(s.frames)))
+                .flat_map(|s| {
+                    std::iter::repeat_n(u8::try_from(s.keys).unwrap(), usize::from(s.frames))
+                })
                 .collect()
         };
         let presses: Vec<Segment> = (0..4).flat_map(|_| press(B)).collect();
@@ -2897,8 +3029,8 @@ mod tests {
                 let talk = &mut self.talk;
                 if segment.keys != 0 {
                     if talk.rolled.is_some() {
-                        talk.stuck |= segment.keys == A;
-                    } else if talk.presses > 0 || segment.keys == A {
+                        talk.stuck |= segment.keys == u16::from(A);
+                    } else if talk.presses > 0 || segment.keys == u16::from(A) {
                         talk.presses += 1;
                         if talk.presses == 10 {
                             let bytes = (talk.now * 40_503).to_le_bytes();
@@ -3579,7 +3711,7 @@ mod tests {
             for segment in segments {
                 self.frames += u64::from(segment.frames);
                 if segment.keys != 0 {
-                    self.apply(segment.keys);
+                    self.apply(u8::try_from(segment.keys).unwrap());
                 }
             }
             Ok(self.observe())
@@ -4092,5 +4224,34 @@ mod tests {
         let reached = cursor.seek(&mut driver, (), 5, &progress, || false);
         assert_eq!(reached.unwrap(), Reached::Delay);
         assert_eq!(driver.at, 5);
+    }
+
+    #[test]
+    fn short_wait_split_maps_65536_unique_points_within_510_frames() {
+        assert_eq!(SHORT_WAIT_SPACE, 65_536);
+        assert_eq!(SHORT_WAIT_MAX_FRAMES, 510);
+        assert!((SHORT_WAIT_MAX_SECONDS - 8.53878).abs() < 0.001);
+        assert_eq!(
+            short_wait_point(0),
+            Some(ShortWaitPoint {
+                arrival_frames: 0,
+                roll_wait_frames: 0,
+            })
+        );
+        assert_eq!(
+            short_wait_point(65_535),
+            Some(ShortWaitPoint {
+                arrival_frames: 255,
+                roll_wait_frames: 255,
+            })
+        );
+        assert_eq!(short_wait_point(65_536), None);
+        let mut seen = BTreeSet::new();
+        for idx in 0..SHORT_WAIT_SPACE {
+            let point = short_wait_point(idx).unwrap();
+            assert!(point.total_wait_frames() <= SHORT_WAIT_MAX_FRAMES);
+            assert!(seen.insert((point.arrival_frames, point.roll_wait_frames)));
+        }
+        assert_eq!(seen.len(), SHORT_WAIT_SPACE as usize);
     }
 }

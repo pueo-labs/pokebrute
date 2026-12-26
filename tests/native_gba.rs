@@ -86,7 +86,10 @@ impl Play {
     }
 
     fn run(&mut self, keys: u8, frames: u16, video: bool, observe: bool) -> Reply {
-        let mut segments = vec![Segment { keys, frames: 4 }];
+        let mut segments = vec![Segment {
+            keys: u16::from(keys),
+            frames: 4,
+        }];
         segments.push(Segment {
             keys: 0,
             frames: frames - 4,

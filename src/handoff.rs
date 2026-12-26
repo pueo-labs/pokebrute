@@ -24,8 +24,8 @@ pub enum PolicyRole {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Advice {
     pub progress: i32,
-    /// Active-high key mask. Ignored when the role is [`PolicyRole::Shadow`].
-    pub keys: u8,
+    /// Active-high key mask (A=0..Down=7, R=8, L=9). Ignored when the role is [`PolicyRole::Shadow`].
+    pub keys: u16,
 }
 
 /// A decision that becomes ready at `ready_at` and is late after `deadline`.
@@ -56,7 +56,7 @@ pub struct DecisionReport {
     /// The score the policy offered. This is not proof it was applied.
     pub offered_progress: i32,
     /// Keys allowed onto the worker. Always zero for shadow and late advice.
-    pub applied_keys: u8,
+    pub applied_keys: u16,
     pub fallback: bool,
 }
 
@@ -126,7 +126,7 @@ pub fn earns_default_control(baseline_handback_ticks: u64, candidate: Candidate)
 mod tests {
     use super::*;
 
-    fn advice(progress: i32, keys: u8) -> Advice {
+    fn advice(progress: i32, keys: u16) -> Advice {
         Advice { progress, keys }
     }
 

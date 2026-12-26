@@ -186,7 +186,10 @@ fn reaches_cherrygrove_mart_via_world_graph_shops_and_verifies_nonempty_pockets(
         walk::tap(&mut driver, UP).unwrap();
         driver
             .run(&[
-                Segment { keys: A, frames: 4 },
+                Segment {
+                    keys: u16::from(A),
+                    frames: 4,
+                },
                 Segment {
                     keys: 0,
                     frames: 16,
@@ -221,7 +224,7 @@ fn reaches_cherrygrove_mart_via_world_graph_shops_and_verifies_nonempty_pockets(
             center_obs = driver
                 .run(&[
                     Segment {
-                        keys: key,
+                        keys: u16::from(key),
                         frames: 4,
                     },
                     Segment {
@@ -295,7 +298,10 @@ fn reaches_cherrygrove_mart_via_world_graph_shops_and_verifies_nonempty_pockets(
     walk::tap(&mut driver, LEFT).unwrap();
     let mut clerk_obs = driver
         .run(&[
-            Segment { keys: A, frames: 4 },
+            Segment {
+                keys: u16::from(A),
+                frames: 4,
+            },
             Segment {
                 keys: 0,
                 frames: 24,
@@ -308,7 +314,10 @@ fn reaches_cherrygrove_mart_via_world_graph_shops_and_verifies_nonempty_pockets(
         }
         clerk_obs = driver
             .run(&[
-                Segment { keys: A, frames: 4 },
+                Segment {
+                    keys: u16::from(A),
+                    frames: 4,
+                },
                 Segment {
                     keys: 0,
                     frames: 20,

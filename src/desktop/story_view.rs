@@ -944,18 +944,24 @@ pub fn render_story_board(
         let border = if opt.chosen { accent } else { line };
         let fill = if opt.chosen { card_hi } else { bg };
         c.fill_card(right_x + 14, oy, right_w - 28, 52, fill, border);
+        let clean_label: String = opt
+            .label
+            .chars()
+            .filter(|ch| !matches!(ch, '{' | '}' | '"'))
+            .collect();
         let tag = if let Some(ch) = &opt.chooser {
-            format!("{}  [CHOSEN: {}]", opt.label, ch)
+            format!("{clean_label} [CHOSEN: {ch}]")
         } else {
-            opt.label.clone()
+            clean_label
         };
+        let (title_scale, title_max) = if tag.len() > 42 { (1, 86) } else { (2, 44) };
         c.draw_text(
             right_x + 26,
-            oy + 10,
-            2,
+            oy + if title_scale == 1 { 12 } else { 10 },
+            title_scale,
             if opt.chosen { accent } else { text },
             &tag,
-            44,
+            title_max,
         );
         let detail = if opt.why_now.is_empty() {
             format!("RISK: {}", opt.risk)
@@ -1118,6 +1124,138 @@ mod tests {
         let out = std::env::var("POKEBRUTE_STORY_PREVIEW")
             .unwrap_or_else(|_| "story-view-preview.ppm".into());
         let snap = StoryPresenter::demo_snapshot();
+        let rgba = render_story_board(&snap, 1280, 720, &ShowPalette::for_theme(ThemeKind::Night));
+        let mut ppm = "P6\n1280 720\n255\n".to_string().into_bytes();
+        ppm.reserve(1280 * 720 * 3);
+        for px in rgba.as_chunks::<4>().0 {
+            ppm.extend_from_slice(&px[..3]);
+        }
+        std::fs::write(out, ppm).unwrap();
+    }
+
+    #[test]
+    #[ignore = "Writes a synthetic live-story preview PPM to POKEBRUTE_LIVE_STORY_PREVIEW"]
+    fn render_live_episode_story_offscreen() {
+        use pokebrute::game::Dvs;
+        use pokebrute::observation::{
+            Location, Moves, Observation, Player, Pokemon, Policy, Scene, Stats,
+        };
+        let out = std::env::var("POKEBRUTE_LIVE_STORY_PREVIEW")
+            .unwrap_or_else(|_| "wave5-episode-story-live.ppm".into());
+        let make_mon = |idx: u8, name: &str, lvl: u8, hp: u16, max_hp: u16| Pokemon {
+            species_index: idx,
+            species: Some(name.into()),
+            nickname: None,
+            level: lvl,
+            hp,
+            max_hp,
+            status: 0,
+            dvs: Dvs {
+                hp: 0,
+                attack: 15,
+                defense: 10,
+                speed: 10,
+                special: 10,
+            },
+            moves: Moves {
+                ids: [52, 108, 0, 0],
+                pp: [25, 20, 0, 0],
+            },
+            stats: Stats {
+                attack: 30,
+                defense: 28,
+                speed: 34,
+                special: 32,
+                special_defense: None,
+            },
+            experience: None,
+            shiny: Some(true),
+            held_item: None,
+            egg: false,
+        };
+        let base = |frame: u64, map: &str, badges: u8, party: Vec<Pokemon>| Observation {
+            schema_version: pokebrute::observation::SCHEMA_VERSION,
+            game_id: pokebrute::game::Game::Crystal.id().into(),
+            policy: Policy::MemoryAssisted,
+            frame,
+            scene: Scene::Overworld,
+            location: Some(Location {
+                map_group: Some(15),
+                map_id: 1,
+                map: Some(map.into()),
+                x: 10,
+                y: 8,
+            }),
+            player: Some(Player {
+                name: "KRIS".into(),
+                trainer_id: 101,
+                money: 2500,
+                badges,
+            }),
+            party: Some(party),
+            battle: None,
+            screen_text: None,
+            menu: None,
+            map_view: None,
+            unknown: std::collections::BTreeMap::new(),
+            time_of_day: None,
+            repel_steps: None,
+            encounter_kind: None,
+            bug_contest: None,
+            area: None,
+            travel: None,
+            grass_swarm: None,
+            rate_music: None,
+            towns_visited: None,
+            registered_item: None,
+            fish_swarm: None,
+            facing: None,
+            story: None,
+            story_facts: None,
+            pockets: None,
+            bag: None,
+        };
+        let ctx = SkillContext::default();
+        let mut presenter = StoryPresenter::new();
+        let obs1 = base(
+            12_000,
+            "ROUTE_33",
+            0,
+            vec![make_mon(155, "Cyndaquil", 12, 34, 34)],
+        );
+        let m1 = skill::inspect_skills(&obs1, &ctx, Some(Milestone::HiveBadge));
+        let _ = presenter.update_from_observation(
+            &obs1,
+            Milestone::HiveBadge,
+            &ctx,
+            &m1,
+            None,
+            None,
+            1,
+            0,
+        );
+        let obs2 = base(
+            48_000,
+            "ROUTE_33",
+            1,
+            vec![
+                make_mon(156, "Quilava", 18, 48, 55),
+                make_mon(74, "Geodude", 10, 29, 29),
+            ],
+        );
+        let m2 = skill::inspect_skills(&obs2, &ctx, Some(Milestone::HiveBadge));
+        let c2 = skill::choose_skill(Milestone::HiveBadge, &obs2, &ctx.memory, &m2.offered);
+        let snap = presenter.update_from_observation(
+            &obs2,
+            Milestone::HiveBadge,
+            &ctx,
+            &m2,
+            c2.as_ref(),
+            None,
+            1,
+            18_000,
+        );
+        assert!(!snap.is_demo);
         let rgba = render_story_board(&snap, 1280, 720, &ShowPalette::for_theme(ThemeKind::Night));
         let mut ppm = "P6\n1280 720\n255\n".to_string().into_bytes();
         ppm.reserve(1280 * 720 * 3);

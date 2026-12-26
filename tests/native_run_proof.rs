@@ -98,11 +98,11 @@ fn segments_from_keys(keys: &[u8]) -> Vec<Segment> {
             Some(Segment {
                 keys: prev,
                 frames: count,
-            }) if *prev == key && *count < u16::MAX => {
+            }) if *prev == u16::from(key) && *count < u16::MAX => {
                 *count += 1;
             }
             _ => segments.push(Segment {
-                keys: key,
+                keys: u16::from(key),
                 frames: 1,
             }),
         }
@@ -239,12 +239,14 @@ fn crystal_episode1_run_proof_middle_flip_and_refusal_sweep() {
         ("poke_balls", Milestone::PokeBalls, None),
         ("zephyr_badge", Milestone::ZephyrBadge, Some(1u8)),
         ("old_rod_ready", Milestone::OldRodReady, None),
+        ("hive_badge", Milestone::HiveBadge, Some(2u8)),
+        ("tm_headbutt", Milestone::TmHeadbutt, None),
     ] {
         let skill = Skill::StoryTo {
             milestone,
             starter: CrystalStarter::Cyndaquil,
         };
-        let report = run_skill_in_run(&mut run, &skill, &[], 1_600_000, &mut ctx);
+        let report = run_skill_in_run(&mut run, &skill, &[], 1_800_000, &mut ctx);
         assert_eq!(
             report.outcome,
             SkillOutcome::Done,
@@ -311,7 +313,7 @@ fn crystal_episode1_run_proof_middle_flip_and_refusal_sweep() {
         // fresh observation sample.
         let mut sweep_ctx = ctx.clone();
         sweep_ctx.losses = run.losses().cloned();
-        let menu = inspect_skills(&obs, &sweep_ctx, Some(Milestone::OldRodReady));
+        let menu = inspect_skills(&obs, &sweep_ctx, Some(Milestone::TmHeadbutt));
         for offered in &menu.offered {
             let checks = evaluate_preconditions(&offered.skill, &offered.targets, &obs, &sweep_ctx);
             assert!(
@@ -388,8 +390,9 @@ fn crystal_episode1_run_proof_middle_flip_and_refusal_sweep() {
     let encoded = serde_json::to_vec(&proof).unwrap();
     let parsed = pokebrute::run_proof::RunProof::read(&encoded).unwrap();
     assert_eq!(parsed, proof);
-    assert_eq!(parsed.milestones.len(), 3);
+    assert_eq!(parsed.milestones.len(), 5);
     assert!(parsed.milestones[1].badge_side_save.is_some());
+    assert!(parsed.milestones[3].badge_side_save.is_some());
 
     // Replay the unmodified run from power-on and verify every milestone passes.
     let replay_session = session::prepare(&crystal_rom(), None, &replay_root).unwrap();
@@ -447,10 +450,11 @@ fn crystal_episode1_run_proof_middle_flip_and_refusal_sweep() {
     assert_eq!(first.name, "zephyr_badge");
     assert_eq!(first.frame, milestone_frames[1].1);
     println!(
-        "tamper check passed: flipped frame={flipped_frame} ({old_keys}->{new_keys}), first_failed={}@{} (index {}) elapsed={:.1}s",
+        "tamper check passed: flipped frame={flipped_frame} ({old_keys}->{new_keys}), first_failed={}@{} (index {}), total_failed={} elapsed={:.1}s",
         first.name,
         first.frame,
         first.index,
+        failed.failed_milestones.len(),
         started.elapsed().as_secs_f64()
     );
 }

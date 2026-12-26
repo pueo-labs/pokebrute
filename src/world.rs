@@ -1931,7 +1931,7 @@ mod tests {
         impl Driver for EdgeDriver {
             fn run(&mut self, segments: &[Segment]) -> Result<Observation> {
                 self.frames += segments.iter().map(|s| u64::from(s.frames)).sum::<u64>();
-                if segments.iter().any(|s| s.keys == RIGHT) {
+                if segments.iter().any(|s| s.keys == u16::from(RIGHT)) {
                     self.obs = self.at_b.clone();
                 }
                 Ok(self.obs.clone())
