@@ -20,6 +20,7 @@ pub mod handoff;
 pub mod hunt;
 pub mod journey;
 pub mod ledger;
+pub mod local_model;
 pub mod observation;
 pub mod printable;
 pub mod probe;
