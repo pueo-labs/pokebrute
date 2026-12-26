@@ -2015,9 +2015,7 @@ fn episode(options: &BTreeMap<String, String>) -> Result<()> {
         };
 
         let _ = recorder.observe_decision(&obs, Some(name), false);
-        final_healed = obs.party.as_ref().is_some_and(|p| {
-            p.iter().any(|m| !m.egg) && p.iter().all(|m| m.egg || m.hp == m.max_hp)
-        });
+        final_healed = pokebrute::episode::is_party_healed(&obs);
         recorder.record_milestone(name, frame, &mem, &sram, badge_side_save)?;
         recorder.stats_mut().layers = (idx + 1) as u32;
         if let Some(l) = run.losses() {
@@ -2089,10 +2087,13 @@ fn episode(options: &BTreeMap<String, String>) -> Result<()> {
     let fanout_plan_path = directory.join("fanout-plan.json");
     let fanout_summary = if let Some(copies) = fanout_copies {
         use pokebrute::{
-            episode::{FanoutLayerConfig, candidate_from_live_obs, run_fanout_layer},
+            episode::{
+                FanoutLayerConfig, candidate_from_live_obs, heal_in_azalea, run_fanout_layer,
+            },
             road::{Memory, Next, Trip, Went},
             search::SearchDriver,
             tree,
+            world::WorldGraph,
         };
         use std::{
             sync::{
@@ -2102,6 +2103,8 @@ fn episode(options: &BTreeMap<String, String>) -> Result<()> {
             thread,
         };
         const HIVE_BADGE: u8 = 0x02;
+        let rom_bytes = std::fs::read(directory.join("game.gb"))?;
+        let graph = WorldGraph::from_crystal_rom(&rom_bytes)?;
         let starter_name_local = match starter {
             CrystalStarter::Chikorita => "chikorita",
             CrystalStarter::Cyndaquil => "cyndaquil",
@@ -2170,6 +2173,7 @@ fn episode(options: &BTreeMap<String, String>) -> Result<()> {
                 let door_mem_ref = &door_mem;
                 let door_session_ref = &door_session;
                 let door_cp_ref = &door_cp;
+                let graph_ref = &graph;
                 let copy_branches_ref = &copy_branches;
                 let backend_ref = &backend_path;
                 let exec_ref = &executable;
@@ -2214,7 +2218,6 @@ fn episode(options: &BTreeMap<String, String>) -> Result<()> {
                                             });
                                     let went = tree::learn_headbutt_with(&mut wr, &mut trip)?;
                                     drop(trip);
-                                    let used = wr.frames().saturating_sub(start_f);
                                     let obs = match went {
                                         Went::Arrived(o) | Went::Stopped(o) => o,
                                     };
@@ -2222,6 +2225,12 @@ fn episode(options: &BTreeMap<String, String>) -> Result<()> {
                                         .player
                                         .as_ref()
                                         .is_some_and(|p| p.badges & HIVE_BADGE != 0);
+                                    let healed_obs = if passed {
+                                        heal_in_azalea(&mut wr, graph_ref, obs)?
+                                    } else {
+                                        obs
+                                    };
+                                    let used = wr.frames().saturating_sub(start_f);
                                     let cand_cp = wr.checkpoint(&format!("copy-{copy_idx}"))?;
                                     let cand = candidate_from_live_obs(
                                         format!("azalea-copy-{copy_idx}"),
@@ -2230,7 +2239,7 @@ fn episode(options: &BTreeMap<String, String>) -> Result<()> {
                                         cand_cp,
                                         2,
                                         fact_ref.clone(),
-                                        &obs,
+                                        &healed_obs,
                                         wr.losses(),
                                         door_frames.saturating_add(used),
                                         passed,

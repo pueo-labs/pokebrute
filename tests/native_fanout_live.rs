@@ -6,16 +6,14 @@
 
 use pokebrute::{
     client::Client,
-    episode::{FanoutLayerConfig, candidate_from_live_obs, run_fanout_layer},
+    episode::{FanoutLayerConfig, candidate_from_live_obs, heal_in_azalea, run_fanout_layer},
     fanout::{LayerAction, RunCandidate, SafeFact, compare_final_order, read_layer_plan},
-    game::methods,
-    observation::{Observation, Scene},
-    protocol::Segment,
+    observation::Observation,
     road::{Memory, Next, Run, Settings, Trip, Went},
-    routine::{A, B, Driver, UP, WorkerDriver},
+    routine::{Driver, WorkerDriver},
     search::{CrystalStarter, SearchDriver},
-    session, tree, walk,
-    world::{Capabilities, MapKey, WorldGraph},
+    session, tree,
+    world::WorldGraph,
 };
 use std::{
     fs,
@@ -86,100 +84,6 @@ fn has_hive(obs: &Observation) -> bool {
     obs.player
         .as_ref()
         .is_some_and(|p| p.badges & HIVE_BADGE != 0)
-}
-
-fn is_full_hp(obs: &Observation) -> bool {
-    obs.party
-        .as_ref()
-        .is_some_and(|p| p.iter().any(|m| !m.egg) && p.iter().all(|m| m.egg || m.hp == m.max_hp))
-}
-
-/// Walk from inside `AZALEA_GYM` (after earning Hive Badge) to
-/// `AZALEA_POKECENTER_1F` via `WorldGraph` and heal to full HP so candidates
-/// are compared healed and standing still in the overworld (#146).
-fn heal_in_azalea(driver: &mut impl Driver, graph: &WorldGraph, obs: Observation) -> Observation {
-    if obs.scene == Scene::Overworld && is_full_hp(&obs) {
-        return obs;
-    }
-    let center = MapKey::from(methods::map_key("AZALEA_POKECENTER_1F").unwrap());
-    let mut cur = obs;
-    if cur.scene != Scene::Overworld {
-        for _ in 0..80 {
-            cur = driver
-                .run(&[
-                    Segment {
-                        keys: u16::from(B),
-                        frames: 4,
-                    },
-                    Segment {
-                        keys: 0,
-                        frames: 12,
-                    },
-                ])
-                .unwrap();
-            if cur.scene == Scene::Overworld {
-                break;
-            }
-        }
-    }
-    if is_full_hp(&cur) && cur.scene == Scene::Overworld {
-        return cur;
-    }
-    let at_center = graph
-        .follow_route(driver, center, &Capabilities::none(), &[], 8)
-        .unwrap();
-    assert_eq!(
-        at_center.location.as_ref().and_then(|l| l.map.as_deref()),
-        Some("AZALEA_POKECENTER_1F")
-    );
-    let _ = walk::walk(
-        driver,
-        center.to_walk_key(),
-        walk::Goal::Tile(3, 3),
-        &[],
-        60_000,
-    )
-    .unwrap();
-    walk::tap(driver, UP).unwrap();
-    let mut cur = driver
-        .run(&[
-            Segment {
-                keys: u16::from(A),
-                frames: 4,
-            },
-            Segment {
-                keys: 0,
-                frames: 16,
-            },
-        ])
-        .unwrap();
-    for _ in 0..120 {
-        if cur.scene == Scene::Overworld && is_full_hp(&cur) {
-            return cur;
-        }
-        let key = if cur
-            .menu
-            .as_ref()
-            .is_some_and(|menu| menu.cursor_line.contains("YES"))
-        {
-            A
-        } else {
-            B
-        };
-        cur = driver
-            .run(&[
-                Segment {
-                    keys: u16::from(key),
-                    frames: 4,
-                },
-                Segment {
-                    keys: 0,
-                    frames: 20,
-                },
-            ])
-            .unwrap();
-    }
-    cur
 }
 
 fn reach_azalea_door(
@@ -273,7 +177,7 @@ fn run_batch_copies(
                     };
                     let passed = has_hive(&obs);
                     let healed_obs = if passed {
-                        heal_in_azalea(&mut run, door.graph, obs)
+                        heal_in_azalea(&mut run, door.graph, obs).unwrap()
                     } else {
                         obs
                     };

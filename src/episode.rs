@@ -7,10 +7,12 @@ use crate::{
         CandidateStatus, LayerAction, LayerPlan, RunCandidate, SafeFact, build_layer_plan,
         read_layer_plan, write_layer_plan,
     },
-    game::{self, Game},
+    game::{self, Game, methods},
     observation::{Observation, Scene},
     proof::{CLOCK_EPOCH_MS, Inputs, Saved},
+    protocol::Segment,
     road::Losses,
+    routine::{A, B, Driver, UP},
     run_proof::{
         BadgeSideSave, ProvenFind, RUN_DOES_NOT_SHOW, RUN_SCHEMA_VERSION, RUN_SHOWS, RunMilestone,
         RunProof, RunStats,
@@ -18,6 +20,8 @@ use crate::{
     search::SearchDriver,
     shiny_hold::{HeldShiny, ShinyHoldStore, hold_wild_shiny, is_wild_shiny},
     stuck::{StuckDetector, StuckStatus},
+    walk,
+    world::{Capabilities, MapKey, WorldGraph},
 };
 use std::{collections::BTreeSet, path::Path};
 
@@ -323,6 +327,98 @@ pub struct FanoutLayerOutcome {
     pub action: LayerAction,
 }
 
+/// Whether every non-Egg party member is at full HP. Crystal Eggs carry
+/// `hp == 0` with non-zero `max_hp`, so they never block a healed check.
+pub fn is_party_healed(obs: &Observation) -> bool {
+    obs.party.as_ref().is_some_and(|party| {
+        party.iter().any(|mon| !mon.egg) && party.iter().all(|mon| mon.egg || mon.hp == mon.max_hp)
+    })
+}
+
+/// Walk from inside `AZALEA_GYM` (after earning Hive Badge) to
+/// `AZALEA_POKECENTER_1F` via `WorldGraph` and heal to full HP so candidates
+/// are compared healed and standing still in the overworld (#146).
+pub fn heal_in_azalea(
+    driver: &mut impl Driver,
+    graph: &WorldGraph,
+    obs: Observation,
+) -> Result<Observation> {
+    if obs.scene == Scene::Overworld && is_party_healed(&obs) {
+        return Ok(obs);
+    }
+    let center = MapKey::from(
+        methods::map_key("AZALEA_POKECENTER_1F").ok_or("Missing AZALEA_POKECENTER_1F map key")?,
+    );
+    let mut cur = obs;
+    if cur.scene != Scene::Overworld {
+        for _ in 0..80 {
+            cur = driver.run(&[
+                Segment {
+                    keys: u16::from(B),
+                    frames: 4,
+                },
+                Segment {
+                    keys: 0,
+                    frames: 12,
+                },
+            ])?;
+            if cur.scene == Scene::Overworld {
+                break;
+            }
+        }
+    }
+    if cur.scene == Scene::Overworld && is_party_healed(&cur) {
+        return Ok(cur);
+    }
+    let at_center = graph.follow_route(driver, center, &Capabilities::none(), &[], 8)?;
+    if at_center.location.as_ref().and_then(|l| l.map.as_deref()) != Some("AZALEA_POKECENTER_1F") {
+        return Err("Failed to reach AZALEA_POKECENTER_1F for post-badge healing".into());
+    }
+    let _ = walk::walk(
+        driver,
+        center.to_walk_key(),
+        walk::Goal::Tile(3, 3),
+        &[],
+        60_000,
+    )?;
+    walk::tap(driver, UP)?;
+    let mut cur = driver.run(&[
+        Segment {
+            keys: u16::from(A),
+            frames: 4,
+        },
+        Segment {
+            keys: 0,
+            frames: 16,
+        },
+    ])?;
+    for _ in 0..120 {
+        if cur.scene == Scene::Overworld && is_party_healed(&cur) {
+            return Ok(cur);
+        }
+        let key = if cur
+            .menu
+            .as_ref()
+            .is_some_and(|menu| menu.cursor_line.contains("YES"))
+        {
+            A
+        } else {
+            B
+        };
+        cur = driver.run(&[
+            Segment {
+                keys: u16::from(key),
+                frames: 4,
+            },
+            Segment {
+                keys: 0,
+                frames: 20,
+            },
+        ])?;
+    }
+    Ok(cur)
+}
+
 /// Construct a `RunCandidate` from a live game observation and road loss
 /// counter. Uses `faints.max(lost_battles).max(blackouts)` so a single blackout
 /// is never triple-counted while still distinguishing any faint or loss from a
@@ -340,9 +436,7 @@ pub fn candidate_from_live_obs(
     frames: u64,
     passed: bool,
 ) -> RunCandidate {
-    let healed = obs.party.as_ref().is_some_and(|party| {
-        party.iter().any(|mon| !mon.egg) && party.iter().all(|mon| mon.egg || mon.hp == mon.max_hp)
-    });
+    let healed = is_party_healed(obs);
     let standing_still = obs.scene == Scene::Overworld;
     let loss_count = losses.map_or(0, |l| l.faints.max(l.lost_battles).max(l.blackouts));
     let rare_finds = u32::from(
