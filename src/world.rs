@@ -529,7 +529,7 @@ impl WorldGraph {
         max_hops: usize,
     ) -> Result<crate::observation::Observation> {
         let mut observation = crate::errand::clear(driver, crate::errand::SCENE_BUDGET)?;
-        for _ in 0..max_hops {
+        for hop in 0..=max_hops {
             let loc = observation
                 .location
                 .as_ref()
@@ -541,6 +541,9 @@ impl WorldGraph {
             .ok_or("WorldGraph navigation requires grouped map keys")?;
             if here == to {
                 return Ok(observation);
+            }
+            if hop == max_hops {
+                break;
             }
             let steps = self
                 .plan_route_from_tile(here, (loc.x, loc.y), to, capabilities)
@@ -1859,5 +1862,115 @@ mod tests {
         assert_eq!(nbt.tile_height(), 2);
         assert_eq!(nbt.tile_at(3, 1), Some(TileKind::Warp));
         assert_eq!(nbt.tile_at(0, 0), Some(TileKind::Floor));
+    }
+
+    #[test]
+    fn follow_route_accepts_zero_hops_at_goal_and_exact_hop_budget() {
+        use crate::{
+            observation::{AREA_BORDER, Location, Observation, Scene},
+            protocol::Segment,
+            routine::Driver,
+        };
+
+        let a = MapKey::new(24, 1);
+        let b = MapKey::new(24, 2);
+        let node_a = MapNode {
+            key: a,
+            name: Some("A".to_owned()),
+            width_blocks: 1,
+            height_blocks: 1,
+            border_block: 0,
+            tileset: 0,
+            environment: 1,
+            landmark: 0,
+            connections: vec![MapConnection {
+                direction: Direction::East,
+                dest_map: b,
+                x_align: 0,
+                y_align: 0,
+            }],
+            warps: vec![],
+            collisions: vec![0x00; 4],
+        };
+        let node_b = MapNode {
+            key: b,
+            name: Some("B".to_owned()),
+            width_blocks: 1,
+            height_blocks: 1,
+            border_block: 0,
+            tileset: 0,
+            environment: 1,
+            landmark: 0,
+            connections: vec![],
+            warps: vec![],
+            collisions: vec![0x00; 4],
+        };
+        let graph = WorldGraph::from_nodes(vec![node_a, node_b]).unwrap();
+        let make_obs = |map: MapKey, x: u8, y: u8| -> Observation {
+            let mut obs = crate::testkit::overworld(vec![], 0);
+            obs.scene = Scene::Overworld;
+            obs.location = Some(Location {
+                map_group: Some(map.group),
+                map_id: map.map_id,
+                map: None,
+                x,
+                y,
+            });
+            let dim = 2 + 2 * AREA_BORDER as usize;
+            obs.area = Some(vec![".".repeat(dim); dim]);
+            obs
+        };
+        struct EdgeDriver {
+            obs: Observation,
+            at_b: Observation,
+            frames: u64,
+        }
+        impl Driver for EdgeDriver {
+            fn run(&mut self, segments: &[Segment]) -> Result<Observation> {
+                self.frames += segments.iter().map(|s| u64::from(s.frames)).sum::<u64>();
+                if segments.iter().any(|s| s.keys == RIGHT) {
+                    self.obs = self.at_b.clone();
+                }
+                Ok(self.obs.clone())
+            }
+            fn frames(&self) -> u64 {
+                self.frames
+            }
+        }
+
+        // Starting on `to` succeeds even with max_hops = 0.
+        let mut at_goal = EdgeDriver {
+            obs: make_obs(b, 0, 0),
+            at_b: make_obs(b, 0, 0),
+            frames: 0,
+        };
+        assert!(
+            graph
+                .follow_route(&mut at_goal, b, &Capabilities::none(), &[], 0)
+                .is_ok()
+        );
+
+        // Arriving on `to` on the 1st hop succeeds with max_hops = 1.
+        let mut one_hop = EdgeDriver {
+            obs: make_obs(a, 1, 0),
+            at_b: make_obs(b, 0, 0),
+            frames: 0,
+        };
+        let arrived = graph
+            .follow_route(&mut one_hop, b, &Capabilities::none(), &[], 1)
+            .unwrap();
+        assert_eq!(crate::walk::map_key(&arrived), Some(b.to_walk_key()));
+
+        // Exceeding max_hops = 0 when not at `to` still returns an error.
+        let mut no_budget = EdgeDriver {
+            obs: make_obs(a, 1, 0),
+            at_b: make_obs(b, 0, 0),
+            frames: 0,
+        };
+        assert!(
+            graph
+                .follow_route(&mut no_budget, b, &Capabilities::none(), &[], 0)
+                .is_err()
+        );
     }
 }
