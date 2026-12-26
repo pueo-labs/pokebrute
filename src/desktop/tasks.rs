@@ -546,11 +546,49 @@ pub fn co_play(
 }
 
 /// Pacing multiplier for live Crystal Episode 1 watching (#155): seen walking
-/// runs at 4x; battles, badges, catches, level-ups, losses, and first visits run 1x.
-pub fn episode_pacing_speed(mode: super::story_view::PaceMode) -> u32 {
-    match mode {
-        super::story_view::PaceMode::Fast => 4,
-        super::story_view::PaceMode::Normal => 1,
+/// runs at 4x (or 8x when Fast value preference is selected); battles, badges,
+/// catches, level-ups, losses, and first visits always run 1x.
+pub fn episode_pacing_speed_for(
+    mode: super::story_view::PaceMode,
+    value: super::EpisodeValue,
+) -> u32 {
+    match (mode, value) {
+        (super::story_view::PaceMode::Normal, _) => 1,
+        (super::story_view::PaceMode::Fast, super::EpisodeValue::Fast) => 8,
+        (super::story_view::PaceMode::Fast, _) => 4,
+    }
+}
+
+/// Ordered milestone sequence for the Goal selected on the Let's Play card.
+pub fn episode_goals_for(
+    goal: super::EpisodeGoal,
+    badges: u8,
+) -> Vec<(&'static str, pokebrute::skill::Milestone)> {
+    use pokebrute::skill::Milestone;
+    match goal {
+        super::EpisodeGoal::NextBadge if badges & 0x01 == 0 => {
+            vec![
+                ("poke_balls", Milestone::PokeBalls),
+                ("zephyr_badge", Milestone::ZephyrBadge),
+            ]
+        }
+        super::EpisodeGoal::NextBadge if badges & 0x02 == 0 => {
+            vec![
+                ("poke_balls", Milestone::PokeBalls),
+                ("zephyr_badge", Milestone::ZephyrBadge),
+                ("old_rod_ready", Milestone::OldRodReady),
+                ("hive_badge", Milestone::HiveBadge),
+            ]
+        }
+        super::EpisodeGoal::NextBadge | super::EpisodeGoal::Episode1Headbutt => {
+            vec![
+                ("poke_balls", Milestone::PokeBalls),
+                ("zephyr_badge", Milestone::ZephyrBadge),
+                ("old_rod_ready", Milestone::OldRodReady),
+                ("hive_badge", Milestone::HiveBadge),
+                ("tm_headbutt", Milestone::TmHeadbutt),
+            ]
+        }
     }
 }
 
@@ -570,6 +608,13 @@ impl Drop for EpisodeFlagGuard {
     }
 }
 
+/// Options passed when launching `watch_episode_one`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EpisodeWatchOptions {
+    pub prefs: super::LetsPlayPrefs,
+    pub expected_generation: u64,
+}
+
 /// Run Crystal Episode 1 live in the desktop window using `skill::run_skill_in_run`,
 /// `road::Run`, and `episode::EpisodeRecorder` (read-only reuse of existing APIs).
 /// Zero UI mutex is held during emulation, IPC, or checkpoint disk reads.
@@ -581,12 +626,16 @@ pub fn watch_episode_one(
     audio: Option<&(u32, audio::Sink)>,
     audio_rate: u32,
     files: &SessionFiles<'_>,
-    expected_generation: u64,
+    options: EpisodeWatchOptions,
 ) -> Result<(Owner, u64)> {
+    let EpisodeWatchOptions {
+        prefs,
+        expected_generation,
+    } = options;
     use pokebrute::{
         episode::EpisodeRecorder,
         road::{Run, Settings},
-        skill::{Milestone, SkillContext, SkillOutcome, choose_skill, inspect_skills},
+        skill::{SkillContext, SkillOutcome, choose_skill, inspect_skills},
         stuck::{RecoveryTier, StuckStatus},
     };
 
@@ -620,8 +669,17 @@ pub fn watch_episode_one(
         s.fanout_open = false;
         s.story_dirty = true;
         s.activity.primary = "Stop episode".into();
+        let goal_label = match prefs.goal {
+            super::EpisodeGoal::NextBadge => "Next badge",
+            super::EpisodeGoal::Episode1Headbutt => "Episode 1 / Headbutt",
+        };
+        let value_label = match prefs.value {
+            super::EpisodeValue::Safe => "Safe",
+            super::EpisodeValue::RareFinds => "Rare finds",
+            super::EpisodeValue::Fast => "Fast",
+        };
         s.activity.facts = vec![
-            "Milestones: Poke Balls -> Zephyr Badge -> Old Rod -> Hive Badge -> Headbutt.".into(),
+            format!("Goal: {goal_label} | Value: {value_label}."),
             "Game keys stay muted during the show. Press T or Stop episode to take over.".into(),
         ];
         prev
@@ -649,19 +707,13 @@ pub fn watch_episode_one(
         samples: Vec::new(),
     };
 
-    let goals = [
-        ("poke_balls", Milestone::PokeBalls),
-        ("zephyr_badge", Milestone::ZephyrBadge),
-        ("old_rod_ready", Milestone::OldRodReady),
-        ("hive_badge", Milestone::HiveBadge),
-        ("tm_headbutt", Milestone::TmHeadbutt),
-    ];
-
     let result = (|| -> Result<String> {
         let mut obs = pokebrute::routine::settle(&mut driver, 2_000)?;
         if obs.scene == pokebrute::observation::Scene::OutsideMap {
             obs = pokebrute::routine::continue_saved_game(&mut driver, 6_000)?;
         }
+        let badges = obs.player.as_ref().map_or(0, |p| p.badges);
+        let goals = episode_goals_for(prefs.goal, badges);
         let mut recorder = EpisodeRecorder::new();
         let mut context = SkillContext {
             settings: Settings::default(),
@@ -670,8 +722,10 @@ pub fn watch_episode_one(
             ..SkillContext::default()
         };
         let mut recorded_count = 0usize;
+        let fanout_path = files.session.join("fanout-plan.json");
+        let mut last_fanout_sig: Option<(u64, Option<std::time::SystemTime>)> = None;
 
-        for (label, goal) in goals {
+        for (label, goal) in goals.iter().copied() {
             let mut steps = 0u32;
             while goal.reached(&obs) != Some(true) {
                 steps += 1;
@@ -696,7 +750,7 @@ pub fn watch_episode_one(
                     s.note(&obs);
                     s.story_snapshot.pace.mode
                 };
-                state.lock().unwrap().speed = episode_pacing_speed(mode);
+                state.lock().unwrap().speed = episode_pacing_speed_for(mode, prefs.value);
 
                 let mut run = Run::new(&mut driver);
                 let report = pokebrute::skill::run_skill_in_run(
@@ -729,6 +783,8 @@ pub fn watch_episode_one(
                     ));
                 }
                 obs = pokebrute::routine::settle(&mut driver, 600)?;
+                // Refresh live fanout-plan.json outside the UI mutex when updated.
+                super::poll_fanout_plan(&fanout_path, &mut last_fanout_sig, state);
                 {
                     let mut s = state.lock().unwrap();
                     s.note(&obs);
@@ -2482,12 +2538,44 @@ mod tests {
     #[test]
     fn episode_pacing_speed_runs_fast_walking_and_1x_events() {
         assert_eq!(
-            episode_pacing_speed(super::super::story_view::PaceMode::Fast),
+            episode_pacing_speed_for(
+                super::super::story_view::PaceMode::Fast,
+                super::super::EpisodeValue::Safe
+            ),
             4
         );
         assert_eq!(
-            episode_pacing_speed(super::super::story_view::PaceMode::Normal),
+            episode_pacing_speed_for(
+                super::super::story_view::PaceMode::Fast,
+                super::super::EpisodeValue::RareFinds
+            ),
+            4
+        );
+        assert_eq!(
+            episode_pacing_speed_for(
+                super::super::story_view::PaceMode::Fast,
+                super::super::EpisodeValue::Fast
+            ),
+            8
+        );
+        assert_eq!(
+            episode_pacing_speed_for(
+                super::super::story_view::PaceMode::Normal,
+                super::super::EpisodeValue::Fast
+            ),
             1
+        );
+        assert_eq!(
+            episode_goals_for(super::super::EpisodeGoal::NextBadge, 0).len(),
+            2
+        );
+        assert_eq!(
+            episode_goals_for(super::super::EpisodeGoal::NextBadge, 1).len(),
+            4
+        );
+        assert_eq!(
+            episode_goals_for(super::super::EpisodeGoal::Episode1Headbutt, 0).len(),
+            5
         );
         let state = Arc::new(Mutex::new(State::new()));
         {

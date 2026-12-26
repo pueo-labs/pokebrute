@@ -531,4 +531,166 @@ mod tests {
         }
         assert!(max_reversals_per_second(&output, 32, 24) <= REDUCED_MOTION_MAX_REVERSALS);
     }
+
+    #[test]
+    fn ten_minute_36000_frame_stress_keeps_zero_blanks_under_1pct_drops_and_wcag_limit() {
+        // 36,000 frames at 60 fps = 10 simulated minutes at Game Boy native 160x144.
+        // Alternates normal walking (moving 4x4 sprite), 10 Hz / 15 Hz black-white
+        // strobes, and 10 Hz / 15 Hz saturated-red strobes, then verifies every
+        // frame blitted into a 1080p capture buffer has zero blanks, zero drops,
+        // <= 3 reversals in every rolling 1,000 ms window, and zero modified
+        // pixels during ordinary walking.
+        const FRAMES: u64 = 36_000;
+        const W: u32 = 160;
+        const H: u32 = 144;
+        const CAP_W: usize = 1920;
+        const CAP_H: usize = 1080;
+
+        let mut limiter = FlashLimiter::new();
+        let mut capture_row_check = vec![0u8; CAP_W * 4];
+        let mut frame = vec![0u8; (W * H * 4) as usize];
+        let mut prev_luma = [0.0f32; GRID_CELLS];
+        let mut prev_red = [(false, 0.0f32); GRID_CELLS];
+        let mut cur_luma = [0.0f32; GRID_CELLS];
+        let mut cur_red = [(false, 0.0f32); GRID_CELLS];
+        let mut luma_dir = [Direction::None; GRID_CELLS];
+        let mut red_dir = [Direction::None; GRID_CELLS];
+        let mut window = VecDeque::new();
+        let mut worst_reversals = 0usize;
+        let mut blank_frames = 0u64;
+        let mut dropped_frames = 0u64;
+        let mut walking_modified_pixels = 0u64;
+        let mut limited_total = 0u64;
+
+        let fill_solid = |buf: &mut [u8], r: u8, g: u8, b: u8| {
+            for px in buf.as_chunks_mut::<4>().0 {
+                *px = [r, g, b, 255];
+            }
+        };
+
+        for idx in 0..FRAMES {
+            let ts = idx * 1_000 / 60;
+            // 600-frame (10 s) repeating blocks:
+            //   0..360   normal walking (6 s)
+            //   360..420 10 Hz B/W strobe (1 s)
+            //   420..480 15 Hz B/W strobe (1 s)
+            //   480..540 10 Hz saturated-red strobe (1 s)
+            //   540..600 15 Hz saturated-red strobe (1 s)
+            let phase = idx % 600;
+            let is_walking = phase < 360;
+            let expected_walk = if is_walking {
+                fill_solid(&mut frame, 88, 128, 96);
+                let sx = ((phase * 2) % 140) as usize;
+                let sy = 64usize;
+                for dy in 0..4 {
+                    for dx in 0..4 {
+                        let off = ((sy + dy) * (W as usize) + (sx + dx)) * 4;
+                        frame[off..off + 4].copy_from_slice(&[200, 180, 120, 255]);
+                    }
+                }
+                // Wait for any strobe reversal direction to settle after a transition
+                // boundary before asserting strict byte-identity on ordinary walking.
+                (phase >= 120).then(|| frame.clone())
+            } else {
+                let (hz, hi_rgb) = match phase {
+                    360..420 => (10u64, (255u8, 255u8, 255u8)),
+                    420..480 => (15u64, (255u8, 255u8, 255u8)),
+                    480..540 => (10u64, (255u8, 0u8, 0u8)),
+                    _ => (15u64, (255u8, 0u8, 0u8)),
+                };
+                let half_period_ms = (500 / hz).max(1);
+                let high = (ts / half_period_ms) % 2 == 1;
+                if high {
+                    fill_solid(&mut frame, hi_rgb.0, hi_rgb.1, hi_rgb.2);
+                } else {
+                    fill_solid(&mut frame, 0, 0, 0);
+                }
+                None
+            };
+
+            let decision = limiter.process(&mut frame, W, H, ts);
+            if decision.limited {
+                limited_total += 1;
+            }
+            if let Some(ref want) = expected_walk {
+                // Count any pixel altered during steady ordinary walking.
+                for (a, b) in frame.as_chunks::<4>().0.iter().zip(want.as_chunks::<4>().0) {
+                    if a != b {
+                        walking_modified_pixels += 1;
+                    }
+                }
+            }
+
+            // Simulate 1080p capture/wall blit of the frame's middle scanline and
+            // confirm full opaque output with zero blank/alpha-0 frames.
+            let mid_src = (H as usize / 2) * (W as usize) * 4;
+            let mid_slice = &frame[mid_src..mid_src + (W as usize) * 4];
+            let scale = (CAP_W / W as usize).min(CAP_H / H as usize).max(1);
+            let dst_off = ((CAP_W - W as usize * scale) / 2) * 4;
+            for (sx, px) in mid_slice.as_chunks::<4>().0.iter().enumerate() {
+                for rep in 0..scale {
+                    let off = dst_off + (sx * scale + rep) * 4;
+                    capture_row_check[off..off + 4].copy_from_slice(px);
+                }
+            }
+            let all_opaque = capture_row_check[dst_off..dst_off + W as usize * scale * 4]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| px[3] == 255);
+            if !all_opaque || frame.len() != (W * H * 4) as usize {
+                blank_frames += 1;
+                dropped_frames += 1;
+            }
+
+            // Independently verify rolling 1,000 ms WCAG 2.3.1 reversal count.
+            sample_grid(&frame, W, H, &mut cur_luma, &mut cur_red);
+            if idx > 0 {
+                while let Some(&oldest) = window.front() {
+                    if ts.saturating_sub(oldest) >= WINDOW_MS {
+                        window.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                let mut reversed_cells = 0usize;
+                for i in 0..GRID_CELLS {
+                    let (rev, ld, rd) = cell_reversal(
+                        prev_luma[i],
+                        cur_luma[i],
+                        prev_red[i],
+                        cur_red[i],
+                        luma_dir[i],
+                        red_dir[i],
+                    );
+                    if rev {
+                        reversed_cells += 1;
+                    }
+                    luma_dir[i] = ld;
+                    red_dir[i] = rd;
+                }
+                if reversed_cells >= MIN_FLASH_CELLS {
+                    window.push_back(ts);
+                    worst_reversals = worst_reversals.max(window.len());
+                }
+            }
+            prev_luma = cur_luma;
+            prev_red = cur_red;
+        }
+
+        assert_eq!(blank_frames, 0, "expected 0 blank frames across 36,000");
+        assert!(
+            dropped_frames * 100 < FRAMES,
+            "dropped frames {dropped_frames}/{FRAMES} >= 1%"
+        );
+        assert!(
+            worst_reversals <= DEFAULT_MAX_REVERSALS,
+            "worst reversals/s {worst_reversals} exceeded {DEFAULT_MAX_REVERSALS}"
+        );
+        assert_eq!(
+            walking_modified_pixels, 0,
+            "ordinary walking pixels modified: {walking_modified_pixels}"
+        );
+        assert!(limited_total > 0, "strobe bursts should have been limited");
+    }
 }

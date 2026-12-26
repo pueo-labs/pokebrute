@@ -28,12 +28,59 @@ use slint::{
 use std::{
     collections::VecDeque,
     path::Path,
-    sync::{Arc, Mutex, atomic::Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU8, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
 use theme::ThemeKind;
 use view::{App, SaveRow, StatBar, TaskOption, TeamMember};
+
+/// Goal selected on the Let's Play start card (#158).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EpisodeGoal {
+    NextBadge,
+    Episode1Headbutt,
+}
+
+/// Value preference selected on the Let's Play start card (#158).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EpisodeValue {
+    Safe,
+    RareFinds,
+    Fast,
+}
+
+/// Shared Let's Play preferences selected on `StartWindow` before opening a
+/// session (read by `watch_episode_one` without modifying `src/main.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LetsPlayPrefs {
+    pub goal: EpisodeGoal,
+    pub value: EpisodeValue,
+}
+
+static LETS_PLAY_GOAL: AtomicU8 = AtomicU8::new(0);
+static LETS_PLAY_VALUE: AtomicU8 = AtomicU8::new(0);
+
+pub(crate) fn set_lets_play_prefs(goal: i32, value: i32) {
+    LETS_PLAY_GOAL.store(goal.clamp(0, 1) as u8, Ordering::Relaxed);
+    LETS_PLAY_VALUE.store(value.clamp(0, 2) as u8, Ordering::Relaxed);
+}
+
+pub(crate) fn lets_play_prefs() -> LetsPlayPrefs {
+    let goal = match LETS_PLAY_GOAL.load(Ordering::Relaxed) {
+        1 => EpisodeGoal::Episode1Headbutt,
+        _ => EpisodeGoal::NextBadge,
+    };
+    let value = match LETS_PLAY_VALUE.load(Ordering::Relaxed) {
+        1 => EpisodeValue::RareFinds,
+        2 => EpisodeValue::Fast,
+        _ => EpisodeValue::Safe,
+    };
+    LetsPlayPrefs { goal, value }
+}
 
 /// What the companion panel says about the current activity.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -1785,6 +1832,28 @@ fn is_blank(pixels: &[u8]) -> bool {
     pixels.windows(2).all(|pair| pair[0] == pair[1])
 }
 
+fn poll_fanout_plan(
+    fanout_path: &Path,
+    last_sig: &mut Option<(u64, Option<std::time::SystemTime>)>,
+    state: &Arc<Mutex<State>>,
+) {
+    // Poll file metadata and parse strictly outside the UI mutex.
+    let Ok(meta) = std::fs::metadata(fanout_path) else {
+        return;
+    };
+    let sig = (meta.len(), meta.modified().ok());
+    if *last_sig == Some(sig) {
+        return;
+    }
+    let Ok(plan) = pokebrute::fanout::read_layer_plan(fanout_path) else {
+        return;
+    };
+    let stake = format!("AT STAKE: layer {} checkpoint", plan.layer);
+    if state.lock().unwrap().load_fanout_plan(&plan, stake).is_ok() {
+        *last_sig = Some(sig);
+    }
+}
+
 fn supervise(
     state: &Arc<Mutex<State>>,
     session: &Path,
@@ -1855,7 +1924,16 @@ fn supervise(
     let mut owner = Owner::Paused;
     let mut epoch = 0;
     let mut tick: u64 = 0;
+    let mut last_fanout_poll = Instant::now()
+        .checked_sub(Duration::from_secs(2))
+        .unwrap_or_else(Instant::now);
+    let mut last_fanout_sig: Option<(u64, Option<std::time::SystemTime>)> = None;
+    let fanout_path = session.join("fanout-plan.json");
     loop {
+        if last_fanout_poll.elapsed() >= Duration::from_secs(1) {
+            last_fanout_poll = Instant::now();
+            poll_fanout_plan(&fanout_path, &mut last_fanout_sig, state);
+        }
         let started = Instant::now();
         let (pad_keys, connected) = pads.poll();
         let (desired, mut keys, export, closed, force_close, acknowledge, speed) = {
@@ -1951,6 +2029,7 @@ fn supervise(
         }
         let episode_request = state.lock().unwrap().episode_requested.take();
         if let Some(generation) = episode_request {
+            let prefs = lets_play_prefs();
             (owner, epoch) = tasks::watch_episode_one(
                 &mut client,
                 state,
@@ -1963,7 +2042,10 @@ fn supervise(
                     rom: rom.as_deref(),
                     program: &program,
                 },
-                generation,
+                tasks::EpisodeWatchOptions {
+                    prefs,
+                    expected_generation: generation,
+                },
             )?;
             continue;
         }
@@ -2782,6 +2864,100 @@ mod tests {
 
         handle_takeover_key(&mut state);
         assert_eq!(state.owner, Owner::Manual);
+    }
+
+    #[test]
+    fn lets_play_prefs_round_trip_and_clamp() {
+        set_lets_play_prefs(1, 2);
+        let prefs = lets_play_prefs();
+        assert_eq!(prefs.goal, EpisodeGoal::Episode1Headbutt);
+        assert_eq!(prefs.value, EpisodeValue::Fast);
+
+        set_lets_play_prefs(-5, 99);
+        let clamped = lets_play_prefs();
+        assert_eq!(clamped.goal, EpisodeGoal::NextBadge);
+        assert_eq!(clamped.value, EpisodeValue::Fast);
+
+        set_lets_play_prefs(0, 0);
+        let default = lets_play_prefs();
+        assert_eq!(default.goal, EpisodeGoal::NextBadge);
+        assert_eq!(default.value, EpisodeValue::Safe);
+    }
+
+    #[test]
+    fn poll_fanout_plan_ignores_corrupt_and_loads_valid_plan() {
+        use pokebrute::fanout::{
+            CandidateStatus, RunCandidate, SafeFact, build_layer_plan, write_layer_plan,
+        };
+        let path =
+            std::env::temp_dir().join(format!("pokebrute-poll-fanout-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let state = Arc::new(Mutex::new(State::new()));
+        let mut sig = None;
+
+        // Missing file leaves demo presenter intact.
+        poll_fanout_plan(&path, &mut sig, &state);
+        assert!(sig.is_none());
+        assert!(state.lock().unwrap().fanout_presenter.is_demo);
+
+        // Corrupt partial file does not cache signature.
+        std::fs::write(&path, "{not-json").unwrap();
+        poll_fanout_plan(&path, &mut sig, &state);
+        assert!(sig.is_none());
+        assert!(state.lock().unwrap().fanout_presenter.is_demo);
+
+        // Valid LayerPlan loads cleanly and caches signature.
+        let fact = SafeFact::Badge {
+            count: 2,
+            name: "Hive Badge".into(),
+        };
+        let r1 = RunCandidate {
+            id: "r1".into(),
+            origin_run_id: "seed-0".into(),
+            parent_id: None,
+            checkpoint_id: "ckpt-1".into(),
+            layer: 2,
+            fact: fact.clone(),
+            healed: true,
+            standing_still: true,
+            passed: true,
+            losses: 0,
+            rare_finds: 0,
+            player_marked: false,
+            stat_score: 100,
+            next_gym_score: 90,
+            frames: 1_500,
+            held_shiny_ids: Vec::new(),
+            status: CandidateStatus::Active,
+        };
+        let r2 = RunCandidate {
+            id: "r2".into(),
+            origin_run_id: "seed-1".into(),
+            parent_id: Some("r1".into()),
+            checkpoint_id: "ckpt-2".into(),
+            layer: 2,
+            fact: fact.clone(),
+            healed: true,
+            standing_still: true,
+            passed: false,
+            losses: 1,
+            rare_finds: 1,
+            player_marked: false,
+            stat_score: 60,
+            next_gym_score: 40,
+            frames: 2_100,
+            held_shiny_ids: vec!["shiny-1".into()],
+            status: CandidateStatus::Active,
+        };
+        let plan = build_layer_plan("poll-test", 2, fact, 1, vec![r1, r2], None).unwrap();
+        write_layer_plan(&path, &plan).unwrap();
+        poll_fanout_plan(&path, &mut sig, &state);
+        let _ = std::fs::remove_file(&path);
+        assert!(sig.is_some());
+        let s = state.lock().unwrap();
+        assert!(!s.fanout_presenter.is_demo);
+        assert_eq!(s.fanout_presenter.stage.advancing_count(), 1);
+        assert_eq!(s.fanout_presenter.stage.held_shiny_count(), 1);
     }
 
     #[test]
