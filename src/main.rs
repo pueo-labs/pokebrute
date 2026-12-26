@@ -56,9 +56,9 @@ fn main() {
         return;
     }
     match command.as_str() {
-        "inspect" | "prepare" | "worker" | "smoke" | "starter-search" | "grind" | "hunt"
-        | "reach" | "travel" | "doctor" | "library" | "export" | "recover" | "verify" | "mcp"
-        | "hunt-stats" | "hunt-charts" | "cart-info" | "cart-dump" | "cart-verify"
+        "inspect" | "prepare" | "worker" | "smoke" | "starter-search" | "episode" | "grind"
+        | "hunt" | "reach" | "travel" | "doctor" | "library" | "export" | "recover" | "verify"
+        | "mcp" | "hunt-stats" | "hunt-charts" | "cart-info" | "cart-dump" | "cart-verify"
         | "cart-write" => {}
         #[cfg(feature = "desktop")]
         "play" | "replay" => {}
@@ -172,6 +172,7 @@ fn run(command: &str, args: impl Iterator<Item = String>) -> Result<()> {
             &options,
         )?,
         "starter-search" => starter_search(&options)?,
+        "episode" => episode(&options)?,
         "hunt-stats" => hunt_stats(Path::new(option("--report")?))?,
         "hunt-charts" => hunt_charts(option("--reports")?, Path::new(option("--out")?))?,
         "verify" => {
@@ -332,6 +333,7 @@ Search:
   hunt-charts     Charts and a table comparing starter-search reports
   hunt            Walk Crystal grass on one map and print the trial log
   reach           Walk Crystal to Route 29 grass and save there
+  episode         Play Crystal Episode 1 and write a RunProof v3 artifact
   verify          Play a find's proof again from power-on and check it
 
 Co-play:
@@ -506,7 +508,7 @@ this engine, which says nothing about the proof.",
     },
     CommandSpec {
         name: "starter-search",
-        usage: "Usage: pokebrute starter-search --session DIRECTORY [options]\n  --session DIRECTORY  Session to search. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --attempts N  Attempts to run. Default: until the target is met, through\n                5000000 delays; 64 with --target best. Not with --delay.\n  --target SPEC  perfect, shiny, best, ATK,DEF,SPD,SPC (0-15 each), or\n                 shiny:ATK,DEF,SPD,SPC (at least these DVs and shiny).\n                 perfect is the game's best: Crystal 15/10/10/10 shiny,\n                 Red, Blue, and Yellow 15/15/15/15. best keeps the best in\n                 the budget. Default: perfect.\n                 LeafGreen: shiny, a nature, total:N (the least the six\n                 IVs add up to), several of them with commas\n                 (shiny,timid), or best. Default: shiny.\n  --starter NAME  Crystal: chikorita, cyndaquil, or totodile (default\n                  cyndaquil). Red, Blue, LeafGreen: charmander, squirtle,\n                  bulbasaur (default charmander).\n  --checkpoint ID  Checkpoint to replay. Default: walk to the starter first.\n  --from-delay N  First delay to try. Default: the first one no earlier\n                  run from the same start has played.\n  --another  Look for one more: go on after the delays already played, and\n             leave out the starter an earlier run found.\n  --fresh  Play from delay 0 again. Attempts already in the ledger are\n           counted as repeated.\n  --delay N  Replay one delay. Requires --checkpoint. Default: none.\n  --workers N  Parallel workers, 1 to 64. Default: 1.\n  --admission MODE  measured or fixed. Default: measured.\n  --save VALUE  Only best writes the starter into the game. Default: off.\nSearch starter DVs, or LeafGreen's IVs, nature, and shininess, across\nparallel worker sessions. LeafGreen needs a new game, and --save best also\ncontinues the save from power-on to check it.\nEvery attempt is kept in the session's ledger directory, so running the\nsame command again goes on where it stopped, after Ctrl-C or a crash too.\nThe first Ctrl-C stops the search and prints its report.",
+        usage: "Usage: pokebrute starter-search --session DIRECTORY [options]\n  --session DIRECTORY  Session to search. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --attempts N  Attempts to run. Default: until the target is met, through\n                5000000 delays; 64 with --target best. Not with --delay.\n  --target SPEC  perfect, shiny, best, ATK,DEF,SPD,SPC (0-15 each), or\n                 shiny:ATK,DEF,SPD,SPC (at least these DVs and shiny).\n                 perfect is the game's best: Crystal 15/10/10/10 shiny,\n                 Red, Blue, and Yellow 15/15/15/15. best keeps the best in\n                 the budget. Default: perfect.\n                 LeafGreen: shiny, a nature, total:N (the least the six\n                 IVs add up to), several of them with commas\n                 (shiny,timid), or best. Default: shiny.\n  --starter NAME  Crystal: chikorita, cyndaquil, or totodile (default\n                  cyndaquil). Red, Blue, LeafGreen: charmander, squirtle,\n                  bulbasaur (default charmander).\n  --checkpoint ID  Checkpoint to replay. Default: walk to the starter first.\n  --from-delay N  First delay to try. Default: the first one no earlier\n                  run from the same start has played.\n  --another  Look for one more: go on after the delays already played, and\n             leave out the starter an earlier run found.\n  --fresh  Play from delay 0 again. Attempts already in the ledger are\n           counted as repeated.\n  --delay N  Replay one delay. Requires --checkpoint. Default: none.\n  --workers N  Parallel workers, 1 to 64. Default: 1.\n  --admission MODE  measured or fixed. Default: measured.\n  --short-wait  Crystal only: 256x256 arrival and wait split (<= 8.54 s).\n  --save VALUE  Only best writes the starter into the game. Default: off.\nSearch starter DVs, or LeafGreen's IVs, nature, and shininess, across\nparallel worker sessions. LeafGreen needs a new game, and --save best also\ncontinues the save from power-on to check it.\nEvery attempt is kept in the session's ledger directory, so running the\nsame command again goes on where it stopped, after Ctrl-C or a crash too.\nThe first Ctrl-C stops the search and prints its report.",
         options: &[
             value("--session"),
             value("--backend"),
@@ -520,6 +522,7 @@ this engine, which says nothing about the proof.",
             value("--delay"),
             value("--workers"),
             value("--admission"),
+            flag("--short-wait"),
             value("--save"),
             flag("--help"),
             flag("-h"),
@@ -548,6 +551,19 @@ this engine, which says nothing about the proof.",
             flag("--pass-shinies"),
             flag("--fresh"),
             flag("--trace"),
+            flag("--help"),
+            flag("-h"),
+        ],
+    },
+    CommandSpec {
+        name: "episode",
+        usage: "Usage: pokebrute episode --session DIRECTORY [options]\n  --session DIRECTORY  English Crystal 1.1 session. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --starter NAME  chikorita, cyndaquil, or totodile. Default: cyndaquil.\n  --until MILESTONE  poke-balls, zephyr, old-rod, hive, or headbutt.\n      Default: headbutt.\n  --budget N  Frame budget per milestone. Default: 1600000.\nPlay Crystal Episode 1 milestones from a blank or current save through\nthe typed skill layer and write run-proof.json (schema 3) plus\nfanout-plan.json atomically into the session directory. Badge milestones\nalso save a side-branch checkpoint inside session/episode-branches.",
+        options: &[
+            value("--session"),
+            value("--backend"),
+            value("--starter"),
+            value("--until"),
+            value("--budget"),
             flag("--help"),
             flag("-h"),
         ],
@@ -1625,6 +1641,12 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
         _ => KantoStarter::Charmander,
     };
     let time_capsule = game.gen1() && target.is_some_and(|target| target.shiny);
+    if options.contains_key("--short-wait") {
+        if game != Game::Crystal {
+            return Err("--short-wait is currently supported for Crystal only".into());
+        }
+        return starter_search_short_wait(options, crystal_starter, target);
+    }
     let setup = Setup::<Dvs> {
         game,
         choice: (),
@@ -1646,6 +1668,434 @@ fn starter_search(options: &BTreeMap<String, String>) -> Result<()> {
         search::approach_roll(driver)?;
         driver.checkpoint(search::BASE_LABEL)
     })
+}
+
+fn starter_search_short_wait(
+    options: &BTreeMap<String, String>,
+    starter: pokebrute::search::CrystalStarter,
+    target: Option<pokebrute::search::Target>,
+) -> Result<()> {
+    use pokebrute::{
+        client::Client,
+        game::Dvs,
+        routine::{WorkerDriver, continue_saved_game},
+        search::{
+            self, CrystalStarter, SHORT_WAIT_ARRIVALS, SHORT_WAIT_MAX_FRAMES,
+            SHORT_WAIT_MAX_SECONDS, SHORT_WAIT_ROLLS, SHORT_WAIT_SPACE, ShortWaitPoint,
+            ShortWaitReport, Target,
+        },
+        session,
+    };
+    use std::{
+        collections::BTreeSet,
+        sync::{
+            Mutex,
+            atomic::{AtomicBool, AtomicU32, Ordering},
+        },
+        thread,
+    };
+
+    let get = |key: &str| options.get(key).map(String::as_str);
+    let directory = Path::new(get("--session").ok_or("Missing --session")?);
+    let backend = backend(options)?;
+    if get("--checkpoint").is_some()
+        || get("--delay").is_some()
+        || options.contains_key("--another")
+        || get("--save").is_some()
+    {
+        return Err("--short-wait excludes --checkpoint, --delay, --another, and --save".into());
+    }
+    let from_delay = get("--from-delay").map_or(Ok(0), str::parse::<u32>)?;
+    if from_delay >= SHORT_WAIT_SPACE {
+        return Err(format!("--from-delay must be below {SHORT_WAIT_SPACE}").into());
+    }
+    let max_attempts = get("--attempts").map_or(Ok(SHORT_WAIT_SPACE), str::parse::<u32>)?;
+    if max_attempts == 0 || max_attempts > SHORT_WAIT_SPACE {
+        return Err(format!("--attempts must be from 1 to {SHORT_WAIT_SPACE}").into());
+    }
+    let workers = get("--workers").map_or(Ok(1), str::parse::<usize>)?;
+    if !(1..=64).contains(&workers) {
+        return Err("--workers must be from 1 to 64".into());
+    }
+
+    let executable = std::env::current_exe()?;
+    let bedroom_cp = {
+        let mut client = Client::spawn_headless(&executable, directory, &backend)?;
+        let mut driver = WorkerDriver::start(&mut client)?;
+        let obs = continue_saved_game(&mut driver, 8_000)?;
+        if obs.location.as_ref().and_then(|l| l.map.as_deref()) != Some("PLAYERS_HOUSE_2F") {
+            return Err("--short-wait requires a Crystal new game at PLAYERS_HOUSE_2F".into());
+        }
+        driver.checkpoint("short-wait-bedroom")?
+    };
+
+    let first_point = search::short_wait_point(from_delay)
+        .ok_or_else(|| format!("--from-delay {from_delay} is outside 256x256"))?;
+    let next_arrival = AtomicU32::new(first_point.arrival_frames);
+    let total_attempts = AtomicU32::new(0);
+    let stop = AtomicBool::new(false);
+    #[derive(Default)]
+    struct ShortWaitState {
+        arrivals_played: u32,
+        distinct: BTreeSet<[u8; 4]>,
+        found: Option<(ShortWaitPoint, Dvs)>,
+        best: Option<(ShortWaitPoint, Dvs)>,
+    }
+    let state = Mutex::new(ShortWaitState::default());
+    let branches_root = std::env::temp_dir().join(format!(
+        "pokebrute-short-wait-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&branches_root)?;
+
+    let run_result: Result<()> = thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|worker_idx| {
+                let branches_root = &branches_root;
+                let backend = &backend;
+                let executable = &executable;
+                let bedroom_cp = &bedroom_cp;
+                let next_arrival = &next_arrival;
+                let total_attempts = &total_attempts;
+                let stop = &stop;
+                let state = &state;
+                scope.spawn(move || -> Result<()> {
+                    let worker_dir = branches_root.join(format!("w{worker_idx}"));
+                    std::fs::create_dir_all(&worker_dir)?;
+                    let (branch_dir, copy_cp) =
+                        session::branch(directory, bedroom_cp, &worker_dir)?;
+                    let mut client = Client::spawn_headless(executable, &branch_dir, backend)?;
+                    let mut driver = WorkerDriver::start(&mut client)?;
+                    loop {
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let arrival = next_arrival.fetch_add(1, Ordering::Relaxed);
+                        if arrival >= SHORT_WAIT_ARRIVALS {
+                            break;
+                        }
+                        let prev = total_attempts.load(Ordering::Relaxed);
+                        if prev >= max_attempts {
+                            break;
+                        }
+                        let budget = (max_attempts - prev).min(SHORT_WAIT_ROLLS);
+                        let first_wait = if arrival == first_point.arrival_frames {
+                            first_point.roll_wait_frames
+                        } else {
+                            0
+                        };
+                        let outcome = search::search_short_wait_crystal_on_arrival(
+                            &mut driver,
+                            &copy_cp,
+                            starter,
+                            arrival,
+                            first_wait,
+                            budget,
+                            target,
+                        )?;
+                        let count = outcome.attempts.len() as u32;
+                        let now = total_attempts.fetch_add(count, Ordering::Relaxed) + count;
+                        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.arrivals_played += 1;
+                        for (point, dvs) in outcome.attempts {
+                            guard.distinct.insert([
+                                dvs.attack,
+                                dvs.defense,
+                                dvs.speed,
+                                dvs.special,
+                            ]);
+                            let rank = Target::rank(target, &dvs);
+                            if guard
+                                .best
+                                .is_none_or(|(_, best)| rank > Target::rank(target, &best))
+                            {
+                                guard.best = Some((point, dvs));
+                            }
+                        }
+                        if let Some(found) = outcome.matched {
+                            guard.found.get_or_insert(found);
+                            stop.store(true, Ordering::Relaxed);
+                        } else if now >= max_attempts {
+                            stop.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().map_err(|_| "short-wait worker panicked")??;
+        }
+        Ok(())
+    });
+    let _ = std::fs::remove_dir_all(&branches_root);
+    run_result?;
+
+    let starter_name = match starter {
+        CrystalStarter::Chikorita => "chikorita",
+        CrystalStarter::Cyndaquil => "cyndaquil",
+        CrystalStarter::Totodile => "totodile",
+    };
+    let final_state = state.into_inner().unwrap_or_else(|e| e.into_inner());
+    let report = ShortWaitReport {
+        starter: starter_name.to_owned(),
+        arrivals_played: final_state.arrivals_played,
+        attempts: total_attempts.load(Ordering::Relaxed),
+        distinct_outcomes: final_state.distinct.len(),
+        max_wait_frames: SHORT_WAIT_MAX_FRAMES,
+        max_wait_seconds: SHORT_WAIT_MAX_SECONDS,
+        found: final_state.found,
+        best: final_state.best,
+    };
+    out(format_args!("{}", serde_json::to_string_pretty(&report)?));
+    Ok(())
+}
+
+fn episode(options: &BTreeMap<String, String>) -> Result<()> {
+    use pokebrute::{
+        client::Client,
+        episode::EpisodeRecorder,
+        fanout::{CandidateStatus, RunCandidate, SafeFact, build_layer_plan, write_layer_plan},
+        game::{self, Game, Platform},
+        proof::Saved,
+        protocol::Segment,
+        road::{Run, Settings},
+        routine::{Driver, WorkerDriver},
+        run_proof::BadgeSideSave,
+        search::CrystalStarter,
+        session::{self, checkpoint, durable},
+        skill::{Milestone, Skill, SkillContext, SkillOutcome, run_skill_in_run},
+    };
+    use std::time::Instant;
+
+    let get = |key: &str| options.get(key).map(String::as_str);
+    let directory = Path::new(get("--session").ok_or("Missing --session")?);
+    let backend_path = backend(options)?;
+    let bridge = find::Bridge::read(&backend_path)?;
+    let starter = get("--starter")
+        .map(CrystalStarter::parse)
+        .transpose()?
+        .unwrap_or(CrystalStarter::Cyndaquil);
+    let until = get("--until").unwrap_or("headbutt");
+    let budget = get("--budget").map_or(Ok(1_600_000), str::parse::<u64>)?;
+    let plan_steps: Vec<(&str, Milestone, Option<u8>)> = match until {
+        "poke-balls" => vec![("poke_balls", Milestone::PokeBalls, None)],
+        "zephyr" => vec![
+            ("poke_balls", Milestone::PokeBalls, None),
+            ("zephyr_badge", Milestone::ZephyrBadge, Some(1)),
+        ],
+        "old-rod" => vec![
+            ("poke_balls", Milestone::PokeBalls, None),
+            ("zephyr_badge", Milestone::ZephyrBadge, Some(1)),
+            ("old_rod_ready", Milestone::OldRodReady, None),
+        ],
+        "hive" => vec![
+            ("poke_balls", Milestone::PokeBalls, None),
+            ("zephyr_badge", Milestone::ZephyrBadge, Some(1)),
+            ("old_rod_ready", Milestone::OldRodReady, None),
+            ("hive_badge", Milestone::HiveBadge, Some(2)),
+        ],
+        "headbutt" => vec![
+            ("poke_balls", Milestone::PokeBalls, None),
+            ("zephyr_badge", Milestone::ZephyrBadge, Some(1)),
+            ("old_rod_ready", Milestone::OldRodReady, None),
+            ("hive_badge", Milestone::HiveBadge, Some(2)),
+            ("tm_headbutt", Milestone::TmHeadbutt, None),
+        ],
+        other => {
+            return Err(format!(
+                "Unknown --until milestone '{other}' (expected poke-balls, zephyr, old-rod, hive, or headbutt)"
+            )
+            .into());
+        }
+    };
+
+    let opened = session::Session::open(directory)?;
+    if opened.game != Game::Crystal {
+        return Err("pokebrute episode currently supports English Crystal 1.1 only".into());
+    }
+    let start_save = opened.save.clone();
+    drop(opened);
+
+    let branches_dir = directory.join("episode-branches");
+    durable::create_dir_all(&branches_dir)?;
+    let started = Instant::now();
+    let executable = std::env::current_exe()?;
+    let mut client = Client::spawn_headless(&executable, directory, &backend_path)?;
+    let mut driver = WorkerDriver::start(&mut client)?;
+    let mut run = Run::new(&mut driver);
+    let mut recorder = EpisodeRecorder::new();
+    let mut ctx = SkillContext::with_settings(Settings::default(), starter);
+    ctx.search_driver_available = true;
+    let mut recorded_inputs = pokebrute::proof::Inputs::default();
+    let mut final_mem = Vec::new();
+    let mut final_sram = Vec::new();
+    let mut final_cp = String::new();
+    let mut final_healed = false;
+    let mut model_byte = 0u8;
+    let mut total_losses = 0u32;
+
+    for (idx, (name, milestone, badge_count)) in plan_steps.iter().enumerate() {
+        let skill = Skill::StoryTo {
+            milestone: *milestone,
+            starter,
+        };
+        let report = run_skill_in_run(&mut run, &skill, &[], budget, &mut ctx);
+        if report.outcome != SkillOutcome::Done {
+            return Err(format!("Milestone '{name}' failed: {:?}", report.outcome).into());
+        }
+        let obs = run.run(&[Segment { keys: 0, frames: 2 }])?;
+        let frame = run.frames();
+        let mem = run.sampled().to_vec();
+        if mem.is_empty() {
+            return Err(format!("Empty memory snapshot at milestone '{name}'").into());
+        }
+        let kept = run.keep(name, &start_save, ctx.settings, &ctx.memory)?;
+        let cp_id = kept.notes.checkpoint;
+        recorded_inputs = kept.way.inputs;
+        let cp_dir = directory.join("checkpoints").join(&cp_id);
+        let sram = std::fs::read(cp_dir.join("save.sav"))?;
+        let state = std::fs::read(cp_dir.join("state.bin"))?;
+        let (_, model) = checkpoint::state_header(Platform::GameBoy, &state)?;
+        model_byte = model;
+
+        let badge_side_save = match badge_count {
+            Some(count) => {
+                let (branch_dir, _) = session::branch(directory, &cp_id, &branches_dir)?;
+                let branch_session_id = branch_dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("branch")
+                    .to_owned();
+                Some(BadgeSideSave {
+                    badge_count: *count,
+                    branch_session_id,
+                    save_sha256: game::sha256(&sram),
+                })
+            }
+            None => None,
+        };
+
+        let _ = recorder.observe_decision(&obs, Some(name), false);
+        final_healed = obs
+            .party
+            .as_ref()
+            .is_some_and(|p| p.iter().all(|m| m.hp == m.max_hp));
+        recorder.record_milestone(name, frame, &mem, &sram, badge_side_save)?;
+        recorder.stats_mut().layers = (idx + 1) as u32;
+        total_losses = run
+            .losses()
+            .map_or(0, |l| l.faints + l.blackouts + l.lost_battles);
+        final_mem = mem;
+        final_sram = sram;
+        final_cp = cp_id;
+    }
+
+    recorder.stats_mut().wall_ms = started.elapsed().as_millis() as u64;
+    let proof = recorder.build_run_proof(
+        Game::Crystal,
+        &bridge.engine,
+        bridge.abi,
+        &bridge.sha256,
+        model_byte,
+        &start_save,
+        &recorded_inputs,
+        Vec::new(),
+        Some(Saved {
+            memory_sha256: game::sha256(&final_mem),
+            sram_sha256: game::sha256(&final_sram),
+        }),
+    )?;
+
+    let proof_path = directory.join("run-proof.json");
+    if let Ok(meta) = std::fs::symlink_metadata(&proof_path)
+        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+    {
+        return Err(format!(
+            "Refusing non-file or symlink proof path: {}",
+            proof_path.display()
+        )
+        .into());
+    }
+    let proof_bytes = serde_json::to_vec_pretty(&proof)?;
+    let pending = directory.join(format!(
+        ".pending-run-proof-{}-{}.tmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    durable::write_new(&pending, &proof_bytes)?;
+    durable::rename(&pending, &proof_path)?;
+
+    let final_name = plan_steps.last().map_or("headbutt", |(n, _, _)| *n);
+    let badge_fact = match until {
+        "zephyr" | "old-rod" => SafeFact::Badge {
+            count: 1,
+            name: "zephyr".into(),
+        },
+        "hive" | "headbutt" => SafeFact::Badge {
+            count: 2,
+            name: "hive".into(),
+        },
+        _ => SafeFact::EventFlag {
+            name: final_name.into(),
+        },
+    };
+    let starter_name = match starter {
+        CrystalStarter::Chikorita => "chikorita",
+        CrystalStarter::Cyndaquil => "cyndaquil",
+        CrystalStarter::Totodile => "totodile",
+    };
+    let candidate = RunCandidate {
+        id: format!("ep1-{final_name}"),
+        origin_run_id: starter_name.to_owned(),
+        parent_id: None,
+        checkpoint_id: final_cp,
+        layer: plan_steps.len() as u32,
+        fact: badge_fact.clone(),
+        healed: final_healed,
+        standing_still: true,
+        passed: true,
+        losses: total_losses,
+        rare_finds: 0,
+        player_marked: false,
+        stat_score: 0,
+        next_gym_score: 0,
+        frames: proof.frames,
+        held_shiny_ids: Vec::new(),
+        status: CandidateStatus::Active,
+    };
+    let fanout_plan = build_layer_plan(
+        "crystal-episode-1",
+        plan_steps.len() as u32,
+        badge_fact,
+        1,
+        vec![candidate],
+        None,
+    )?;
+    let fanout_plan_path = directory.join("fanout-plan.json");
+    write_layer_plan(&fanout_plan_path, &fanout_plan)?;
+
+    let summary = serde_json::json!({
+        "game": Game::Crystal.id(),
+        "starter": starter_name,
+        "until": until,
+        "frames": proof.frames,
+        "milestones": proof.milestones.iter().map(|m| serde_json::json!({
+            "name": m.name,
+            "frame": m.frame,
+            "badge_side_save": m.badge_side_save.is_some(),
+        })).collect::<Vec<_>>(),
+        "losses": total_losses,
+        "proof_path": proof_path.display().to_string(),
+        "fanout_plan_path": fanout_plan_path.display().to_string(),
+    });
+    out(format_args!("{}", serde_json::to_string_pretty(&summary)?));
+    Ok(())
 }
 
 /// Search, print the report, and keep the best when it is asked for. `route`
