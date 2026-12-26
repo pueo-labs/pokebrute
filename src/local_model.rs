@@ -1237,13 +1237,53 @@ mod tests {
                 .unwrap();
         let handle = thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
-                let mut sink = [0u8; 2048];
-                let _ = stream.read(&mut sink);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut req = Vec::new();
+                let mut chunk = [0u8; 2048];
+                let header_end = loop {
+                    if let Some(pos) = find_header_end(&req) {
+                        break Some(pos);
+                    }
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break None,
+                        Ok(n) => {
+                            req.extend_from_slice(&chunk[..n]);
+                            if req.len() >= MAX_HEADER_BYTES {
+                                break None;
+                            }
+                        }
+                    }
+                };
+                if let Some(pos) = header_end {
+                    let expected = std::str::from_utf8(&req[..pos])
+                        .ok()
+                        .and_then(|head| {
+                            head.split("\r\n").find_map(|line| {
+                                let (k, v) = line.split_once(':')?;
+                                k.trim()
+                                    .eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                        })
+                        .unwrap_or(0);
+                    let target = pos + 4 + expected.min(MAX_HEADER_BYTES);
+                    while req.len() < target {
+                        match stream.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => req.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                }
                 if delay_ms > 0 {
                     thread::sleep(Duration::from_millis(delay_ms));
                 }
                 let _ = stream.write_all(&response_bytes);
                 let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+                // Drain until client closes so Windows sends FIN rather than RST.
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                while matches!(stream.read(&mut chunk), Ok(n) if n > 0) {}
             }
         });
         (endpoint, handle)
@@ -1368,7 +1408,11 @@ mod tests {
         handle.join().unwrap();
         assert!(oversized.resolved.used_fallback);
         assert_eq!(oversized.resolved.chosen_option, decision.script_option);
-        assert!(oversized.error.unwrap().contains("exceeded cap"));
+        let err = oversized.error.unwrap();
+        assert!(
+            err.contains("exceeded cap"),
+            "unexpected oversized error: {err}"
+        );
     }
 
     #[test]
