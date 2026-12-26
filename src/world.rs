@@ -516,6 +516,166 @@ impl WorldGraph {
         self.plan_route(from_key, to_key, capabilities)
     }
 
+    /// Follow a ROM-planned route from the player's live map and tile to `to`,
+    /// re-planning on every hop so blackouts or unexpected detours recover
+    /// cleanly. Unrelated warp tiles on the current map are avoided so
+    /// doorways along the street are never entered by accident.
+    pub fn follow_route(
+        &self,
+        driver: &mut impl crate::routine::Driver,
+        to: MapKey,
+        capabilities: &Capabilities,
+        avoid: &[(MapKey, (u8, u8))],
+        max_hops: usize,
+    ) -> Result<crate::observation::Observation> {
+        let mut observation = crate::errand::clear(driver, crate::errand::SCENE_BUDGET)?;
+        for hop in 0..=max_hops {
+            let loc = observation
+                .location
+                .as_ref()
+                .ok_or("Player location is unread while following world route")?;
+            let here = MapKey::from_walk_key(
+                crate::walk::map_key(&observation)
+                    .ok_or("Player map key is unread while following world route")?,
+            )
+            .ok_or("WorldGraph navigation requires grouped map keys")?;
+            if here == to {
+                return Ok(observation);
+            }
+            if hop == max_hops {
+                break;
+            }
+            let steps = self
+                .plan_route_from_tile(here, (loc.x, loc.y), to, capabilities)
+                .ok_or_else(|| {
+                    format!(
+                        "No world route from ({}, {}) ({}, {}) to ({}, {})",
+                        here.group, here.map_id, loc.x, loc.y, to.group, to.map_id
+                    )
+                })?;
+            let Some(first) = steps.first().cloned() else {
+                return Ok(observation);
+            };
+            let mut avoid_tiles: Vec<(u8, u8)> = avoid
+                .iter()
+                .filter_map(|&(map, tile)| (map == here).then_some(tile))
+                .collect();
+            let node = self.map(here).ok_or_else(|| {
+                format!(
+                    "Map ({}, {}) missing from WorldGraph",
+                    here.group, here.map_id
+                )
+            })?;
+
+            observation = match first {
+                WorldStep::CrossEdge {
+                    from, direction, ..
+                } => {
+                    for warp in &node.warps {
+                        if (warp.x, warp.y) != (loc.x, loc.y) {
+                            avoid_tiles.push((warp.x, warp.y));
+                        }
+                    }
+                    crate::errand::leg(
+                        driver,
+                        from.to_walk_key(),
+                        crate::walk::Goal::Edge(direction.key()),
+                        &avoid_tiles,
+                    )?
+                }
+                WorldStep::UseWarp {
+                    from,
+                    tile: (wx, wy),
+                    to: next,
+                    ..
+                } => {
+                    for warp in &node.warps {
+                        if (warp.x, warp.y) != (wx, wy) && (warp.x, warp.y) != (loc.x, loc.y) {
+                            avoid_tiles.push((warp.x, warp.y));
+                        }
+                    }
+                    let raw = node.raw_collision_at(wx, wy);
+                    if raw == Some(COLL_DOOR) {
+                        let south_y = wy.saturating_add(1);
+                        let below_ok = south_y != wy
+                            && node
+                                .raw_collision_at(wx, south_y)
+                                .is_some_and(|c| can_enter(c, Direction::North, capabilities))
+                            && !avoid_tiles.contains(&(wx, south_y));
+                        if below_ok {
+                            let approached = crate::errand::leg(
+                                driver,
+                                from.to_walk_key(),
+                                crate::walk::Goal::Tile(wx, south_y),
+                                &avoid_tiles,
+                            )?;
+                            if crate::walk::map_key(&approached) == Some(from.to_walk_key())
+                                && approached.scene == crate::observation::Scene::Overworld
+                                && approached
+                                    .location
+                                    .as_ref()
+                                    .is_some_and(|l| (l.x, l.y) == (wx, south_y))
+                            {
+                                crate::errand::through(driver, from.to_walk_key(), UP)?
+                            } else {
+                                approached
+                            }
+                        } else {
+                            crate::errand::leg(
+                                driver,
+                                from.to_walk_key(),
+                                crate::walk::Goal::Tile(wx, wy),
+                                &avoid_tiles,
+                            )?
+                        }
+                    } else {
+                        let stepped = crate::errand::leg(
+                            driver,
+                            from.to_walk_key(),
+                            crate::walk::Goal::Tile(wx, wy),
+                            &avoid_tiles,
+                        )?;
+                        if crate::walk::map_key(&stepped) == Some(from.to_walk_key())
+                            && stepped.scene == crate::observation::Scene::Overworld
+                            && stepped
+                                .location
+                                .as_ref()
+                                .is_some_and(|l| (l.x, l.y) == (wx, wy))
+                        {
+                            let carpet_dir = match raw {
+                                Some(COLL_WARP_CARPET_DOWN) => Some(DOWN),
+                                Some(COLL_WARP_CARPET_UP) => Some(UP),
+                                Some(COLL_WARP_CARPET_LEFT) => Some(LEFT),
+                                Some(COLL_WARP_CARPET_RIGHT) => Some(RIGHT),
+                                _ => None,
+                            };
+                            if let Some(dir) = carpet_dir {
+                                crate::errand::through(driver, from.to_walk_key(), dir)?
+                            } else {
+                                return Err(format!(
+                                    "Warp ({wx}, {wy}) on ({}, {}) did not enter ({}, {})",
+                                    from.group, from.map_id, next.group, next.map_id
+                                )
+                                .into());
+                            }
+                        } else {
+                            stepped
+                        }
+                    }
+                }
+            };
+
+            if observation.scene != crate::observation::Scene::Overworld {
+                observation = crate::errand::clear(driver, crate::errand::SCENE_BUDGET)?;
+            }
+        }
+        Err(format!(
+            "World route to ({}, {}) exceeded {max_hops} hops",
+            to.group, to.map_id
+        )
+        .into())
+    }
+
     fn plan_route_inner(
         &self,
         from: MapKey,
@@ -1702,5 +1862,115 @@ mod tests {
         assert_eq!(nbt.tile_height(), 2);
         assert_eq!(nbt.tile_at(3, 1), Some(TileKind::Warp));
         assert_eq!(nbt.tile_at(0, 0), Some(TileKind::Floor));
+    }
+
+    #[test]
+    fn follow_route_accepts_zero_hops_at_goal_and_exact_hop_budget() {
+        use crate::{
+            observation::{AREA_BORDER, Location, Observation, Scene},
+            protocol::Segment,
+            routine::Driver,
+        };
+
+        let a = MapKey::new(24, 1);
+        let b = MapKey::new(24, 2);
+        let node_a = MapNode {
+            key: a,
+            name: Some("A".to_owned()),
+            width_blocks: 1,
+            height_blocks: 1,
+            border_block: 0,
+            tileset: 0,
+            environment: 1,
+            landmark: 0,
+            connections: vec![MapConnection {
+                direction: Direction::East,
+                dest_map: b,
+                x_align: 0,
+                y_align: 0,
+            }],
+            warps: vec![],
+            collisions: vec![0x00; 4],
+        };
+        let node_b = MapNode {
+            key: b,
+            name: Some("B".to_owned()),
+            width_blocks: 1,
+            height_blocks: 1,
+            border_block: 0,
+            tileset: 0,
+            environment: 1,
+            landmark: 0,
+            connections: vec![],
+            warps: vec![],
+            collisions: vec![0x00; 4],
+        };
+        let graph = WorldGraph::from_nodes(vec![node_a, node_b]).unwrap();
+        let make_obs = |map: MapKey, x: u8, y: u8| -> Observation {
+            let mut obs = crate::testkit::overworld(vec![], 0);
+            obs.scene = Scene::Overworld;
+            obs.location = Some(Location {
+                map_group: Some(map.group),
+                map_id: map.map_id,
+                map: None,
+                x,
+                y,
+            });
+            let dim = 2 + 2 * AREA_BORDER as usize;
+            obs.area = Some(vec![".".repeat(dim); dim]);
+            obs
+        };
+        struct EdgeDriver {
+            obs: Observation,
+            at_b: Observation,
+            frames: u64,
+        }
+        impl Driver for EdgeDriver {
+            fn run(&mut self, segments: &[Segment]) -> Result<Observation> {
+                self.frames += segments.iter().map(|s| u64::from(s.frames)).sum::<u64>();
+                if segments.iter().any(|s| s.keys == RIGHT) {
+                    self.obs = self.at_b.clone();
+                }
+                Ok(self.obs.clone())
+            }
+            fn frames(&self) -> u64 {
+                self.frames
+            }
+        }
+
+        // Starting on `to` succeeds even with max_hops = 0.
+        let mut at_goal = EdgeDriver {
+            obs: make_obs(b, 0, 0),
+            at_b: make_obs(b, 0, 0),
+            frames: 0,
+        };
+        assert!(
+            graph
+                .follow_route(&mut at_goal, b, &Capabilities::none(), &[], 0)
+                .is_ok()
+        );
+
+        // Arriving on `to` on the 1st hop succeeds with max_hops = 1.
+        let mut one_hop = EdgeDriver {
+            obs: make_obs(a, 1, 0),
+            at_b: make_obs(b, 0, 0),
+            frames: 0,
+        };
+        let arrived = graph
+            .follow_route(&mut one_hop, b, &Capabilities::none(), &[], 1)
+            .unwrap();
+        assert_eq!(crate::walk::map_key(&arrived), Some(b.to_walk_key()));
+
+        // Exceeding max_hops = 0 when not at `to` still returns an error.
+        let mut no_budget = EdgeDriver {
+            obs: make_obs(a, 1, 0),
+            at_b: make_obs(b, 0, 0),
+            frames: 0,
+        };
+        assert!(
+            graph
+                .follow_route(&mut no_budget, b, &Capabilities::none(), &[], 0)
+                .is_err()
+        );
     }
 }
