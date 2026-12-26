@@ -3,9 +3,14 @@
 
 use crate::{
     Result,
+    fanout::{
+        CandidateStatus, LayerAction, LayerPlan, RunCandidate, SafeFact, build_layer_plan,
+        read_layer_plan, write_layer_plan,
+    },
     game::{self, Game},
-    observation::Observation,
+    observation::{Observation, Scene},
     proof::{CLOCK_EPOCH_MS, Inputs, Saved},
+    road::Losses,
     run_proof::{
         BadgeSideSave, ProvenFind, RUN_DOES_NOT_SHOW, RUN_SCHEMA_VERSION, RUN_SHOWS, RunMilestone,
         RunProof, RunStats,
@@ -14,6 +19,7 @@ use crate::{
     shiny_hold::{HeldShiny, ShinyHoldStore, hold_wild_shiny, is_wild_shiny},
     stuck::{StuckDetector, StuckStatus},
 };
+use std::{collections::BTreeSet, path::Path};
 
 /// Coordinates multi-milestone proof capture, shiny holding, stuck detection,
 /// and non-replayable stats across one Crystal Episode 1 run.
@@ -294,6 +300,190 @@ pub fn flip_one_input_run_between(
     Ok((out, target_start, old_keys, new_keys))
 }
 
+/// Configuration for one multi-copy fan-out layer driven by `fanout::LayerPlan`
+/// (#145, #146).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FanoutLayerConfig {
+    pub copies: u32,
+    pub workers: usize,
+    pub seed: u64,
+    pub wait_stride: u32,
+    pub copy_budget: u64,
+}
+
+/// Summary returned after running (or resuming) a crash-safe fan-out layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FanoutLayerOutcome {
+    pub plan: LayerPlan,
+    pub resumed: bool,
+    pub copies_played_now: usize,
+    pub passed_count: usize,
+    pub kept_count: usize,
+    pub held_count: usize,
+    pub action: LayerAction,
+}
+
+/// Construct a `RunCandidate` from a live game observation and road loss
+/// counter. Uses `faints.max(lost_battles).max(blackouts)` so a single blackout
+/// is never triple-counted while still distinguishing any faint or loss from a
+/// clean run.
+#[allow(clippy::too_many_arguments)]
+pub fn candidate_from_live_obs(
+    id: String,
+    origin_run_id: String,
+    parent_id: Option<String>,
+    checkpoint_id: String,
+    layer: u32,
+    fact: SafeFact,
+    obs: &Observation,
+    losses: Option<&Losses>,
+    frames: u64,
+    passed: bool,
+) -> RunCandidate {
+    let healed = obs.party.as_ref().is_some_and(|party| {
+        party.iter().any(|mon| !mon.egg) && party.iter().all(|mon| mon.egg || mon.hp == mon.max_hp)
+    });
+    let standing_still = obs.scene == Scene::Overworld;
+    let loss_count = losses.map_or(0, |l| l.faints.max(l.lost_battles).max(l.blackouts));
+    let rare_finds = u32::from(
+        obs.party
+            .as_ref()
+            .is_some_and(|party| party.iter().any(|mon| mon.shiny == Some(true))),
+    );
+    let (stat_score, next_gym_score) =
+        obs.party
+            .as_ref()
+            .and_then(|party| party.first())
+            .map_or((0, 0), |lead| {
+                let dv_sum = i64::from(lead.dvs.attack)
+                    + i64::from(lead.dvs.defense)
+                    + i64::from(lead.dvs.speed)
+                    + i64::from(lead.dvs.special);
+                let stat = i64::from(lead.level) * 100 + i64::from(lead.max_hp) + dv_sum;
+                let hp_pct = if lead.max_hp > 0 {
+                    i64::from(lead.hp) * 100 / i64::from(lead.max_hp)
+                } else {
+                    0
+                };
+                let gym = i64::from(lead.level) * 100 + hp_pct * 2;
+                (stat, gym)
+            });
+    RunCandidate {
+        id,
+        origin_run_id,
+        parent_id,
+        checkpoint_id,
+        layer,
+        fact,
+        healed,
+        standing_still,
+        passed,
+        losses: loss_count,
+        rare_finds,
+        player_marked: false,
+        stat_score,
+        next_gym_score,
+        frames,
+        held_shiny_ids: Vec::new(),
+        status: CandidateStatus::Active,
+    }
+}
+
+/// Run (or resume from disk) a crash-safe fan-out layer.
+///
+/// Guarantees:
+/// - If `plan_path` already exists, loads and validates it first, preserving
+///   every completed candidate, kept slot, and held run without replaying
+///   finished copies.
+/// - Persists `fanout-plan.json` durably BEFORE calling `play_copies`, so no
+///   button is pressed before the plan is safely on disk.
+/// - Never deletes dropped candidates or held runs.
+pub fn run_fanout_layer<F>(
+    plan_path: &Path,
+    run_id: &str,
+    layer: u32,
+    target_fact: SafeFact,
+    config: FanoutLayerConfig,
+    candidate_id_for: impl Fn(u32) -> String,
+    play_copies: F,
+) -> Result<FanoutLayerOutcome>
+where
+    F: FnOnce(&[u32]) -> Result<Vec<RunCandidate>>,
+{
+    if config.copies == 0 {
+        return Err("Fan-out layer requires at least 1 copy".into());
+    }
+    let (prior, resumed) = if plan_path.exists() {
+        (Some(read_layer_plan(plan_path)?), true)
+    } else {
+        (None, false)
+    };
+
+    // Persist the pre-execution plan (or validated resumed state) before any
+    // copy presses a single button.
+    let initial_plan = match &prior {
+        Some(existing) => {
+            let mut snapshot = existing.clone();
+            snapshot.completed = false;
+            snapshot
+        }
+        None => build_layer_plan(
+            run_id,
+            layer,
+            target_fact.clone(),
+            config.seed,
+            Vec::new(),
+            None,
+        )?,
+    };
+    write_layer_plan(plan_path, &initial_plan)?;
+
+    let already_done: BTreeSet<String> = initial_plan
+        .candidates
+        .iter()
+        .map(|c| c.id.clone())
+        .collect();
+    let pending: Vec<u32> = (0..config.copies)
+        .filter(|&idx| !already_done.contains(&candidate_id_for(idx)))
+        .collect();
+
+    let new_candidates = if pending.is_empty() {
+        Vec::new()
+    } else {
+        play_copies(&pending)?
+    };
+    let copies_played_now = new_candidates.len();
+
+    let mut final_plan = build_layer_plan(
+        run_id,
+        layer,
+        target_fact.clone(),
+        config.seed,
+        new_candidates,
+        Some(&initial_plan),
+    )?;
+    final_plan.completed = true;
+    write_layer_plan(plan_path, &final_plan)?;
+
+    let passed_count = final_plan
+        .candidates
+        .iter()
+        .filter(|c| c.layer == layer && c.is_comparable_at(&target_fact))
+        .count();
+    let kept_count = final_plan.kept_ids.len();
+    let held_count = final_plan.held_ids.len();
+    let action = final_plan.action;
+    Ok(FanoutLayerOutcome {
+        plan: final_plan,
+        resumed,
+        copies_played_now,
+        passed_count,
+        kept_count,
+        held_count,
+        action,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -484,5 +674,107 @@ mod tests {
             rec.observe_decision(&o2, Some("zephyr"), false),
             StuckStatus::Progressing
         );
+    }
+
+    #[test]
+    fn fanout_layer_persists_before_buttons_resumes_and_holds_shiny() {
+        let dir = std::env::temp_dir().join(format!(
+            "pokebrute-ep-fanout-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let plan_path = dir.join("fanout-plan.json");
+        let fact = SafeFact::Badge {
+            count: 2,
+            name: "hive".into(),
+        };
+        let id_for = |idx: u32| format!("copy-{idx}");
+
+        let make_cand = |idx: u32| {
+            let mut obs = crystal_obs("AZALEA_GYM", 0x02);
+            // Eggs carry hp == 0 and non-zero max_hp in Crystal; they must
+            // never prevent a healed party from being comparable.
+            let mut egg = mon(175, [0x01, 0x02], 0);
+            egg.egg = true;
+            egg.max_hp = 18;
+            obs.party.as_mut().unwrap().push(egg);
+            if idx == 1 {
+                obs.party.as_mut().unwrap()[0].shiny = Some(true);
+            }
+            candidate_from_live_obs(
+                id_for(idx),
+                format!("orig-{}", if idx == 11 { 3 } else { idx % 3 }),
+                Some("door".into()),
+                format!("cp-{idx}"),
+                2,
+                fact.clone(),
+                &obs,
+                None,
+                10_000 + u64::from(idx) * 100,
+                true,
+            )
+        };
+
+        // Phase 1: write initial plan with 4 copies completed before "crash".
+        let partial_config = FanoutLayerConfig {
+            copies: 4,
+            workers: 2,
+            seed: 7,
+            wait_stride: 1,
+            copy_budget: 50_000,
+        };
+        let first = run_fanout_layer(
+            &plan_path,
+            "ep1",
+            2,
+            fact.clone(),
+            partial_config,
+            id_for,
+            |indices| {
+                // Plan must already be durable on disk before any copy runs.
+                assert!(plan_path.exists());
+                let on_disk = read_layer_plan(&plan_path).unwrap();
+                assert!(!on_disk.completed);
+                Ok(indices.iter().copied().map(make_cand).collect())
+            },
+        )
+        .unwrap();
+        assert!(!first.resumed);
+        assert_eq!(first.copies_played_now, 4);
+        assert_eq!(first.held_count, 1);
+
+        // Phase 2: resume for 12 total copies; copies 0..4 must be skipped.
+        let full_config = FanoutLayerConfig {
+            copies: 12,
+            ..partial_config
+        };
+        let second = run_fanout_layer(
+            &plan_path,
+            "ep1",
+            2,
+            fact.clone(),
+            full_config,
+            id_for,
+            |indices| {
+                assert_eq!(indices, &[4, 5, 6, 7, 8, 9, 10, 11]);
+                Ok(indices.iter().copied().map(make_cand).collect())
+            },
+        )
+        .unwrap();
+        assert!(second.resumed);
+        assert_eq!(second.copies_played_now, 8);
+        assert_eq!(second.passed_count, 12);
+        assert_eq!(second.kept_count, 8);
+        assert_eq!(second.held_count, 1);
+        assert_eq!(second.plan.held_ids, vec!["copy-1"]);
+        assert!(second.plan.kept_ids.iter().all(|id| id != "copy-1"));
+        assert_eq!(second.action, LayerAction::Advance);
+        assert!(second.plan.completed);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
