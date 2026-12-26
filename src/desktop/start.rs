@@ -121,6 +121,10 @@ struct Model {
     theme: ThemeKind,
     /// The session to open; the screen then closes.
     chosen: Option<PathBuf>,
+    tools_open: bool,
+    lets_play_goal: i32,
+    lets_play_value: i32,
+    tools_notice: String,
 }
 
 impl Model {
@@ -140,7 +144,32 @@ impl Model {
             reader: Err(String::new()),
             theme: ThemeKind::Night,
             chosen: None,
+            tools_open: false,
+            lets_play_goal: 0,
+            lets_play_value: 0,
+            tools_notice: String::new(),
         }
+    }
+
+    fn handle_open_tool(&mut self, tool: &str) {
+        self.tools_notice = match tool {
+            "starter-search" => {
+                "Open any game card below and choose Hand over -> Find a starter.".into()
+            }
+            "wild-hunt" => {
+                "Wild, fishing, headbutt, and Odd Egg hunts run from the CLI today.".into()
+            }
+            "library" => {
+                "Every added game appears in the list below; open one for read-only Library details.".into()
+            }
+            "cartridge" => {
+                "Use From a cartridge on the right (read-only GB Operator backup).".into()
+            }
+            "export" => {
+                "Open any game below and choose More -> Export saved progress.".into()
+            }
+            _ => "Choose a tool from the menu.".into(),
+        };
     }
 
     /// The cards on the screen, in order.
@@ -755,6 +784,10 @@ fn render(app: &StartWindow, model: &Model, shown: &VecModel<GameCard>) {
         ))));
     }
     app.set_reader_found(model.reader.is_ok());
+    app.set_tools_open(model.tools_open);
+    app.set_lets_play_goal(model.lets_play_goal);
+    app.set_lets_play_value(model.lets_play_value);
+    app.set_tools_notice(model.tools_notice.as_str().into());
     app.set_reader_line(match &model.reader {
         Ok(()) => READER_LINE.into(),
         Err(reason) if reason.is_empty() => "Looking for a GB Operator.".into(),
@@ -903,6 +936,33 @@ fn connect(
         Vec::new()
     }));
     app.on_cycle_theme(move || theme(0));
+    let toggle_tools = act(Box::new(|_, model, _| {
+        model.tools_open = !model.tools_open;
+        Vec::new()
+    }));
+    app.on_toggle_tools(move || toggle_tools(0));
+    let set_goal = act(Box::new(|_, model, goal| {
+        model.lets_play_goal = goal.clamp(0, 1);
+        Vec::new()
+    }));
+    app.on_set_lets_play_goal(set_goal);
+    let set_value = act(Box::new(|_, model, value| {
+        model.lets_play_value = value.clamp(0, 2);
+        Vec::new()
+    }));
+    app.on_set_lets_play_value(set_value);
+    {
+        let (weak, model) = (app.as_weak(), Rc::clone(model));
+        let shown = Rc::clone(shown);
+        app.on_open_tool(move |tool| {
+            let Some(app) = weak.upgrade() else {
+                return;
+            };
+            let mut model = model.borrow_mut();
+            model.handle_open_tool(&tool);
+            render(&app, &model, &shown);
+        });
+    }
 }
 
 #[cfg(test)]
@@ -1199,5 +1259,67 @@ mod tests {
         assert!(error.starts_with("Unsupported ROM"), "{error}");
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn lets_play_goal_value_and_tools_menu_work_without_window() {
+        let mut model = Model::new(Path::new("/tmp"));
+        assert!(!model.tools_open);
+        assert_eq!(model.lets_play_goal, 0);
+        assert_eq!(model.lets_play_value, 0);
+
+        model.tools_open = true;
+        model.handle_open_tool("starter-search");
+        assert!(model.tools_notice.contains("Find a starter"));
+        model.handle_open_tool("export");
+        assert!(model.tools_notice.contains("Export saved progress"));
+        model.handle_open_tool("wild-hunt");
+        assert!(model.tools_notice.contains("CLI"));
+    }
+
+    #[test]
+    #[ignore = "Writes offscreen Let's Play start screen PNG/PPM for visual inspection"]
+    fn render_lets_play_start_offscreen() {
+        use slint::platform::{
+            Platform, WindowAdapter,
+            software_renderer::{MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType},
+        };
+        struct Offscreen(Rc<MinimalSoftwareWindow>);
+        impl Platform for Offscreen {
+            fn create_window_adapter(
+                &self,
+            ) -> std::result::Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+                Ok(self.0.clone())
+            }
+        }
+        let (width, height) = (1120u32, 700u32);
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        slint::platform::set_platform(Box::new(Offscreen(window.clone()))).unwrap();
+        let app = StartWindow::new().unwrap();
+        window
+            .window()
+            .set_size(slint::PhysicalSize::new(width, height));
+        app.show().unwrap();
+        let mut model = listed();
+        model.loading = false;
+        model.tools_open = true;
+        model.handle_open_tool("starter-search");
+        let shown = Rc::new(VecModel::default());
+        app.set_games(ModelRc::from(Rc::clone(&shown)));
+        theme::apply_start(&app, model.theme);
+        render(&app, &model, &shown);
+
+        let mut buf = vec![PremultipliedRgbaColor::default(); (width * height) as usize];
+        window.draw_if_needed(|renderer| {
+            renderer.render(&mut buf, width as usize);
+        });
+        let out = std::env::var("POKEBRUTE_START_PREVIEW")
+            .unwrap_or_else(|_| "lets-play-start-preview.ppm".into());
+        let mut ppm = format!("P6\n{width} {height}\n255\n").into_bytes();
+        ppm.reserve((width * height * 3) as usize);
+        for px in buf {
+            ppm.extend_from_slice(&[px.red, px.green, px.blue]);
+        }
+        std::fs::write(out, ppm).unwrap();
     }
 }
