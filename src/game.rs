@@ -14,6 +14,7 @@ pub mod gen3_battle;
 pub mod leafgreen;
 pub mod leafgreen_campaign;
 pub mod leafgreen_live;
+pub mod leafgreen_play;
 mod method_tables;
 pub mod methods;
 pub mod observe;
