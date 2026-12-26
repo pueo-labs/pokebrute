@@ -8,8 +8,12 @@
 //! or `build/native`).
 
 use pokebrute::{
+    care::shop_at_mart,
     client::Client,
-    game::Game,
+    game::{
+        Game,
+        crystal_care::{ITEM_POTION, bugsy_shopping_target},
+    },
     observation::{Observation, Scene},
     protocol::Segment,
     road::{Kept, Next, Run, Settings, Trip, Went},
@@ -20,6 +24,7 @@ use pokebrute::{
     search::CrystalStarter,
     session, tree,
     walk::{self, Goal},
+    world::{Capabilities, MapKey, WorldGraph},
 };
 use std::{
     collections::BTreeMap,
@@ -145,6 +150,8 @@ struct MoveCounter<'a, D: Driver> {
     by_move_id: BTreeMap<u8, u32>,
     croconaw_smokescreen: u32,
     scyther_smokescreen: u32,
+    prev_potions: Option<u8>,
+    potions_used: u32,
     saw_croconaw: Option<String>,
     saw_scyther: Option<String>,
     saw_lead: Option<String>,
@@ -162,6 +169,8 @@ impl<'a, D: Driver> MoveCounter<'a, D> {
             by_move_id: BTreeMap::new(),
             croconaw_smokescreen: 0,
             scyther_smokescreen: 0,
+            prev_potions: None,
+            potions_used: 0,
             saw_croconaw: None,
             saw_scyther: None,
             saw_lead: None,
@@ -172,6 +181,14 @@ impl<'a, D: Driver> MoveCounter<'a, D> {
 impl<D: Driver> Driver for MoveCounter<'_, D> {
     fn run(&mut self, segments: &[Segment]) -> pokebrute::Result<Observation> {
         let obs = self.inner.run(segments)?;
+        if let Some(count) = obs.pockets.as_ref().and_then(|p| p.item_count(ITEM_POTION)) {
+            if let Some(prev) = self.prev_potions
+                && count < prev
+            {
+                self.potions_used += u32::from(prev - count);
+            }
+            self.prev_potions = Some(count);
+        }
         if let Some(battle) = &obs.battle {
             if self.saw_lead.is_none() {
                 self.saw_lead = Some(format!(
@@ -267,6 +284,7 @@ struct Trial {
     smokescreen: u32,
     croconaw_smokescreen: u32,
     scyther_smokescreen: u32,
+    potions_used: u32,
     other_moves: u32,
     by_move_id: BTreeMap<u8, u32>,
     lead_note: Option<String>,
@@ -393,6 +411,7 @@ fn azalea_rival_paired_arena() {
                                 smokescreen: counter.smokescreen,
                                 croconaw_smokescreen: counter.croconaw_smokescreen,
                                 scyther_smokescreen: counter.scyther_smokescreen,
+                                potions_used: counter.potions_used,
                                 other_moves: counter.other_moves,
                                 by_move_id: counter.by_move_id,
                                 lead_note: counter.saw_lead,
@@ -726,6 +745,7 @@ fn run_bugsy_arena(label: &str, starter: CrystalStarter) {
                                 smokescreen: counter.smokescreen,
                                 croconaw_smokescreen: counter.croconaw_smokescreen,
                                 scyther_smokescreen: counter.scyther_smokescreen,
+                                potions_used: counter.potions_used,
                                 other_moves: counter.other_moves,
                                 by_move_id: counter.by_move_id,
                                 lead_note: counter.saw_lead,
@@ -830,4 +850,392 @@ fn azalea_bugsy_paired_arena() {
 #[ignore = "Requires the private Crystal ROM and built native bridge"]
 fn azalea_bugsy_chikorita_paired_arena() {
     run_bugsy_arena("chikorita", CrystalStarter::Chikorita);
+}
+
+#[test]
+#[ignore = "Requires the private Crystal ROM and built native bridge"]
+fn azalea_bugsy_totodile_paired_arena() {
+    run_bugsy_arena("totodile", CrystalStarter::Totodile);
+}
+
+fn capture_before_bugsy_with_potions(root: &Path, starter: CrystalStarter) -> (PathBuf, Kept, u8) {
+    let blank = blank_cartridge(root);
+    let start = fs::read(blank.join("working.sav")).unwrap();
+    let rom = fs::read(crystal_rom()).unwrap();
+    let graph = WorldGraph::from_crystal_rom(&rom).expect("parse Crystal 1.1 WorldGraph");
+    let azalea_mart = MapKey {
+        group: 8,
+        map_id: 3,
+    };
+    let mut client = worker(&blank);
+    let mut driver = WorkerDriver::start(&mut client).unwrap();
+    assert_eq!(driver.game, Game::Crystal);
+    let mut run = Run::new(&mut driver);
+    let mut trip =
+        Trip::new(Settings::default()).on_hop(|_: &mut Run<'_, WorkerDriver<'_>>, hop| {
+            let obs = hop.observation;
+            let has_hive = obs
+                .player
+                .as_ref()
+                .is_some_and(|p| p.badges & HIVE_BADGE != 0);
+            let cleared_well = obs.story.is_some_and(|s| s.cleared_slowpoke_well);
+            if map_is(obs, "AZALEA_TOWN") && cleared_well && !has_hive && !lead_hurt(obs) {
+                Ok(Next::Stop)
+            } else {
+                Ok(Next::GoOn)
+            }
+        });
+    let went = tree::reach_ilex_forest_with_headbutt_with(&mut run, starter, &mut trip).unwrap();
+    assert!(
+        matches!(went, Went::Stopped(_)),
+        "did not reach AZALEA_TOWN healed before Bugsy for {starter:?}: {went:?}"
+    );
+    let (settings, mut memory) = (trip.settings, trip.memory.clone());
+    drop(trip);
+
+    // Shop at AZALEA_MART via WorldGraph BEFORE entering AZALEA_GYM so we never
+    // have to backtrack past the gym's one-way path.
+    let outside = clear_to_overworld(&mut run, 8_000);
+    let start_map = MapKey {
+        group: outside
+            .location
+            .as_ref()
+            .and_then(|l| l.map_group)
+            .expect("group in AZALEA_TOWN"),
+        map_id: outside
+            .location
+            .as_ref()
+            .map(|l| l.map_id)
+            .expect("map in AZALEA_TOWN"),
+    };
+    let route = graph
+        .plan_route(start_map, azalea_mart, Capabilities::none())
+        .expect("WorldGraph route to AZALEA_MART");
+    let _ = graph
+        .follow_route(&mut run, azalea_mart, &Capabilities::none(), &[], 6)
+        .expect("follow WorldGraph route into AZALEA_MART");
+    println!("azalea_mart_route={route:?}");
+
+    let mart_obs = walk::walk(
+        &mut run,
+        azalea_mart.to_walk_key(),
+        Goal::Tile(3, 3),
+        &[],
+        WALK_BUDGET,
+    )
+    .expect("walk to Azalea Mart counter");
+    let _ = walk::tap(&mut run, LEFT).unwrap();
+    let mut clerk_obs = run
+        .run(&[
+            Segment {
+                keys: u16::from(A),
+                frames: 4,
+            },
+            Segment {
+                keys: 0,
+                frames: 24,
+            },
+        ])
+        .unwrap();
+    for _ in 0..20 {
+        if clerk_obs.menu.is_some() {
+            break;
+        }
+        clerk_obs = run
+            .run(&[
+                Segment {
+                    keys: u16::from(A),
+                    frames: 4,
+                },
+                Segment {
+                    keys: 0,
+                    frames: 20,
+                },
+            ])
+            .unwrap();
+    }
+    assert!(
+        clerk_obs.menu.is_some(),
+        "expected Azalea Mart clerk menu at {:?} (from {:?})",
+        clerk_obs.location,
+        mart_obs.location
+    );
+    let target = bugsy_shopping_target(0);
+    let (after_shop, plan) =
+        shop_at_mart(&mut run, &clerk_obs, &target, 120_000).expect("buy Potions at Azalea Mart");
+    let potions_bought: u8 = plan
+        .buys
+        .iter()
+        .filter(|b| b.item == ITEM_POTION)
+        .map(|b| b.buy)
+        .sum();
+    let potions_after = after_shop
+        .pockets
+        .as_ref()
+        .and_then(|p| p.item_count(ITEM_POTION))
+        .unwrap_or(0);
+    println!(
+        "azalea_shop: plan={plan:?} potions_bought={potions_bought} potions_after={potions_after} money_after={}",
+        after_shop.player.as_ref().map_or(0, |p| p.money)
+    );
+    assert!(
+        potions_after > 0,
+        "expected at least 1 Potion before Bugsy (got {potions_after}, plan {plan:?})"
+    );
+
+    // Exit Mart, heal at PokeCenter via road helper, re-enter gym, and stand beside Bugsy.
+    let _ = walk::walk(
+        &mut run,
+        azalea_mart.to_walk_key(),
+        Goal::Tile(3, 7),
+        &[],
+        WALK_BUDGET,
+    );
+    let _ = run.run(&press(DOWN, 12, 20));
+    let _ = clear_to_overworld(&mut run, 8_000);
+    let mut trip =
+        Trip::resume(settings, memory.clone()).on_hop(|_: &mut Run<'_, WorkerDriver<'_>>, hop| {
+            let has_hive = hop
+                .observation
+                .player
+                .as_ref()
+                .is_some_and(|p| p.badges & HIVE_BADGE != 0);
+            if map_is(hop.observation, "AZALEA_GYM") && !has_hive && !lead_hurt(hop.observation) {
+                Ok(Next::Stop)
+            } else {
+                Ok(Next::GoOn)
+            }
+        });
+    let went = tree::learn_headbutt_with(&mut run, &mut trip).unwrap();
+    assert!(
+        matches!(went, Went::Stopped(_)),
+        "did not re-enter AZALEA_GYM healed after shopping: {went:?}"
+    );
+    memory = trip.memory.clone();
+    drop(trip);
+    let _ = clear_to_overworld(&mut run, 8_000);
+
+    let gym = azalea_gym_key();
+    let targets = [
+        ((5, 8), UP),
+        ((4, 7), RIGHT),
+        ((6, 7), LEFT),
+        ((5, 6), DOWN),
+    ];
+    let mut chosen_facing = UP;
+    let mut stood = false;
+    for _ in 0..8 {
+        let obs = clear_to_overworld(&mut run, 8_000);
+        if !map_is(&obs, "AZALEA_GYM") {
+            let mut trip = Trip::resume(settings, memory.clone()).on_hop(
+                |_: &mut Run<'_, WorkerDriver<'_>>, hop| {
+                    let has_hive = hop
+                        .observation
+                        .player
+                        .as_ref()
+                        .is_some_and(|p| p.badges & HIVE_BADGE != 0);
+                    if map_is(hop.observation, "AZALEA_GYM") && !has_hive {
+                        Ok(Next::Stop)
+                    } else {
+                        Ok(Next::GoOn)
+                    }
+                },
+            );
+            let _ = tree::learn_headbutt_with(&mut run, &mut trip).unwrap();
+            memory = trip.memory.clone();
+            drop(trip);
+            continue;
+        }
+        for &((tx, ty), facing) in &targets {
+            match walk::walk(&mut run, gym, Goal::Tile(tx, ty), &[], WALK_BUDGET) {
+                Ok(after) if after.scene == Scene::Overworld && map_is(&after, "AZALEA_GYM") => {
+                    chosen_facing = facing;
+                    stood = true;
+                    break;
+                }
+                Ok(after) if after.scene == Scene::Battle => {
+                    let _ = fight_with_plan(
+                        &mut run,
+                        BATTLE_BUDGET,
+                        Returns::NEVER,
+                        BattlePlan::DEFAULT,
+                    )
+                    .unwrap();
+                    let _ = clear_to_overworld(&mut run, 8_000);
+                }
+                Ok(_) | Err(_) => {
+                    let _ = clear_to_overworld(&mut run, 8_000);
+                }
+            }
+        }
+        if stood {
+            break;
+        }
+    }
+    assert!(stood, "could not stand beside Bugsy after shopping");
+    let ready_obs = run.run(&[Segment { keys: 0, frames: 2 }]).unwrap();
+    if let Some(lead) = ready_obs
+        .party
+        .as_ref()
+        .and_then(|p| p.iter().find(|m| !m.egg))
+    {
+        println!(
+            "before_bugsy_potions_lead: Lv{} HP {}/{} potions={potions_after}",
+            lead.level, lead.hp, lead.max_hp
+        );
+    }
+    let _ = run.run(&press(chosen_facing, 2, 6)).unwrap();
+    let kept = run
+        .keep("before-bugsy-potions", &start, settings, &memory)
+        .unwrap();
+    (blank, kept, potions_after)
+}
+
+#[test]
+#[ignore = "Requires the private Crystal ROM and built native bridge"]
+fn azalea_bugsy_chikorita_potions_paired_arena() {
+    let scratch = Scratch::new("bugsy-chikorita-potions");
+    let (session_dir, kept, potions_start) =
+        capture_before_bugsy_with_potions(&scratch.0, CrystalStarter::Chikorita);
+    let waits = fixed_waits();
+    let policies = [
+        ("legacy_type_only", BattlePlan::LEGACY),
+        ("expected_damage_smokescreen_2", BattlePlan::SMOKESCREEN),
+        ("with_heals", BattlePlan::WITH_HEALS),
+    ];
+    println!(
+        "=== Arena: Azalea Bugsy + Potions (Chikorita, potions={potions_start}, frame {}) ({COPIES} fixed waits per policy, stride {WAIT_STRIDE}) ===",
+        kept.notes.frames
+    );
+    let mut results: Vec<(&str, Vec<Trial>)> = Vec::new();
+    for (name, plan) in policies {
+        let next = AtomicUsize::new(0);
+        let mut trials: Vec<Trial> = thread::scope(|scope| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut mine = Vec::new();
+                        loop {
+                            let idx = next.fetch_add(1, Ordering::Relaxed);
+                            if idx >= COPIES {
+                                return mine;
+                            }
+                            let wait = waits[idx];
+                            let work = scratch.0.join(format!("{name}-{idx}"));
+                            fs::create_dir(&work).unwrap();
+                            let (branch, copy) =
+                                session::branch(&session_dir, &kept.notes.checkpoint, &work)
+                                    .unwrap();
+                            let mut client = worker(&branch);
+                            let mut driver = WorkerDriver::start(&mut client).unwrap();
+                            driver.restore(&copy).unwrap();
+                            trigger_bugsy(&mut driver, wait);
+                            let start_frames = driver.frames();
+                            let mut counter = MoveCounter::new(&mut driver);
+                            let (_, outcome) =
+                                fight_with_plan(&mut counter, BATTLE_BUDGET, Returns::NEVER, plan)
+                                    .unwrap();
+                            let frames = counter.frames() - start_frames;
+                            let hp_left = counter
+                                .run(&[Segment { keys: 0, frames: 1 }])
+                                .ok()
+                                .and_then(|o| o.party)
+                                .and_then(|p| p.iter().find(|m| !m.egg).map(|m| m.hp))
+                                .unwrap_or(0);
+                            mine.push(Trial {
+                                wait,
+                                won: outcome == BattleOutcome::Won,
+                                outcome,
+                                hp_left,
+                                frames,
+                                tackle: counter.tackle,
+                                ember: counter.ember,
+                                smokescreen: counter.smokescreen,
+                                croconaw_smokescreen: counter.croconaw_smokescreen,
+                                scyther_smokescreen: counter.scyther_smokescreen,
+                                potions_used: counter.potions_used,
+                                other_moves: counter.other_moves,
+                                by_move_id: counter.by_move_id,
+                                lead_note: counter.saw_lead,
+                                foe_note: counter.saw_scyther,
+                            });
+                            let _ = fs::remove_dir_all(&work);
+                        }
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap())
+                .collect()
+        });
+        trials.sort_by_key(|t| t.wait);
+        let wins = trials.iter().filter(|t| t.won).count();
+        let total_frames: u64 = trials.iter().map(|t| t.frames).sum();
+        let total_potions: u32 = trials.iter().map(|t| t.potions_used).sum();
+        let mut winning_hp: Vec<u16> = trials.iter().filter(|t| t.won).map(|t| t.hp_left).collect();
+        winning_hp.sort_unstable();
+        let hp_summary = if winning_hp.is_empty() {
+            "none".to_owned()
+        } else {
+            format!(
+                "{}/{}/{}",
+                winning_hp[0],
+                winning_hp[winning_hp.len() / 2],
+                winning_hp[winning_hp.len() - 1]
+            )
+        };
+        let mut total_moves: BTreeMap<u8, u32> = BTreeMap::new();
+        for t in &trials {
+            for (&id, &cnt) in &t.by_move_id {
+                *total_moves.entry(id).or_default() += cnt;
+            }
+        }
+        let lead = trials
+            .iter()
+            .find_map(|t| t.lead_note.as_deref())
+            .unwrap_or("none");
+        let foe = trials
+            .iter()
+            .find_map(|t| t.foe_note.as_deref())
+            .unwrap_or("none");
+        let non_decided = trials
+            .iter()
+            .filter(|t| !matches!(t.outcome, BattleOutcome::Won | BattleOutcome::Lost))
+            .count();
+        println!(
+            "policy={name} wins={wins}/{COPIES} ({:.1}%) other={non_decided} hp_min_med_max={hp_summary} avg_frames={} potions_used={total_potions} moves={total_moves:?}",
+            wins as f64 * 100.0 / COPIES as f64,
+            total_frames / COPIES as u64,
+        );
+        println!("  sample lead: {lead}");
+        println!("  sample foe:  {foe}");
+        assert_eq!(trials.len(), COPIES);
+        assert!(
+            trials.iter().any(|t| t.foe_note.is_some()),
+            "policy {name} never observed Scyther"
+        );
+        results.push((name, trials));
+    }
+    let print_pair = |base_name: &str, base: &[Trial], name: &str, other: &[Trial]| {
+        let mut both_win = 0usize;
+        let mut both_lose = 0usize;
+        let mut base_only = 0usize;
+        let mut other_only = 0usize;
+        for (a, b) in base.iter().zip(other.iter()) {
+            assert_eq!(a.wait, b.wait);
+            match (a.won, b.won) {
+                (true, true) => both_win += 1,
+                (false, false) => both_lose += 1,
+                (true, false) => base_only += 1,
+                (false, true) => other_only += 1,
+            }
+        }
+        println!(
+            "  paired {name} vs {base_name}: both_win={both_win} other_only={other_only} base_only={base_only} both_lose={both_lose}"
+        );
+    };
+    print_pair(results[0].0, &results[0].1, results[1].0, &results[1].1);
+    print_pair(results[0].0, &results[0].1, results[2].0, &results[2].1);
+    print_pair(results[1].0, &results[1].1, results[2].0, &results[2].1);
 }

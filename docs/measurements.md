@@ -93,7 +93,27 @@ Results (`Chikorita`, checkpoint frame `452,319`, `139.51 s` wall time; lead Bay
 
 Paired comparison (`expected_damage` and `expected_damage_smokescreen_2` vs `legacy_type_only`): `both_win=2, other_only=2, base_only=5, both_lose=27`. Bayleef has no Smokescreen, so `expected_damage` and `expected_damage_smokescreen_2` are identical (`both_win=4, both_lose=32`). `expected_damage` chose Razor Leaf more often (`85` vs `65`) against Bug/Poison Metapod and Kakuna where Special vs lower SpDef favors Razor Leaf over Tackle; at `n=36`, the `7/36` vs `4/36` gap is small and within sampling noise, and neither policy uses Reflect (`115`).
 
-Caveats: one Linux machine, `n=36` fixed waits per policy, `Totodile` Bugsy arena not yet measured.
+Caveats: one Linux machine, `n=36` fixed waits per policy.
+
+Results (`Totodile`, checkpoint frame `365,001`, `145.43 s` wall time; lead Croconaw Lv 23 HP `70/70` Atk `49` Def `52` Spd `39` SpA `38` SpD `40`, moves `[10, 43, 99, 55]` with Scratch at `0` PP; foe Scyther Lv 16 HP `50/50` Atk `43` Def `33` Spd `41` SpA `25` SpD `33`):
+
+| Policy | Wins | HP left (min / med / max) | Avg frames | Max Scyther Smokescreen | Moves (PP drops) |
+| --- | ---: | --- | ---: | ---: | --- |
+| `legacy_type_only` | `35/36 (97.2%)` | `5 / 40 / 59` | `7,727` | `0` | Water Gun (`55`): `268` |
+| `expected_damage` | `35/36 (97.2%)` | `5 / 40 / 59` | `7,727` | `0` | Water Gun (`55`): `268` |
+| `expected_damage_smokescreen_2` | `35/36 (97.2%)` | `5 / 40 / 59` | `7,727` | `0` | Water Gun (`55`): `268` |
+
+Paired comparison: `both_win=35, other_only=0, base_only=0, both_lose=1` across all three pairs. With Scratch out of PP and STAB Water Gun available, all three policies play identically.
+
+Results (`Chikorita` + Azalea Mart Potions, `azalea_bugsy_chikorita_potions_paired_arena`, checkpoint frame `378,425`, `182.84 s` wall time; `WorldGraph` routed `AZALEA_TOWN (21, 5) -> AZALEA_MART (3, 7)` and `care::shop_at_mart` bought `4` Potions for `1,200` yen, raising stock `1 -> 5` with `money_after=3,913` and zero shortfall; an intercepting gym trainer chipped Bayleef to Lv 22 HP `21/66` before Bugsy; foe Scyther Lv 16 HP `50/50`):
+
+| Policy | Wins | HP left (min / med / max) | Avg frames | Potions used | Moves (PP drops) |
+| --- | ---: | --- | ---: | ---: | --- |
+| `legacy_type_only` | `0/36 (0.0%)` | `none` | `4,134` | `0` | Tackle (`33`): `63`, Razor Leaf (`75`): `70` |
+| `expected_damage_smokescreen_2` | `0/36 (0.0%)` | `none` | `4,314` | `0` | Tackle (`33`): `37`, Razor Leaf (`75`): `96` |
+| `with_heals` | `0/36 (0.0%)` | `none` | `6,971` | `56` | Tackle (`33`): `72`, Razor Leaf (`75`): `108` |
+
+Paired comparison: `both_lose=36` across all three pairs. Live Potion shopping and in-battle Potion usage both worked (`56` Potions consumed across `36` fights, `+2,657` frames survival and `+47` attacks vs `expected_damage_smokescreen_2`), but starting at `21/66` HP meant `+20` HP Potions could not overcome Scyther's damage ramp.
 
 ## 5. Real Crystal 1.1 decision-table pilot (#168)
 
@@ -113,3 +133,25 @@ Result (`811.08 s` wall time, deterministic repeated scoring verified, JSON roun
 Honest scope and methodological note:
 - Sample size is **`3` decisions x `12` waits (`252` playouts)**, far below #168's `300`-decision / `30`-run / `100`-playout target (`200` sealed).
 - `script_regret = 29.16` vs `random_regret = 50.00` confirms deterministic scoring and strict separation from random on this pilot, **but** scoring heterogeneous options by raw `SkillOutcome::Done` rewards short `travel` options (`12/12` in `354..1,029` frames) over `beat_gym` (`0/12` Chikorita, `5/12` Totodile, `12/12` Cyndaquil in `20,562..22,438` frames) and penalizes `save`/`hand_back` (`0/12`). The full 300-decision table must score every option against a common downstream milestone/horizon (for example, reaching `TmHeadbutt` cleanly without a blackout) rather than per-skill completion.
+
+## 6. Common-horizon Crystal 1.1 decision-table pilot (#168)
+
+Upgraded `src/eval.rs` (`HorizonScore`, `HorizonTrial`, `OptionOutcome::from_horizon`, `DecisionTable::require_common_horizon`) and `tests/native_decision_table.rs` so every legal option continues via the scripted road toward one shared downstream milestone (`hive_badge`) within one shared frame budget (`HORIZON_FRAMES = 60,000`). Efficiency score in basis points awards `8,000 + 2,000 * remaining / horizon` for clean milestone wins and `0` for failures.
+
+Command (`--release`, `--no-default-features`, `4` workers):
+`cargo test --release --locked --no-default-features --test native_decision_table -- --ignored --nocapture`
+
+Result (`1,385.30 s` wall time, `require_common_horizon` verified, JSON round-trip verified, repeated scoring deterministic):
+- `open=1`: `open_script_regret=7.68`, `open_random_regret=0.00` (seed `1` happened to pick `travel opt=2`, the only Chikorita option with `1/12` clean)
+- `sealed=2`: **`script_regret=0.19`**, **`random_regret=30.20`** (`30.01`-point separation), `inert=0`
+
+| Starter (split) | `opt=0` `story_to` | `opt=1` `beat_gym` (script) | `opt=2` `travel` | `opt=3` `travel` | `opt=4` `travel` | `opt=5` `save` | `opt=6` `hand_back` |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `chikorita` (Open) | `0/12`, `80,228f`, `0` | `0/12`, `81,172f`, `0` | `1/12`, `78,836f`, `768` | `0/12`, `81,189f`, `0` | `0/12`, `87,903f`, `0` | `0/12`, `80,946f`, `0` | `0/12`, `78,368f`, `0` |
+| `cyndaquil` (Sealed) | `12/12`, `19,413f`, `9,352` | `12/12`, `20,563f`, `9,314` | `12/12`, `21,860f`, `9,271` | `12/12`, `20,107f`, `9,329` | `12/12`, `19,742f`, `9,342` | `12/12`, `20,438f`, `9,318` | `12/12`, `20,888f`, `9,303` |
+| `totodile` (Sealed) | `3/12`, `67,893f`, `2,311` | `11/12`, `28,887f`, `8,270` | `2/12`, `74,242f`, `1,546` | `4/12`, `62,647f`, `3,065` | `5/12`, `49,939f`, `3,856` | `4/12`, `67,139f`, `3,079` | `3/12`, `63,671f`, `2,309` |
+
+Notes:
+- Common-horizon scoring eliminated section 5's `travel` distortion (`totodile beat_gym` `11/12`, `8,270 bps` vs `travel` `2/12..5/12`, `1,546..3,856 bps`; `sealed script_regret` dropped from `29.16` to `0.19` while `random_regret` stayed `30.20`).
+- Failing `chikorita` / `totodile` continuations checked `elapsed >= 60,000` at hop boundaries, so mean frames on failing options reflect overshoot up to `87,903` frames; `reached_milestone_clean` strictly required `elapsed <= 60,000` and `0` blackouts.
+- Sample size remains `3` decisions x `12` waits (`252` playouts), far below #168's `300`-decision / `30`-run / `100`-playout target (`200` sealed).
