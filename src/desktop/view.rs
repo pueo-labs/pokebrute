@@ -915,7 +915,7 @@ slint::slint! {
                                     }
                                 }
                                 Body { text: "Crystal 1.1: Watch Crystal Episode 1 via Hand over inside any Crystal session (T or Stop episode to take over), plus story view, starter search, shiny hunt, and export."; font-size: 12px; color: Theme.accent-bright; }
-                                Body { text: "Red, Blue, Yellow: starter search, shiny hunt, Route 1 co-play, and export (no full story yet). LeafGreen 1.0, Emerald: play and live reads only (no co-play or L/R keys yet)."; font-size: 11px; color: Theme.text-dim; }
+                                Body { text: "Red, Blue, Yellow: starter search, shiny hunt, Route 1 co-play, and export (no full story yet). LeafGreen 1.0, Emerald: play, L/R keys, and live reads (no full story co-play yet)."; font-size: 11px; color: Theme.text-dim; }
                             }
                         }
 

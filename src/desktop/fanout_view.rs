@@ -815,7 +815,14 @@ pub fn render_fanout_board(
     for (idx, branch) in presenter.stage.branches.iter().take(8).enumerate() {
         if idx == presenter.stage.cut_line {
             c.draw_dashed_hline(pad + 16, pad + left_w - 16, ry + 1, (10, 6), 2, accent);
-            c.draw_text(pad + 20, ry + 6, 1, accent, "CUT LINE (BELOW = OUT)", 30);
+            c.draw_text(
+                pad + 20,
+                ry + 6,
+                1,
+                accent,
+                "CUT LINE (BELOW = NOT IN 8 SLOTS; SHINIES HELD)",
+                52,
+            );
             ry += 17;
         }
         if ry + row_h > top_y + main_h - 6 {
