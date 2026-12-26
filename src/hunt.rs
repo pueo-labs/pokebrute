@@ -36,8 +36,8 @@ pub enum Method {
     Fishing { map: &'static str },
     /// Headbutt on the tree the player faces.
     Headbutt { map: &'static str },
-    /// The Day Care's Odd Egg. Its odds and spreads are named. It is not
-    /// played by this build.
+    /// The Day Care's Odd Egg. Its odds and spreads are named, and it is
+    /// played by `egg::hunt_odd_egg` / `hunt::play_odd_egg` at `DAY_CARE`.
     OddEgg,
 }
 
@@ -133,6 +133,17 @@ pub struct Trial {
     /// What was met, filled in as the trial is logged. Absence is unread.
     pub species_index: Option<u8>,
     pub dvs: Option<Dvs>,
+}
+
+/// Play the Crystal 1.1 Odd Egg hunt at `DAY_CARE` facing the Day-Care Man,
+/// reading actual species and all four DVs from party memory without writing
+/// game memory or multiplying odds by worker count (#83).
+pub fn play_odd_egg(
+    driver: &mut impl crate::search::SearchDriver,
+    target: Target,
+    budget: u64,
+) -> crate::Result<crate::egg::EggHunt> {
+    crate::egg::hunt_odd_egg(driver, target, budget)
 }
 
 /// How a judged wild battle ended for the hunt. A match is handed back with
@@ -3391,6 +3402,13 @@ pub(crate) mod tests {
         let error = play(&mut script, Method::OddEgg, Target::Shiny, 100).unwrap_err();
         assert!(error.to_string().contains("not a walk"));
         assert!(script.presses.is_empty());
+        let odd_odds = odds(Method::OddEgg, None);
+        assert!(odd_odds.starts_with("14 in 100."));
+        assert!(odd_odds.contains("not one in 8192"));
+        assert!(admit_target(Method::OddEgg, Target::PerfectDvs).is_err());
+        assert!(admit_target(Method::OddEgg, Target::PerfectShiny).is_err());
+        assert!(admit_target(Method::OddEgg, Target::HeldItem(1)).is_err());
+        assert!(admit_target(Method::OddEgg, Target::Shiny).is_ok());
     }
 
     #[test]

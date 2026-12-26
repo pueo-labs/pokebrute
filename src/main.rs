@@ -557,13 +557,15 @@ this engine, which says nothing about the proof.",
     },
     CommandSpec {
         name: "episode",
-        usage: "Usage: pokebrute episode --session DIRECTORY [options]\n  --session DIRECTORY  English Crystal 1.1 session. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --starter NAME  chikorita, cyndaquil, or totodile. Default: cyndaquil.\n  --until MILESTONE  poke-balls, zephyr, old-rod, hive, or headbutt.\n      Default: headbutt.\n  --budget N  Frame budget per milestone. Default: 1600000.\nPlay Crystal Episode 1 milestones from a blank or current save through\nthe typed skill layer and write run-proof.json (schema 3) plus\nfanout-plan.json atomically into the session directory. Badge milestones\nalso save a side-branch checkpoint inside session/episode-branches.",
+        usage: "Usage: pokebrute episode --session DIRECTORY [options]\n  --session DIRECTORY  English Crystal 1.1 session. Required.\n  --backend LIBRARY  Native bridge. Default: beside the program or build/native.\n  --starter NAME  chikorita, cyndaquil, or totodile. Default: cyndaquil.\n  --until MILESTONE  poke-balls, zephyr, old-rod, hive, or headbutt.\n      Default: headbutt.\n  --budget N  Frame budget per milestone. Default: 1600000.\n  --fanout N  Fork N copies at Azalea Gym door (hive/headbutt, 1 to 64).\n  --workers W  Parallel workers for --fanout (1 to 64). Default: 1.\nPlay Crystal Episode 1 milestones from a blank or current save through\nthe typed skill layer and write run-proof.json (schema 3) plus\nfanout-plan.json atomically into the session directory. Badge milestones\nalso save a side-branch checkpoint inside session/episode-branches.",
         options: &[
             value("--session"),
             value("--backend"),
             value("--starter"),
             value("--until"),
             value("--budget"),
+            value("--fanout"),
+            value("--workers"),
             flag("--help"),
             flag("-h"),
         ],
@@ -1898,6 +1900,20 @@ fn episode(options: &BTreeMap<String, String>) -> Result<()> {
         .unwrap_or(CrystalStarter::Cyndaquil);
     let until = get("--until").unwrap_or("headbutt");
     let budget = get("--budget").map_or(Ok(1_600_000), str::parse::<u64>)?;
+    let fanout_copies = get("--fanout").map(str::parse::<u32>).transpose()?;
+    if fanout_copies.is_some_and(|n| n == 0 || n > 64) {
+        return Err("--fanout must be from 1 to 64".into());
+    }
+    let fanout_workers = get("--workers").map_or(Ok(1), str::parse::<usize>)?;
+    if !(1..=64).contains(&fanout_workers) {
+        return Err("--workers must be from 1 to 64".into());
+    }
+    if fanout_copies.is_none() && options.contains_key("--workers") {
+        return Err("--workers on episode requires --fanout".into());
+    }
+    if fanout_copies.is_some() && !matches!(until, "hive" | "headbutt") {
+        return Err("--fanout currently forks at AZALEA_GYM for --until hive or headbutt".into());
+    }
     let plan_steps: Vec<(&str, Milestone, Option<u8>)> = match until {
         "poke-balls" => vec![("poke_balls", Milestone::PokeBalls, None)],
         "zephyr" => vec![
@@ -1999,10 +2015,7 @@ fn episode(options: &BTreeMap<String, String>) -> Result<()> {
         };
 
         let _ = recorder.observe_decision(&obs, Some(name), false);
-        final_healed = obs
-            .party
-            .as_ref()
-            .is_some_and(|p| p.iter().all(|m| m.hp == m.max_hp));
+        final_healed = pokebrute::episode::is_party_healed(&obs);
         recorder.record_milestone(name, frame, &mem, &sram, badge_side_save)?;
         recorder.stats_mut().layers = (idx + 1) as u32;
         if let Some(l) = run.losses() {
@@ -2071,35 +2084,224 @@ fn episode(options: &BTreeMap<String, String>) -> Result<()> {
         CrystalStarter::Cyndaquil => "cyndaquil",
         CrystalStarter::Totodile => "totodile",
     };
-    let candidate = RunCandidate {
-        id: format!("ep1-{final_name}"),
-        origin_run_id: starter_name.to_owned(),
-        parent_id: None,
-        checkpoint_id: final_cp,
-        layer: plan_steps.len() as u32,
-        fact: badge_fact.clone(),
-        healed: final_healed,
-        standing_still: true,
-        passed: true,
-        losses: total_blackouts,
-        rare_finds: 0,
-        player_marked: false,
-        stat_score: 0,
-        next_gym_score: 0,
-        frames: proof.frames,
-        held_shiny_ids: Vec::new(),
-        status: CandidateStatus::Active,
-    };
-    let fanout_plan = build_layer_plan(
-        "crystal-episode-1",
-        plan_steps.len() as u32,
-        badge_fact,
-        1,
-        vec![candidate],
-        None,
-    )?;
     let fanout_plan_path = directory.join("fanout-plan.json");
-    write_layer_plan(&fanout_plan_path, &fanout_plan)?;
+    let fanout_summary = if let Some(copies) = fanout_copies {
+        use pokebrute::{
+            episode::{
+                FanoutLayerConfig, candidate_from_live_obs, heal_in_azalea, run_fanout_layer,
+            },
+            road::{Memory, Next, Trip, Went},
+            search::SearchDriver,
+            tree,
+            world::WorldGraph,
+        };
+        use std::{
+            sync::{
+                Mutex,
+                atomic::{AtomicUsize, Ordering},
+            },
+            thread,
+        };
+        const HIVE_BADGE: u8 = 0x02;
+        let rom_bytes = std::fs::read(directory.join("game.gb"))?;
+        let graph = WorldGraph::from_crystal_rom(&rom_bytes)?;
+        let starter_name_local = match starter {
+            CrystalStarter::Chikorita => "chikorita",
+            CrystalStarter::Cyndaquil => "cyndaquil",
+            CrystalStarter::Totodile => "totodile",
+        };
+        let hive_fact = SafeFact::Badge {
+            count: 2,
+            name: "hive".into(),
+        };
+        // Reach the Azalea Gym door from a fresh side branch so run-proof.json
+        // stays untouched while N copies fork from the door checkpoint.
+        let door_dir = directory.join("episode-fanout-door");
+        durable::create_dir_all(&door_dir)?;
+        let door_session = session::prepare(&directory.join("game.gb"), None, &door_dir)?;
+        let (door_cp, door_mem, door_frames): (String, Memory, u64) = {
+            let mut dc = Client::spawn_headless(&executable, &door_session, &backend_path)?;
+            let mut dd = WorkerDriver::start(&mut dc)?;
+            let mut dr = Run::new(&mut dd);
+            let mut found = None;
+            let mut trip = Trip::new(Settings::default()).on_hop(|_, hop| {
+                let map = hop
+                    .observation
+                    .location
+                    .as_ref()
+                    .and_then(|l| l.map.as_deref());
+                let has_hive = hop
+                    .observation
+                    .player
+                    .as_ref()
+                    .is_some_and(|p| p.badges & HIVE_BADGE != 0);
+                if map == Some("AZALEA_GYM") && !has_hive {
+                    found = Some(hop.memory.clone());
+                    Ok(Next::Stop)
+                } else {
+                    Ok(Next::GoOn)
+                }
+            });
+            let went = tree::reach_ilex_forest_with_headbutt_with(&mut dr, starter, &mut trip)?;
+            if !matches!(went, Went::Stopped(_)) {
+                return Err("Failed to reach AZALEA_GYM door before Bugsy".into());
+            }
+            drop(trip);
+            let mem = found.ok_or("Stopped at AZALEA_GYM without road memory")?;
+            let cp = dr.checkpoint("azalea-door")?;
+            (cp, mem, dr.frames())
+        };
+        let cfg = FanoutLayerConfig {
+            copies,
+            workers: fanout_workers.min(copies as usize),
+            seed: 1,
+            wait_stride: 1,
+            copy_budget: budget,
+        };
+        let copy_branches = directory.join("episode-fanout-workers");
+        durable::create_dir_all(&copy_branches)?;
+        let outcome = run_fanout_layer(
+            &fanout_plan_path,
+            "crystal-episode-1-fanout",
+            2,
+            hive_fact.clone(),
+            cfg,
+            |idx| format!("azalea-copy-{idx}"),
+            |pending| {
+                let next_pos = AtomicUsize::new(0);
+                let out_cands = Mutex::new(Vec::with_capacity(pending.len()));
+                let door_mem_ref = &door_mem;
+                let door_session_ref = &door_session;
+                let door_cp_ref = &door_cp;
+                let graph_ref = &graph;
+                let copy_branches_ref = &copy_branches;
+                let backend_ref = &backend_path;
+                let exec_ref = &executable;
+                let fact_ref = &hive_fact;
+                thread::scope(|scope| -> Result<()> {
+                    let handles: Vec<_> = (0..cfg.workers)
+                        .map(|w| {
+                            let next_pos = &next_pos;
+                            let out_cands = &out_cands;
+                            scope.spawn(move || -> Result<()> {
+                                let wdir = copy_branches_ref.join(format!("w{w}"));
+                                durable::create_dir_all(&wdir)?;
+                                let (branch_dir, copy_cp) =
+                                    session::branch(door_session_ref, door_cp_ref, &wdir)?;
+                                let mut wc =
+                                    Client::spawn_headless(exec_ref, &branch_dir, backend_ref)?;
+                                let mut wd = WorkerDriver::start(&mut wc)?;
+                                loop {
+                                    let pos = next_pos.fetch_add(1, Ordering::Relaxed);
+                                    let Some(&copy_idx) = pending.get(pos) else {
+                                        break;
+                                    };
+                                    wd.restore(&copy_cp)?;
+                                    let wait = u64::from(copy_idx * cfg.wait_stride);
+                                    if wait > 0 {
+                                        wd.idle(wait)?;
+                                    }
+                                    let start_f = wd.frames();
+                                    let mut wr = Run::new(&mut wd);
+                                    let mut trip =
+                                        Trip::resume(Settings::default(), door_mem_ref.clone())
+                                            .on_hop(|_, hop| {
+                                                let has_hive =
+                                                    hop.observation.player.as_ref().is_some_and(
+                                                        |p| p.badges & HIVE_BADGE != 0,
+                                                    );
+                                                if has_hive {
+                                                    Ok(Next::Stop)
+                                                } else {
+                                                    Ok(Next::GoOn)
+                                                }
+                                            });
+                                    let went = tree::learn_headbutt_with(&mut wr, &mut trip)?;
+                                    drop(trip);
+                                    let obs = match went {
+                                        Went::Arrived(o) | Went::Stopped(o) => o,
+                                    };
+                                    let passed = obs
+                                        .player
+                                        .as_ref()
+                                        .is_some_and(|p| p.badges & HIVE_BADGE != 0);
+                                    let healed_obs = if passed {
+                                        heal_in_azalea(&mut wr, graph_ref, obs)?
+                                    } else {
+                                        obs
+                                    };
+                                    let used = wr.frames().saturating_sub(start_f);
+                                    let cand_cp = wr.checkpoint(&format!("copy-{copy_idx}"))?;
+                                    let cand = candidate_from_live_obs(
+                                        format!("azalea-copy-{copy_idx}"),
+                                        starter_name_local.to_owned(),
+                                        Some(door_cp_ref.clone()),
+                                        cand_cp,
+                                        2,
+                                        fact_ref.clone(),
+                                        &healed_obs,
+                                        wr.losses(),
+                                        door_frames.saturating_add(used),
+                                        passed,
+                                    );
+                                    out_cands
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .push(cand);
+                                }
+                                Ok(())
+                            })
+                        })
+                        .collect();
+                    for handle in handles {
+                        handle.join().map_err(|_| "fan-out worker panicked")??;
+                    }
+                    Ok(())
+                })?;
+                Ok(out_cands.into_inner().unwrap_or_else(|e| e.into_inner()))
+            },
+        )?;
+        serde_json::json!({
+            "copies": copies,
+            "workers": cfg.workers,
+            "resumed": outcome.resumed,
+            "passed_count": outcome.passed_count,
+            "kept_count": outcome.kept_count,
+            "held_count": outcome.held_count,
+            "action": outcome.action,
+            "plan_path": fanout_plan_path.display().to_string(),
+        })
+    } else {
+        let candidate = RunCandidate {
+            id: format!("ep1-{final_name}"),
+            origin_run_id: starter_name.to_owned(),
+            parent_id: None,
+            checkpoint_id: final_cp,
+            layer: plan_steps.len() as u32,
+            fact: badge_fact.clone(),
+            healed: final_healed,
+            standing_still: true,
+            passed: true,
+            losses: total_blackouts,
+            rare_finds: 0,
+            player_marked: false,
+            stat_score: 0,
+            next_gym_score: 0,
+            frames: proof.frames,
+            held_shiny_ids: Vec::new(),
+            status: CandidateStatus::Active,
+        };
+        let fanout_plan = build_layer_plan(
+            "crystal-episode-1",
+            plan_steps.len() as u32,
+            badge_fact,
+            1,
+            vec![candidate],
+            None,
+        )?;
+        write_layer_plan(&fanout_plan_path, &fanout_plan)?;
+        serde_json::Value::Null
+    };
 
     let summary = serde_json::json!({
         "game": Game::Crystal.id(),
@@ -2118,6 +2320,7 @@ fn episode(options: &BTreeMap<String, String>) -> Result<()> {
         },
         "proof_path": proof_path.display().to_string(),
         "fanout_plan_path": fanout_plan_path.display().to_string(),
+        "fanout": fanout_summary,
     });
     out(format_args!("{}", serde_json::to_string_pretty(&summary)?));
     Ok(())
