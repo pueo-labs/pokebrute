@@ -604,7 +604,9 @@ impl LeafGreenSnapshot {
         }
         StoryFacts {
             flags,
-            johto_badges: None,
+            // Single-region Gen 3 sets the unused Johto byte to Some(0) once
+            // badges are read so `total_badges()` reflects all 8 Kanto badges.
+            johto_badges: self.badges.map(|_| 0),
             kanto_badges: self.badges,
             pokegear_flags: None,
             indigo_fly_unlocked: None,

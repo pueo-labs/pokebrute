@@ -348,7 +348,10 @@ pub const LEAFGREEN_CAMPAIGN: &[MilestoneSpec] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::campaign::{referenced_flags, validate_campaign};
+    use crate::{
+        campaign::{MilestoneStatus, evaluate_campaign, referenced_flags, validate_campaign},
+        game::leafgreen_live::decode_leafgreen_snapshot,
+    };
     use std::collections::BTreeSet;
 
     #[test]
@@ -363,5 +366,24 @@ mod tests {
         for flag in used {
             assert!(known.contains(flag), "unknown LeafGreen flag {flag}");
         }
+
+        // Verify LG16 unlocks from LeafGreenSnapshot::to_story_facts() with 8 Kanto badges.
+        let mut snap_bytes = vec![0u8; 0x4_8000];
+        let sb1 = 0x0202_5000u32;
+        let sb2 = 0x0202_9000u32;
+        snap_bytes[0x4_0000 + 0x5008..0x4_0000 + 0x500c].copy_from_slice(&sb1.to_le_bytes());
+        snap_bytes[0x4_0000 + 0x500c..0x4_0000 + 0x5010].copy_from_slice(&sb2.to_le_bytes());
+        let sb1_off = (sb1 - 0x0200_0000) as usize;
+        snap_bytes[sb1_off + 0xfe4] = 0xff;
+        let snap = decode_leafgreen_snapshot(&snap_bytes).unwrap();
+        let mut facts = snap.to_story_facts();
+        for &(name, _) in LEAFGREEN_FLAG_IDS {
+            facts.flags.insert(name.to_owned(), name != "game_cleared");
+        }
+        let eval = evaluate_campaign(LEAFGREEN_CAMPAIGN, &facts);
+        assert_eq!(eval.total_badges, Some(8));
+        assert_eq!(eval.statuses["LG15"], MilestoneStatus::Done);
+        // LG16 uses KantoBadge(0xff) so it is already Done with all 8 badges.
+        assert_eq!(eval.statuses["LG16"], MilestoneStatus::Done);
     }
 }

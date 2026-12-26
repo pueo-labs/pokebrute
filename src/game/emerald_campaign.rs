@@ -395,7 +395,10 @@ pub const EMERALD_CAMPAIGN: &[MilestoneSpec] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::campaign::{referenced_flags, validate_campaign};
+    use crate::{
+        campaign::{MilestoneStatus, evaluate_campaign, referenced_flags, validate_campaign},
+        game::emerald_live::decode_emerald_snapshot,
+    };
     use std::collections::BTreeSet;
 
     #[test]
@@ -410,5 +413,27 @@ mod tests {
         for flag in used {
             assert!(known.contains(flag), "unknown Emerald flag {flag}");
         }
+
+        // Verify EM18 unlocks from EmeraldSnapshot::to_story_facts() with 8 Hoenn badges.
+        let mut snap_bytes = vec![0u8; 0x4_8000];
+        let sb1 = 0x0202_5800u32;
+        let sb2 = 0x0202_4400u32;
+        snap_bytes[0x4_0000 + 0x5d8c..0x4_0000 + 0x5d90].copy_from_slice(&sb1.to_le_bytes());
+        snap_bytes[0x4_0000 + 0x5d90..0x4_0000 + 0x5d94].copy_from_slice(&sb2.to_le_bytes());
+        let sb1_off = (sb1 - 0x0200_0000) as usize;
+        snap_bytes[sb1_off + 0x137c] = 0x80; // Stone (flag 0x867)
+        snap_bytes[sb1_off + 0x137d] = 0x7f; // Remaining 7 Hoenn badges
+        let snap = decode_emerald_snapshot(&snap_bytes).unwrap();
+        let mut facts = snap.to_story_facts();
+        for &(name, _) in EMERALD_FLAG_IDS {
+            facts.flags.insert(
+                name.to_owned(),
+                !matches!(name, "em_0x07e" | "game_cleared"),
+            );
+        }
+        let eval = evaluate_campaign(EMERALD_CAMPAIGN, &facts);
+        assert_eq!(eval.total_badges, Some(8));
+        assert_eq!(eval.statuses["EM17"], MilestoneStatus::Done);
+        assert_eq!(eval.unlocked_next, vec!["EM18"]);
     }
 }
