@@ -549,7 +549,7 @@ fn teach(driver: &mut impl Driver, item: &str, move_id: u8) -> Result<Observatio
             }
             Teach::Open => driver.run(&[
                 Segment {
-                    keys: START,
+                    keys: u16::from(START),
                     frames: 4,
                 },
                 Segment {
@@ -571,7 +571,10 @@ fn teach(driver: &mut impl Driver, item: &str, move_id: u8) -> Result<Observatio
                 }
                 let was = marked_row(&observation);
                 let mut next = driver.run(&[
-                    Segment { keys, frames: 4 },
+                    Segment {
+                        keys: u16::from(keys),
+                        frames: 4,
+                    },
                     Segment {
                         keys: 0,
                         frames: 20,

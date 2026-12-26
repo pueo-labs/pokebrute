@@ -169,7 +169,8 @@ pub fn describe(
 
 impl Machine for Runtime {
     fn run(&mut self, keys: &[u8]) -> Result<()> {
-        Runtime::run(self, keys, false).map(|_| ())
+        let wide: Vec<u16> = keys.iter().map(|&key| u16::from(key)).collect();
+        Runtime::run(self, &wide, false).map(|_| ())
     }
 
     fn memory(&mut self) -> Result<Vec<u8>> {
@@ -187,7 +188,8 @@ impl Machine for Runtime {
 
 impl ReplayMachine for Runtime {
     fn run_frames(&mut self, keys: &[u8], video: bool) -> Result<Option<Vec<u8>>> {
-        Runtime::run(self, keys, video)
+        let wide: Vec<u16> = keys.iter().map(|&key| u16::from(key)).collect();
+        Runtime::run(self, &wide, video)
     }
 
     fn configure_audio(&mut self, rate: u32) -> Result<()> {

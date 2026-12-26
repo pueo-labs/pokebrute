@@ -78,7 +78,10 @@ static void quiet_log(struct mLogger* logger, int category, enum mLogLevel level
 }
 static struct mLogger logger = { .log = quiet_log };
 
-PB_API unsigned pb_abi_version(void) { return 6; }
+#define PB_KEY_MASK 0x03FFu
+#define PB_GB_KEY_MASK 0x00FFu
+
+PB_API unsigned pb_abi_version(void) { return 7; }
 
 PB_API void pb_destroy(struct pb_runtime* runtime) {
     if (!runtime) return;
@@ -193,15 +196,21 @@ PB_API struct pb_runtime* pb_create(const unsigned char* rom, size_t rom_size,
     return runtime;
 }
 
-/* Run up to PB_MAX_FRAMES frames with one key mask per frame. A null RGBA
- * pointer skips pixel conversion; emulation is identical either way. */
-PB_API int pb_run(struct pb_runtime* runtime, const unsigned char* keys, unsigned frames,
+/* Run up to PB_MAX_FRAMES frames with one key mask per frame (A=0..Down=7,
+ * R=8, L=9). A null RGBA pointer skips pixel conversion; emulation is
+ * identical either way. */
+PB_API int pb_run(struct pb_runtime* runtime, const uint16_t* keys, unsigned frames,
                   unsigned char* rgba, size_t length) {
     if (!runtime || !keys || frames == 0 || frames > PB_MAX_FRAMES) return 0;
     const size_t pixels = (size_t)runtime->platform->width * runtime->platform->height;
     if (rgba && (runtime->headless || length != pixels * 4)) return 0;
     for (unsigned frame = 0; frame < frames; ++frame) {
-        runtime->core->setKeys(runtime->core, keys[frame]);
+        if (keys[frame] & ~PB_KEY_MASK) return 0;
+    }
+    const uint16_t active_mask =
+        runtime->platform->id == mPLATFORM_GBA ? PB_KEY_MASK : PB_GB_KEY_MASK;
+    for (unsigned frame = 0; frame < frames; ++frame) {
+        runtime->core->setKeys(runtime->core, keys[frame] & active_mask);
         runtime->core->runFrame(runtime->core);
         if (runtime->audio_enabled) collect_audio(runtime);
         else drain_audio(runtime);

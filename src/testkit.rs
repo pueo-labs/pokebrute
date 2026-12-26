@@ -142,7 +142,7 @@ impl Driver for Script {
         for segment in segments {
             self.frames += u64::from(segment.frames);
             if segment.keys != 0 {
-                self.presses.push(segment.keys);
+                self.presses.push(u8::try_from(segment.keys).unwrap());
             }
         }
         Ok(self.next.pop_front().unwrap_or_else(|| self.rest.clone()))

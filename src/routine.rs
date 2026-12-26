@@ -357,7 +357,10 @@ pub fn not_published(before: u64) -> String {
 
 fn press(keys: u8, hold: u16, wait: u16) -> Vec<Segment> {
     vec![
-        Segment { keys, frames: hold },
+        Segment {
+            keys: u16::from(keys),
+            frames: hold,
+        },
         Segment {
             keys: 0,
             frames: wait,
@@ -1873,7 +1876,7 @@ mod tests {
             mon(16, [0x12, 0x34], 10),
             &["▶YES", "NO", "Will A", "change POKéMON?"],
         );
-        assert_eq!(battle_input(&asked)[0].keys, B);
+        assert_eq!(battle_input(&asked)[0].keys, u16::from(B));
         // After a faint the list is read: a fainted row and an Egg row are
         // passed over, and a row with HP left is sent out.
         assert_eq!(row_hp("▶  QUILAVA     0/ 45"), Some(0));
@@ -1889,16 +1892,16 @@ mod tests {
             );
             battle_input(&shown)[0].keys
         };
-        assert_eq!(list("▶  QUILAVA     0/ 45"), DOWN);
-        assert_eq!(list("▶  EGG"), DOWN);
-        assert_eq!(list("▶  PIDGEY     15/ 15"), A);
+        assert_eq!(list("▶  QUILAVA     0/ 45"), u16::from(DOWN));
+        assert_eq!(list("▶  EGG"), u16::from(DOWN));
+        assert_eq!(list("▶  PIDGEY     15/ 15"), u16::from(A));
         // The same cursor under any other text is not that question.
         let other = battle(
             &base,
             mon(16, [0x12, 0x34], 10),
             &["▶YES", "NO", "Give up?"],
         );
-        assert_eq!(battle_input(&other)[0].keys, A);
+        assert_eq!(battle_input(&other)[0].keys, u16::from(A));
     }
 
     #[test]
@@ -2132,7 +2135,7 @@ mod tests {
                     &[]
                 )[0]
                 .keys,
-                A
+                u16::from(A)
             );
             state.observe(&text);
             assert_eq!(state.drops_used(), expected);
@@ -2615,7 +2618,7 @@ mod tests {
                 PROTECTED_HM_MOVES,
             )[0]
             .keys,
-            B
+            u16::from(B)
         );
         assert!(pack_state.pending_item.is_none());
         assert!(pack_state.failed_items.contains(&ITEM_AWAKENING));
@@ -2652,7 +2655,7 @@ mod tests {
                 PROTECTED_HM_MOVES,
             )[0]
             .keys,
-            A
+            u16::from(A)
         );
         let mut target_prompt = obs.clone();
         target_prompt.screen_text = Some(vec!["Use on which PKMN?".into()]);
@@ -2669,7 +2672,7 @@ mod tests {
                 PROTECTED_HM_MOVES,
             )[0]
             .keys,
-            A
+            u16::from(A)
         );
         assert!(use_state.pending_item.unwrap().selected);
         let mut back_on_pack = obs.clone();
@@ -2721,7 +2724,7 @@ mod tests {
                 PROTECTED_HM_MOVES,
             )[0]
             .keys,
-            LEFT
+            u16::from(LEFT)
         );
 
         // When no item/switch applies, `▶PACK` moves UP and `PACK   ▶RUN` moves LEFT to `▶FIGHT`.
@@ -2740,7 +2743,7 @@ mod tests {
                 PROTECTED_HM_MOVES,
             )[0]
             .keys,
-            UP
+            u16::from(UP)
         );
         let mut on_run = obs.clone();
         on_run.menu = Some(Menu {
@@ -2756,7 +2759,7 @@ mod tests {
                 PROTECTED_HM_MOVES,
             )[0]
             .keys,
-            LEFT
+            u16::from(LEFT)
         );
     }
 }

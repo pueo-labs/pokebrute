@@ -75,7 +75,10 @@ fn press(
 ) -> pokebrute::observation::Observation {
     driver
         .run(&[
-            Segment { keys, frames: hold },
+            Segment {
+                keys: u16::from(keys),
+                frames: hold,
+            },
             Segment {
                 keys: 0,
                 frames: wait,

@@ -146,8 +146,8 @@ Requirements: [PLAT-01](docs/specification.md#plat-01-native-desktop-application
 
 **Current evidence:**
 - The Windows Rust build identifies the exact Yellow ROM, creates isolated sessions, and boots mGBA 0.10.5 in a child process.
-- Native bridge ABI 6 provides input schedules, side-effect-free memory reads, raw state checkpoints, and audio capture. It maps only explicit mGBA defaults, so a user's installed mGBA configuration cannot change emulation. <!-- current:abi -->
-- Worker protocol 7 carries schedules, checkpoints, and memory and audio payloads. <!-- current:protocol -->
+- Native bridge ABI 7 provides input schedules (including GBA L and R buttons), side-effect-free memory reads, raw state checkpoints, and audio capture. It maps only explicit mGBA defaults, so a user's installed mGBA configuration cannot change emulation. <!-- current:abi -->
+- Worker protocol 8 carries schedules (10-bit button masks matching mGBA bit order), checkpoints, and memory and audio payloads. <!-- current:protocol -->
 - Real frames reach Slint, stale and paused actions are rejected, and exported SRAM passes checksum and party checks.
 - The dependency graph is recorded, and CI enforces cargo-deny.
 - The runtime is decided (see [runtime decision](#runtime-decision)).

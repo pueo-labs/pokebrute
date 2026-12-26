@@ -310,7 +310,7 @@ fn leave_map_with(
         }
         observation = driver.run(&[
             Segment {
-                keys: direction,
+                keys: u16::from(direction),
                 frames: 16,
             },
             Segment { keys: 0, frames: 2 },
@@ -348,13 +348,16 @@ pub fn heal_at_home(driver: &mut impl Driver) -> Result<Walked> {
     )?);
     driver.run(&[
         Segment {
-            keys: UP,
+            keys: u16::from(UP),
             frames: 3,
         },
         Segment { keys: 0, frames: 8 },
     ])?;
     driver.run(&[
-        Segment { keys: A, frames: 4 },
+        Segment {
+            keys: u16::from(A),
+            frames: 4,
+        },
         Segment {
             keys: 0,
             frames: 16,
@@ -568,7 +571,7 @@ fn play<D: Driver>(
                     // opening text and chooses nothing.
                     observation = driver.run(&[
                         Segment {
-                            keys: routine::B,
+                            keys: u16::from(routine::B),
                             frames: 4,
                         },
                         Segment {
@@ -722,7 +725,7 @@ fn play<D: Driver>(
                 blind = 0;
                 observation = driver.run(&[
                     Segment {
-                        keys: direction,
+                        keys: u16::from(direction),
                         frames: 16,
                     },
                     Segment { keys: 0, frames: 2 },
@@ -730,7 +733,10 @@ fn play<D: Driver>(
             }
             Scene::TextOrMenu => {
                 observation = driver.run(&[
-                    Segment { keys: A, frames: 4 },
+                    Segment {
+                        keys: u16::from(A),
+                        frames: 4,
+                    },
                     Segment {
                         keys: 0,
                         frames: 12,

@@ -127,7 +127,7 @@ fn pack_segments(keys: &[u8]) -> Vec<Segment> {
             count += 1;
         }
         out.push(Segment {
-            keys: key,
+            keys: u16::from(key),
             frames: count as u16,
         });
         idx += count;

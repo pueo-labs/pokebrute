@@ -2,11 +2,11 @@ use crate::runtime::Runtime;
 use pokebrute::{
     Result,
     control::{Control, Owner},
-    game::{self, observe::SNAPSHOT_BYTES},
+    game::{self, Platform, observe::SNAPSHOT_BYTES},
     probe,
     protocol::{
-        Command, Header, MAX_AUDIO_FRAMES, Reply, Segment, VERSION, write_ended, write_publishing,
-        write_reply,
+        Command, GB_KEY_MASK, Header, KEY_MASK, MAX_AUDIO_FRAMES, Reply, Segment, VERSION,
+        write_ended, write_publishing, write_reply,
     },
     session::{
         Session,
@@ -21,7 +21,7 @@ use std::{
 
 pub(crate) trait CoreRuntime {
     fn engine(&self) -> &str;
-    fn run(&mut self, keys: &[u8], video: bool) -> Result<Option<Vec<u8>>>;
+    fn run(&mut self, keys: &[u16], video: bool) -> Result<Option<Vec<u8>>>;
     fn configure_audio(&mut self, rate: u32) -> Result<()>;
     fn read_audio(&mut self, max_frames: usize) -> Vec<i16>;
     fn read_memory(&mut self) -> Result<Vec<u8>>;
@@ -35,7 +35,7 @@ impl CoreRuntime for Runtime {
     fn engine(&self) -> &str {
         self.engine()
     }
-    fn run(&mut self, keys: &[u8], video: bool) -> Result<Option<Vec<u8>>> {
+    fn run(&mut self, keys: &[u16], video: bool) -> Result<Option<Vec<u8>>> {
         self.run(keys, video)
     }
     fn configure_audio(&mut self, rate: u32) -> Result<()> {
@@ -164,10 +164,14 @@ impl<R: CoreRuntime> Worker<R> {
         out: &mut Outcome,
     ) -> Result<()> {
         let total = Command::schedule_frames(segments)? as usize;
+        let active_mask = match self.session.game.platform() {
+            Platform::GameBoyAdvance => KEY_MASK,
+            Platform::GameBoy => GB_KEY_MASK,
+        };
         let mut keys = Vec::with_capacity(total);
         for segment in segments {
             // Opposing directions cannot be pressed together on hardware.
-            let mut mask = segment.keys;
+            let mut mask = segment.keys & active_mask;
             if mask & 48 == 48 {
                 mask &= !48;
             }
@@ -264,6 +268,8 @@ impl<R: CoreRuntime> Worker<R> {
                     out.error = Some(
                         "Rejected stale authority, paused state, or excessive frame budget".into(),
                     );
+                } else if keys & !KEY_MASK != 0 {
+                    out.error = Some("Rejected unsupported button bits".into());
                 } else {
                     let segment = Segment {
                         keys,
@@ -632,12 +638,12 @@ impl ProbeWorker {
     fn run_frames(
         &mut self,
         frames: usize,
-        keys: u8,
+        keys: u16,
         video: bool,
         observe: bool,
         out: &mut Outcome,
     ) -> Result<()> {
-        let keys = vec![keys; frames];
+        let keys = vec![keys & GB_KEY_MASK; frames];
         let previous = if observe && frames >= 2 {
             self.runtime.run(&keys[..frames - 1], false)?;
             let memory = self.runtime.read_memory()?;
@@ -681,6 +687,8 @@ impl ProbeWorker {
                     out.error = Some(
                         "Rejected stale authority, paused state, or excessive frame budget".into(),
                     );
+                } else if keys & !KEY_MASK != 0 {
+                    out.error = Some("Rejected unsupported button bits".into());
                 } else {
                     self.run_frames(frames as usize, keys, true, false, out)?;
                 }
@@ -817,7 +825,7 @@ impl CoreRuntime for MockRuntime {
     fn engine(&self) -> &str {
         &self.engine
     }
-    fn run(&mut self, _keys: &[u8], video: bool) -> Result<Option<Vec<u8>>> {
+    fn run(&mut self, _keys: &[u16], video: bool) -> Result<Option<Vec<u8>>> {
         Ok(video.then(|| vec![0; pokebrute::protocol::FRAME_BYTES]))
     }
     fn configure_audio(&mut self, _rate: u32) -> Result<()> {
@@ -1504,6 +1512,115 @@ mod tests {
             )
             .unwrap();
         assert_eq!(out.error.as_deref(), Some("No mark to rewind to"));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rejects_unsupported_button_bits_and_masks_shoulder_keys_on_game_boy() {
+        struct RecordingRuntime {
+            seen: Vec<u16>,
+            save: Vec<u8>,
+        }
+        impl CoreRuntime for RecordingRuntime {
+            fn engine(&self) -> &str {
+                "test-engine-v1"
+            }
+            fn run(&mut self, keys: &[u16], video: bool) -> Result<Option<Vec<u8>>> {
+                self.seen.extend_from_slice(keys);
+                Ok(video.then(|| vec![0; pokebrute::protocol::FRAME_BYTES]))
+            }
+            fn configure_audio(&mut self, _rate: u32) -> Result<()> {
+                Ok(())
+            }
+            fn read_audio(&mut self, _max_frames: usize) -> Vec<i16> {
+                Vec::new()
+            }
+            fn read_memory(&mut self) -> Result<Vec<u8>> {
+                Ok(vec![0; SNAPSHOT_BYTES])
+            }
+            fn title_byte(&mut self) -> u8 {
+                b'P'
+            }
+            fn save(&mut self) -> Result<Vec<u8>> {
+                Ok(self.save.clone())
+            }
+            fn save_state(&mut self) -> Result<Vec<u8>> {
+                Ok(vec![0; Platform::GameBoy.state_bytes()])
+            }
+            fn load_state(&mut self, _state: &[u8], _save: &[u8]) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = test_dir("buttons");
+        let session = Session::mock(&dir).unwrap();
+        let runtime = RecordingRuntime {
+            seen: Vec::new(),
+            save: game::make_valid_yellow_save(),
+        };
+        let mut worker = Worker::new(session, runtime, true);
+        let epoch = worker.control.transition(Owner::Agent);
+
+        let mut out = Outcome::default();
+        worker
+            .handle(
+                Command::Step {
+                    frames: 1,
+                    keys: 1 << 10,
+                    epoch,
+                    owner: Owner::Agent,
+                },
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(
+            out.error.as_deref(),
+            Some("Rejected unsupported button bits")
+        );
+        assert!(worker.runtime.seen.is_empty());
+
+        out = Outcome::default();
+        worker
+            .handle(
+                Command::Run {
+                    segments: vec![Segment {
+                        keys: 1 << 10,
+                        frames: 1,
+                    }],
+                    epoch,
+                    owner: Owner::Agent,
+                    video: false,
+                    observe: false,
+                },
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(
+            out.error.as_deref(),
+            Some("Input schedule contains unsupported button bits")
+        );
+        assert!(worker.runtime.seen.is_empty());
+
+        // On Game Boy, L (512) and R (256) are masked off while A (1) passes through.
+        out = Outcome::default();
+        worker
+            .handle(
+                Command::Run {
+                    segments: vec![Segment {
+                        keys: pokebrute::protocol::KEY_L | pokebrute::protocol::KEY_R | 1,
+                        frames: 2,
+                    }],
+                    epoch,
+                    owner: Owner::Agent,
+                    video: false,
+                    observe: false,
+                },
+                &mut out,
+            )
+            .unwrap();
+        assert!(out.error.is_none());
+        assert_eq!(worker.runtime.seen, vec![1, 1]);
 
         let _ = fs::remove_dir_all(dir);
     }

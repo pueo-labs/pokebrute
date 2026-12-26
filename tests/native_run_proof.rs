@@ -98,11 +98,11 @@ fn segments_from_keys(keys: &[u8]) -> Vec<Segment> {
             Some(Segment {
                 keys: prev,
                 frames: count,
-            }) if *prev == key && *count < u16::MAX => {
+            }) if *prev == u16::from(key) && *count < u16::MAX => {
                 *count += 1;
             }
             _ => segments.push(Segment {
-                keys: key,
+                keys: u16::from(key),
                 frames: 1,
             }),
         }

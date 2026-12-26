@@ -578,7 +578,7 @@ fn route_to_ball(driver: &mut impl Driver, ball_x: u8) -> Result<Observation> {
     routine::navigate_to(driver, routine::OAKS_LAB, ball_x, 4, 3000)?;
     let observation = driver.run(&[
         Segment {
-            keys: UP,
+            keys: u16::from(UP),
             frames: 3,
         },
         Segment {
@@ -733,7 +733,13 @@ fn place(observation: &Observation) -> Option<(u8, u8, u8)> {
 /// One step. Crystal's first press in a direction only turns, so the caller
 /// repeats the step until the map changes or the attempt limit is hit.
 fn step(driver: &mut impl Driver, keys: u8) -> Result<Observation> {
-    driver.run(&[Segment { keys, frames: 16 }, Segment { keys: 0, frames: 8 }])
+    driver.run(&[
+        Segment {
+            keys: u16::from(keys),
+            frames: 16,
+        },
+        Segment { keys: 0, frames: 8 },
+    ])
 }
 
 /// Tap a direction and let the resulting turn or step finish.
@@ -743,7 +749,10 @@ fn step(driver: &mut impl Driver, keys: u8) -> Result<Observation> {
 /// coordinates move, so the tap is short and the rest of the wait is idle.
 fn tap(driver: &mut impl Driver, keys: u8) -> Result<Observation> {
     driver.run(&[
-        Segment { keys, frames: 4 },
+        Segment {
+            keys: u16::from(keys),
+            frames: 4,
+        },
         Segment {
             keys: 0,
             frames: 32,
@@ -921,7 +930,7 @@ fn to_starter_prompt(
     routine::navigate_to(driver, ELMS_LAB, starter.ball_x(), 4, 6000)?;
     driver.run(&[
         Segment {
-            keys: UP,
+            keys: u16::from(UP),
             frames: 3,
         },
         Segment {
@@ -1013,7 +1022,10 @@ fn dismiss_until_overworld(driver: &mut impl Driver, budget: u64) -> Result<Obse
             continue;
         }
         observation = driver.run(&[
-            Segment { keys: B, frames: 4 },
+            Segment {
+                keys: u16::from(B),
+                frames: 4,
+            },
             Segment {
                 keys: 0,
                 frames: 12,
@@ -1297,7 +1309,10 @@ pub(crate) fn reach_route_29_from<D: Driver>(
 /// One press and release: 16 frames.
 fn press(keys: u8) -> [Segment; 2] {
     [
-        Segment { keys, frames: 4 },
+        Segment {
+            keys: u16::from(keys),
+            frames: 4,
+        },
         Segment {
             keys: 0,
             frames: 12,
@@ -1438,7 +1453,7 @@ fn text_schedule(mut frame: u32, count: u32) -> Vec<Segment> {
         };
         let frames = left.min(end - frame);
         segments.push(Segment {
-            keys,
+            keys: u16::from(keys),
             frames: u16::try_from(frames).unwrap_or(16),
         });
         frame += frames;
@@ -2626,7 +2641,10 @@ pub fn save_in_game(driver: &mut impl Driver) -> Result<Observation> {
         // B advances text and answers NO to nickname and other prompts; A
         // could open the naming keyboard or accept an unwanted offer.
         observation = driver.run(&[
-            Segment { keys: B, frames: 4 },
+            Segment {
+                keys: u16::from(B),
+                frames: 4,
+            },
             Segment {
                 keys: 0,
                 frames: 12,
@@ -2639,7 +2657,7 @@ pub fn save_in_game(driver: &mut impl Driver) -> Result<Observation> {
     }
     observation = driver.run(&[
         Segment {
-            keys: START,
+            keys: u16::from(START),
             frames: 4,
         },
         Segment {
@@ -2653,7 +2671,7 @@ pub fn save_in_game(driver: &mut impl Driver) -> Result<Observation> {
         }
         observation = driver.run(&[
             Segment {
-                keys: DOWN,
+                keys: u16::from(DOWN),
                 frames: 4,
             },
             Segment {
@@ -2667,7 +2685,10 @@ pub fn save_in_game(driver: &mut impl Driver) -> Result<Observation> {
     }
     // Select SAVE, wait for the YES/NO prompt, and confirm YES (the default).
     observation = driver.run(&[
-        Segment { keys: A, frames: 4 },
+        Segment {
+            keys: u16::from(A),
+            frames: 4,
+        },
         Segment {
             keys: 0,
             frames: 16,
@@ -2685,7 +2706,10 @@ pub fn save_in_game(driver: &mut impl Driver) -> Result<Observation> {
         }
     }
     observation = driver.run(&[
-        Segment { keys: A, frames: 4 },
+        Segment {
+            keys: u16::from(A),
+            frames: 4,
+        },
         Segment {
             keys: 0,
             frames: 30,
@@ -2706,7 +2730,10 @@ pub fn save_in_game(driver: &mut impl Driver) -> Result<Observation> {
                 .is_some_and(|lines| lines.iter().any(|line| line.ends_with('▼')));
         let keys = if waiting { A } else { 0 };
         observation = driver.run(&[
-            Segment { keys, frames: 4 },
+            Segment {
+                keys: u16::from(keys),
+                frames: 4,
+            },
             Segment {
                 keys: 0,
                 frames: 26,
@@ -2719,7 +2746,10 @@ pub fn save_in_game(driver: &mut impl Driver) -> Result<Observation> {
     }
     // Dismiss the confirmation and let SRAM writes settle.
     driver.run(&[
-        Segment { keys: A, frames: 4 },
+        Segment {
+            keys: u16::from(A),
+            frames: 4,
+        },
         Segment {
             keys: 0,
             frames: 120,
@@ -2814,7 +2844,7 @@ mod tests {
             assert!(Command::schedule_frames(segments).is_ok(), "{segments:?}");
             for segment in segments {
                 self.keys.extend(std::iter::repeat_n(
-                    segment.keys,
+                    u8::try_from(segment.keys).unwrap(),
                     usize::from(segment.frames),
                 ));
             }
@@ -2836,7 +2866,9 @@ mod tests {
         let keys = |segments: &[Segment]| -> Vec<u8> {
             segments
                 .iter()
-                .flat_map(|s| std::iter::repeat_n(s.keys, usize::from(s.frames)))
+                .flat_map(|s| {
+                    std::iter::repeat_n(u8::try_from(s.keys).unwrap(), usize::from(s.frames))
+                })
                 .collect()
         };
         let presses: Vec<Segment> = (0..4).flat_map(|_| press(B)).collect();
@@ -2997,8 +3029,8 @@ mod tests {
                 let talk = &mut self.talk;
                 if segment.keys != 0 {
                     if talk.rolled.is_some() {
-                        talk.stuck |= segment.keys == A;
-                    } else if talk.presses > 0 || segment.keys == A {
+                        talk.stuck |= segment.keys == u16::from(A);
+                    } else if talk.presses > 0 || segment.keys == u16::from(A) {
                         talk.presses += 1;
                         if talk.presses == 10 {
                             let bytes = (talk.now * 40_503).to_le_bytes();
@@ -3679,7 +3711,7 @@ mod tests {
             for segment in segments {
                 self.frames += u64::from(segment.frames);
                 if segment.keys != 0 {
-                    self.apply(segment.keys);
+                    self.apply(u8::try_from(segment.keys).unwrap());
                 }
             }
             Ok(self.observe())

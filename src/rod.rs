@@ -659,7 +659,7 @@ pub fn register_rod(driver: &mut impl Driver) -> Result<Observation> {
             }
             Register::Open => driver.run(&[
                 Segment {
-                    keys: START,
+                    keys: u16::from(START),
                     frames: 4,
                 },
                 Segment {
@@ -670,7 +670,10 @@ pub fn register_rod(driver: &mut impl Driver) -> Result<Observation> {
             Register::Press(keys) => {
                 let was = marked_row(&observation);
                 let mut next = driver.run(&[
-                    Segment { keys, frames: 4 },
+                    Segment {
+                        keys: u16::from(keys),
+                        frames: 4,
+                    },
                     Segment {
                         keys: 0,
                         frames: 20,
@@ -1124,8 +1127,8 @@ mod tests {
                 for segment in segments {
                     self.frames += 60 * u64::from(segment.frames);
                     match segment.keys {
-                        RIGHT => self.step = 1,
-                        LEFT => self.step = 0,
+                        k if k == u16::from(RIGHT) => self.step = 1,
+                        k if k == u16::from(LEFT) => self.step = 0,
                         _ => {}
                     }
                 }

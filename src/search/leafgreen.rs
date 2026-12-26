@@ -354,7 +354,10 @@ fn holds(driver: &impl SearchDriver, starter: &Starter) -> Result<()> {
 /// memory is read from two.
 fn press(driver: &mut impl SearchDriver, keys: u8, hold: u16, wait: u16) -> Result<()> {
     driver.play(&[
-        Segment { keys, frames: hold },
+        Segment {
+            keys: u16::from(keys),
+            frames: hold,
+        },
         Segment {
             keys: 0,
             frames: wait,
@@ -416,7 +419,10 @@ fn walk(driver: &mut impl SearchDriver, keys: u8, map: (u8, u8), x: i16, y: i16)
         let walking = ram.control() && ram.place().is_some_and(|place| place.map == map);
         let what = format!("could not walk to {x},{y}");
         need(driver, walking && driver.frames() < limit, &what)?;
-        driver.play(&[Segment { keys, frames: 2 }])?;
+        driver.play(&[Segment {
+            keys: u16::from(keys),
+            frames: 2,
+        }])?;
     }
     settle(driver)
 }
@@ -425,7 +431,10 @@ fn walk(driver: &mut impl SearchDriver, keys: u8, map: (u8, u8), x: i16, y: i16)
 fn leave(driver: &mut impl SearchDriver, keys: u8, to: (u8, u8)) -> Result<()> {
     let arrived = |ram: Ram| ram.place().is_some_and(|place| place.map == to);
     until(driver, 600, "the way out did not open", arrived, |driver| {
-        driver.play(&[Segment { keys, frames: 2 }])
+        driver.play(&[Segment {
+            keys: u16::from(keys),
+            frames: 2,
+        }])
     })?;
     settle(driver)
 }
@@ -508,7 +517,7 @@ fn play_to_last_box(driver: &mut impl SearchDriver, starter: KantoStarter) -> Re
         stopped,
         |driver| {
             driver.play(&[Segment {
-                keys: UP,
+                keys: u16::from(UP),
                 frames: 2,
             }])
         },
@@ -888,9 +897,9 @@ mod tests {
 
         fn play(&mut self, segments: &[Segment]) -> Result<()> {
             for segment in segments {
-                self.held.push(segment.keys);
+                self.held.push(u8::try_from(segment.keys).unwrap());
                 self.frames += u64::from(segment.frames);
-                if segment.keys == A {
+                if segment.keys == u16::from(A) {
                     (self.on_a)(&mut self.memory);
                 }
             }

@@ -94,7 +94,10 @@ fn blank_cartridge(root: &Path) -> PathBuf {
 
 fn press(keys: u8, hold: u16, wait: u16) -> Vec<Segment> {
     vec![
-        Segment { keys, frames: hold },
+        Segment {
+            keys: u16::from(keys),
+            frames: hold,
+        },
         Segment {
             keys: 0,
             frames: wait,
