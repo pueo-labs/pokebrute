@@ -572,7 +572,11 @@ impl WorldGraph {
                     from, direction, ..
                 } => {
                     for warp in &node.warps {
-                        if (warp.x, warp.y) != (loc.x, loc.y) {
+                        let skip_floor_dropin = capabilities
+                            .blocked_warps
+                            .contains(&(here, (warp.x, warp.y)))
+                            && node.tile_at(warp.x, warp.y) == Some(TileKind::Floor);
+                        if (warp.x, warp.y) != (loc.x, loc.y) && !skip_floor_dropin {
                             avoid_tiles.push((warp.x, warp.y));
                         }
                     }
@@ -590,7 +594,14 @@ impl WorldGraph {
                     ..
                 } => {
                     for warp in &node.warps {
-                        if (warp.x, warp.y) != (wx, wy) && (warp.x, warp.y) != (loc.x, loc.y) {
+                        let skip_floor_dropin = capabilities
+                            .blocked_warps
+                            .contains(&(here, (warp.x, warp.y)))
+                            && node.tile_at(warp.x, warp.y) == Some(TileKind::Floor);
+                        if (warp.x, warp.y) != (wx, wy)
+                            && (warp.x, warp.y) != (loc.x, loc.y)
+                            && !skip_floor_dropin
+                        {
                             avoid_tiles.push((warp.x, warp.y));
                         }
                     }
@@ -854,10 +865,24 @@ impl WorldGraph {
                         continue;
                     }
                     if let Some(warp) = node.warp_at(nx, ny) {
-                        self.enqueue_warp(&mut search, (state, cost), node, warp, to, capabilities);
-                        // Stepping onto a warp tile triggers the warp instead of
-                        // walking past it on the same map.
-                        continue;
+                        let blocked_floor_warp =
+                            capabilities.blocked_warps.contains(&(mk, (nx, ny)))
+                                && classify_collision(next_raw) == TileKind::Floor;
+                        if !blocked_floor_warp {
+                            self.enqueue_warp(
+                                &mut search,
+                                (state, cost),
+                                node,
+                                warp,
+                                to,
+                                capabilities,
+                            );
+                            // Stepping onto an active warp tile triggers the warp
+                            // instead of walking past it on the same map.
+                            continue;
+                        }
+                        // Blocked warps on plain floor (such as Burned Tower
+                        // B1F drop-in landings) can still be walked across.
                     }
                     let next_state = (mk, nx, ny);
                     let next_cost = cost + 1;
