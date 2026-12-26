@@ -33,11 +33,14 @@ pub mod replay;
 pub mod road;
 pub mod rod;
 pub mod routine;
+pub mod run_proof;
 pub mod search;
 pub mod session;
+pub mod shiny_hold;
 pub mod skill;
 pub mod stats;
 pub mod story;
+pub mod stuck;
 pub mod takeover;
 #[cfg(test)]
 mod testkit;
