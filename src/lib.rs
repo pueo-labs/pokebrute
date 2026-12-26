@@ -12,6 +12,7 @@ pub mod client;
 pub mod control;
 pub mod egg;
 pub mod errand;
+pub mod eval;
 pub mod game;
 pub mod grind;
 pub mod handoff;
