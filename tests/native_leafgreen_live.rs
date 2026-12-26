@@ -80,11 +80,15 @@ fn reads_live_leafgreen_save_blocks_across_frames() {
 
     let mut driver = WorkerDriver::start(&mut client).unwrap();
 
-    // Advance past boot/title into the loaded overworld.
-    for _ in 0..40 {
+    // Advance past boot/title and LeafGreen's Quest Log recap until live player control returns.
+    for step in 0..80 {
+        let key = if step < 20 { 1 } else { 2 }; // A through title/continue, B to skip Quest Log.
         driver
             .play(&[
-                Segment { keys: 1, frames: 4 },
+                Segment {
+                    keys: key,
+                    frames: 4,
+                },
                 Segment {
                     keys: 0,
                     frames: 24,
@@ -92,6 +96,7 @@ fn reads_live_leafgreen_save_blocks_across_frames() {
             ])
             .unwrap();
         if let Some(snap) = decode_leafgreen_snapshot(driver.memory())
+            && snap.control
             && snap.in_overworld
             && snap.place.is_some()
         {
@@ -165,5 +170,15 @@ fn reads_live_leafgreen_save_blocks_across_frames() {
     assert!(single.save_block_1.is_some(), "SaveBlock1 pointer unread");
     assert!(single.save_block_2.is_some(), "SaveBlock2 pointer unread");
     assert!(single.encryption_key.is_some(), "encryption key unread");
+    assert!(single.control, "did not reach live overworld control");
     assert!(settled_reads > 0, "no settled two-decode reads");
+    assert_eq!(last_place.map(|p| p.map), Some((3, 3)));
+    let bag = single.bag.as_ref().expect("live bag decoded");
+    assert_eq!(
+        (bag.items.len(), bag.key_items.len(), bag.tm_hms.len()),
+        (3, 5, 2)
+    );
+    let obs = single.to_observation(0);
+    assert_eq!(obs.bag, None);
+    assert!(obs.unknown.contains_key("bag"));
 }

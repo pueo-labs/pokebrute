@@ -79,7 +79,7 @@ const fn thumb(addr: u32) -> u32 {
     addr | 1
 }
 
-const CB2_BATTLE_MAIN: u32 = thumb(0x0801_110c);
+const CB2_BATTLE_MAIN: u32 = thumb(0x0801_1100);
 const HANDLE_INPUT_CHOOSE_ACTION: u32 = thumb(0x0802_e438);
 const HANDLE_INPUT_CHOOSE_MOVE: u32 = thumb(0x0802_ea10);
 
@@ -433,7 +433,9 @@ pub fn decode_leafgreen_snapshot(snapshot: &[u8]) -> Option<LeafGreenSnapshot> {
 
     let cb2 = read_u32(snapshot, MAIN_CALLBACK_2).unwrap_or(0);
     let battle_flags = read_u32(snapshot, BATTLE_TYPE_FLAGS).unwrap_or(0);
-    let battle = if cb2 == CB2_BATTLE_MAIN || battle_flags != 0 {
+    // Gate solely on CB2_BATTLE_MAIN; LeafGreen leaves gBattleTypeFlags and
+    // gBattleMons stale in EWRAM after a battle ends.
+    let battle = if cb2 == CB2_BATTLE_MAIN {
         (|| {
             let player = decode_battle_mon(snapshot, BATTLE_MONS)?;
             let opponent = decode_battle_mon(snapshot, BATTLE_MONS + BATTLE_MON_SIZE)?;
@@ -515,9 +517,15 @@ pub fn read_leafgreen_live(previous: &[u8], current: &[u8]) -> Option<LeafGreenS
     })
 }
 
-fn detail_to_pokemon(detail: &Gen3PartyDetail) -> Pokemon {
-    Pokemon {
-        species_index: (detail.member.species_index.min(u8::MAX as u16)) as u8,
+fn detail_to_pokemon(detail: &Gen3PartyDetail) -> Option<Pokemon> {
+    let species_index = u8::try_from(detail.member.species_index).ok()?;
+    let held_item = u8::try_from(detail.held_item).ok()?;
+    let mut ids = [0u8; 4];
+    for (dst, &src) in ids.iter_mut().zip(&detail.moves) {
+        *dst = u8::try_from(src).ok()?;
+    }
+    Some(Pokemon {
+        species_index,
         species: None,
         nickname: None,
         level: detail.member.level,
@@ -525,10 +533,7 @@ fn detail_to_pokemon(detail: &Gen3PartyDetail) -> Pokemon {
         max_hp: detail.member.max_hp,
         status: detail.status as u8,
         dvs: crate::game::Dvs::from_packed([0, 0]),
-        moves: Moves {
-            ids: detail.moves.map(|id| id.min(u8::MAX as u16) as u8),
-            pp: detail.pp,
-        },
+        moves: Moves { ids, pp: detail.pp },
         stats: Stats {
             attack: detail.attack,
             defense: detail.defense,
@@ -538,14 +543,20 @@ fn detail_to_pokemon(detail: &Gen3PartyDetail) -> Pokemon {
         },
         experience: Some(detail.experience),
         shiny: Some(detail.member.shiny),
-        held_item: Some(detail.held_item.min(u8::MAX as u16) as u8),
+        held_item: Some(held_item),
         egg: detail.member.egg,
-    }
+    })
 }
 
-fn battle_mon_to_pokemon(mon: &BattleMon) -> Pokemon {
-    Pokemon {
-        species_index: mon.species.min(u8::MAX as u16) as u8,
+fn battle_mon_to_pokemon(mon: &BattleMon) -> Option<Pokemon> {
+    let species_index = u8::try_from(mon.species).ok()?;
+    let held_item = u8::try_from(mon.item).ok()?;
+    let mut ids = [0u8; 4];
+    for (dst, &src) in ids.iter_mut().zip(&mon.moves) {
+        *dst = u8::try_from(src).ok()?;
+    }
+    Some(Pokemon {
+        species_index,
         species: None,
         nickname: None,
         level: mon.level,
@@ -553,10 +564,7 @@ fn battle_mon_to_pokemon(mon: &BattleMon) -> Pokemon {
         max_hp: mon.max_hp,
         status: mon.status1 as u8,
         dvs: crate::game::Dvs::from_packed([0, 0]),
-        moves: Moves {
-            ids: mon.moves.map(|id| id.min(u8::MAX as u16) as u8),
-            pp: mon.pp,
-        },
+        moves: Moves { ids, pp: mon.pp },
         stats: Stats {
             attack: mon.attack,
             defense: mon.defense,
@@ -566,9 +574,9 @@ fn battle_mon_to_pokemon(mon: &BattleMon) -> Pokemon {
         },
         experience: None,
         shiny: None,
-        held_item: Some(mon.item.min(u8::MAX as u16) as u8),
+        held_item: Some(held_item),
         egg: false,
-    }
+    })
 }
 
 impl LeafGreenSnapshot {
@@ -653,47 +661,88 @@ impl LeafGreenSnapshot {
                 None
             }
         };
-        let party = self
-            .party
-            .as_ref()
-            .map(|list| list.iter().map(detail_to_pokemon).collect());
-        if party.is_none() {
-            unknown.insert("party".into(), "party checksum invalid or torn".into());
-        }
-        let battle = self.battle.as_ref().and_then(|b| {
-            if b.battle_type_flags & BATTLE_TYPE_LINK != 0 {
-                return None;
+        let party = match self.party.as_ref() {
+            Some(list) => {
+                let converted: Option<Vec<Pokemon>> = list.iter().map(detail_to_pokemon).collect();
+                if converted.is_none() {
+                    unknown.insert(
+                        "party".into(),
+                        "Gen 3 party species, move, or held item exceeds u8 range".into(),
+                    );
+                }
+                converted
             }
-            Some(Battle {
-                kind: if b.battle_type_flags & BATTLE_TYPE_TRAINER != 0 {
-                    BattleKind::Trainer
-                } else {
-                    BattleKind::Wild
-                },
-                player: battle_mon_to_pokemon(&b.player),
-                opponent: battle_mon_to_pokemon(&b.opponent),
-            })
-        });
-        let bag = self.bag.as_ref().map(|raw| Bag {
-            balls: raw
-                .balls
-                .iter()
-                .filter_map(|slot| {
-                    Some(ItemCount {
-                        item: u8::try_from(slot.item_id).ok()?,
-                        count: u8::try_from(slot.quantity).ok()?,
+            None => {
+                unknown.insert("party".into(), "party checksum invalid or torn".into());
+                None
+            }
+        };
+        let battle = match self.battle.as_ref() {
+            Some(b) if b.battle_type_flags & BATTLE_TYPE_LINK != 0 => {
+                unknown.insert(
+                    "battle".into(),
+                    "link battle is not represented in BattleKind".into(),
+                );
+                None
+            }
+            Some(b) => {
+                match (
+                    battle_mon_to_pokemon(&b.player),
+                    battle_mon_to_pokemon(&b.opponent),
+                ) {
+                    (Some(player), Some(opponent)) => Some(Battle {
+                        kind: if b.battle_type_flags & BATTLE_TYPE_TRAINER != 0 {
+                            BattleKind::Trainer
+                        } else {
+                            BattleKind::Wild
+                        },
+                        player,
+                        opponent,
+                    }),
+                    _ => {
+                        unknown.insert(
+                            "battle".into(),
+                            "Gen 3 battle species, move, or held item exceeds u8 range".into(),
+                        );
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+        let bag = match self.bag.as_ref() {
+            Some(raw) => {
+                let balls: Option<Vec<ItemCount>> = raw
+                    .balls
+                    .iter()
+                    .map(|slot| {
+                        Some(ItemCount {
+                            item: u8::try_from(slot.item_id).ok()?,
+                            count: u8::try_from(slot.quantity).ok()?,
+                        })
                     })
-                })
-                .collect(),
-            key_items: raw
-                .key_items
-                .iter()
-                .filter_map(|slot| u8::try_from(slot.item_id).ok())
-                .collect(),
-        });
-        if bag.is_none() {
-            unknown.insert("bag".into(), "bag unread or torn".into());
-        }
+                    .collect();
+                let key_items: Option<Vec<u8>> = raw
+                    .key_items
+                    .iter()
+                    .map(|slot| u8::try_from(slot.item_id).ok())
+                    .collect();
+                match (balls, key_items) {
+                    (Some(balls), Some(key_items)) => Some(Bag { balls, key_items }),
+                    _ => {
+                        unknown.insert(
+                            "bag".into(),
+                            "Gen 3 bag item IDs or counts exceed u8 range".into(),
+                        );
+                        None
+                    }
+                }
+            }
+            None => {
+                unknown.insert("bag".into(), "bag unread or torn".into());
+                None
+            }
+        };
         Observation {
             schema_version: SCHEMA_VERSION,
             game_id: "leafgreen-en-1.0".into(),
@@ -878,6 +927,69 @@ mod tests {
         let obs = live.to_observation(42);
         assert_eq!(obs.game_id, "leafgreen-en-1.0");
         assert_eq!(obs.player.unwrap().money, 3000);
+    }
+
+    #[test]
+    fn stale_battle_flags_and_wide_gen3_ids_fail_closed() {
+        // Stale non-zero BATTLE_TYPE_FLAGS while cb2 == CB2_OVERWORLD must NOT report Battle.
+        let mut overworld = synthetic_lg();
+        put_u32(&mut overworld, MAIN_CALLBACK_2, thumb(0x0805_65b4)); // CB2_OVERWORLD
+        put_u32(&mut overworld, BATTLE_TYPE_FLAGS, BATTLE_TYPE_TRAINER);
+        let snap = decode_leafgreen_snapshot(&overworld).unwrap();
+        assert_eq!(snap.battle, None);
+        assert_eq!(snap.to_observation(1).scene, Scene::Overworld);
+
+        // Key item ID > 255 must not be silently dropped into an empty Vec.
+        let mut wide_bag = synthetic_lg();
+        let sb1 = 0x0202_5000u32;
+        let key_lo = 0x5678u16;
+        put_u16(&mut wide_bag, sb1 + SB1_KEY_ITEMS, 361);
+        put_u16(&mut wide_bag, sb1 + SB1_KEY_ITEMS + 2, 1 ^ key_lo);
+        let wide_snap = decode_leafgreen_snapshot(&wide_bag).unwrap();
+        assert_eq!(wide_snap.bag.as_ref().unwrap().key_items[0].item_id, 361);
+        assert_eq!(wide_snap.to_pockets().key_items, None);
+        let obs = wide_snap.to_observation(2);
+        assert_eq!(obs.bag, None);
+        assert!(obs.unknown.contains_key("bag"));
+
+        // Move ID > 255 (e.g. BRICK_BREAK = 280) and link battles fail closed in Observation.
+        let mut wide_mon = BattleMon {
+            species: 4,
+            attack: 12,
+            defense: 10,
+            speed: 13,
+            sp_attack: 12,
+            sp_defense: 10,
+            moves: [280, 0, 0, 0],
+            pp: [15, 0, 0, 0],
+            type1: Gen3Type::Fire as u8,
+            type2: Gen3Type::Fire as u8,
+            hp: 20,
+            max_hp: 20,
+            level: 5,
+            item: 0,
+            status1: 0,
+            status2: 0,
+            stat_stages: [6; 8],
+            personality: 1,
+            ot_id: 2,
+        };
+        assert_eq!(battle_mon_to_pokemon(&wide_mon), None);
+        wide_mon.moves = [33, 0, 0, 0];
+        let mut link_snap = wide_snap;
+        link_snap.battle = Some(LeafGreenBattle {
+            battle_type_flags: BATTLE_TYPE_LINK,
+            outcome: 0,
+            action_cursor: 0,
+            move_cursor: 0,
+            control: BattleControl::Waiting,
+            player: wide_mon.clone(),
+            opponent: wide_mon,
+        });
+        let link_obs = link_snap.to_observation(3);
+        assert_eq!(link_obs.scene, Scene::Battle);
+        assert_eq!(link_obs.battle, None);
+        assert!(link_obs.unknown.contains_key("battle"));
     }
 
     #[test]
