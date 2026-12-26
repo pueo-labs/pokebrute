@@ -835,6 +835,7 @@ pub fn choose(root: &Path) -> Result<Option<(PathBuf, ThemeKind)>> {
     app.run()?;
     drop(timer);
     let model = model.borrow();
+    super::set_lets_play_prefs(model.lets_play_goal, model.lets_play_value);
     Ok(model
         .chosen
         .clone()
@@ -950,11 +951,13 @@ fn connect(
     app.on_toggle_tools(move || toggle_tools(0));
     let set_goal = act(Box::new(|_, model, goal| {
         model.lets_play_goal = goal.clamp(0, 1);
+        super::set_lets_play_prefs(model.lets_play_goal, model.lets_play_value);
         Vec::new()
     }));
     app.on_set_lets_play_goal(set_goal);
     let set_value = act(Box::new(|_, model, value| {
         model.lets_play_value = value.clamp(0, 2);
+        super::set_lets_play_prefs(model.lets_play_goal, model.lets_play_value);
         Vec::new()
     }));
     app.on_set_lets_play_value(set_value);

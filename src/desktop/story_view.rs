@@ -157,6 +157,24 @@ impl StoryPacer {
     }
 }
 
+pub fn format_status_badge(raw: &str) -> String {
+    let trimmed = raw.trim();
+    match trimmed {
+        "" | "0" => "OK".into(),
+        "UNKNOWN" => "UNKNOWN".into(),
+        other => other.to_owned(),
+    }
+}
+
+/// Pacing multiplier helper shared between `StoryPresenter` and `tasks::watch_episode_one`.
+#[allow(dead_code)]
+pub fn pace_mode_label(mode: PaceMode) -> &'static str {
+    match mode {
+        PaceMode::Fast => "FAST",
+        PaceMode::Normal => "1X",
+    }
+}
+
 #[allow(dead_code)]
 pub fn chooser_label(chooser: Chooser) -> &'static str {
     match chooser {
@@ -366,7 +384,7 @@ impl StoryPresenter {
                 name: member.species.clone(),
                 level: member.level.clone(),
                 hp: member.hp.clone(),
-                status: member.status.clone(),
+                status: format_status_badge(&member.status),
                 moves: member.moves.join(", "),
                 egg: member.egg,
             })
@@ -913,7 +931,10 @@ pub fn render_story_board(
         } else {
             format!(
                 "{} LV {} HP {} {}",
-                member.name, member.level, member.hp, member.status
+                member.name,
+                member.level,
+                member.hp,
+                format_status_badge(&member.status)
             )
         };
         c.draw_text(pad + 24, ry + 7, 2, text, &headline, 44);
@@ -1106,6 +1127,11 @@ mod tests {
 
         let snap = presenter.snapshot(&page, Some(&choice), Some(&menu), None, 1, None, 600);
         assert_eq!(snap.team[0].level, "UNKNOWN");
+        assert_eq!(snap.team[0].status, "OK");
+        assert_eq!(format_status_badge("0"), "OK");
+        assert_eq!(format_status_badge("PSN"), "PSN");
+        assert_eq!(format_status_badge("UNKNOWN"), "UNKNOWN");
+        assert_eq!(pace_mode_label(PaceMode::Fast), "FAST");
         assert!(snap.losses_line.contains('1'));
         assert_eq!(snap.chooser_label, "Player");
         assert!(snap.options[0].chosen);

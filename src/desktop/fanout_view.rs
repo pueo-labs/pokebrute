@@ -776,7 +776,7 @@ pub fn render_fanout_board(
     c.fill_card(pad, pad, width - pad * 2, 74, card, line);
     c.fill_rect(pad + 14, pad + 14, 6, 46, good);
     c.draw_text(pad + 30, pad + 12, 3, text, &title, 44);
-    c.draw_text(pad + 30, pad + 46, 2, accent, &presenter.stage.rule, 58);
+    c.draw_text(pad + 30, pad + 48, 1, accent, &presenter.stage.rule, 120);
 
     // Stake + calm/mute badges
     let badge_x = width - pad - 418;
@@ -845,12 +845,20 @@ pub fn render_fanout_board(
             if is_pick { "PICK" } else { "" }
         );
         c.draw_text(pad + 24, ry + 5, 2, border, &head, 52);
-        let sub = format!("{} | {}", branch.score_line, branch.one_line_reason);
-        c.draw_text(pad + 24, ry + 24, 1, dim, &sub, 92);
+        let slot_tags = if branch.kept_slots.is_empty() {
+            String::new()
+        } else {
+            format!("[{}] ", branch.kept_slots.join(", "))
+        };
+        let sub = format!(
+            "{}{} | {}",
+            slot_tags, branch.score_line, branch.one_line_reason
+        );
+        c.draw_text(pad + 24, ry + 24, 1, dim, &sub, 100);
         ry += row_h + row_gap;
     }
 
-    // Right column: versus card + big HP bars + delayed effect banner
+    // Right column: versus card + big HP bars (or live LayerPlan summary) + delayed effect banner
     c.fill_card(right_x, top_y, right_w, main_h, card, line);
     if let Some(vs) = &presenter.versus {
         c.draw_text(right_x + 16, top_y + 12, 2, dim, "VERSUS CARD (1X)", 28);
@@ -910,6 +918,59 @@ pub fn render_fanout_board(
 
         c.draw_text(right_x + 16, oy + 90, 1, dim, "COMMENTARY (RECORDED):", 40);
         c.draw_text(right_x + 16, oy + 108, 1, text, &vs.commentary, 76);
+    } else {
+        c.draw_text(right_x + 16, top_y + 12, 2, dim, "LIVE LAYER SUMMARY", 28);
+        c.draw_text(
+            right_x + 16,
+            top_y + 42,
+            2,
+            good,
+            &format!("ADVANCING (KEPT): {}", presenter.stage.advancing_count()),
+            34,
+        );
+        c.draw_text(
+            right_x + 16,
+            top_y + 70,
+            2,
+            accent,
+            &format!("HELD SHINIES: {}", presenter.stage.held_shiny_count()),
+            34,
+        );
+        c.draw_text(
+            right_x + 16,
+            top_y + 98,
+            2,
+            loss,
+            &format!("OUT (NO COPIES): {}", presenter.stage.fell_out_count()),
+            34,
+        );
+        c.draw_text(
+            right_x + 16,
+            top_y + 132,
+            1,
+            dim,
+            "MIXED SLOTS: 3 FINAL, 2 GYM, 1 FAST, 1 OTHER, 1 DRAW",
+            68,
+        );
+        c.draw_text(
+            right_x + 16,
+            top_y + 152,
+            1,
+            accent,
+            "RARE FINDS AND PLAYER MARKS STAY HELD OUTSIDE THE 8.",
+            68,
+        );
+        c.draw_text(
+            right_x + 16,
+            top_y + 178,
+            1,
+            dim,
+            &format!(
+                "TOTAL TRIES: {} | DROPPED CHECKPOINTS KEPT INTACT.",
+                format_tries_label(Some(1), presenter.stage.total_tries)
+            ),
+            68,
+        );
     }
 
     // Delayed effects box (zero strobing; strictly after 1.4s delay)
@@ -974,7 +1035,7 @@ pub fn render_fanout_board(
         36,
     );
 
-    let spine = presenter.tree.spine_ids(Some("az-01"));
+    let spine = presenter.tree.spine_ids(None);
     let sx0 = pad + 26;
     let sy = tree_y + 58;
     let step = 280u32;
@@ -1138,6 +1199,63 @@ mod tests {
         let rgba = render_fanout_board(
             &presenter,
             1_800,
+            1280,
+            720,
+            &ShowPalette::for_theme(ThemeKind::Night),
+        );
+        let mut ppm = "P6\n1280 720\n255\n".to_string().into_bytes();
+        ppm.reserve(1280 * 720 * 3);
+        for px in rgba.as_chunks::<4>().0 {
+            ppm.extend_from_slice(&px[..3]);
+        }
+        std::fs::write(out, ppm).unwrap();
+    }
+
+    #[test]
+    #[ignore = "Writes a synthetic live LayerPlan preview PPM to POKEBRUTE_FANOUT_LIVE_PREVIEW"]
+    fn render_fanout_live_plan_offscreen() {
+        use pokebrute::fanout::{
+            CandidateStatus, LayerPlan, RunCandidate, SafeFact, build_layer_plan,
+        };
+        let out = std::env::var("POKEBRUTE_FANOUT_LIVE_PREVIEW")
+            .unwrap_or_else(|_| "wave6-fanout-live-plan.ppm".into());
+        let fact = SafeFact::Badge {
+            count: 2,
+            name: "Hive Badge".into(),
+        };
+        let candidates: Vec<RunCandidate> = (0..8)
+            .map(|i| RunCandidate {
+                id: format!("ep1-r{:02}", i + 1),
+                origin_run_id: format!("seed-{}", i % 3),
+                parent_id: (i > 0).then(|| "ep1-r01".to_owned()),
+                checkpoint_id: format!("ckpt-{:02}", i + 1),
+                layer: 2,
+                fact: fact.clone(),
+                healed: true,
+                standing_still: true,
+                passed: i != 6,
+                losses: u32::from(i == 5 || i == 6),
+                rare_finds: u32::from(i == 7),
+                player_marked: false,
+                stat_score: 120 - (i as i64) * 6,
+                next_gym_score: 90 + (i as i64) * 2,
+                frames: 2_100 + (i as u64) * 140,
+                held_shiny_ids: if i == 7 {
+                    vec!["shiny-metapod".into()]
+                } else {
+                    Vec::new()
+                },
+                status: CandidateStatus::Active,
+            })
+            .collect();
+        let plan: LayerPlan = build_layer_plan("ep1-live", 2, fact, 7, candidates, None).unwrap();
+        let presenter =
+            FanoutPresenter::from_layer_plan(&plan, "AT STAKE: Hive Badge (best of 8)".into())
+                .unwrap();
+        assert!(!presenter.is_demo);
+        let rgba = render_fanout_board(
+            &presenter,
+            0,
             1280,
             720,
             &ShowPalette::for_theme(ThemeKind::Night),

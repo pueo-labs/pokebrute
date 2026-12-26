@@ -897,9 +897,9 @@ slint::slint! {
                                         spacing: 4px; horizontal-stretch: 1;
                                         Caption { text: "GOAL"; }
                                         ComboBox {
-                                            model: ["Next badge", "Beat the game"];
+                                            model: ["Next badge", "Episode 1 / Headbutt"];
                                             current-index <=> root.lets-play-goal;
-                                            accessible-label: "Goal: next badge or beat the game";
+                                            accessible-label: "Goal: next badge or Episode 1 through Headbutt";
                                             selected => { root.set-lets-play-goal(root.lets-play-goal); }
                                         }
                                     }
