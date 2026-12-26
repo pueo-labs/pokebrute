@@ -109,7 +109,10 @@ impl Inputs {
                 }
                 let step = left.min(room);
                 if let (Some(schedule), Ok(frames)) = (schedules.last_mut(), u16::try_from(step)) {
-                    schedule.push(Segment { keys, frames });
+                    schedule.push(Segment {
+                        keys: u16::from(keys),
+                        frames,
+                    });
                 }
                 left -= step;
                 room -= step;
@@ -231,7 +234,11 @@ impl<D: SearchDriver> Driver for Recorder<'_, D> {
     fn run(&mut self, segments: &[Segment]) -> Result<Observation> {
         let result = self.inner.run(segments);
         for segment in segments {
-            self.now.inputs.push(segment.keys, segment.frames.into());
+            self.now.inputs.push(
+                u8::try_from(segment.keys)
+                    .map_err(|_| "Proof schema records Game Boy buttons only (0..=255)")?,
+                segment.frames.into(),
+            );
         }
         self.track(result)
     }
@@ -293,7 +300,11 @@ impl<D: SearchDriver> SearchDriver for Recorder<'_, D> {
     fn play(&mut self, segments: &[Segment]) -> Result<()> {
         let result = self.inner.play(segments);
         for segment in segments {
-            self.now.inputs.push(segment.keys, segment.frames.into());
+            self.now.inputs.push(
+                u8::try_from(segment.keys)
+                    .map_err(|_| "Proof schema records Game Boy buttons only (0..=255)")?,
+                segment.frames.into(),
+            );
         }
         self.track(result)
     }

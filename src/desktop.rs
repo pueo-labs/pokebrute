@@ -111,7 +111,7 @@ struct Member {
 
 struct State {
     owner: Owner,
-    keys: u8,
+    keys: u16,
     export: bool,
     closed: bool,
     finished: bool,
@@ -216,7 +216,7 @@ const PLAYING: &str =
 /// co-player for a game whose memory is not read.
 fn playing(game: Option<Game>) -> Activity {
     let text = if game.is_some_and(Game::gen3) {
-        "Use the keyboard or a gamepad. The co-player cannot play this game yet, and L and R have no key."
+        "Use the keyboard (Q is L, E is R) or a gamepad. The co-player cannot play this game yet."
     } else {
         PLAYING
     };
@@ -854,9 +854,9 @@ fn handle_key_input(state: &mut State, keys: i32, down: bool) {
         return;
     }
     if down {
-        state.keys |= keys as u8;
+        state.keys |= keys as u16;
     } else {
-        state.keys &= !(keys as u8);
+        state.keys &= !(keys as u16);
     }
 }
 
@@ -2989,8 +2989,8 @@ mod tests {
         state.owner = Owner::Agent;
         state.task_running = true;
         state.hunting = true;
-        // Game keys (A=1, B=2, Select=4, Start=8, D-pad) must be ignored during a hunt.
-        for key in [1, 2, 4, 8, 16, 32, 64, 128] {
+        // Game keys (A=1, B=2, Select=4, Start=8, D-pad, R=256, L=512) must be ignored during a hunt.
+        for key in [1, 2, 4, 8, 16, 32, 64, 128, 256, 512] {
             handle_key_input(&mut state, key, true);
             handle_key_input(&mut state, key, false);
         }

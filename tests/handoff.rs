@@ -94,7 +94,7 @@ impl Probe {
         epoch
     }
 
-    fn run(&mut self, owner: Owner, keys: u8, frames: u16) -> pokebrute::protocol::Reply {
+    fn run(&mut self, owner: Owner, keys: u16, frames: u16) -> pokebrute::protocol::Reply {
         self.run_as(self.epoch(), owner, keys, frames)
     }
 
@@ -102,7 +102,7 @@ impl Probe {
         &mut self,
         epoch: u64,
         owner: Owner,
-        keys: u8,
+        keys: u16,
         frames: u16,
     ) -> pokebrute::protocol::Reply {
         self.client
@@ -193,11 +193,11 @@ fn handback_beats_a_delayed_policy_on_the_probe_rom() {
     let mut probe = Probe::boot(&backend);
     let scripted = Advice {
         progress: 1,
-        keys: routine::UP,
+        keys: u16::from(routine::UP),
     };
     let shadow = Advice {
         progress: 5,
-        keys: routine::A,
+        keys: u16::from(routine::A),
     };
 
     let (checkpoint, origin) = probe.checkpoint();
@@ -222,7 +222,7 @@ fn handback_beats_a_delayed_policy_on_the_probe_rom() {
         0,
     );
     assert_eq!(scripted_decision.arrival, Arrival::Ready);
-    assert_eq!(scripted_decision.applied_keys, routine::UP);
+    assert_eq!(scripted_decision.applied_keys, u16::from(routine::UP));
     assert_eq!(shadow_decision.offered_progress, 5);
     assert_eq!(shadow_decision.applied_keys, 0);
     let first = probe.run(Owner::Agent, scripted_decision.applied_keys, 8);
@@ -238,7 +238,7 @@ fn handback_beats_a_delayed_policy_on_the_probe_rom() {
 
     let idle = probe.handback(30, 30);
     assert_eq!(idle.ticks, 0);
-    let manual = probe.run(Owner::Manual, routine::START, 4);
+    let manual = probe.run(Owner::Manual, u16::from(routine::START), 4);
     assert_keys(&manual, routine::START);
     let released = probe.run(Owner::Manual, 0, 4);
     assert_keys(&released, 0);
@@ -263,12 +263,12 @@ fn handback_beats_a_delayed_policy_on_the_probe_rom() {
     let during = probe.handback(30, 30);
     assert_eq!(during.ticks, 0);
     assert!(during.epoch > idle.epoch);
-    let held = probe.run(Owner::Manual, routine::B, 4);
+    let held = probe.run(Owner::Manual, u16::from(routine::B), 4);
     assert_keys(&held, routine::B);
     let frame_after_takeover = held.header.frame;
     let stale_epoch = late_rx.recv().unwrap();
     assert_eq!(stale_epoch, inflight);
-    let rejected = probe.run_as(stale_epoch, Owner::Agent, routine::A, 4);
+    let rejected = probe.run_as(stale_epoch, Owner::Agent, u16::from(routine::A), 4);
     assert!(
         rejected
             .header
@@ -293,7 +293,7 @@ fn handback_beats_a_delayed_policy_on_the_probe_rom() {
             deadline: 2,
             advice: Advice {
                 progress: 9,
-                keys: routine::LEFT,
+                keys: u16::from(routine::LEFT),
             },
         },
         5,
@@ -306,7 +306,7 @@ fn handback_beats_a_delayed_policy_on_the_probe_rom() {
     assert_eq!(late_handback.ticks, 0);
     let fallback = Advice {
         progress: scripted.progress,
-        keys: routine::RIGHT,
+        keys: u16::from(routine::RIGHT),
     };
     let missed = probe.run_as(late_epoch, Owner::Agent, fallback.keys, 4);
     assert!(
@@ -318,7 +318,7 @@ fn handback_beats_a_delayed_policy_on_the_probe_rom() {
         "{:?}",
         missed.header.error
     );
-    let fresh = probe.run(Owner::Manual, routine::DOWN, 4);
+    let fresh = probe.run(Owner::Manual, u16::from(routine::DOWN), 4);
     assert_keys(&fresh, routine::DOWN);
 
     assert!(earns_default_control(
@@ -399,7 +399,7 @@ fn handback_beats_a_delayed_policy_on_the_probe_rom() {
     let _loaded_handback = probe.handback(0, 0);
     let owner_us = started.elapsed().as_micros();
     let input_started = Instant::now();
-    let loaded = probe.run(Owner::Manual, SELECT, 4);
+    let loaded = probe.run(Owner::Manual, u16::from(SELECT), 4);
     let input_us = input_started.elapsed().as_micros();
     assert_keys(&loaded, SELECT);
     stop.store(true, Ordering::Relaxed);

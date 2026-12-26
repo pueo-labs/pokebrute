@@ -178,7 +178,10 @@ fn delta(direction: u8) -> (i32, i32) {
 /// the coordinates at its end; holding longer would start a second step.
 pub fn tap(driver: &mut impl Driver, keys: u8) -> Result<Observation> {
     driver.run(&[
-        Segment { keys, frames: 4 },
+        Segment {
+            keys: u16::from(keys),
+            frames: 4,
+        },
         Segment {
             keys: 0,
             frames: 20,
@@ -464,8 +467,8 @@ mod tests {
                 if segment.keys == 0 {
                     continue;
                 }
-                self.taps.push(segment.keys);
-                let (dx, dy) = delta(segment.keys);
+                self.taps.push(u8::try_from(segment.keys).unwrap());
+                let (dx, dy) = delta(u8::try_from(segment.keys).unwrap());
                 let next = (self.at.0 + dx, self.at.1 + dy);
                 let (width, height) = size(&self.area);
                 let inside = (0..width).contains(&next.0) && (0..height).contains(&next.1);

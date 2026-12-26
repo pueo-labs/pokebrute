@@ -316,7 +316,7 @@ fn text_schedule(mut frame: u32, count: u32) -> Vec<Segment> {
         };
         let frames = left.min(end - frame);
         segments.push(Segment {
-            keys,
+            keys: u16::from(keys),
             frames: u16::try_from(frames).unwrap_or(16),
         });
         frame += frames;

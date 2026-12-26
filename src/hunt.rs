@@ -1019,7 +1019,7 @@ pub fn play_logged(
                 };
                 observation = driver.run(&[
                     Segment {
-                        keys: key,
+                        keys: u16::from(key),
                         frames: 4,
                     },
                     Segment {
@@ -1115,7 +1115,7 @@ pub fn play_logged(
                     }
                     observation = driver.run(&[
                         Segment {
-                            keys: direction,
+                            keys: u16::from(direction),
                             frames: 16,
                         },
                         Segment { keys: 0, frames: 2 },
@@ -1787,7 +1787,13 @@ fn waiting_for_button(observation: &Observation) -> bool {
 }
 
 fn press(keys: u8) -> Vec<Segment> {
-    vec![Segment { keys, frames: 4 }, Segment { keys: 0, frames: 8 }]
+    vec![
+        Segment {
+            keys: u16::from(keys),
+            frames: 4,
+        },
+        Segment { keys: 0, frames: 8 },
+    ]
 }
 
 fn perfect(dvs: &Dvs) -> bool {
@@ -2095,7 +2101,7 @@ pub(crate) mod tests {
             for segment in segments {
                 self.frames += u64::from(segment.frames);
                 if segment.keys != 0 {
-                    self.presses.push(segment.keys);
+                    self.presses.push(u8::try_from(segment.keys).unwrap());
                 }
             }
             Ok(self.next.pop_front().unwrap_or_else(overworld))

@@ -53,7 +53,10 @@ pub(crate) const SCENE_BUDGET: u64 = 80_000;
 
 pub(crate) fn press(keys: u8) -> [Segment; 2] {
     [
-        Segment { keys, frames: 4 },
+        Segment {
+            keys: u16::from(keys),
+            frames: 4,
+        },
         Segment {
             keys: 0,
             frames: 12,
@@ -640,7 +643,7 @@ mod tests {
             for segment in segments {
                 self.frames += u64::from(segment.frames);
                 if segment.keys != 0 {
-                    self.presses.push(segment.keys);
+                    self.presses.push(u8::try_from(segment.keys).unwrap());
                 }
             }
             Ok(self.shown.clone())

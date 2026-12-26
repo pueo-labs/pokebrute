@@ -6,7 +6,13 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 
-pub const VERSION: u32 = 7;
+pub const VERSION: u32 = 8;
+/// Valid active-high button bits matching mGBA's key order:
+/// A=0, B=1, Select=2, Start=3, Right=4, Left=5, Up=6, Down=7, R=8, L=9.
+pub const KEY_MASK: u16 = 0x03ff;
+pub const KEY_R: u16 = 1 << 8;
+pub const KEY_L: u16 = 1 << 9;
+pub const GB_KEY_MASK: u16 = 0x00ff;
 /// One Game Boy frame. A reply carries a frame of its own game's platform.
 pub const FRAME_BYTES: usize = Platform::GameBoy.frame_bytes();
 /// Two Game Boy snapshots from consecutive frames, so readers can reject
@@ -18,10 +24,10 @@ pub const MAX_RUN_FRAMES: u32 = 7200;
 pub const MAX_SEGMENTS: usize = 128;
 const MAX_METADATA: usize = 4096;
 
-/// Hold `keys` for `frames` consecutive frames.
+/// Hold `keys` (A=0..Down=7, R=8, L=9) for `frames` consecutive frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Segment {
-    pub keys: u8,
+    pub keys: u16,
     pub frames: u16,
 }
 
@@ -33,7 +39,7 @@ pub enum Command {
     },
     Step {
         frames: u32,
-        keys: u8,
+        keys: u16,
         epoch: u64,
         owner: Owner,
     },
@@ -95,6 +101,9 @@ impl Command {
         for segment in segments {
             if segment.frames == 0 {
                 return Err("Input schedule contains an empty segment".into());
+            }
+            if segment.keys & !KEY_MASK != 0 {
+                return Err("Input schedule contains unsupported button bits".into());
             }
             total += u32::from(segment.frames);
         }
@@ -381,6 +390,38 @@ mod tests {
         assert_eq!(
             Command::schedule_frames(&[segment(10), segment(20)]).unwrap(),
             30
+        );
+        assert_eq!(
+            Command::schedule_frames(&[
+                Segment {
+                    keys: KEY_R,
+                    frames: 2
+                },
+                Segment {
+                    keys: KEY_L,
+                    frames: 3
+                },
+                Segment {
+                    keys: KEY_MASK,
+                    frames: 1
+                },
+            ])
+            .unwrap(),
+            6
+        );
+        assert!(
+            Command::schedule_frames(&[Segment {
+                keys: 1 << 10,
+                frames: 1
+            }])
+            .is_err()
+        );
+        assert!(
+            Command::schedule_frames(&[Segment {
+                keys: u16::MAX,
+                frames: 1
+            }])
+            .is_err()
         );
         assert!(Command::schedule_frames(&[]).is_err());
         assert!(Command::schedule_frames(&[segment(0)]).is_err());

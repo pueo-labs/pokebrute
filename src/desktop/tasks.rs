@@ -49,7 +49,7 @@ pub struct UiDriver<'a> {
     pub client: Option<&'a mut Client>,
     pub state: &'a Arc<Mutex<State>>,
     pub pads: Option<&'a mut dyn GamepadBackend>,
-    pub held_pad_mask: u8,
+    pub held_pad_mask: u16,
     pub audio: Option<&'a (u32, audio::Sink)>,
     pub audio_rate: u32,
     pub epoch: u64,
@@ -128,7 +128,7 @@ impl UiDriver<'_> {
 
 impl pokebrute::routine::Driver for UiDriver<'_> {
     fn run(&mut self, segments: &[Segment]) -> Result<Observation> {
-        let mut keys: Vec<u8> = Vec::new();
+        let mut keys: Vec<u16> = Vec::new();
         for segment in segments {
             keys.extend(std::iter::repeat_n(
                 segment.keys,
@@ -146,7 +146,7 @@ impl pokebrute::routine::Driver for UiDriver<'_> {
         } else {
             self.state.lock().unwrap().speed.max(1) as usize
         };
-        let mut chunks: Vec<&[u8]> = keys.chunks(speed).collect();
+        let mut chunks: Vec<&[u16]> = keys.chunks(speed).collect();
         // The observed final request needs at least two frames.
         if chunks.len() >= 2 && chunks[chunks.len() - 1].len() < 2 {
             let last = chunks.len() - 2;
@@ -1433,7 +1433,7 @@ mod tests {
     fn test_driver<'a>(
         state: &'a Arc<Mutex<State>>,
         pads: &'a mut TestPad,
-        held_pad_mask: u8,
+        held_pad_mask: u16,
     ) -> UiDriver<'a> {
         UiDriver {
             client: None,
