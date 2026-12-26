@@ -151,8 +151,16 @@ slint::slint! {
         in property <[string]> show-near-misses;
         in property <string> nickname-note: "Leave blank to keep the game's default name.";
 
+        in-out property <bool> flash-limiter-enabled: true;
+        in-out property <bool> reduced-motion: false;
+        in-out property <bool> clean-capture: false;
+        in property <int> flashes-limited: 0;
+
         callback key-input(int, bool);
         callback takeover-key();
+        callback toggle-flash-limiter();
+        callback toggle-reduced-motion();
+        callback toggle-clean-capture();
         callback release-keys();
         callback focus-game();
         callback toggle-pause();
@@ -198,6 +206,9 @@ slint::slint! {
                 VerticalLayout {
                     padding: 8px; spacing: 6px;
                     Button { text: "Theme: " + root.theme-name; clicked => { root.cycle-theme(); } }
+                    Button { text: root.flash-limiter-enabled ? "Flash limiter: On" : "Flash limiter: Off"; clicked => { root.toggle-flash-limiter(); } }
+                    Button { text: root.reduced-motion ? "Reduced motion: On" : "Reduced motion: Off"; clicked => { root.toggle-reduced-motion(); } }
+                    Button { text: root.clean-capture ? "Exit clean 1080p capture" : "Clean 1080p capture"; accessible-label: "Chrome-free 1080p local window. Connects to nothing."; clicked => { root.toggle-clean-capture(); root.focus-game(); } }
                     Button { text: "Library and saves"; accessible-label: "Library: what your saved games hold, read only"; clicked => { root.help-open = false; root.library-open = true; root.open-library(); } }
                     Button { text: "Export saved progress"; enabled: !root.failed && !root.closing && !root.recovering; clicked => { root.export-save(); } }
                     Button { text: root.details-open ? "Hide details" : "Show details"; clicked => { root.details-open = !root.details-open; } }
@@ -207,9 +218,10 @@ slint::slint! {
         }
 
         VerticalLayout {
-            padding: 16px; spacing: 14px;
+            padding: root.clean-capture ? 0px : 16px;
+            spacing: root.clean-capture ? 0px : 14px;
 
-            HorizontalLayout {
+            if !root.clean-capture: HorizontalLayout {
                 height: 44px; spacing: 12px;
                 Rectangle { width: 4px; background: Theme.accent; border-radius: 2px; }
                 VerticalLayout {
@@ -248,19 +260,21 @@ slint::slint! {
             }
 
             HorizontalLayout {
-                spacing: 16px; vertical-stretch: 1;
+                spacing: root.clean-capture ? 0px : 16px; vertical-stretch: 1;
 
                 VerticalLayout {
-                    horizontal-stretch: 1; spacing: 8px;
+                    horizontal-stretch: 1; spacing: root.clean-capture ? 0px : 8px;
                     Rectangle {
-                        vertical-stretch: 1; background: Theme.screen-bg; border-radius: 10px;
-                        border-width: 1px; border-color: Theme.line;
+                        vertical-stretch: 1; background: Theme.screen-bg;
+                        border-radius: root.clean-capture ? 0px : 10px;
+                        border-width: root.clean-capture ? 0px : 1px; border-color: Theme.line;
                         game-input := FocusScope {
                             accessible-role: groupbox;
                             accessible-label: "Game screen. Arrow keys move, Z is A, X is B, Enter is Start, Space is Select. During a hunt, only T or Stop search ends it.";
                             property <int> game-scale: max(1, min(floor((self.width - 16px) / 160px), floor((self.height - 16px) / 144px)));
                             key-pressed(event) => {
                                 if event.modifiers.control || event.modifiers.alt || event.modifiers.meta { return reject; }
+                                if event.text == Key.Escape && root.clean-capture { root.toggle-clean-capture(); return accept; }
                                 if event.text == "t" || event.text == "T" { root.takeover-key(); return accept; }
                                 let code = root.key-code(event.text);
                                 if code != 0 { root.key-input(code, true); return accept; }
@@ -473,13 +487,13 @@ slint::slint! {
                             }
                         }
                     }
-                    if root.show-hint && !root.help-open && !root.library-open && !root.show-active: Text {
+                    if root.show-hint && !root.help-open && !root.library-open && !root.show-active && !root.clean-capture: Text {
                         text: "Arrow keys move. Z is A, X is B, Enter is Start, Space is Select. Click the game to play.";
                         color: Theme.text-muted; font-size: 12px; horizontal-alignment: center;
                     }
                 }
 
-                VerticalLayout {
+                if !root.clean-capture: VerticalLayout {
                     width: 340px; spacing: 12px;
 
                     Card {
