@@ -516,6 +516,163 @@ impl WorldGraph {
         self.plan_route(from_key, to_key, capabilities)
     }
 
+    /// Follow a ROM-planned route from the player's live map and tile to `to`,
+    /// re-planning on every hop so blackouts or unexpected detours recover
+    /// cleanly. Unrelated warp tiles on the current map are avoided so
+    /// doorways along the street are never entered by accident.
+    pub fn follow_route(
+        &self,
+        driver: &mut impl crate::routine::Driver,
+        to: MapKey,
+        capabilities: &Capabilities,
+        avoid: &[(MapKey, (u8, u8))],
+        max_hops: usize,
+    ) -> Result<crate::observation::Observation> {
+        let mut observation = crate::errand::clear(driver, crate::errand::SCENE_BUDGET)?;
+        for _ in 0..max_hops {
+            let loc = observation
+                .location
+                .as_ref()
+                .ok_or("Player location is unread while following world route")?;
+            let here = MapKey::from_walk_key(
+                crate::walk::map_key(&observation)
+                    .ok_or("Player map key is unread while following world route")?,
+            )
+            .ok_or("WorldGraph navigation requires grouped map keys")?;
+            if here == to {
+                return Ok(observation);
+            }
+            let steps = self
+                .plan_route_from_tile(here, (loc.x, loc.y), to, capabilities)
+                .ok_or_else(|| {
+                    format!(
+                        "No world route from ({}, {}) ({}, {}) to ({}, {})",
+                        here.group, here.map_id, loc.x, loc.y, to.group, to.map_id
+                    )
+                })?;
+            let Some(first) = steps.first().cloned() else {
+                return Ok(observation);
+            };
+            let mut avoid_tiles: Vec<(u8, u8)> = avoid
+                .iter()
+                .filter_map(|&(map, tile)| (map == here).then_some(tile))
+                .collect();
+            let node = self.map(here).ok_or_else(|| {
+                format!(
+                    "Map ({}, {}) missing from WorldGraph",
+                    here.group, here.map_id
+                )
+            })?;
+
+            observation = match first {
+                WorldStep::CrossEdge {
+                    from, direction, ..
+                } => {
+                    for warp in &node.warps {
+                        if (warp.x, warp.y) != (loc.x, loc.y) {
+                            avoid_tiles.push((warp.x, warp.y));
+                        }
+                    }
+                    crate::errand::leg(
+                        driver,
+                        from.to_walk_key(),
+                        crate::walk::Goal::Edge(direction.key()),
+                        &avoid_tiles,
+                    )?
+                }
+                WorldStep::UseWarp {
+                    from,
+                    tile: (wx, wy),
+                    to: next,
+                    ..
+                } => {
+                    for warp in &node.warps {
+                        if (warp.x, warp.y) != (wx, wy) && (warp.x, warp.y) != (loc.x, loc.y) {
+                            avoid_tiles.push((warp.x, warp.y));
+                        }
+                    }
+                    let raw = node.raw_collision_at(wx, wy);
+                    if raw == Some(COLL_DOOR) {
+                        let south_y = wy.saturating_add(1);
+                        let below_ok = south_y != wy
+                            && node
+                                .raw_collision_at(wx, south_y)
+                                .is_some_and(|c| can_enter(c, Direction::North, capabilities))
+                            && !avoid_tiles.contains(&(wx, south_y));
+                        if below_ok {
+                            let approached = crate::errand::leg(
+                                driver,
+                                from.to_walk_key(),
+                                crate::walk::Goal::Tile(wx, south_y),
+                                &avoid_tiles,
+                            )?;
+                            if crate::walk::map_key(&approached) == Some(from.to_walk_key())
+                                && approached.scene == crate::observation::Scene::Overworld
+                                && approached
+                                    .location
+                                    .as_ref()
+                                    .is_some_and(|l| (l.x, l.y) == (wx, south_y))
+                            {
+                                crate::errand::through(driver, from.to_walk_key(), UP)?
+                            } else {
+                                approached
+                            }
+                        } else {
+                            crate::errand::leg(
+                                driver,
+                                from.to_walk_key(),
+                                crate::walk::Goal::Tile(wx, wy),
+                                &avoid_tiles,
+                            )?
+                        }
+                    } else {
+                        let stepped = crate::errand::leg(
+                            driver,
+                            from.to_walk_key(),
+                            crate::walk::Goal::Tile(wx, wy),
+                            &avoid_tiles,
+                        )?;
+                        if crate::walk::map_key(&stepped) == Some(from.to_walk_key())
+                            && stepped.scene == crate::observation::Scene::Overworld
+                            && stepped
+                                .location
+                                .as_ref()
+                                .is_some_and(|l| (l.x, l.y) == (wx, wy))
+                        {
+                            let carpet_dir = match raw {
+                                Some(COLL_WARP_CARPET_DOWN) => Some(DOWN),
+                                Some(COLL_WARP_CARPET_UP) => Some(UP),
+                                Some(COLL_WARP_CARPET_LEFT) => Some(LEFT),
+                                Some(COLL_WARP_CARPET_RIGHT) => Some(RIGHT),
+                                _ => None,
+                            };
+                            if let Some(dir) = carpet_dir {
+                                crate::errand::through(driver, from.to_walk_key(), dir)?
+                            } else {
+                                return Err(format!(
+                                    "Warp ({wx}, {wy}) on ({}, {}) did not enter ({}, {})",
+                                    from.group, from.map_id, next.group, next.map_id
+                                )
+                                .into());
+                            }
+                        } else {
+                            stepped
+                        }
+                    }
+                }
+            };
+
+            if observation.scene != crate::observation::Scene::Overworld {
+                observation = crate::errand::clear(driver, crate::errand::SCENE_BUDGET)?;
+            }
+        }
+        Err(format!(
+            "World route to ({}, {}) exceeded {max_hops} hops",
+            to.group, to.map_id
+        )
+        .into())
+    }
+
     fn plan_route_inner(
         &self,
         from: MapKey,
