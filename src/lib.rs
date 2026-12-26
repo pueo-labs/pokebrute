@@ -11,6 +11,7 @@ pub mod charts;
 pub mod client;
 pub mod control;
 pub mod egg;
+pub mod episode;
 pub mod errand;
 pub mod eval;
 pub mod fanout;
