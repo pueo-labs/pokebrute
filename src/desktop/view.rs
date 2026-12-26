@@ -155,12 +155,26 @@ slint::slint! {
         in-out property <bool> reduced-motion: false;
         in-out property <bool> clean-capture: false;
         in property <int> flashes-limited: 0;
+        in-out property <bool> story-open: false;
+        in-out property <bool> fanout-open: false;
+        in-out property <bool> fanout-muted: false;
+        in property <image> story-image;
+        in property <image> fanout-image;
+        in property <string> story-summary-text;
+        in property <string> fanout-summary-text;
+        in property <[string]> fanout-branches;
+        in-out property <int> fanout-pick-index: 0;
 
         callback key-input(int, bool);
         callback takeover-key();
         callback toggle-flash-limiter();
         callback toggle-reduced-motion();
         callback toggle-clean-capture();
+        callback toggle-story-view();
+        callback toggle-fanout-view();
+        callback toggle-fanout-mute();
+        callback pick-fanout-winner(int);
+        callback open-set-aside-branch();
         callback release-keys();
         callback focus-game();
         callback toggle-pause();
@@ -209,7 +223,9 @@ slint::slint! {
                     Button { text: root.flash-limiter-enabled ? "Flash limiter: On" : "Flash limiter: Off"; clicked => { root.toggle-flash-limiter(); } }
                     Button { text: root.reduced-motion ? "Reduced motion: On" : "Reduced motion: Off"; clicked => { root.toggle-reduced-motion(); } }
                     Button { text: root.clean-capture ? "Exit clean 1080p capture" : "Clean 1080p capture"; accessible-label: "Chrome-free 1080p local window. Connects to nothing."; clicked => { root.toggle-clean-capture(); root.focus-game(); } }
-                    Button { text: "Library and saves"; accessible-label: "Library: what your saved games hold, read only"; clicked => { root.help-open = false; root.library-open = true; root.open-library(); } }
+                    Button { text: root.story-open ? "Close story view" : "Crystal story view"; clicked => { root.help-open = false; root.library-open = false; root.toggle-story-view(); root.focus-game(); } }
+                    Button { text: root.fanout-open ? "Close fan-out view" : "Fan-out & family tree"; clicked => { root.help-open = false; root.library-open = false; root.toggle-fanout-view(); root.focus-game(); } }
+                    Button { text: "Library and saves"; accessible-label: "Library: what your saved games hold, read only"; clicked => { root.help-open = false; root.story-open = false; root.fanout-open = false; root.library-open = true; root.open-library(); } }
                     Button { text: "Export saved progress"; enabled: !root.failed && !root.closing && !root.recovering; clicked => { root.export-save(); } }
                     Button { text: root.details-open ? "Hide details" : "Show details"; clicked => { root.details-open = !root.details-open; } }
                     Button { text: "Controls help"; clicked => { root.library-open = false; root.help-open = true; } }
@@ -433,6 +449,47 @@ slint::slint! {
                                         text: root.show-celebration-subtitle; color: Theme.text-body;
                                         font-size: 12px; horizontal-alignment: center; overflow: elide;
                                     }
+                                }
+                            }
+                        }
+                        if root.story-open && !root.clean-capture && !root.help-open && !root.library-open: Rectangle {
+                            background: Theme.background; border-radius: 10px;
+                            accessible-role: groupbox;
+                            accessible-label: "Crystal story view showing goal, team, legal options, chooser, pacing, and timeline markers.";
+                            VerticalLayout {
+                                padding: 10px; spacing: 8px;
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Text { text: root.story-summary-text; color: Theme.text-body; font-size: 12px; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
+                                    Button { text: "Close"; width: 80px; height: 28px; clicked => { root.toggle-story-view(); root.focus-game(); } }
+                                }
+                                Image {
+                                    vertical-stretch: 1;
+                                    source: root.story-image; image-fit: contain;
+                                }
+                            }
+                        }
+                        if root.fanout-open && !root.clean-capture && !root.help-open && !root.library-open: Rectangle {
+                            background: Theme.background; border-radius: 10px;
+                            accessible-role: groupbox;
+                            accessible-label: "Fan-out race and family tree view with 1.4-second delayed recorded effects.";
+                            VerticalLayout {
+                                padding: 10px; spacing: 8px;
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    Text { text: "Pick winner:"; color: Theme.text-dim; font-size: 12px; vertical-alignment: center; }
+                                    ComboBox { model: root.fanout-branches; current-index <=> root.fanout-pick-index; width: 150px; }
+                                    Button { text: "Pick"; width: 60px; height: 28px; clicked => { root.pick-fanout-winner(root.fanout-pick-index); root.focus-game(); } }
+                                    Button { text: root.reduced-motion ? "Calm: On" : "Calm: Off"; width: 84px; height: 28px; clicked => { root.toggle-reduced-motion(); root.focus-game(); } }
+                                    Button { text: root.fanout-muted ? "Mute: On" : "Mute: Off"; width: 84px; height: 28px; clicked => { root.toggle-fanout-mute(); root.focus-game(); } }
+                                    Button { text: "Open set-aside"; width: 112px; height: 28px; clicked => { root.open-set-aside-branch(); root.focus-game(); } }
+                                    Rectangle { horizontal-stretch: 1; }
+                                    Button { text: "Close"; width: 68px; height: 28px; clicked => { root.toggle-fanout-view(); root.focus-game(); } }
+                                }
+                                Text { text: root.fanout-summary-text; color: Theme.text-body; font-size: 11px; overflow: elide; }
+                                Image {
+                                    vertical-stretch: 1;
+                                    source: root.fanout-image; image-fit: contain;
                                 }
                             }
                         }
