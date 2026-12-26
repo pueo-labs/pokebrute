@@ -18,6 +18,9 @@ const B: u16 = 2;
 const START: u16 = 8;
 
 fn native_backend(project: &Path) -> PathBuf {
+    if let Some(path) = std::env::var_os("POKEBRUTE_BACKEND") {
+        return PathBuf::from(path);
+    }
     let name = if cfg!(windows) {
         "pokebrute_runtime.dll"
     } else if cfg!(target_os = "macos") {
@@ -32,6 +35,12 @@ fn native_backend(project: &Path) -> PathBuf {
         }
     }
     panic!("Build the native bridge first; see docs/development.md");
+}
+
+fn fixture_path(env_var: &str, default_rel: &str) -> PathBuf {
+    std::env::var_os(env_var)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join(default_rel))
 }
 
 struct Scratch(PathBuf);
@@ -198,10 +207,14 @@ fn assert_rejects_invalid_button_bit(play: &mut Play) {
 #[test]
 #[ignore = "Requires the private LeafGreen fixture and built ABI-7 native bridge"]
 fn leafgreen_l_and_r_open_help_and_reject_invalid_bits() {
-    let project = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let fixtures = project.join(".local/fixtures/leafgreen");
-    let rom = fixtures.join("leafgreen.gba");
-    let save = fixtures.join("progress.sav");
+    let rom = fixture_path(
+        "POKEBRUTE_LEAFGREEN_ROM",
+        ".local/fixtures/leafgreen/leafgreen.gba",
+    );
+    let save = fixture_path(
+        "POKEBRUTE_LEAFGREEN_SAVE",
+        ".local/fixtures/leafgreen/progress.sav",
+    );
     assert_eq!(
         Game::identify(&fs::read(&rom).unwrap()).unwrap(),
         Game::LeafGreen
@@ -318,10 +331,14 @@ fn count_mask_u16_diffs(base: &[u8], pressed: &[u8], mask: u16) -> usize {
 #[test]
 #[ignore = "Requires the private Emerald fixture and built ABI-7 native bridge"]
 fn emerald_accepts_l_and_r_masks_without_error() {
-    let project = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let fixtures = project.join(".local/fixtures/emerald");
-    let rom = fixtures.join("emerald.gba");
-    let save = fixtures.join("progress.sav");
+    let rom = fixture_path(
+        "POKEBRUTE_EMERALD_ROM",
+        ".local/fixtures/emerald/emerald.gba",
+    );
+    let save = fixture_path(
+        "POKEBRUTE_EMERALD_SAVE",
+        ".local/fixtures/emerald/progress.sav",
+    );
     assert_eq!(
         Game::identify(&fs::read(&rom).unwrap()).unwrap(),
         Game::Emerald
