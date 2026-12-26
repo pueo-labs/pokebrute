@@ -927,7 +927,10 @@ fn capture_before_bugsy_with_potions(root: &Path, starter: CrystalStarter) -> (P
     let _ = walk::tap(&mut run, LEFT).unwrap();
     let mut clerk_obs = run
         .run(&[
-            Segment { keys: A, frames: 4 },
+            Segment {
+                keys: u16::from(A),
+                frames: 4,
+            },
             Segment {
                 keys: 0,
                 frames: 24,
@@ -940,7 +943,10 @@ fn capture_before_bugsy_with_potions(root: &Path, starter: CrystalStarter) -> (P
         }
         clerk_obs = run
             .run(&[
-                Segment { keys: A, frames: 4 },
+                Segment {
+                    keys: u16::from(A),
+                    frames: 4,
+                },
                 Segment {
                     keys: 0,
                     frames: 20,
