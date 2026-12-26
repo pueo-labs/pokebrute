@@ -1,9 +1,12 @@
-//! Pilot real Crystal 1.1 harness for building and scoring a `DecisionTable` (#168).
+//! Pilot real Crystal 1.1 harness for building and scoring a common-horizon
+//! `DecisionTable` (#168).
 //!
 //! Captures real Episode 1 decisions from blank-cartridge runs (never edited
 //! saves), keeps fixed playout waits strictly outside any playable recording,
-//! evaluates every offered legal `skill::Skill` option, writes a validated
-//! table JSON to a temp directory, and asserts deterministic repeated scoring.
+//! runs every offered legal `skill::Skill` option followed by the scripted
+//! continuation toward a shared downstream milestone (`hive_badge`) within one
+//! shared frame budget (`HORIZON_FRAMES`), writes a validated table JSON to a
+//! temp directory, and asserts deterministic repeated scoring.
 //!
 //! Note: this pilot runs a small sample (3 runs x 12 waits) rather than the
 //! full 300-decision / 100-playout target in #168.
@@ -11,11 +14,12 @@
 use pokebrute::{
     client::Client,
     eval::{
-        DECISION_TABLE_SCHEMA, DecisionRecord, DecisionTable, OptionOutcome, Split,
+        DECISION_TABLE_SCHEMA, DecisionRecord, DecisionTable, HorizonTrial, OptionOutcome, Split,
         evaluate_random, evaluate_scripted, read_table, write_table,
     },
     game::Game,
-    road::{Kept, Next, Run, Trip, Went},
+    observation::Observation,
+    road::{Kept, Next, Run, Settings, Trip, Went},
     routine::{Driver, WorkerDriver},
     search::CrystalStarter,
     session,
@@ -35,6 +39,52 @@ const STARTERS: [CrystalStarter; 3] = [
     CrystalStarter::Cyndaquil,
     CrystalStarter::Totodile,
 ];
+const HIVE_BADGE: u8 = 0x02;
+const TARGET_MILESTONE: &str = "hive_badge";
+const HORIZON_FRAMES: u64 = 60_000;
+
+fn has_hive_badge(obs: &Observation) -> bool {
+    obs.player
+        .as_ref()
+        .is_some_and(|p| p.badges & HIVE_BADGE != 0)
+}
+
+fn blackouts_seen(run: &Run<'_, WorkerDriver<'_>>) -> u32 {
+    run.losses().map_or(0, |l| l.blackouts)
+}
+
+fn continue_to_hive(
+    run: &mut Run<'_, WorkerDriver<'_>>,
+    memory: pokebrute::road::Memory,
+    start_frames: u64,
+    start_blackouts: u32,
+) -> (bool, u32) {
+    let mut reached = false;
+    let mut trip = Trip::resume(Settings::default(), memory).on_hop(
+        |r: &mut Run<'_, WorkerDriver<'_>>, hop| {
+            if has_hive_badge(hop.observation) {
+                reached = true;
+                return Ok(Next::Stop);
+            }
+            let elapsed = r.frames().saturating_sub(start_frames);
+            if elapsed >= HORIZON_FRAMES || blackouts_seen(r) > start_blackouts {
+                return Ok(Next::Stop);
+            }
+            Ok(Next::GoOn)
+        },
+    );
+    let _ = tree::learn_headbutt_with(run, &mut trip);
+    drop(trip);
+    let elapsed = run.frames().saturating_sub(start_frames);
+    let blackouts = blackouts_seen(run).saturating_sub(start_blackouts);
+    if let Ok(obs) = run.run(&[pokebrute::protocol::Segment { keys: 0, frames: 1 }])
+        && has_hive_badge(&obs)
+    {
+        reached = true;
+    }
+    let clean = reached && blackouts == 0 && elapsed <= HORIZON_FRAMES;
+    (clean, blackouts)
+}
 
 struct Scratch(PathBuf);
 
@@ -158,7 +208,7 @@ fn pilot_decision_table_scores_deterministically() {
         let mut outcomes = Vec::new();
         for (opt_idx, offered) in menu.offered.iter().enumerate() {
             let next = AtomicUsize::new(0);
-            let playouts: Vec<(bool, u32, u64)> = thread::scope(|scope| {
+            let playouts: Vec<HorizonTrial> = thread::scope(|scope| {
                 let handles: Vec<_> = (0..4)
                     .map(|_| {
                         scope.spawn(|| {
@@ -184,23 +234,72 @@ fn pilot_decision_table_scores_deterministically() {
                                 let obs = run
                                     .run(&[pokebrute::protocol::Segment { keys: 0, frames: 2 }])
                                     .unwrap();
-                                let mut ctx =
-                                    SkillContext::from_memory(kept.notes.memory.clone(), &obs);
-                                let report = skill::run_skill_in_run(
-                                    &mut run,
-                                    &offered.skill,
-                                    &offered.targets,
-                                    120_000,
-                                    &mut ctx,
-                                );
-                                let clean = matches!(report.outcome, skill::SkillOutcome::Done)
-                                    && report
-                                        .losses_observed
-                                        .as_ref()
-                                        .is_none_or(|l| l.blackouts == 0);
-                                let losses =
-                                    report.losses_observed.as_ref().map_or(0, |l| l.blackouts);
-                                mine.push((clean, losses, report.frames_spent));
+                                let start_frames = run.frames();
+                                let start_blackouts = blackouts_seen(&run);
+                                let (option_clean, reached_milestone_clean, blackouts) =
+                                    if matches!(offered.skill, skill::Skill::StoryTo { .. }) {
+                                        let (clean, b) = continue_to_hive(
+                                            &mut run,
+                                            kept.notes.memory.clone(),
+                                            start_frames,
+                                            start_blackouts,
+                                        );
+                                        (clean, clean, b)
+                                    } else {
+                                        let mut ctx = SkillContext::from_memory(
+                                            kept.notes.memory.clone(),
+                                            &obs,
+                                        );
+                                        let report = skill::run_skill_in_run(
+                                            &mut run,
+                                            &offered.skill,
+                                            &offered.targets,
+                                            HORIZON_FRAMES,
+                                            &mut ctx,
+                                        );
+                                        let opt_blackouts = blackouts_seen(&run)
+                                            .saturating_sub(start_blackouts)
+                                            .max(
+                                                report
+                                                    .losses_observed
+                                                    .as_ref()
+                                                    .map_or(0, |l| l.blackouts),
+                                            );
+                                        let option_clean =
+                                            matches!(report.outcome, skill::SkillOutcome::Done)
+                                                && opt_blackouts == 0;
+                                        let after = run
+                                            .run(&[pokebrute::protocol::Segment {
+                                                keys: 0,
+                                                frames: 1,
+                                            }])
+                                            .unwrap();
+                                        let elapsed = run.frames().saturating_sub(start_frames);
+                                        if has_hive_badge(&after) {
+                                            (
+                                                option_clean,
+                                                opt_blackouts == 0 && elapsed <= HORIZON_FRAMES,
+                                                opt_blackouts,
+                                            )
+                                        } else if opt_blackouts > 0 || elapsed >= HORIZON_FRAMES {
+                                            (option_clean, false, opt_blackouts)
+                                        } else {
+                                            let (clean, cont_blackouts) = continue_to_hive(
+                                                &mut run,
+                                                kept.notes.memory.clone(),
+                                                start_frames,
+                                                start_blackouts,
+                                            );
+                                            (option_clean, clean, opt_blackouts.max(cont_blackouts))
+                                        }
+                                    };
+                                let total_frames = run.frames().saturating_sub(start_frames);
+                                mine.push(HorizonTrial {
+                                    option_clean,
+                                    reached_milestone_clean,
+                                    blackouts,
+                                    total_frames,
+                                });
                                 let _ = fs::remove_dir_all(&work);
                             }
                         })
@@ -211,28 +310,29 @@ fn pilot_decision_table_scores_deterministically() {
                     .flat_map(|h| h.join().unwrap())
                     .collect()
             });
-            let wins = playouts.iter().filter(|(clean, _, _)| *clean).count() as u32;
-            let total_losses: u32 = playouts.iter().map(|(_, l, _)| *l).sum();
-            let total_frames: u64 = playouts.iter().map(|(_, _, f)| *f).sum();
-            let mean_frames = total_frames / PILOT_WAITS.len() as u64;
+            let outcome = OptionOutcome::from_horizon(
+                opt_idx,
+                offered.skill.clone(),
+                TARGET_MILESTONE.into(),
+                HORIZON_FRAMES,
+                &playouts,
+            )
+            .unwrap();
+            let h = outcome.horizon.as_ref().unwrap();
             println!(
-                "  decision={} opt={opt_idx} ({}) script={} wins={wins}/{} losses={total_losses} mean_frames={mean_frames}",
+                "  decision={} opt={opt_idx} ({}) script={} hive_clean={}/{} opt_clean={}/{} losses={} mean_frames={} score_bps={}",
                 starter_label(starter),
                 offered.skill.name(),
                 opt_idx == script_pos,
-                PILOT_WAITS.len()
+                h.milestone_clean_wins,
+                outcome.trials,
+                h.option_clean_wins,
+                outcome.trials,
+                outcome.losses,
+                outcome.mean_frames,
+                outcome.score_bps,
             );
-            outcomes.push(
-                OptionOutcome::from_clean_win_rate(
-                    opt_idx,
-                    offered.skill.clone(),
-                    PILOT_WAITS.len() as u32,
-                    wins,
-                    total_losses,
-                    mean_frames,
-                )
-                .unwrap(),
-            );
+            outcomes.push(outcome);
         }
         let split = if idx == 0 { Split::Open } else { Split::Sealed };
         decisions.push(
@@ -253,7 +353,7 @@ fn pilot_decision_table_scores_deterministically() {
     let table = DecisionTable {
         schema_version: DECISION_TABLE_SCHEMA,
         game_id: Game::Crystal.id().into(),
-        description: "Pilot Crystal 1.1 Episode 1 decision table (3 starters x 12 fixed waits)"
+        description: "Pilot Crystal 1.1 common-horizon (hive_badge) decision table (3 starters x 12 fixed waits)"
             .into(),
         fixed_waits: PILOT_WAITS.to_vec(),
         decisions,
@@ -261,10 +361,20 @@ fn pilot_decision_table_scores_deterministically() {
     let path = scratch.0.join("pilot-decisions.json");
     write_table(&path, &table).unwrap();
     let loaded = read_table(&path).unwrap();
+    assert_eq!(
+        loaded.require_common_horizon().unwrap(),
+        (TARGET_MILESTONE, HORIZON_FRAMES)
+    );
+    let o1 = evaluate_scripted(&loaded, Split::Open).unwrap();
+    let or1 = evaluate_random(&loaded, Split::Open, 1).unwrap();
     let s1 = evaluate_scripted(&loaded, Split::Sealed).unwrap();
     let s2 = evaluate_scripted(&loaded, Split::Sealed).unwrap();
     assert_eq!(s1, s2);
     let rand = evaluate_random(&loaded, Split::Sealed, 1).unwrap();
+    println!(
+        "pilot open={} open_script_regret={:.2} open_random_regret={:.2}",
+        o1.decisions, o1.mean_regret_points, or1.mean_regret_points
+    );
     println!(
         "pilot decisions={} sealed={} script_regret={:.2} random_regret={:.2} inert={}",
         loaded.decisions.len(),

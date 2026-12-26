@@ -35,6 +35,38 @@ pub enum Split {
     Sealed,
 }
 
+/// Common-horizon scoring metadata proving an option was judged against a
+/// shared downstream milestone and total frame budget rather than raw
+/// per-skill completion (#168).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HorizonScore {
+    /// Shared downstream milestone label (for example `"hive_badge"`).
+    pub target_milestone: String,
+    /// Shared total frame budget covering `(option + continuation)`.
+    pub horizon_frames: u64,
+    /// Playouts where the option itself finished cleanly without a blackout.
+    pub option_clean_wins: u32,
+    /// Playouts reaching `target_milestone` cleanly within `horizon_frames`.
+    pub milestone_clean_wins: u32,
+    /// Exact clean milestone win rate in basis points (`0..=10_000`).
+    pub milestone_clean_bps: i64,
+    /// Efficiency-weighted score in basis points (`0..=10_000`): clean wins
+    /// earn `8_000 + 2_000 * remaining / horizon` while failures earn `0`,
+    /// rewarding faster clean paths without letting speed outrank a loss.
+    pub efficiency_score_bps: i64,
+}
+
+/// One fixed-wait playout of `(option + scripted continuation)` toward a
+/// shared downstream milestone (#168).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HorizonTrial {
+    pub option_clean: bool,
+    pub reached_milestone_clean: bool,
+    pub blackouts: u32,
+    pub total_frames: u64,
+}
+
 /// Pre-played outcome summary for one legal `Skill` option at a decision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -52,6 +84,10 @@ pub struct OptionOutcome {
     /// Exact integer score in basis points (`0..=10_000`, i.e., `0.00..=100.00`
     /// points), keeping offline scoring deterministic across platforms.
     pub score_bps: i64,
+    /// Optional common-horizon metadata when scored against a shared
+    /// downstream milestone instead of per-skill `SkillOutcome::Done`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub horizon: Option<HorizonScore>,
 }
 
 impl OptionOutcome {
@@ -81,6 +117,74 @@ impl OptionOutcome {
             losses,
             mean_frames,
             score_bps,
+            horizon: None,
+        })
+    }
+
+    /// Construct an outcome from fixed-wait playouts that all continued to
+    /// `target_milestone` under the same `horizon_frames` budget (#168).
+    pub fn from_horizon(
+        option_index: usize,
+        skill: Skill,
+        target_milestone: String,
+        horizon_frames: u64,
+        playouts: &[HorizonTrial],
+    ) -> Result<Self> {
+        if target_milestone.trim().is_empty() {
+            return Err("HorizonScore target_milestone must not be empty".into());
+        }
+        if horizon_frames == 0 {
+            return Err("HorizonScore horizon_frames must be > 0".into());
+        }
+        if playouts.is_empty() {
+            return Err("OptionOutcome::from_horizon requires at least one playout".into());
+        }
+        let count = playouts.len() as u64;
+        let mut option_clean_wins = 0u32;
+        let mut milestone_clean_wins = 0u32;
+        let mut losses = 0u32;
+        let mut total_frames_sum = 0u128;
+        let mut score_sum = 0u128;
+        for trial in playouts {
+            if trial.option_clean {
+                option_clean_wins += 1;
+            }
+            losses = losses.saturating_add(trial.blackouts);
+            total_frames_sum += u128::from(trial.total_frames);
+            if trial.reached_milestone_clean {
+                if trial.blackouts > 0 || trial.total_frames > horizon_frames {
+                    return Err(
+                        "HorizonTrial cannot mark reached_milestone_clean with blackouts or over horizon"
+                            .into(),
+                    );
+                }
+                milestone_clean_wins += 1;
+                let remaining = horizon_frames.saturating_sub(trial.total_frames);
+                let speed_bonus = (u128::from(remaining) * 2_000) / u128::from(horizon_frames);
+                score_sum += 8_000 + speed_bonus;
+            }
+        }
+        let mean_frames = (total_frames_sum / u128::from(count)) as u64;
+        let milestone_clean_bps =
+            ((u64::from(milestone_clean_wins) * 10_000 + count / 2) / count).min(10_000) as i64;
+        let efficiency_score_bps =
+            ((score_sum + u128::from(count) / 2) / u128::from(count)).min(10_000) as i64;
+        Ok(Self {
+            option_index,
+            skill,
+            trials: playouts.len() as u32,
+            wins: milestone_clean_wins,
+            losses,
+            mean_frames,
+            score_bps: efficiency_score_bps,
+            horizon: Some(HorizonScore {
+                target_milestone,
+                horizon_frames,
+                option_clean_wins,
+                milestone_clean_wins,
+                milestone_clean_bps,
+                efficiency_score_bps,
+            }),
         })
     }
 }
@@ -184,6 +288,33 @@ impl DecisionRecord {
                 )
                 .into());
             }
+            if let Some(horizon) = &option.horizon {
+                if horizon.target_milestone.trim().is_empty() || horizon.horizon_frames == 0 {
+                    return Err(format!(
+                        "Decision {} option {idx} has empty target_milestone or zero horizon_frames",
+                        self.id
+                    )
+                    .into());
+                }
+                if horizon.option_clean_wins > option.trials
+                    || horizon.milestone_clean_wins != option.wins
+                {
+                    return Err(format!(
+                        "Decision {} option {idx} horizon win counts do not match outcome",
+                        self.id
+                    )
+                    .into());
+                }
+                if !(0..=10_000).contains(&horizon.milestone_clean_bps)
+                    || !(0..=10_000).contains(&horizon.efficiency_score_bps)
+                {
+                    return Err(format!(
+                        "Decision {} option {idx} horizon scores are outside 0..=10000",
+                        self.id
+                    )
+                    .into());
+                }
+            }
         }
         Ok(())
     }
@@ -267,6 +398,37 @@ impl DecisionTable {
             .iter()
             .filter(|record| record.split == split)
             .collect()
+    }
+
+    /// Verify every option across every decision shares the exact same
+    /// downstream `target_milestone` and `horizon_frames` (#168).
+    pub fn require_common_horizon(&self) -> Result<(&str, u64)> {
+        self.validate()?;
+        let mut expected: Option<(&str, u64)> = None;
+        for record in &self.decisions {
+            for option in &record.options {
+                let Some(horizon) = option.horizon.as_ref() else {
+                    return Err(format!(
+                        "Decision {} option {} is missing common-horizon metadata",
+                        record.id, option.option_index
+                    )
+                    .into());
+                };
+                let key = (horizon.target_milestone.as_str(), horizon.horizon_frames);
+                match expected {
+                    None => expected = Some(key),
+                    Some(prev) if prev != key => {
+                        return Err(format!(
+                            "Decision {} option {} uses horizon ({}, {}) != ({}, {})",
+                            record.id, option.option_index, key.0, key.1, prev.0, prev.1
+                        )
+                        .into());
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        expected.ok_or_else(|| "DecisionTable has no decisions to verify common horizon".into())
     }
 }
 
@@ -1007,5 +1169,134 @@ mod tests {
         write_table(&path, &table).unwrap();
         let loaded = read_table(&path).unwrap();
         assert_eq!(loaded, table);
+    }
+
+    #[test]
+    fn horizon_scoring_ranks_clean_milestone_and_speed_fairly() {
+        let fast_clean = OptionOutcome::from_horizon(
+            0,
+            Skill::BeatGym { gym: Gym::Azalea },
+            "hive_badge".into(),
+            60_000,
+            &[
+                HorizonTrial {
+                    option_clean: true,
+                    reached_milestone_clean: true,
+                    blackouts: 0,
+                    total_frames: 20_000,
+                },
+                HorizonTrial {
+                    option_clean: true,
+                    reached_milestone_clean: true,
+                    blackouts: 0,
+                    total_frames: 22_000,
+                },
+            ],
+        )
+        .unwrap();
+        let detour_clean = OptionOutcome::from_horizon(
+            1,
+            Skill::Save,
+            "hive_badge".into(),
+            60_000,
+            &[
+                HorizonTrial {
+                    option_clean: false,
+                    reached_milestone_clean: true,
+                    blackouts: 0,
+                    total_frames: 24_000,
+                },
+                HorizonTrial {
+                    option_clean: false,
+                    reached_milestone_clean: true,
+                    blackouts: 0,
+                    total_frames: 26_000,
+                },
+            ],
+        )
+        .unwrap();
+        let loss_outcome = OptionOutcome::from_horizon(
+            2,
+            Skill::Heal,
+            "hive_badge".into(),
+            60_000,
+            &[
+                HorizonTrial {
+                    option_clean: true,
+                    reached_milestone_clean: true,
+                    blackouts: 0,
+                    total_frames: 10_000,
+                },
+                HorizonTrial {
+                    option_clean: false,
+                    reached_milestone_clean: false,
+                    blackouts: 1,
+                    total_frames: 30_000,
+                },
+            ],
+        )
+        .unwrap();
+        assert!(fast_clean.score_bps > detour_clean.score_bps);
+        assert!(detour_clean.score_bps > loss_outcome.score_bps);
+        assert_eq!(
+            fast_clean.horizon.as_ref().unwrap().milestone_clean_bps,
+            10_000
+        );
+        assert_eq!(
+            loss_outcome.horizon.as_ref().unwrap().milestone_clean_bps,
+            5_000
+        );
+        assert!(
+            OptionOutcome::from_horizon(
+                0,
+                Skill::Heal,
+                "hive_badge".into(),
+                60_000,
+                &[HorizonTrial {
+                    option_clean: true,
+                    reached_milestone_clean: true,
+                    blackouts: 1,
+                    total_frames: 10_000,
+                }],
+            )
+            .is_err()
+        );
+
+        let mixed = OptionOutcome::from_horizon(
+            1,
+            Skill::Save,
+            "tm_headbutt".into(),
+            60_000,
+            &[HorizonTrial {
+                option_clean: true,
+                reached_milestone_clean: true,
+                blackouts: 0,
+                total_frames: 25_000,
+            }],
+        )
+        .unwrap();
+        let valid_table = DecisionTable {
+            schema_version: DECISION_TABLE_SCHEMA,
+            game_id: "crystal-en-1.1".into(),
+            description: "Common horizon".into(),
+            fixed_waits: vec![0, 17],
+            decisions: vec![DecisionRecord {
+                id: "h-0".into(),
+                run_id: "r-0".into(),
+                starter: "cyndaquil".into(),
+                frame: 100,
+                state_summary: "Azalea".into(),
+                split: Split::Sealed,
+                script_option: 0,
+                options: vec![fast_clean.clone(), detour_clean],
+            }],
+        };
+        assert_eq!(
+            valid_table.require_common_horizon().unwrap(),
+            ("hive_badge", 60_000)
+        );
+        let mut bad_table = valid_table;
+        bad_table.decisions[0].options[1] = mixed;
+        assert!(bad_table.require_common_horizon().is_err());
     }
 }
