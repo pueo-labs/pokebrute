@@ -11,14 +11,230 @@ use crate::{
     observation::Pokemon,
 };
 
-// Gen 2 Crystal item IDs (verified against `src/errand.rs` and factual tables).
+// Gen 2 Crystal item IDs (verified against `ItemNames` in Crystal 1.1 ROM).
 pub const ITEM_POKE_BALL: u8 = 0x05;
+pub const ITEM_ANTIDOTE: u8 = 0x09;
+pub const ITEM_BURN_HEAL: u8 = 0x0a;
+pub const ITEM_ICE_HEAL: u8 = 0x0b;
 pub const ITEM_AWAKENING: u8 = 0x0c;
+pub const ITEM_PARLYZ_HEAL: u8 = 0x0d;
+pub const ITEM_FULL_RESTORE: u8 = 0x0e;
+pub const ITEM_MAX_POTION: u8 = 0x0f;
 pub const ITEM_HYPER_POTION: u8 = 0x10;
 pub const ITEM_SUPER_POTION: u8 = 0x11;
 pub const ITEM_POTION: u8 = 0x12;
 pub const ITEM_FULL_HEAL: u8 = 0x26;
 pub const ITEM_REVIVE: u8 = 0x27;
+pub const ITEM_FRESH_WATER: u8 = 0x2e;
+pub const ITEM_SODA_POP: u8 = 0x2f;
+pub const ITEM_LEMONADE: u8 = 0x30;
+pub const ITEM_MOOMOO_MILK: u8 = 0x48;
+pub const ITEM_PSNCUREBERRY: u8 = 0x4a;
+pub const ITEM_PRZCUREBERRY: u8 = 0x4e;
+pub const ITEM_BURNT_BERRY: u8 = 0x4f;
+pub const ITEM_ICE_BERRY: u8 = 0x50;
+pub const ITEM_MINT_BERRY: u8 = 0x54;
+pub const ITEM_MIRACLEBERRY: u8 = 0x6d;
+pub const ITEM_BERRY_JUICE: u8 = 0x8b;
+pub const ITEM_BERRY: u8 = 0xad;
+pub const ITEM_GOLD_BERRY: u8 = 0xae;
+
+/// Which non-volatile status conditions a battle cure item clears.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CureEffect {
+    Sleep,
+    Poison,
+    Burn,
+    Freeze,
+    Paralysis,
+    Any,
+}
+
+impl CureEffect {
+    pub const fn cures(self, status: crate::story::StatusCondition) -> bool {
+        use crate::story::StatusCondition;
+        matches!(
+            (self, status),
+            (
+                Self::Any,
+                StatusCondition::Asleep { .. }
+                    | StatusCondition::Poisoned
+                    | StatusCondition::Burned
+                    | StatusCondition::Frozen
+                    | StatusCondition::Paralyzed
+            ) | (Self::Sleep, StatusCondition::Asleep { .. })
+                | (Self::Poison, StatusCondition::Poisoned)
+                | (Self::Burn, StatusCondition::Burned)
+                | (Self::Freeze, StatusCondition::Frozen)
+                | (Self::Paralysis, StatusCondition::Paralyzed)
+        )
+    }
+}
+
+/// Factual entry for a status-curing item usable in battle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BattleCureItem {
+    pub item: u8,
+    pub name: &'static str,
+    pub effect: CureEffect,
+}
+
+/// Factual entry for an HP-restoring item usable in battle.
+/// `amount: None` means full HP restore.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BattleHealItem {
+    pub item: u8,
+    pub name: &'static str,
+    pub amount: Option<u16>,
+    pub cures_status: bool,
+}
+
+/// Crystal 1.1 status-curing items ordered from most specific to broadest so
+/// Full Heals and Full Restores are conserved when a targeted cure works.
+pub const CRYSTAL_CURE_ITEMS: &[BattleCureItem] = &[
+    BattleCureItem {
+        item: ITEM_MINT_BERRY,
+        name: "MINT BERRY",
+        effect: CureEffect::Sleep,
+    },
+    BattleCureItem {
+        item: ITEM_PSNCUREBERRY,
+        name: "PSNCUREBERRY",
+        effect: CureEffect::Poison,
+    },
+    BattleCureItem {
+        item: ITEM_BURNT_BERRY,
+        name: "BURNT BERRY",
+        effect: CureEffect::Freeze,
+    },
+    BattleCureItem {
+        item: ITEM_ICE_BERRY,
+        name: "ICE BERRY",
+        effect: CureEffect::Burn,
+    },
+    BattleCureItem {
+        item: ITEM_PRZCUREBERRY,
+        name: "PRZCUREBERRY",
+        effect: CureEffect::Paralysis,
+    },
+    BattleCureItem {
+        item: ITEM_AWAKENING,
+        name: "AWAKENING",
+        effect: CureEffect::Sleep,
+    },
+    BattleCureItem {
+        item: ITEM_ANTIDOTE,
+        name: "ANTIDOTE",
+        effect: CureEffect::Poison,
+    },
+    BattleCureItem {
+        item: ITEM_BURN_HEAL,
+        name: "BURN HEAL",
+        effect: CureEffect::Burn,
+    },
+    BattleCureItem {
+        item: ITEM_ICE_HEAL,
+        name: "ICE HEAL",
+        effect: CureEffect::Freeze,
+    },
+    BattleCureItem {
+        item: ITEM_PARLYZ_HEAL,
+        name: "PARLYZ HEAL",
+        effect: CureEffect::Paralysis,
+    },
+    BattleCureItem {
+        item: ITEM_MIRACLEBERRY,
+        name: "MIRACLEBERRY",
+        effect: CureEffect::Any,
+    },
+    BattleCureItem {
+        item: ITEM_FULL_HEAL,
+        name: "FULL HEAL",
+        effect: CureEffect::Any,
+    },
+    BattleCureItem {
+        item: ITEM_FULL_RESTORE,
+        name: "FULL RESTORE",
+        effect: CureEffect::Any,
+    },
+];
+
+/// Crystal 1.1 HP-restoring items ordered from smallest to largest heal so
+/// strong potions and Full Restores are conserved when a smaller item suffices.
+pub const CRYSTAL_HEAL_ITEMS: &[BattleHealItem] = &[
+    BattleHealItem {
+        item: ITEM_BERRY,
+        name: "BERRY",
+        amount: Some(10),
+        cures_status: false,
+    },
+    BattleHealItem {
+        item: ITEM_POTION,
+        name: "POTION",
+        amount: Some(20),
+        cures_status: false,
+    },
+    BattleHealItem {
+        item: ITEM_BERRY_JUICE,
+        name: "BERRY JUICE",
+        amount: Some(20),
+        cures_status: false,
+    },
+    BattleHealItem {
+        item: ITEM_GOLD_BERRY,
+        name: "GOLD BERRY",
+        amount: Some(30),
+        cures_status: false,
+    },
+    BattleHealItem {
+        item: ITEM_SUPER_POTION,
+        name: "SUPER POTION",
+        amount: Some(50),
+        cures_status: false,
+    },
+    BattleHealItem {
+        item: ITEM_FRESH_WATER,
+        name: "FRESH WATER",
+        amount: Some(50),
+        cures_status: false,
+    },
+    BattleHealItem {
+        item: ITEM_SODA_POP,
+        name: "SODA POP",
+        amount: Some(60),
+        cures_status: false,
+    },
+    BattleHealItem {
+        item: ITEM_LEMONADE,
+        name: "LEMONADE",
+        amount: Some(80),
+        cures_status: false,
+    },
+    BattleHealItem {
+        item: ITEM_MOOMOO_MILK,
+        name: "MOOMOO MILK",
+        amount: Some(100),
+        cures_status: false,
+    },
+    BattleHealItem {
+        item: ITEM_HYPER_POTION,
+        name: "HYPER POTION",
+        amount: Some(200),
+        cures_status: false,
+    },
+    BattleHealItem {
+        item: ITEM_MAX_POTION,
+        name: "MAX POTION",
+        amount: None,
+        cures_status: false,
+    },
+    BattleHealItem {
+        item: ITEM_FULL_RESTORE,
+        name: "FULL RESTORE",
+        amount: None,
+        cures_status: true,
+    },
+];
 
 // Crystal 1.1 Pokemart unit prices.
 pub const PRICE_POKE_BALL: u32 = 200;
@@ -286,5 +502,59 @@ mod tests {
         assert!(is_shiny_gyarados(&shiny));
         let plain = mon(SPECIES_GYARADOS, [0x11, 0x11], 60);
         assert!(!is_shiny_gyarados(&plain));
+    }
+
+    #[test]
+    fn battle_cure_and_heal_tables_have_unique_ids_and_ordered_potency() {
+        use crate::story::StatusCondition;
+        let mut cure_ids = std::collections::BTreeSet::new();
+        for entry in CRYSTAL_CURE_ITEMS {
+            assert!(cure_ids.insert(entry.item), "duplicate cure {}", entry.name);
+        }
+        assert!(
+            CRYSTAL_CURE_ITEMS[0]
+                .effect
+                .cures(StatusCondition::Asleep { turns: 2 })
+        );
+        assert!(
+            !CRYSTAL_CURE_ITEMS[0]
+                .effect
+                .cures(StatusCondition::Poisoned)
+        );
+        assert!(
+            CRYSTAL_CURE_ITEMS
+                .last()
+                .unwrap()
+                .effect
+                .cures(StatusCondition::Paralyzed)
+        );
+        assert!(
+            !CRYSTAL_CURE_ITEMS
+                .last()
+                .unwrap()
+                .effect
+                .cures(StatusCondition::Healthy)
+        );
+        // Crystal 1.1 ROM verified: Burnt Berry cures freeze, Ice Berry cures burn.
+        let burnt = CRYSTAL_CURE_ITEMS
+            .iter()
+            .find(|entry| entry.item == ITEM_BURNT_BERRY)
+            .unwrap();
+        assert!(burnt.effect.cures(StatusCondition::Frozen));
+        assert!(!burnt.effect.cures(StatusCondition::Burned));
+        let ice = CRYSTAL_CURE_ITEMS
+            .iter()
+            .find(|entry| entry.item == ITEM_ICE_BERRY)
+            .unwrap();
+        assert!(ice.effect.cures(StatusCondition::Burned));
+        assert!(!ice.effect.cures(StatusCondition::Frozen));
+        let mut heal_ids = std::collections::BTreeSet::new();
+        let mut prev = 0u16;
+        for entry in CRYSTAL_HEAL_ITEMS {
+            assert!(heal_ids.insert(entry.item), "duplicate heal {}", entry.name);
+            let amount = entry.amount.unwrap_or(u16::MAX);
+            assert!(amount >= prev, "heal table out of order at {}", entry.name);
+            prev = amount;
+        }
     }
 }

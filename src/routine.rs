@@ -582,6 +582,60 @@ fn text_contains(observation: &Observation, needle: &str) -> bool {
         .is_some_and(|lines| lines.iter().any(|line| line.contains(needle)))
 }
 
+fn text_contains_ci(observation: &Observation, needle: &str) -> bool {
+    let lower = needle.to_ascii_lowercase();
+    observation.screen_text.as_ref().is_some_and(|lines| {
+        lines
+            .iter()
+            .any(|line| line.to_ascii_lowercase().contains(&lower))
+    })
+}
+
+/// The entry immediately after the `▶` cursor glyph on the current menu row.
+fn cursor_entry(cursor_line: &str) -> Option<&str> {
+    cursor_line.split('▶').nth(1).map(str::trim)
+}
+
+/// Which slot of the 2x2 battle command menu (`FIGHT`/`PKMN`/`PACK`/`RUN`)
+/// currently holds the cursor, if this observation shows the main battle menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MainMenuCursor {
+    Fight,
+    Pkmn,
+    Pack,
+    Run,
+}
+
+fn main_battle_menu_cursor(observation: &Observation) -> Option<MainMenuCursor> {
+    let line = observation.menu.as_ref()?.cursor_line.as_str();
+    if text_contains(observation, "TYPE/")
+        || text_contains_ci(observation, "which pkmn?")
+        || text_contains(observation, "CANCEL")
+    {
+        return None;
+    }
+    let marked = cursor_entry(line)?;
+    let has_pair = line.contains("FIGHT")
+        || line.contains("PKMN")
+        || line.contains("PACK")
+        || line.contains("ITEM")
+        || line.contains("RUN");
+    if !has_pair {
+        return None;
+    }
+    if marked.starts_with("FIGHT") {
+        Some(MainMenuCursor::Fight)
+    } else if marked.starts_with("PKMN") {
+        Some(MainMenuCursor::Pkmn)
+    } else if marked.starts_with("PACK") || marked.starts_with("ITEM") {
+        Some(MainMenuCursor::Pack)
+    } else if marked.starts_with("RUN") {
+        Some(MainMenuCursor::Run)
+    } else {
+        None
+    }
+}
+
 /// How the scripted battler chooses moves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -602,6 +656,22 @@ pub struct BattlePlan {
     pub max_accuracy_drops: u8,
     /// Minimum estimated turns to KO before opening with an accuracy drop.
     pub setup_min_turns: u8,
+    /// Rule 1 (#163): cure sleep, paralysis, poison, burn, or freeze with
+    /// bag items when the bag is read.
+    #[serde(default)]
+    pub use_cures: bool,
+    /// Rule 2 (#163): heal with bag items when observed incoming damage
+    /// threatens a knockout and healing buys at least one net turn.
+    #[serde(default)]
+    pub use_heals: bool,
+    /// Rule 3 (#163): switch when the active lead cannot hurt the opponent
+    /// and a healthy party member can.
+    #[serde(default)]
+    pub switch_on_wall: bool,
+    /// Rule 4 (#163): accept a strictly stronger level-up move without
+    /// replacing protected field/HM moves or guessing on unreadable text.
+    #[serde(default)]
+    pub learn_better_moves: bool,
 }
 
 impl BattlePlan {
@@ -610,12 +680,20 @@ impl BattlePlan {
         move_policy: MovePolicy::LegacyTypeOnly,
         max_accuracy_drops: 0,
         setup_min_turns: 0,
+        use_cures: false,
+        use_heals: false,
+        switch_on_wall: false,
+        learn_better_moves: false,
     };
     /// Stat-aware expected damage, KO preference, and PP conservation only.
     pub const DAMAGE_ONLY: Self = Self {
         move_policy: MovePolicy::ExpectedDamage,
         max_accuracy_drops: 0,
         setup_min_turns: 0,
+        use_cures: false,
+        use_heals: false,
+        switch_on_wall: false,
+        learn_better_moves: false,
     };
     /// Stat-aware expected damage plus up to two accuracy drops against
     /// tough trainer opponents that take at least four turns to knock out.
@@ -623,8 +701,41 @@ impl BattlePlan {
         move_policy: MovePolicy::ExpectedDamage,
         max_accuracy_drops: 2,
         setup_min_turns: 4,
+        use_cures: false,
+        use_heals: false,
+        switch_on_wall: false,
+        learn_better_moves: false,
     };
-    /// Default policy used by `fight` and `fight_with`.
+    /// #149 default plus status cures from bag items.
+    pub const WITH_CURES: Self = Self {
+        use_cures: true,
+        ..Self::SMOKESCREEN
+    };
+    /// #149 default plus net-turn healing from bag items.
+    pub const WITH_HEALS: Self = Self {
+        use_heals: true,
+        ..Self::SMOKESCREEN
+    };
+    /// #149 default plus switching when the lead cannot hurt the foe.
+    pub const WITH_SWITCH: Self = Self {
+        switch_on_wall: true,
+        ..Self::SMOKESCREEN
+    };
+    /// #149 default plus accepting strictly better level-up moves.
+    pub const WITH_NEW_MOVES: Self = Self {
+        learn_better_moves: true,
+        ..Self::SMOKESCREEN
+    };
+    /// All four #163 rules enabled for paired comparison against `DEFAULT`.
+    pub const TACTICAL: Self = Self {
+        use_cures: true,
+        use_heals: true,
+        switch_on_wall: true,
+        learn_better_moves: true,
+        ..Self::SMOKESCREEN
+    };
+    /// Default policy used by `fight` and `fight_with` (unchanged until a
+    /// live Morty paired benchmark confirms promotion).
     pub const DEFAULT: Self = Self::SMOKESCREEN;
 }
 
@@ -634,6 +745,18 @@ impl Default for BattlePlan {
     }
 }
 
+/// High-level action selected for one turn in a trainer or wild battle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BattleAction {
+    UseMove(usize),
+    UseItem { item: u8, name: &'static str },
+    SwitchTo(usize),
+}
+
+const MAX_CURES_PER_OPPONENT: u8 = 3;
+const MAX_PACK_POCKET_SWITCHES: u8 = 4;
+const MAX_PACK_ROWS: u8 = 24;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct OpponentKey {
     species_index: u8,
@@ -642,31 +765,100 @@ struct OpponentKey {
     dvs: crate::game::Dvs,
 }
 
-/// Per-battle state keeping accuracy-drop setup bounded per trainer opponent.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PlayerKey {
+    species_index: u8,
+    level: u8,
+    dvs: crate::game::Dvs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingItem {
+    item: u8,
+    name: &'static str,
+    count_before: u8,
+    is_cure: bool,
+    pocket_switches: u8,
+    rows_seen: u8,
+    selected: bool,
+    left_main_menu: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingSwitch {
+    party_slot: usize,
+    attempted: bool,
+    left_main_menu: bool,
+}
+
+/// Per-battle state keeping setup, cures, heals, switches, and move learning
+/// bounded and loop-free.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct BattleState {
     opponent: Option<OpponentKey>,
     last_opponent_hp: u16,
+    last_player: Option<PlayerKey>,
+    last_player_hp: u16,
+    max_observed_hit_on_us: u32,
+    active_party_slot: usize,
     drops_used: u8,
     pending_drop: bool,
+    cures_used: u8,
+    switch_blocked: bool,
+    failed_items: Vec<u8>,
+    pending_item: Option<PendingItem>,
+    pending_switch: Option<PendingSwitch>,
+    pending_new_move_id: Option<u8>,
 }
 
 impl BattleState {
     fn observe(&mut self, observation: &Observation) {
         if let Some(battle) = &observation.battle {
-            let key = OpponentKey {
+            let opp_key = OpponentKey {
                 species_index: battle.opponent.species_index,
                 level: battle.opponent.level,
                 max_hp: battle.opponent.max_hp,
                 dvs: battle.opponent.dvs,
             };
-            if self.opponent != Some(key) || (self.last_opponent_hp == 0 && battle.opponent.hp > 0)
+            if self.opponent != Some(opp_key)
+                || (self.last_opponent_hp == 0 && battle.opponent.hp > 0)
             {
-                self.opponent = Some(key);
+                self.opponent = Some(opp_key);
                 self.drops_used = 0;
                 self.pending_drop = false;
+                self.cures_used = 0;
+                self.switch_blocked = false;
+                self.max_observed_hit_on_us = 0;
             }
             self.last_opponent_hp = battle.opponent.hp;
+
+            let player_key = PlayerKey {
+                species_index: battle.player.species_index,
+                level: battle.player.level,
+                dvs: battle.player.dvs,
+            };
+            if self.last_player != Some(player_key) {
+                if let Some(party) = &observation.party
+                    && let Some(idx) = party.iter().position(|mon| {
+                        !mon.egg
+                            && mon.species_index == player_key.species_index
+                            && mon.dvs == player_key.dvs
+                            && mon.level == player_key.level
+                    })
+                {
+                    self.active_party_slot = idx;
+                }
+                self.last_player = Some(player_key);
+                self.last_player_hp = battle.player.hp;
+                self.max_observed_hit_on_us = 0;
+                self.pending_switch = None;
+            } else {
+                if battle.player.hp < self.last_player_hp {
+                    let drop = u32::from(self.last_player_hp - battle.player.hp);
+                    self.max_observed_hit_on_us = self.max_observed_hit_on_us.max(drop);
+                }
+                self.last_player_hp = battle.player.hp;
+            }
         }
         let in_move_menu = observation.scene == Scene::Battle
             && text_contains(observation, "TYPE/")
@@ -678,11 +870,337 @@ impl BattleState {
             self.drops_used = self.drops_used.saturating_add(1);
             self.pending_drop = false;
         }
+        if let Some(game) = crate::game::Game::from_id(&observation.game_id)
+            && let Some(lines) = observation.screen_text.as_deref()
+            && (text_contains(observation, "trying to") || text_contains(observation, "make room"))
+            && let Some(move_id) = parse_offered_move(game, lines)
+        {
+            self.pending_new_move_id = Some(move_id);
+        }
+        let on_main_menu = main_battle_menu_cursor(observation).is_some();
+        if observation.scene == Scene::Battle && !on_main_menu {
+            if let Some(pending) = self.pending_item.as_mut() {
+                pending.left_main_menu = true;
+            }
+            if let Some(pending) = self.pending_switch.as_mut() {
+                pending.left_main_menu = true;
+            }
+        }
+        if on_main_menu {
+            if self
+                .pending_item
+                .is_some_and(|pending| pending.left_main_menu)
+                && let Some(pending) = self.pending_item.take()
+            {
+                let count_now = observation
+                    .pockets
+                    .as_ref()
+                    .and_then(|pockets| pockets.item_count(pending.item));
+                match count_now {
+                    Some(now) if now < pending.count_before => {
+                        if pending.is_cure {
+                            self.cures_used = self.cures_used.saturating_add(1);
+                        }
+                    }
+                    _ if pending.selected && !self.failed_items.contains(&pending.item) => {
+                        self.failed_items.push(pending.item);
+                    }
+                    _ => {}
+                }
+            }
+            if self
+                .pending_switch
+                .is_some_and(|pending| pending.left_main_menu)
+                && let Some(pending) = self.pending_switch.take()
+                && pending.attempted
+                && self.active_party_slot != pending.party_slot
+            {
+                self.switch_blocked = true;
+            }
+        }
     }
 
     pub fn drops_used(&self) -> u8 {
         self.drops_used
     }
+
+    pub fn cures_used(&self) -> u8 {
+        self.cures_used
+    }
+
+    pub fn switch_blocked(&self) -> bool {
+        self.switch_blocked
+    }
+}
+
+fn has_guaranteed_ko(
+    game: crate::game::Game,
+    attacker: &crate::observation::Pokemon,
+    defender: &crate::observation::Pokemon,
+) -> bool {
+    let opponent_hp = u32::from(defender.hp);
+    if opponent_hp == 0 {
+        return false;
+    }
+    (0..4).any(|slot| {
+        let id = attacker.moves.ids[slot];
+        id != 0
+            && attacker.moves.pp[slot] > 0
+            && crate::game::estimate_move(game, id, attacker, defender)
+                .is_some_and(|est| est.min_damage >= opponent_hp)
+    })
+}
+
+fn can_hurt_opponent(
+    game: crate::game::Game,
+    attacker: &crate::observation::Pokemon,
+    defender: &crate::observation::Pokemon,
+) -> u32 {
+    (0..4)
+        .filter(|&slot| attacker.moves.ids[slot] != 0 && attacker.moves.pp[slot] > 0)
+        .filter_map(|slot| {
+            crate::game::estimate_move(game, attacker.moves.ids[slot], attacker, defender)
+                .map(|est| est.expected_score)
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+fn choose_cure_item(
+    observation: &Observation,
+    plan: &BattlePlan,
+    state: &BattleState,
+) -> Option<(u8, &'static str, u8)> {
+    if !plan.use_cures || state.cures_used >= MAX_CURES_PER_OPPONENT {
+        return None;
+    }
+    let battle = observation.battle.as_ref()?;
+    if battle.kind != crate::observation::BattleKind::Trainer {
+        return None;
+    }
+    let game = crate::game::Game::from_id(&observation.game_id)?;
+    if game != crate::game::Game::Crystal {
+        return None;
+    }
+    let items = observation.pockets.as_ref()?.items.as_ref()?;
+    let status = crate::story::decode_gen2_status(battle.player.status);
+    let incapacitating = matches!(
+        status,
+        crate::story::StatusCondition::Asleep { .. } | crate::story::StatusCondition::Frozen
+    );
+    if matches!(
+        status,
+        crate::story::StatusCondition::Healthy | crate::story::StatusCondition::Other(_)
+    ) {
+        return None;
+    }
+    if u32::from(battle.player.hp) * 3 <= u32::from(battle.player.max_hp) {
+        return None;
+    }
+    if !incapacitating && has_guaranteed_ko(game, &battle.player, &battle.opponent) {
+        return None;
+    }
+    for entry in crate::game::crystal_care::CRYSTAL_CURE_ITEMS {
+        if !entry.effect.cures(status) || state.failed_items.contains(&entry.item) {
+            continue;
+        }
+        let count = items
+            .iter()
+            .filter(|stack| stack.item == entry.item)
+            .fold(0u8, |total, stack| total.saturating_add(stack.count));
+        if count > 0 {
+            return Some((entry.item, entry.name, count));
+        }
+    }
+    None
+}
+
+fn choose_heal_item(
+    observation: &Observation,
+    plan: &BattlePlan,
+    state: &BattleState,
+) -> Option<(u8, &'static str, u8)> {
+    if !plan.use_heals {
+        return None;
+    }
+    let battle = observation.battle.as_ref()?;
+    if battle.kind != crate::observation::BattleKind::Trainer {
+        return None;
+    }
+    let game = crate::game::Game::from_id(&observation.game_id)?;
+    if game != crate::game::Game::Crystal {
+        return None;
+    }
+    let items = observation.pockets.as_ref()?.items.as_ref()?;
+    let hp = u32::from(battle.player.hp);
+    let max_hp = u32::from(battle.player.max_hp);
+    if hp == 0 || hp >= max_hp {
+        return None;
+    }
+    let threat = if state.max_observed_hit_on_us > 0 {
+        state.max_observed_hit_on_us
+    } else if hp * 3 <= max_hp {
+        (max_hp / 3).max(1)
+    } else {
+        return None;
+    };
+    if hp > threat {
+        return None;
+    }
+    let faster = battle.player.stats.speed > battle.opponent.stats.speed;
+    if faster && has_guaranteed_ko(game, &battle.player, &battle.opponent) {
+        return None;
+    }
+    for entry in crate::game::crystal_care::CRYSTAL_HEAL_ITEMS {
+        if state.failed_items.contains(&entry.item) {
+            continue;
+        }
+        let count = items
+            .iter()
+            .filter(|stack| stack.item == entry.item)
+            .fold(0u8, |total, stack| total.saturating_add(stack.count));
+        if count == 0 {
+            continue;
+        }
+        let healed_hp = match entry.amount {
+            Some(amount) => (hp + u32::from(amount)).min(max_hp),
+            None => max_hp,
+        };
+        let buys_net_turn = if faster {
+            healed_hp > threat
+        } else {
+            healed_hp > threat.saturating_mul(2)
+        };
+        if buys_net_turn {
+            return Some((entry.item, entry.name, count));
+        }
+    }
+    None
+}
+
+fn choose_switch_slot(
+    observation: &Observation,
+    plan: &BattlePlan,
+    state: &BattleState,
+) -> Option<usize> {
+    if !plan.switch_on_wall || state.switch_blocked {
+        return None;
+    }
+    let battle = observation.battle.as_ref()?;
+    if battle.kind != crate::observation::BattleKind::Trainer || battle.opponent.hp == 0 {
+        return None;
+    }
+    let game = crate::game::Game::from_id(&observation.game_id)?;
+    if can_hurt_opponent(game, &battle.player, &battle.opponent) > 0 {
+        return None;
+    }
+    let party = observation.party.as_ref()?;
+    let active_key = (
+        battle.player.species_index,
+        battle.player.dvs,
+        battle.player.level,
+    );
+    party
+        .iter()
+        .enumerate()
+        .filter(|(idx, mon)| {
+            *idx != state.active_party_slot
+                && !mon.egg
+                && mon.hp > 0
+                && (mon.species_index, mon.dvs, mon.level) != active_key
+        })
+        .filter_map(|(idx, mon)| {
+            let score = can_hurt_opponent(game, mon, &battle.opponent);
+            (score > 0).then_some((score, mon.hp, std::cmp::Reverse(idx), idx))
+        })
+        .max()
+        .map(|(_, _, _, idx)| idx)
+}
+
+/// Choose the highest-priority battle action under `plan` and `state`.
+pub fn choose_battle_action(
+    observation: &Observation,
+    plan: &BattlePlan,
+    state: &BattleState,
+) -> Option<BattleAction> {
+    if let Some((item, name, _)) = choose_cure_item(observation, plan, state) {
+        return Some(BattleAction::UseItem { item, name });
+    }
+    if let Some((item, name, _)) = choose_heal_item(observation, plan, state) {
+        return Some(BattleAction::UseItem { item, name });
+    }
+    if let Some(slot) = choose_switch_slot(observation, plan, state) {
+        return Some(BattleAction::SwitchTo(slot));
+    }
+    choose_move(observation, plan, state).map(BattleAction::UseMove)
+}
+
+/// Parse the offered move ID from Crystal/Yellow level-up move-learning text.
+/// Returns `None` when the text is truncated, ambiguous, or names an unknown move.
+pub fn parse_offered_move(game: crate::game::Game, rows: &[String]) -> Option<u8> {
+    let joined = rows
+        .iter()
+        .map(|line| line.trim())
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let lower = joined.to_ascii_lowercase();
+    let tail = if let Some(idx) = lower.find("trying to learn ") {
+        &joined[idx + "trying to learn ".len()..]
+    } else {
+        let idx = lower.find("make room for ")?;
+        &joined[idx + "make room for ".len()..]
+    };
+    let candidate = tail
+        .split(['!', '?', '.', '\n'])
+        .next()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())?;
+    crate::game::find_move_id(game, candidate)
+}
+
+/// Choose which move slot (0..4) to replace with `new_move_id`, never touching
+/// `protected_moves` and only replacing when `new_move_id` scores strictly higher
+/// than the weakest replaceable move.
+pub fn choose_forgotten_slot(
+    game: crate::game::Game,
+    learner: &crate::observation::Pokemon,
+    new_move_id: u8,
+    protected_moves: &[u8],
+) -> Option<usize> {
+    let new_score = crate::game::move_keep_score(game, new_move_id, learner);
+    if new_score == 0 {
+        return None;
+    }
+    let worst = (0..4)
+        .filter_map(|slot| {
+            let id = learner.moves.ids[slot];
+            if id == 0 || protected_moves.contains(&id) {
+                return None;
+            }
+            let score = crate::game::move_keep_score(game, id, learner);
+            Some((score, std::cmp::Reverse(slot), slot))
+        })
+        .min()?;
+    (new_score > worst.0).then_some(worst.2)
+}
+
+fn default_protected_moves(game: crate::game::Game) -> &'static [u8] {
+    match game {
+        crate::game::Game::Crystal => crate::game::crystal_care::PROTECTED_HM_MOVES,
+        _ => &[],
+    }
+}
+
+fn pack_row_matches(cursor_line: &str, name: &str) -> bool {
+    let cleaned = cursor_line
+        .trim_start_matches(|c: char| !c.is_ascii_alphanumeric())
+        .to_ascii_uppercase();
+    let needle = name.to_ascii_uppercase();
+    let Some(rest) = cleaned.strip_prefix(&needle) else {
+        return false;
+    };
+    rest.is_empty() || rest.starts_with([' ', '×', 'x', 'X'])
 }
 
 /// The best-scoring usable damaging move slot for the active battler, using
@@ -819,16 +1337,76 @@ fn row_hp(row: &str) -> Option<u32> {
     digits.chars().rev().collect::<String>().parse().ok()
 }
 
-/// Input for one battle decision under the given plan and state.
-fn battle_input_with_plan(
+/// Input for one battle decision under the given plan, state, and protected moves.
+fn battle_input_with_plan_and_protected(
     observation: &Observation,
     plan: &BattlePlan,
     state: &mut BattleState,
+    protected_moves: &[u8],
 ) -> Vec<Segment> {
     let cursor = observation.menu.as_ref();
-    // Keep the current moves when a new one cannot fit.
-    if text_contains(observation, "make room") && cursor.is_some() {
-        return press(B, 4, 16);
+    let game = crate::game::Game::from_id(&observation.game_id);
+    // Level-up move replacement prompt: accept only when enabled, readable,
+    // strictly stronger, and without overwriting any protected move.
+    if text_contains(observation, "make room")
+        && let Some(menu) = cursor
+    {
+        let accept = plan
+            .learn_better_moves
+            .then_some(())
+            .and(game)
+            .and_then(|game| {
+                let new_move = state.pending_new_move_id.or_else(|| {
+                    observation
+                        .screen_text
+                        .as_deref()
+                        .and_then(|rows| parse_offered_move(game, rows))
+                })?;
+                let learner = observation.battle.as_ref().map(|b| &b.player)?;
+                state.pending_new_move_id = Some(new_move);
+                choose_forgotten_slot(game, learner, new_move, protected_moves)
+            })
+            .is_some();
+        return if accept {
+            if menu.cursor_line.contains("▶YES") {
+                press(A, 4, 16)
+            } else {
+                press(UP, 4, 8)
+            }
+        } else {
+            state.pending_new_move_id = None;
+            press(B, 4, 16)
+        };
+    }
+    if text_contains(observation, "Which move")
+        && let Some(menu) = cursor
+    {
+        let slot = plan
+            .learn_better_moves
+            .then_some(())
+            .and(game)
+            .and_then(|game| {
+                let new_move = state.pending_new_move_id?;
+                let learner = observation.battle.as_ref().map(|b| &b.player)?;
+                choose_forgotten_slot(game, learner, new_move, protected_moves)
+            });
+        return match slot {
+            Some(target) => {
+                let current = usize::from(menu.current_item).saturating_sub(1);
+                match current.cmp(&target) {
+                    std::cmp::Ordering::Less => press(DOWN, 4, 8),
+                    std::cmp::Ordering::Greater => press(UP, 4, 8),
+                    std::cmp::Ordering::Equal => {
+                        state.pending_new_move_id = None;
+                        press(A, 4, 16)
+                    }
+                }
+            }
+            None => {
+                state.pending_new_move_id = None;
+                press(B, 4, 16)
+            }
+        };
     }
     // "Will PLAYER change POKeMON?" after a trainer's Pokemon faints, when
     // the party has another that can battle. The lead stays in.
@@ -838,19 +1416,139 @@ fn battle_input_with_plan(
     {
         return press(B, 4, 16);
     }
-    // Crystal's party list after the lead faints: "Which PKMN?". Send out
-    // the first row that shows HP left. An Egg row shows no HP.
-    if text_contains(observation, "Which PKMN?")
+    // Submenu after picking a party member during a planned switch.
+    if state.pending_switch.is_some()
+        && let Some(menu) = cursor
+        && menu.cursor_line.starts_with("▶SWITCH")
+    {
+        if let Some(pending) = state.pending_switch.as_mut() {
+            pending.attempted = true;
+        }
+        return press(A, 4, 16);
+    }
+    // Crystal's party list: forced faint replacement, planned switch, or item target
+    // ("Which PKMN?" on faint/switch, "Use on which PKMN?" on battle item use).
+    if text_contains_ci(observation, "which pkmn?")
         && let Some(menu) = cursor
     {
+        if let Some(pending) = state.pending_switch {
+            let current = usize::from(menu.current_item).saturating_sub(1);
+            return match current.cmp(&pending.party_slot) {
+                std::cmp::Ordering::Less => press(DOWN, 4, 10),
+                std::cmp::Ordering::Greater => press(UP, 4, 10),
+                std::cmp::Ordering::Equal => {
+                    if let Some(slot_state) = state.pending_switch.as_mut() {
+                        slot_state.attempted = true;
+                    }
+                    press(A, 4, 16)
+                }
+            };
+        }
+        if let Some(pending) = state.pending_item.as_mut() {
+            let current = usize::from(menu.current_item).saturating_sub(1);
+            return match current.cmp(&state.active_party_slot) {
+                std::cmp::Ordering::Less => press(DOWN, 4, 10),
+                std::cmp::Ordering::Greater => press(UP, 4, 10),
+                std::cmp::Ordering::Equal => {
+                    pending.selected = true;
+                    press(A, 4, 16)
+                }
+            };
+        }
         return if row_hp(&menu.cursor_line).is_some_and(|hp| hp > 0) {
             press(A, 4, 16)
         } else {
             press(DOWN, 4, 12)
         };
     }
-    if cursor.is_some_and(|menu| menu.cursor_line.starts_with("▶FIGHT")) {
-        return press(A, 4, 16);
+    let main_cursor = main_battle_menu_cursor(observation);
+    // Battle Pack navigation for an active `pending_item`.
+    if let Some(mut pending) = state.pending_item
+        && let Some(menu) = cursor
+        && main_cursor.is_none()
+        && !text_contains(observation, "TYPE/")
+    {
+        let marked = cursor_entry(&menu.cursor_line).unwrap_or(menu.cursor_line.trim());
+        // Crystal opens a `▶USE` / `CANCEL` submenu after selecting an item.
+        if marked.starts_with("USE") {
+            pending.selected = true;
+            state.pending_item = Some(pending);
+            return press(A, 4, 16);
+        }
+        if pack_row_matches(&menu.cursor_line, pending.name) {
+            state.pending_item = Some(pending);
+            return press(A, 4, 16);
+        }
+        if marked.contains("CANCEL") || pending.rows_seen >= MAX_PACK_ROWS {
+            if pending.pocket_switches >= MAX_PACK_POCKET_SWITCHES {
+                if !state.failed_items.contains(&pending.item) {
+                    state.failed_items.push(pending.item);
+                }
+                state.pending_item = None;
+                return press(B, 4, 16);
+            }
+            pending.pocket_switches = pending.pocket_switches.saturating_add(1);
+            pending.rows_seen = 0;
+            state.pending_item = Some(pending);
+            return press(LEFT, 4, 12);
+        }
+        pending.rows_seen = pending.rows_seen.saturating_add(1);
+        state.pending_item = Some(pending);
+        return press(DOWN, 4, 10);
+    }
+    // Top-level 2x2 battle menu: choose cure/heal/switch, or navigate back to FIGHT.
+    if let Some(which) = main_cursor {
+        if let Some((item, name, count_before)) = choose_cure_item(observation, plan, state) {
+            state.pending_item = Some(PendingItem {
+                item,
+                name,
+                count_before,
+                is_cure: true,
+                pocket_switches: 0,
+                rows_seen: 0,
+                selected: false,
+                left_main_menu: false,
+            });
+            return match which {
+                MainMenuCursor::Pack => press(A, 4, 16),
+                MainMenuCursor::Fight => press(DOWN, 4, 10),
+                MainMenuCursor::Pkmn | MainMenuCursor::Run => press(LEFT, 4, 10),
+            };
+        }
+        if let Some((item, name, count_before)) = choose_heal_item(observation, plan, state) {
+            state.pending_item = Some(PendingItem {
+                item,
+                name,
+                count_before,
+                is_cure: false,
+                pocket_switches: 0,
+                rows_seen: 0,
+                selected: false,
+                left_main_menu: false,
+            });
+            return match which {
+                MainMenuCursor::Pack => press(A, 4, 16),
+                MainMenuCursor::Fight => press(DOWN, 4, 10),
+                MainMenuCursor::Pkmn | MainMenuCursor::Run => press(LEFT, 4, 10),
+            };
+        }
+        if let Some(party_slot) = choose_switch_slot(observation, plan, state) {
+            state.pending_switch = Some(PendingSwitch {
+                party_slot,
+                attempted: false,
+                left_main_menu: false,
+            });
+            return match which {
+                MainMenuCursor::Pkmn => press(A, 4, 16),
+                MainMenuCursor::Fight => press(RIGHT, 4, 10),
+                MainMenuCursor::Pack | MainMenuCursor::Run => press(UP, 4, 10),
+            };
+        }
+        return match which {
+            MainMenuCursor::Fight => press(A, 4, 16),
+            MainMenuCursor::Pack => press(UP, 4, 10),
+            MainMenuCursor::Pkmn | MainMenuCursor::Run => press(LEFT, 4, 10),
+        };
     }
     if text_contains(observation, "TYPE/")
         && let (Some(menu), Some(best)) = (cursor, choose_move(observation, plan, state))
@@ -861,10 +1559,8 @@ fn battle_input_with_plan(
             std::cmp::Ordering::Less => press(DOWN, 4, 8),
             std::cmp::Ordering::Greater => press(UP, 4, 8),
             std::cmp::Ordering::Equal => {
-                if let (Some(battle), Some(game)) = (
-                    observation.battle.as_ref(),
-                    crate::game::Game::from_id(&observation.game_id),
-                ) && crate::game::is_accuracy_drop_move(game, battle.player.moves.ids[best])
+                if let (Some(battle), Some(game)) = (observation.battle.as_ref(), game)
+                    && crate::game::is_accuracy_drop_move(game, battle.player.moves.ids[best])
                 {
                     state.pending_drop = true;
                 }
@@ -878,7 +1574,9 @@ fn battle_input_with_plan(
 #[cfg(test)]
 fn battle_input(observation: &Observation) -> Vec<Segment> {
     let mut state = BattleState::default();
-    battle_input_with_plan(observation, &BattlePlan::DEFAULT, &mut state)
+    let protected =
+        crate::game::Game::from_id(&observation.game_id).map_or(&[][..], default_protected_moves);
+    battle_input_with_plan_and_protected(observation, &BattlePlan::DEFAULT, &mut state, protected)
 }
 
 /// Fight the current battle with the local scripted policy: FIGHT, then the
@@ -905,6 +1603,18 @@ pub fn fight_with_plan(
     budget: u64,
     returns: Returns,
     plan: BattlePlan,
+) -> Result<(Observation, BattleOutcome)> {
+    fight_with_plan_and_protected(driver, budget, returns, plan, None)
+}
+
+/// `fight_with_plan`, optionally overriding the protected move list that
+/// level-up move learning may never overwrite (defaults to HM moves in Crystal).
+pub fn fight_with_plan_and_protected(
+    driver: &mut impl Driver,
+    budget: u64,
+    returns: Returns,
+    plan: BattlePlan,
+    protected_override: Option<&[u8]>,
 ) -> Result<(Observation, BattleOutcome)> {
     let limit = driver.frames() + budget;
     let mut observation = driver.run(&[Segment { keys: 0, frames: 2 }])?;
@@ -941,7 +1651,11 @@ pub fn fight_with_plan(
             return Err(format!("Battle did not end within {budget} frames").into());
         }
         let input = if observation.scene == Scene::Battle {
-            battle_input_with_plan(&observation, &plan, &mut state)
+            let protected = protected_override.unwrap_or_else(|| {
+                crate::game::Game::from_id(&observation.game_id)
+                    .map_or(&[][..], default_protected_moves)
+            });
+            battle_input_with_plan_and_protected(&observation, &plan, &mut state, protected)
         } else {
             press(A, 4, 12)
         };
@@ -1411,7 +2125,13 @@ mod tests {
                 Some(2)
             );
             assert_eq!(
-                battle_input_with_plan(&menu, &BattlePlan::SMOKESCREEN, &mut state)[0].keys,
+                battle_input_with_plan_and_protected(
+                    &menu,
+                    &BattlePlan::SMOKESCREEN,
+                    &mut state,
+                    &[]
+                )[0]
+                .keys,
                 A
             );
             state.observe(&text);
@@ -1462,5 +2182,581 @@ mod tests {
         assert_eq!(outcome, BattleOutcome::Ended);
         // Third menu frame chooses Ember (slot 1), so cursor moves UP from slot 3 (index 2).
         assert_eq!(script.presses[4], UP);
+    }
+
+    #[test]
+    fn tactical_cures_heals_switches_and_move_learning_behave_safely() {
+        use crate::game::{
+            Dvs, Game,
+            crystal_care::{
+                ITEM_ANTIDOTE, ITEM_AWAKENING, ITEM_FULL_HEAL, ITEM_FULL_RESTORE, ITEM_POTION,
+                ITEM_SUPER_POTION, MOVE_CUT, MOVE_HEADBUTT, PROTECTED_HM_MOVES,
+            },
+        };
+        use crate::observation::{Battle, BattleKind, ItemCount, Menu, Moves, Pokemon, Stats};
+        use crate::story::Pockets;
+        use crate::testkit::overworld;
+
+        const TACKLE: u8 = 33;
+        const LEER: u8 = 43;
+        const EMBER: u8 = 52;
+        const SMOKESCREEN: u8 = 108;
+        const FLAME_WHEEL: u8 = 172;
+        const BITE: u8 = 44;
+
+        let crystal_mon = |species_index, level, hp, max_hp, status, ids, pp, stats| Pokemon {
+            species_index,
+            species: None,
+            nickname: None,
+            level,
+            hp,
+            max_hp,
+            status,
+            dvs: Dvs::from_packed([0x88, 0x88]),
+            moves: Moves { ids, pp },
+            stats,
+            experience: None,
+            shiny: None,
+            held_item: None,
+            egg: false,
+        };
+        let base_stats = Stats {
+            attack: 36,
+            defense: 36,
+            speed: 40,
+            special: 42,
+            special_defense: Some(36),
+        };
+        let make_battle =
+            |kind, player: Pokemon, opponent: Pokemon, items: Option<Vec<ItemCount>>| {
+                let mut obs = overworld(vec![player.clone()], 0);
+                obs.game_id = Game::Crystal.id().into();
+                obs.scene = Scene::Battle;
+                obs.pockets = Some(Pockets {
+                    items,
+                    key_items: Some(vec![]),
+                    balls: Some(vec![]),
+                    tm_hms: Some(vec![]),
+                });
+                obs.battle = Some(Battle {
+                    kind,
+                    player,
+                    opponent,
+                });
+                obs.menu = Some(Menu {
+                    cursor_line: "▶FIGHT  PKMN".into(),
+                    current_item: 1,
+                    max_item: 4,
+                });
+                obs
+            };
+
+        // Rule 1: Cure picks most specific item (Awakening over Full Heal / Full Restore),
+        // skips wild battles and unread pockets, cures sleep even with a KO move, and caps at 3.
+        let asleep_lead = crystal_mon(
+            156,
+            28,
+            60,
+            70,
+            0x02,
+            [EMBER, TACKLE, 0, 0],
+            [25, 35, 0, 0],
+            base_stats,
+        );
+        let weak_foe = crystal_mon(
+            93,
+            20,
+            5,
+            50,
+            0,
+            [TACKLE, 0, 0, 0],
+            [35, 0, 0, 0],
+            Stats {
+                attack: 20,
+                defense: 20,
+                speed: 35,
+                special: 30,
+                special_defense: Some(20),
+            },
+        );
+        let bag = Some(vec![
+            ItemCount {
+                item: ITEM_FULL_RESTORE,
+                count: 1,
+            },
+            ItemCount {
+                item: ITEM_FULL_HEAL,
+                count: 2,
+            },
+            ItemCount {
+                item: ITEM_AWAKENING,
+                count: 1,
+            },
+            ItemCount {
+                item: ITEM_ANTIDOTE,
+                count: 1,
+            },
+        ]);
+        let obs = make_battle(
+            BattleKind::Trainer,
+            asleep_lead.clone(),
+            weak_foe.clone(),
+            bag.clone(),
+        );
+        assert_eq!(
+            choose_battle_action(&obs, &BattlePlan::WITH_CURES, &BattleState::default()),
+            Some(BattleAction::UseItem {
+                item: ITEM_AWAKENING,
+                name: "AWAKENING",
+            })
+        );
+        assert_eq!(
+            choose_battle_action(&obs, &BattlePlan::DEFAULT, &BattleState::default()),
+            Some(BattleAction::UseMove(0))
+        );
+        let wild = make_battle(
+            BattleKind::Wild,
+            asleep_lead.clone(),
+            weak_foe.clone(),
+            bag.clone(),
+        );
+        assert_eq!(
+            choose_battle_action(&wild, &BattlePlan::WITH_CURES, &BattleState::default()),
+            Some(BattleAction::UseMove(0))
+        );
+        let unread = make_battle(
+            BattleKind::Trainer,
+            asleep_lead.clone(),
+            weak_foe.clone(),
+            None,
+        );
+        assert_eq!(
+            choose_battle_action(&unread, &BattlePlan::WITH_CURES, &BattleState::default()),
+            Some(BattleAction::UseMove(0))
+        );
+        let poisoned = crystal_mon(
+            156,
+            28,
+            60,
+            70,
+            0x08,
+            [EMBER, TACKLE, 0, 0],
+            [25, 35, 0, 0],
+            base_stats,
+        );
+        // Poisoned with a guaranteed 1-turn KO: attack instead of wasting Antidote.
+        let poison_ko = make_battle(
+            BattleKind::Trainer,
+            poisoned.clone(),
+            weak_foe.clone(),
+            bag.clone(),
+        );
+        assert_eq!(
+            choose_battle_action(&poison_ko, &BattlePlan::WITH_CURES, &BattleState::default()),
+            Some(BattleAction::UseMove(0))
+        );
+        let mut sturdy_foe = weak_foe.clone();
+        sturdy_foe.hp = 60;
+        let poison_long = make_battle(BattleKind::Trainer, poisoned, sturdy_foe.clone(), bag);
+        assert_eq!(
+            choose_battle_action(
+                &poison_long,
+                &BattlePlan::WITH_CURES,
+                &BattleState::default()
+            ),
+            Some(BattleAction::UseItem {
+                item: ITEM_ANTIDOTE,
+                name: "ANTIDOTE",
+            })
+        );
+        let capped = BattleState {
+            cures_used: MAX_CURES_PER_OPPONENT,
+            ..BattleState::default()
+        };
+        assert_eq!(
+            choose_battle_action(&poison_long, &BattlePlan::WITH_CURES, &capped),
+            Some(BattleAction::UseMove(0))
+        );
+
+        // Rule 2: Net-turn heal check (slower at 20 HP vs 22 hit skips Potion 40 <= 44,
+        // picks Super Potion 70 > 44; faster accepts Potion 40 > 22).
+        let slower_hurt = crystal_mon(
+            156,
+            28,
+            20,
+            70,
+            0,
+            [EMBER, 0, 0, 0],
+            [25, 0, 0, 0],
+            Stats {
+                speed: 30,
+                ..base_stats
+            },
+        );
+        let fast_foe = crystal_mon(
+            93,
+            28,
+            60,
+            60,
+            0,
+            [TACKLE, 0, 0, 0],
+            [35, 0, 0, 0],
+            Stats {
+                attack: 25,
+                defense: 35,
+                speed: 55,
+                special: 40,
+                special_defense: Some(35),
+            },
+        );
+        let potions = Some(vec![
+            ItemCount {
+                item: ITEM_POTION,
+                count: 2,
+            },
+            ItemCount {
+                item: ITEM_SUPER_POTION,
+                count: 2,
+            },
+        ]);
+        let heal_obs = make_battle(
+            BattleKind::Trainer,
+            slower_hurt,
+            fast_foe.clone(),
+            potions.clone(),
+        );
+        let mut hit_state = BattleState {
+            max_observed_hit_on_us: 22,
+            ..BattleState::default()
+        };
+        assert_eq!(
+            choose_battle_action(&heal_obs, &BattlePlan::WITH_HEALS, &hit_state),
+            Some(BattleAction::UseItem {
+                item: ITEM_SUPER_POTION,
+                name: "SUPER POTION",
+            })
+        );
+        let faster_hurt = crystal_mon(
+            156,
+            28,
+            20,
+            70,
+            0,
+            [EMBER, 0, 0, 0],
+            [25, 0, 0, 0],
+            Stats {
+                speed: 65,
+                ..base_stats
+            },
+        );
+        let fast_obs = make_battle(BattleKind::Trainer, faster_hurt, fast_foe.clone(), potions);
+        assert_eq!(
+            choose_battle_action(&fast_obs, &BattlePlan::WITH_HEALS, &hit_state),
+            Some(BattleAction::UseItem {
+                item: ITEM_POTION,
+                name: "POTION",
+            })
+        );
+        // Item failure blacklist prevents looping on the same item.
+        hit_state.failed_items.push(ITEM_SUPER_POTION);
+        assert_eq!(
+            choose_battle_action(&heal_obs, &BattlePlan::WITH_HEALS, &hit_state),
+            Some(BattleAction::UseMove(0))
+        );
+
+        // Rule 3: Switch when lead cannot hurt Ghost opponent (Normal-only moves),
+        // skipping Eggs, fainted allies, and allies that also cannot hurt Ghost.
+        let normal_only = crystal_mon(
+            19,
+            25,
+            50,
+            50,
+            0,
+            [TACKLE, 0, 0, 0],
+            [35, 0, 0, 0],
+            base_stats,
+        );
+        let mut egg = normal_only.clone();
+        egg.egg = true;
+        let fainted_dark = crystal_mon(
+            197,
+            25,
+            0,
+            60,
+            0,
+            [BITE, 0, 0, 0],
+            [25, 0, 0, 0],
+            base_stats,
+        );
+        let mut healthy_dark = fainted_dark.clone();
+        healthy_dark.hp = 60;
+        let mut switch_obs = make_battle(BattleKind::Trainer, normal_only.clone(), fast_foe, None);
+        switch_obs.party = Some(vec![normal_only, egg, fainted_dark, healthy_dark]);
+        assert_eq!(
+            choose_battle_action(
+                &switch_obs,
+                &BattlePlan::WITH_SWITCH,
+                &BattleState::default()
+            ),
+            Some(BattleAction::SwitchTo(3))
+        );
+        let blocked = BattleState {
+            switch_blocked: true,
+            ..BattleState::default()
+        };
+        assert_eq!(
+            choose_switch_slot(&switch_obs, &BattlePlan::WITH_SWITCH, &blocked),
+            None
+        );
+        assert_eq!(
+            choose_battle_action(&switch_obs, &BattlePlan::WITH_SWITCH, &blocked),
+            Some(BattleAction::UseMove(0))
+        );
+
+        // Rule 4: Move learning parses offered move, protects HM/field moves,
+        // picks Leer (0) before Smokescreen (500) before Tackle, and fails closed
+        // on unknown or weaker moves.
+        assert_eq!(
+            parse_offered_move(
+                Game::Crystal,
+                &[
+                    "QUILAVA is".into(),
+                    "trying to learn".into(),
+                    "FLAME WHEEL!".into(),
+                ]
+            ),
+            Some(FLAME_WHEEL)
+        );
+        assert_eq!(
+            parse_offered_move(Game::Crystal, &["make room for ???".into()]),
+            None
+        );
+        let learner = crystal_mon(
+            156,
+            31,
+            70,
+            70,
+            0,
+            [MOVE_CUT, SMOKESCREEN, LEER, TACKLE],
+            [30, 20, 30, 35],
+            base_stats,
+        );
+        assert_eq!(
+            choose_forgotten_slot(Game::Crystal, &learner, FLAME_WHEEL, PROTECTED_HM_MOVES),
+            Some(2)
+        );
+        let hm_learner = crystal_mon(
+            156,
+            31,
+            70,
+            70,
+            0,
+            [MOVE_CUT, MOVE_HEADBUTT, EMBER, TACKLE],
+            [30, 15, 25, 35],
+            base_stats,
+        );
+        assert_eq!(
+            choose_forgotten_slot(
+                Game::Crystal,
+                &hm_learner,
+                FLAME_WHEEL,
+                &[MOVE_CUT, MOVE_HEADBUTT]
+            ),
+            Some(3)
+        );
+        // Offering a weaker move (Leer) returns None so the prompt is declined.
+        assert_eq!(
+            choose_forgotten_slot(Game::Crystal, &hm_learner, LEER, PROTECTED_HM_MOVES),
+            None
+        );
+
+        // Backward-compatible BattlePlan JSON without #163 fields defaults all 4 to false.
+        let legacy_json =
+            r#"{"move_policy":"expected_damage","max_accuracy_drops":2,"setup_min_turns":4}"#;
+        let parsed: BattlePlan = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed, BattlePlan::SMOKESCREEN);
+        assert!(
+            !parsed.use_cures
+                && !parsed.use_heals
+                && !parsed.switch_on_wall
+                && !parsed.learn_better_moves
+        );
+
+        // Pack row matching avoids prefix traps (POTION vs SUPER POTION).
+        assert!(pack_row_matches("▶POTION × 3", "POTION"));
+        assert!(!pack_row_matches("▶SUPER POTION × 2", "POTION"));
+        assert!(pack_row_matches("▶AWAKENING", "AWAKENING"));
+
+        // Pack exhaustion after MAX_PACK_POCKET_SWITCHES blacklists item instead of looping.
+        let mut pack_state = BattleState {
+            pending_item: Some(PendingItem {
+                item: ITEM_AWAKENING,
+                name: "AWAKENING",
+                count_before: 1,
+                is_cure: true,
+                pocket_switches: MAX_PACK_POCKET_SWITCHES,
+                rows_seen: 0,
+                selected: false,
+                left_main_menu: true,
+            }),
+            ..BattleState::default()
+        };
+        let mut cancel_obs = obs.clone();
+        cancel_obs.menu = Some(Menu {
+            cursor_line: "▶CANCEL".into(),
+            current_item: 1,
+            max_item: 1,
+        });
+        assert_eq!(
+            battle_input_with_plan_and_protected(
+                &cancel_obs,
+                &BattlePlan::WITH_CURES,
+                &mut pack_state,
+                PROTECTED_HM_MOVES,
+            )[0]
+            .keys,
+            B
+        );
+        assert!(pack_state.pending_item.is_none());
+        assert!(pack_state.failed_items.contains(&ITEM_AWAKENING));
+
+        // Crystal battle Pack `▶USE` submenu and `"Use on which PKMN?"` (lowercase w),
+        // followed by returning to `▶PACK` which reconciles `pending_item` and increments
+        // `cures_used`.
+        let mut use_state = BattleState {
+            pending_item: Some(PendingItem {
+                item: ITEM_AWAKENING,
+                name: "AWAKENING",
+                count_before: 1,
+                is_cure: true,
+                pocket_switches: 0,
+                rows_seen: 0,
+                selected: false,
+                left_main_menu: true,
+            }),
+            active_party_slot: 0,
+            ..BattleState::default()
+        };
+        let mut use_submenu = obs.clone();
+        use_submenu.screen_text = Some(vec!["USE".into(), "CANCEL".into()]);
+        use_submenu.menu = Some(Menu {
+            cursor_line: "▶USE".into(),
+            current_item: 1,
+            max_item: 2,
+        });
+        assert_eq!(
+            battle_input_with_plan_and_protected(
+                &use_submenu,
+                &BattlePlan::WITH_CURES,
+                &mut use_state,
+                PROTECTED_HM_MOVES,
+            )[0]
+            .keys,
+            A
+        );
+        let mut target_prompt = obs.clone();
+        target_prompt.screen_text = Some(vec!["Use on which PKMN?".into()]);
+        target_prompt.menu = Some(Menu {
+            cursor_line: "▶QUILAVA 60/ 70".into(),
+            current_item: 1,
+            max_item: 1,
+        });
+        assert_eq!(
+            battle_input_with_plan_and_protected(
+                &target_prompt,
+                &BattlePlan::WITH_CURES,
+                &mut use_state,
+                PROTECTED_HM_MOVES,
+            )[0]
+            .keys,
+            A
+        );
+        assert!(use_state.pending_item.unwrap().selected);
+        let mut back_on_pack = obs.clone();
+        back_on_pack.pockets = Some(Pockets {
+            items: Some(vec![]),
+            key_items: Some(vec![]),
+            balls: Some(vec![]),
+            tm_hms: Some(vec![]),
+        });
+        back_on_pack.menu = Some(Menu {
+            cursor_line: "▶PACK   RUN".into(),
+            current_item: 1,
+            max_item: 2,
+        });
+        use_state.observe(&back_on_pack);
+        assert!(use_state.pending_item.is_none());
+        assert_eq!(use_state.cures_used(), 1);
+
+        // Mean Look / unchanged active mon returning to `FIGHT  ▶PKMN` latches
+        // `switch_blocked` and navigates LEFT back to `▶FIGHT`.
+        let mut blocked_state = BattleState {
+            pending_switch: Some(PendingSwitch {
+                party_slot: 3,
+                attempted: true,
+                left_main_menu: true,
+            }),
+            active_party_slot: 0,
+            last_player: Some(PlayerKey {
+                species_index: switch_obs.battle.as_ref().unwrap().player.species_index,
+                level: switch_obs.battle.as_ref().unwrap().player.level,
+                dvs: switch_obs.battle.as_ref().unwrap().player.dvs,
+            }),
+            ..BattleState::default()
+        };
+        let mut pkmn_cursor = switch_obs.clone();
+        pkmn_cursor.menu = Some(Menu {
+            cursor_line: "FIGHT  ▶PKMN".into(),
+            current_item: 2,
+            max_item: 2,
+        });
+        blocked_state.observe(&pkmn_cursor);
+        assert!(blocked_state.switch_blocked());
+        assert!(blocked_state.pending_switch.is_none());
+        assert_eq!(
+            battle_input_with_plan_and_protected(
+                &pkmn_cursor,
+                &BattlePlan::WITH_SWITCH,
+                &mut blocked_state,
+                PROTECTED_HM_MOVES,
+            )[0]
+            .keys,
+            LEFT
+        );
+
+        // When no item/switch applies, `▶PACK` moves UP and `PACK   ▶RUN` moves LEFT to `▶FIGHT`.
+        let mut plain_state = BattleState::default();
+        let mut on_pack = obs.clone();
+        on_pack.menu = Some(Menu {
+            cursor_line: "▶PACK   RUN".into(),
+            current_item: 1,
+            max_item: 2,
+        });
+        assert_eq!(
+            battle_input_with_plan_and_protected(
+                &on_pack,
+                &BattlePlan::DEFAULT,
+                &mut plain_state,
+                PROTECTED_HM_MOVES,
+            )[0]
+            .keys,
+            UP
+        );
+        let mut on_run = obs.clone();
+        on_run.menu = Some(Menu {
+            cursor_line: "PACK   ▶RUN".into(),
+            current_item: 2,
+            max_item: 2,
+        });
+        assert_eq!(
+            battle_input_with_plan_and_protected(
+                &on_run,
+                &BattlePlan::DEFAULT,
+                &mut plain_state,
+                PROTECTED_HM_MOVES,
+            )[0]
+            .keys,
+            LEFT
+        );
     }
 }
