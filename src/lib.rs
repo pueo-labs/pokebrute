@@ -17,6 +17,7 @@ pub mod eval;
 pub mod fanout;
 pub mod flash;
 pub mod game;
+pub mod goldenrod;
 pub mod grind;
 pub mod handoff;
 pub mod hunt;

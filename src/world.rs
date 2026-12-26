@@ -645,6 +645,9 @@ impl WorldGraph {
                             let carpet_dir = match raw {
                                 Some(COLL_WARP_CARPET_DOWN) => Some(DOWN),
                                 Some(COLL_WARP_CARPET_UP) => Some(UP),
+                                // Crystal 1.1 uses 0x76 for left warp carpets
+                                // (DAY_CARE (0, 5), ROUTE_36 (18, 9), gate exits).
+                                Some(COLL_CAVE) => Some(LEFT),
                                 Some(COLL_WARP_CARPET_LEFT) => Some(LEFT),
                                 Some(COLL_WARP_CARPET_RIGHT) => Some(RIGHT),
                                 _ => None,
