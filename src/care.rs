@@ -160,11 +160,21 @@ fn normalize_label(text: &str) -> String {
 }
 
 fn menu_item_matches(cursor: &str, wanted_norm: &str) -> bool {
-    let normalized = normalize_label(cursor);
-    let Some(rest) = normalized.strip_prefix(wanted_norm) else {
-        return false;
+    // Crystal renders right-hand confirmation menus (like YES/NO) on the same
+    // tile-map row as the item list behind them, e.g. "ANTIDOTE     ▶YES".
+    let active = cursor.rsplit_once('▶').map_or(cursor, |(_, after)| after);
+    let normalized = normalize_label(active);
+    let matches_prefix = |candidate: &str| {
+        normalized
+            .strip_prefix(candidate)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '$', '¥', '₽']))
     };
-    rest.is_empty() || rest.starts_with([' ', '$', '¥', '₽'])
+    if matches_prefix(wanted_norm) {
+        return true;
+    }
+    // Crystal's mart font uses an extra 'é' tile that `observe::screen_rows`
+    // maps to space, rendering "POKé BALL" as "POK  BALL".
+    wanted_norm == "POKE BALL" && matches_prefix("POK BALL")
 }
 
 fn parse_mart_quantity(text: &str) -> Option<u8> {
@@ -217,13 +227,25 @@ pub fn buy_at_mart(
 
     let mut rows_seen = 0u8;
     let mut chosen_item = false;
+    let mut qty_confirmed = false;
     let mut confirmed = false;
+    let mut restarted_from_top = false;
 
     loop {
         if driver.frames() >= limit {
             return Err(format!(
-                "Mart purchase of {} x{} ran out of frames",
-                planned.name, planned.buy
+                "Mart purchase of {} x{} ran out of frames (chosen={chosen_item}, confirmed={confirmed}, rows={rows_seen}, menu={:?}, text={:?})",
+                planned.name,
+                planned.buy,
+                observation.menu.as_ref().map(|m| &m.cursor_line),
+                observation
+                    .screen_text
+                    .as_deref()
+                    .map(|rows| rows
+                        .iter()
+                        .map(|r| r.trim())
+                        .filter(|r| !r.is_empty())
+                        .collect::<Vec<_>>()),
             )
             .into());
         }
@@ -255,6 +277,14 @@ pub fn buy_at_mart(
                 continue;
             }
             if menu_item_matches(cursor, "CANCEL") {
+                if !restarted_from_top {
+                    // A prior purchase can leave the cursor below the next item.
+                    // Exit back to BUY/SELL/QUIT and re-enter BUY to start at row 0.
+                    restarted_from_top = true;
+                    rows_seen = 0;
+                    observation = driver.run(&press(B))?;
+                    continue;
+                }
                 return Err(format!("Mart does not list {}", planned.name).into());
             }
             rows_seen += 1;
@@ -265,8 +295,21 @@ pub fn buy_at_mart(
             continue;
         }
 
-        if confirmed && observation.menu.is_none() {
+        if confirmed
+            && (observation.menu.is_none()
+                || observation
+                    .player
+                    .as_ref()
+                    .is_some_and(|player| player.money < money))
+        {
             return Ok(observation);
+        }
+        if !confirmed && text.contains("PLEASE COME AGAIN") {
+            return Err(format!(
+                "Mart closed before completing purchase of {} x{}",
+                planned.name, planned.buy
+            )
+            .into());
         }
         if menu_item_matches(cursor, "YES") && !confirmed {
             // Confirm only when the purchase would keep the money floor.
@@ -283,7 +326,11 @@ pub fn buy_at_mart(
             observation = driver.run(&press(A))?;
             continue;
         }
-        if text.contains('×') || text.contains("HOW MANY") {
+        if menu_item_matches(cursor, "NO") && !confirmed {
+            observation = driver.run(&press(UP))?;
+            continue;
+        }
+        if !qty_confirmed && (text.contains('×') || text.contains("HOW MANY")) {
             let Some(current) = parse_mart_quantity(&text) else {
                 // Wait for a readable count rather than stepping blind.
                 observation = driver.run(&[Segment { keys: 0, frames: 8 }])?;
@@ -294,16 +341,63 @@ pub fn buy_at_mart(
             } else if current > planned.buy {
                 observation = driver.run(&press(DOWN))?;
             } else {
+                qty_confirmed = true;
                 observation = driver.run(&press(A))?;
             }
             continue;
         }
-        if observation.menu.is_none() {
-            observation = driver.run(&[Segment { keys: 0, frames: 8 }])?;
-            continue;
-        }
-        observation = driver.run(&press(B))?;
+        // Wait through Crystal transition screens (for example a stale item
+        // row while "Certainly. How many?" draws) rather than pressing B out
+        // of the shop.
+        observation = driver.run(&[Segment { keys: 0, frames: 8 }])?;
     }
+}
+
+/// Plan and execute a multi-item shopping trip once the clerk menu is open,
+/// clearing post-purchase dialogue between items and exiting back to the
+/// overworld once every affordable order finishes.
+///
+/// Fails closed if money or either required bag pocket (`items`, `balls`) is
+/// unread. Returns the settled overworld observation and the executed plan.
+pub fn shop_at_mart(
+    driver: &mut impl Driver,
+    current: &Observation,
+    target: &ShoppingTarget,
+    budget: u64,
+) -> Result<(Observation, ShopPlan)> {
+    let money = current.player.as_ref().map(|player| player.money);
+    let items = current.pockets.as_ref().and_then(|p| p.items.as_deref());
+    let balls = current.pockets.as_ref().and_then(|p| p.balls.as_deref());
+    let plan = plan_purchase(money, items, balls, target)
+        .ok_or("Player money or bag pockets are unread; refusing mart shopping plan")?;
+    let limit = driver.frames().saturating_add(budget);
+    let mut obs = driver.run(&[Segment { keys: 0, frames: 2 }])?;
+
+    for planned in &plan.buys {
+        let left = limit.saturating_sub(driver.frames());
+        obs = buy_at_mart(driver, planned, target.money_floor, left)?;
+        // Advance post-purchase text until the mart menu or overworld returns.
+        while obs.menu.is_none() && obs.scene != Scene::Overworld {
+            if driver.frames() >= limit {
+                return Err(
+                    format!("Mart did not return to menu after buying {}", planned.name).into(),
+                );
+            }
+            obs = driver.run(&press(B))?;
+        }
+    }
+
+    while obs.scene != Scene::Overworld {
+        if driver.frames() >= limit {
+            return Err("Mart menu did not close back to overworld".into());
+        }
+        obs = driver.run(&press(B))?;
+    }
+    obs = driver.run(&[Segment {
+        keys: 0,
+        frames: 20,
+    }])?;
+    Ok((obs, plan))
 }
 
 /// Readiness status for one "before the gym" checklist row.
@@ -863,7 +957,7 @@ mod tests {
                 menu(&["HOW MANY?", "× 2"], "× 2"),
                 menu(&["▶YES", " NO"], "▶YES"),
             ],
-            done,
+            done.clone(),
         );
         let end = buy_at_mart(&mut script, &buy, 500, 10_000).unwrap();
         assert_eq!(end.player.unwrap().money, 600);
@@ -917,23 +1011,55 @@ mod tests {
             unit_price: 200,
             total_cost: 400,
         };
-        // Includes Crystal's accented "POKé BALL", an unreadable quantity frame,
-        // a dropped UP frame (× 1 repeated), and an overshoot (× 3 -> DOWN -> × 2).
+        // Includes Crystal's accented "POKé BALL", a stale item-menu frame
+        // after selection (must wait, never press B), an unreadable quantity
+        // frame, a dropped UP frame (× 1 repeated), and an overshoot
+        // (× 3 -> DOWN -> × 2).
         let mut script = Script::new(
             [
+                menu(&["▶POKé BALL ¥200", " CANCEL"], "▶POKé BALL ¥200"),
                 menu(&["▶POKé BALL ¥200", " CANCEL"], "▶POKé BALL ¥200"),
                 menu(&["HOW MANY?"], "HOW MANY?"),
                 menu(&["HOW MANY?", "× 1"], "× 1"),
                 menu(&["HOW MANY?", "× 1"], "× 1"),
                 menu(&["HOW MANY?", "× 3"], "× 3"),
                 menu(&["HOW MANY?", "× 2"], "× 2"),
-                menu(&["▶YES", " NO"], "▶YES"),
+                menu(&["HOW MANY?", "× 2"], "× 2"),
+                menu(
+                    &["ANTIDOTE     ▶YES", "PARLYZ HEAL   NO"],
+                    "ANTIDOTE     ▶YES",
+                ),
             ],
-            done,
+            done.clone(),
         );
         let end = buy_at_mart(&mut script, &buy, 500, 10_000).unwrap();
         assert_eq!(end.player.unwrap().money, 600);
         assert_eq!(script.presses, vec![A, UP, UP, DOWN, A, A]);
+
+        // Rewind through CANCEL -> B -> BUY when cursor starts below the target
+        // item, and match Crystal's space-decoded "POK  BALL" mart row.
+        let mut rewind = Script::new(
+            [
+                menu(&["▶POTION ¥300", " CANCEL"], "▶POTION ¥300"),
+                menu(&["▶CANCEL"], "▶CANCEL"),
+                menu(&["▶BUY", " SELL", " QUIT"], "▶BUY"),
+                menu(&["▶POK  BALL ¥200", " CANCEL"], "▶POK  BALL ¥200"),
+                menu(&["HOW MANY?", "× 1"], "× 1"),
+                menu(&["▶YES", " NO"], "▶YES"),
+            ],
+            done.clone(),
+        );
+        let one_ball = PlannedBuy {
+            item: 0x05,
+            name: "POKE BALL".into(),
+            current: 0,
+            buy: 1,
+            unit_price: 200,
+            total_cost: 200,
+        };
+        let end = buy_at_mart(&mut rewind, &one_ball, 500, 10_000).unwrap();
+        assert_eq!(end.player.unwrap().money, 600);
+        assert_eq!(rewind.presses, vec![DOWN, B, A, A, A, A]);
     }
 
     #[test]

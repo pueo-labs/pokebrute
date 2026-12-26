@@ -199,6 +199,8 @@ struct State {
     story_open: bool,
     /// Fan-out and family tree overlay (#157).
     fanout_open: bool,
+    story_presenter: story_view::StoryPresenter,
+    story_context: pokebrute::skill::SkillContext,
     story_snapshot: story_view::StorySnapshot,
     story_dirty: bool,
     fanout_presenter: fanout_view::FanoutPresenter,
@@ -278,6 +280,8 @@ impl State {
             render_clock: Instant::now(),
             story_open: false,
             fanout_open: false,
+            story_presenter: story_view::StoryPresenter::new(),
+            story_context: pokebrute::skill::SkillContext::default(),
             story_snapshot: story_view::StoryPresenter::demo_snapshot(),
             story_dirty: true,
             fanout_presenter: fanout_view::FanoutPresenter::demo_presenter(),
@@ -356,6 +360,58 @@ impl State {
         {
             self.location = Some(place(map));
         }
+        if self.game == Some(Game::Crystal) {
+            self.note_crystal_story(observation);
+        }
+    }
+
+    /// Feed a live Crystal observation into `StoryPresenter`, replacing the
+    /// `(DEMO DATA)` preview with real skills, campaign progress, pacing, and
+    /// timeline markers (#155).
+    fn note_crystal_story(&mut self, observation: &Observation) {
+        let menu = pokebrute::skill::inspect_skills(observation, &self.story_context, None);
+        let goal = pokebrute::skill::Milestone::HiveBadge;
+        let choice = pokebrute::skill::choose_skill(
+            goal,
+            observation,
+            &self.story_context.memory,
+            &menu.offered,
+        );
+        let eval = observation.story_facts.as_ref().map(|facts| {
+            pokebrute::campaign::evaluate_campaign(
+                pokebrute::game::crystal_campaign::CRYSTAL_CAMPAIGN,
+                facts,
+            )
+        });
+        self.story_snapshot = self.story_presenter.update_from_observation(
+            observation,
+            goal,
+            &self.story_context,
+            &menu,
+            choice.as_ref(),
+            eval.as_ref(),
+            1,
+            0,
+        );
+        self.story_dirty = true;
+    }
+
+    /// Replace the fan-out presenter with a real persisted `fanout::LayerPlan`
+    /// (`is_demo == false`), preserving calm and mute preferences (#157).
+    fn load_fanout_plan(
+        &mut self,
+        plan: &pokebrute::fanout::LayerPlan,
+        stake_line: String,
+    ) -> Result<()> {
+        let calm = self.reduced_motion;
+        let muted = self.fanout_presenter.muted;
+        let mut live = fanout_view::FanoutPresenter::from_layer_plan(plan, stake_line)?;
+        live.calm = calm;
+        live.muted = muted;
+        self.fanout_presenter = live;
+        self.fanout_dirty = true;
+        self.fanout_last_effect_count = usize::MAX;
+        Ok(())
     }
 
     /// A new save revision means the game saved; the first one seen is the
@@ -846,7 +902,23 @@ fn connect(app: &App, state: &Arc<Mutex<State>>, game: Game, session: &Path) {
         state.fanout_dirty = true;
     }));
     app.on_toggle_story_view(shared(handle_toggle_story_view));
-    app.on_toggle_fanout_view(shared(handle_toggle_fanout_view));
+    {
+        let state = Arc::clone(state);
+        let plan_path = session.join("fanout-plan.json");
+        app.on_toggle_fanout_view(move || {
+            let loaded = if plan_path.exists() {
+                pokebrute::fanout::read_layer_plan(&plan_path).ok()
+            } else {
+                None
+            };
+            let mut state = state.lock().unwrap();
+            if let Some(plan) = loaded.as_ref() {
+                let stake = format!("AT STAKE: layer {} checkpoint", plan.layer);
+                let _ = state.load_fanout_plan(plan, stake);
+            }
+            handle_toggle_fanout_view(&mut state);
+        });
+    }
     app.on_toggle_fanout_mute(shared(handle_toggle_fanout_mute));
     {
         let state = Arc::clone(state);
@@ -2680,6 +2752,156 @@ mod tests {
         state.reduced_motion = true;
         state.fanout_presenter.calm = state.reduced_motion;
         assert!(state.fanout_presenter.calm);
+    }
+
+    #[test]
+    fn live_crystal_observation_and_fanout_plan_replace_demo_data() {
+        let mut state = State::new();
+        state.game = Some(Game::Crystal);
+        assert!(state.story_snapshot.is_demo);
+        assert!(state.fanout_presenter.is_demo);
+
+        use pokebrute::game::Dvs;
+        use pokebrute::observation::{Location, Moves, Player, Pokemon, Policy, Scene, Stats};
+        let make_mon =
+            |idx: u8, name: &str, lvl: u8, hp: u16, max_hp: u16, m0: u8, p0: u8| Pokemon {
+                species_index: idx,
+                species: Some(name.into()),
+                nickname: None,
+                level: lvl,
+                hp,
+                max_hp,
+                status: 0,
+                dvs: Dvs {
+                    hp: 0,
+                    attack: 10,
+                    defense: 10,
+                    speed: 10,
+                    special: 10,
+                },
+                moves: Moves {
+                    ids: [m0, 0, 0, 0],
+                    pp: [p0, 0, 0, 0],
+                },
+                stats: Stats {
+                    attack: 30,
+                    defense: 28,
+                    speed: 34,
+                    special: 32,
+                    special_defense: None,
+                },
+                experience: None,
+                shiny: None,
+                held_item: None,
+                egg: false,
+            };
+        let obs_one = Observation {
+            schema_version: pokebrute::observation::SCHEMA_VERSION,
+            game_id: Game::Crystal.id().into(),
+            policy: Policy::MemoryAssisted,
+            frame: 1000,
+            scene: Scene::Overworld,
+            location: Some(Location {
+                map_group: Some(15),
+                map_id: 1,
+                map: Some("AZALEA_TOWN".into()),
+                x: 12,
+                y: 8,
+            }),
+            player: Some(Player {
+                name: "KRIS".into(),
+                trainer_id: 1234,
+                money: 1200,
+                badges: 1,
+            }),
+            party: Some(vec![make_mon(156, "Quilava", 18, 45, 52, 52, 25)]),
+            battle: None,
+            screen_text: None,
+            menu: None,
+            map_view: None,
+            unknown: std::collections::BTreeMap::new(),
+            time_of_day: None,
+            repel_steps: None,
+            encounter_kind: None,
+            bug_contest: None,
+            area: None,
+            travel: None,
+            grass_swarm: None,
+            rate_music: None,
+            towns_visited: None,
+            registered_item: None,
+            fish_swarm: None,
+            facing: None,
+            story: None,
+            story_facts: None,
+            pockets: None,
+            bag: None,
+        };
+        state.note(&obs_one);
+        assert!(!state.story_snapshot.is_demo);
+        assert_eq!(state.story_snapshot.title, "Crystal Story View (LIVE)");
+
+        // Second observation gains a badge, a party member, and a level up.
+        let mut obs_two = obs_one.clone();
+        obs_two.frame = 2500;
+        obs_two.player.as_mut().unwrap().badges = 3;
+        obs_two.player.as_mut().unwrap().money = 1800;
+        obs_two.party = Some(vec![
+            make_mon(156, "Quilava", 19, 48, 55, 52, 22),
+            make_mon(74, "Geodude", 6, 22, 22, 33, 35),
+        ]);
+        state.note(&obs_two);
+        assert_eq!(state.story_snapshot.timeline.len(), 3);
+
+        // Real fanout::LayerPlan replaces demo data cleanly.
+        use pokebrute::fanout::{
+            CandidateStatus, LayerAction, LayerPlan, RunCandidate, SafeFact, build_layer_plan,
+        };
+        let fact = SafeFact::Badge {
+            count: 2,
+            name: "Hive Badge".into(),
+        };
+        let candidates: Vec<RunCandidate> = (0..5)
+            .map(|i| RunCandidate {
+                id: format!("run-{i}"),
+                origin_run_id: format!("origin-{}", i % 2),
+                parent_id: None,
+                checkpoint_id: format!("ckpt-{i}"),
+                layer: 1,
+                fact: fact.clone(),
+                healed: true,
+                standing_still: true,
+                passed: true,
+                losses: 0,
+                rare_finds: u32::from(i == 4),
+                player_marked: false,
+                stat_score: 100 - (i as i64) * 5,
+                next_gym_score: 80 + (i as i64),
+                frames: 2_000 + (i as u64) * 100,
+                held_shiny_ids: if i == 4 {
+                    vec!["shiny-metapod".into()]
+                } else {
+                    Vec::new()
+                },
+                status: CandidateStatus::Active,
+            })
+            .collect();
+        let plan: LayerPlan = build_layer_plan("ep1", 1, fact, 42, candidates, None).unwrap();
+        assert_eq!(plan.action, LayerAction::Advance);
+        state.reduced_motion = true;
+        state
+            .load_fanout_plan(&plan, "AT STAKE: Hive Badge".into())
+            .unwrap();
+        assert!(!state.fanout_presenter.is_demo);
+        assert!(state.fanout_presenter.calm);
+        assert_eq!(state.fanout_presenter.stage.held_shiny_count(), 1);
+        assert!(
+            !state
+                .fanout_presenter
+                .summary_line()
+                .to_ascii_lowercase()
+                .contains("first try")
+        );
     }
 
     #[test]

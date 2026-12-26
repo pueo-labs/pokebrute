@@ -751,6 +751,10 @@ slint::slint! {
         in property <[Ability]> found-abilities;
         in property <bool> reader-found: false;
         in property <string> reader-line;
+        in-out property <bool> tools-open: false;
+        in-out property <int> lets-play-goal: 0;
+        in-out property <int> lets-play-value: 0;
+        in property <string> tools-notice;
 
         callback cycle-theme();
         callback refresh();
@@ -763,6 +767,10 @@ slint::slint! {
         callback check-files();
         callback add-game(bool);
         callback read-cartridge();
+        callback toggle-tools();
+        callback set-lets-play-goal(int);
+        callback set-lets-play-value(int);
+        callback open-tool(string);
 
         init => { Palette.color-scheme = root.theme-dark ? ColorScheme.dark : ColorScheme.light; }
         changed theme-dark => { Palette.color-scheme = root.theme-dark ? ColorScheme.dark : ColorScheme.light; }
@@ -780,8 +788,52 @@ slint::slint! {
                     Text { text: "Your games"; color: Theme.text; font-size: 16px; font-weight: 600; overflow: elide; }
                     Text { text: root.folder-line; color: Theme.text-dim; font-size: 12px; overflow: elide; }
                 }
+                Button {
+                    text: root.tools-open ? "Hide tools" : "Tools"; width: 100px;
+                    accessible-label: "Tools menu: starter search, wild hunt, library, cartridge reader, export save";
+                    clicked => { root.toggle-tools(); }
+                }
                 Button { text: "Look again"; width: 104px; enabled: root.idle; accessible-label: "Look again for games and for a cartridge reader"; clicked => { root.refresh(); } }
                 Button { text: "Theme: " + root.theme-name; width: 168px; clicked => { root.cycle-theme(); } }
+            }
+
+            if root.tools-open: Card {
+                border-color: Theme.line-dim;
+                accessible-role: groupbox;
+                accessible-label: "Tools menu. Keyboard reachable with Tab and Enter.";
+                VerticalLayout {
+                    padding: 12px; spacing: 8px;
+                    Caption { text: "TOOLS"; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Button {
+                            text: "Starter search"; height: 34px;
+                            accessible-label: "Starter search tool: opens a game to search starter DVs or shinies";
+                            clicked => { root.open-tool("starter-search"); }
+                        }
+                        Button {
+                            text: "Wild hunt (CLI)"; height: 34px;
+                            accessible-label: "Wild hunt tool: command-line wild, fishing, headbutt, and Odd Egg hunts";
+                            clicked => { root.open-tool("wild-hunt"); }
+                        }
+                        Button {
+                            text: "Library"; height: 34px;
+                            accessible-label: "Library tool: inspect saved games and collections read only";
+                            clicked => { root.open-tool("library"); }
+                        }
+                        Button {
+                            text: "Cartridge"; height: 34px;
+                            accessible-label: "Cartridge reader tool: read-only GB Operator backup";
+                            clicked => { root.open-tool("cartridge"); }
+                        }
+                        Button {
+                            text: "Export save"; height: 34px;
+                            accessible-label: "Export save tool: write a 32,768-byte save with receipt from an open game";
+                            clicked => { root.open-tool("export"); }
+                        }
+                    }
+                    if root.tools-notice != "": Body { text: root.tools-notice; color: Theme.text-dim; font-size: 12px; }
+                }
             }
 
             if root.busy != "" || root.notice != "": Rectangle {
@@ -809,6 +861,49 @@ slint::slint! {
                     }
                     games-column := VerticalLayout {
                         width: games-view.width; spacing: 10px; alignment: start;
+
+                        Card {
+                            border-color: Theme.accent-dim;
+                            accessible-role: groupbox;
+                            accessible-label: "Let's Play start card. Choose a goal and what to value. Crystal first; other games note what is missing.";
+                            VerticalLayout {
+                                padding: 14px; spacing: 8px;
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    Rectangle { width: 4px; background: Theme.accent; border-radius: 2px; }
+                                    VerticalLayout {
+                                        horizontal-stretch: 1; spacing: 2px;
+                                        Text { text: "Let's Play"; color: Theme.text; font-size: 18px; font-weight: 600; }
+                                        Body { text: "Choose a game below to watch and play along. Tools stay in the Tools menu."; color: Theme.text-dim; font-size: 12px; }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    VerticalLayout {
+                                        spacing: 4px; horizontal-stretch: 1;
+                                        Caption { text: "GOAL"; }
+                                        ComboBox {
+                                            model: ["Next badge", "Beat the game"];
+                                            current-index <=> root.lets-play-goal;
+                                            accessible-label: "Goal: next badge or beat the game";
+                                            selected => { root.set-lets-play-goal(root.lets-play-goal); }
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        spacing: 4px; horizontal-stretch: 1;
+                                        Caption { text: "VALUE"; }
+                                        ComboBox {
+                                            model: ["Safe (fewest losses)", "Rare finds (shinies)", "Fastest time"];
+                                            current-index <=> root.lets-play-value;
+                                            accessible-label: "What to value: safe, rare finds, or fastest time";
+                                            selected => { root.set-lets-play-value(root.lets-play-value); }
+                                        }
+                                    }
+                                }
+                                Body { text: "Crystal 1.1: story view, Episode 1 skills, starter search, shiny hunt, and export. (Full unattended Episode 1 window playback is still in progress.)"; font-size: 12px; color: Theme.accent-bright; }
+                                Body { text: "Red, Blue, Yellow: starter search, shiny hunt, Route 1 co-play, and export (no full story yet). LeafGreen 1.0, Emerald: play and live reads only (no co-play or L/R keys yet)."; font-size: 11px; color: Theme.text-dim; }
+                            }
+                        }
 
                         if root.games.length == 0 && root.loading: Body { text: "Reading your games."; color: Theme.text-dim; }
                         if root.games.length == 0 && !root.loading: Card {
